@@ -217,7 +217,7 @@ genrec_causal_lm_model {
 | `mcore_fused_norm`         | 保留 Transformer Engine 的 RMSNorm 前向与统计量，直接输出计算 dtype，并调用 FA2 反向算子减少转换 |
 | `mcore_fused_residual`     | 启用 MCore 自带的 bias/dropout/residual 融合                                                     |
 
-前两项要求 `lm_backend: MEGATRON_CORE` 和 `common.attn_kernel: "flash_attention_3"`，作用于 SID response 的 packed 路径；普通文本 response 沿用完整计算。Norm 融合使用外部库的内部接口，已验证 MCore 0.21、Transformer Engine 2.21、FA2 2.8.3；更新依赖后应重新运行数值回归。以上选项保持参数名称、形状及 HF 导出映射，稀疏参数和 dense optimizer 仍由框架管理。建议保持 FP32 参数和 BF16 混合精度，先验证业务效果再用于长期训练。
+前两项要求 `lm_backend: MEGATRON_CORE` 和 `common.attn_kernel: "flash_attention_3"`，作用于纯 SID response 的单目标和多目标 packed 路径；普通文本 response 沿用完整计算。Norm 融合使用外部库的内部接口，已验证 MCore 0.21、Transformer Engine 2.21、FA2 2.8.3；更新依赖后应重新运行数值回归。以上选项保持参数名称、形状及 HF 导出映射，稀疏参数和 dense optimizer 仍由框架管理。建议保持 FP32 参数和 BF16 混合精度，先验证业务效果再用于长期训练。
 
 对于长度差异较大的 Parquet 训练数据，可预生成固定样本数的跨 rank 均衡计划。准备一个 NPY 数组，每个值为对应父样本的估计计算成本（例如 prompt、历史及标签的逻辑 token 数）。数组顺序必须与 `list_input_files` 返回的文件顺序及文件内部行顺序一致。然后在项目 Docker 环境中运行：
 

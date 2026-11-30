@@ -15,9 +15,8 @@ import argparse
 import heapq
 
 import numpy as np
-from pyarrow import parquet
 
-from tzrec.datasets.utils import calc_slice_intervals, list_input_files
+from tzrec.datasets.parquet_dataset import ParquetReader
 
 
 def create_row_plan(
@@ -38,11 +37,8 @@ def create_row_plan(
         num_workers: DataLoader workers per rank, at least one.
         output_path: destination NPZ plan; the source Parquet files stay intact.
     """
-    paths = list_input_files(input_path)
-    counts = []
-    for path in paths:
-        with parquet.ParquetFile(path) as source:
-            counts.append(source.metadata.num_rows)
+    reader = ParquetReader(input_path, batch_size, equalize_rank_steps=True)
+    paths, counts, rank_batches = reader.row_plan_inputs(world_size, num_workers)
     if (
         costs.shape != (sum(counts),)
         or not np.isfinite(costs).all()
@@ -50,32 +46,6 @@ def create_row_plan(
     ):
         raise ValueError(
             "Costs must contain one finite nonnegative value per input row."
-        )
-    streams = []
-    for worker in range(world_size * num_workers):
-        intervals = calc_slice_intervals(
-            [(input_path, sum(counts))],
-            worker,
-            world_size * num_workers,
-            batch_size,
-            True,
-            0,
-            world_size=world_size,
-        )[0]
-        rows = np.concatenate([np.arange(start, end) for start, end in intervals])
-        streams.append(
-            [rows[i : i + batch_size] for i in range(0, len(rows), batch_size)]
-        )
-    rank_batches = []
-    for rank in range(world_size):
-        local = streams[rank * num_workers : (rank + 1) * num_workers]
-        rank_batches.append(
-            [
-                worker[step]
-                for step in range(max(map(len, local)))
-                for worker in local
-                if step < len(worker)
-            ]
         )
     steps = len(rank_batches[0])
     if any(len(batches) != steps for batches in rank_batches):

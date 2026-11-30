@@ -525,6 +525,34 @@ class ParquetReaderTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "row counts changed"):
             ParquetReader(path, 4, row_plan_path=plan)
 
+    def test_row_plan_matches_reader_with_multiple_workers(self):
+        path = os.path.join(self.test_dir, "rows.parquet")
+        plan_path = os.path.join(self.test_dir, "rows.npz")
+        parquet.write_table(pa.table({"id": range(53)}), path, row_group_size=5)
+        create_row_plan(path, np.arange(53), 4, 2, 3, plan_path)
+        reader = ParquetReader(path, 4, equalize_rank_steps=True)
+        ranks = []
+        for rank in range(2):
+            streams = [
+                reader.to_batches(rank * 3 + worker, 6, 2) for worker in range(3)
+            ]
+            ranks.append(
+                [
+                    batch["id"].to_pylist()
+                    for group in itertools.zip_longest(*streams)
+                    for batch in group
+                    if batch is not None
+                ]
+            )
+        with np.load(plan_path) as plan:
+            for batches, assigned in zip(
+                zip(*ranks, strict=True), plan["balanced"], strict=True
+            ):
+                self.assertEqual(
+                    sorted(itertools.chain.from_iterable(batches)),
+                    sorted(assigned[assigned >= 0]),
+                )
+
     def test_row_plan_preserves_global_batches_and_balances_cost(self):
         test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, test_dir, True)

@@ -21,8 +21,9 @@ forward has no ``logits_to_keep``, or which returns a legacy tuple cache, is
 not supported; Qwen2.5/Qwen3 are what CI covers.
 """
 
+import inspect
 from dataclasses import dataclass
-from math import prod
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import torch
@@ -51,36 +52,49 @@ from tzrec.protos.models.genrec_model_pb2 import (
 )
 
 
-def _enable_mlp_fp8(linear: torch.nn.Module) -> None:
-    """Use current-scaling FP8 only inside one MLP linear operation.
+@lru_cache(maxsize=1)
+def _single_rank_groups(world: torch.distributed.ProcessGroup) -> Any:
+    """Reuse local parallel groups for the lifetime of this distributed world."""
+    from megatron.core.process_groups_config import ProcessGroupCollection
+
+    group = cast(
+        torch.distributed.ProcessGroup,
+        torch.distributed.new_group(
+            ranks=[torch.distributed.get_rank()], use_local_synchronization=True
+        ),
+    )
+    groups = ProcessGroupCollection()
+    groups.tp = groups.pp = groups.cp = groups.ep = groups.expt_tp = group
+    groups.gtp_remat = groups.expt_gtp_remat = group
+    groups.dp = groups.dp_cp = world
+    return groups
+
+
+def _enable_mlp_fp8(mlp: torch.nn.Module) -> None:
+    """Use current-scaling FP8 for both linear operations in a dense Qwen MLP.
 
     Args:
-        linear: MCore Transformer Engine linear with framework-owned parameters.
+        mlp: MCore dense MLP with framework-owned parameters.
     """
     from transformer_engine.common.recipe import Float8CurrentScaling, Format
     from transformer_engine.pytorch import fp8_autocast
 
     recipe = Float8CurrentScaling(fp8_format=Format.E4M3)
-    original_forward = linear.forward
-    # TorchRec owns updates and does not drive MCore's weight-cache lifecycle.
-    linear.disable_parameter_transpose_cache = True
+    original_forward = mlp.forward
 
-    def fp8_forward(value: torch.Tensor) -> Tuple[torch.Tensor, Any]:
+    def fp8_forward(value: torch.Tensor, **kwargs: Any) -> Tuple[torch.Tensor, Any]:
         """Pad token rows for FP8 GEMMs without changing attention boundaries."""
-        shape = value.shape
-        rows = prod(shape[:-1])
+        rows = value.size(0)
         padding = -rows % 16
         if padding:
-            value = torch.nn.functional.pad(
-                value.reshape(rows, shape[-1]), (0, 0, 0, padding)
-            )
+            value = torch.nn.functional.pad(value, (0, 0, 0, 0, 0, padding))
         with fp8_autocast(enabled=True, fp8_recipe=recipe):
-            output, bias = original_forward(value)
+            output, bias = original_forward(value, **kwargs)
         if padding:
-            output = output[:rows].reshape(*shape[:-1], output.shape[-1])
+            output = output[:rows]
         return output, bias
 
-    linear.forward = fp8_forward
+    mlp.forward = fp8_forward
 
 
 class _GatherFP32Grad(torch.autograd.Function):
@@ -191,6 +205,7 @@ class _MultiTargetLayout:
     score_indices: torch.Tensor
     target_weights: torch.Tensor
     token_targets: torch.Tensor
+    final_keys: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 
 
 def _shared_prefix_attention(
@@ -343,74 +358,44 @@ class _MCoreFlashAttention(torch.nn.Module):
                 params.genrec_sin,
                 unsqueeze_dim=1,
             )
-        dropout = self.dropout if self.training else 0.0
+        layout = params.genrec_layout
+        cu_q, cu_k = params.cu_seqlens_q, params.cu_seqlens_kv
+        max_q = params.max_seqlen_q
+        if layout is not None:
+            indices = layout.kv_indices
+            if getattr(self, "score_final_queries", False):
+                query = query.index_select(0, layout.score_indices.flatten())
+                indices, cu_k = layout.final_keys
+                max_q = layout.score_indices.shape[1]
+                cu_q = (
+                    torch.arange(cu_k.numel(), dtype=torch.int32, device=query.device)
+                    * max_q
+                )
+            if self.fp32_kv_grad:
+                key = _GatherFP32Grad.apply(key, indices)
+                value = _GatherFP32Grad.apply(value, indices)
+            elif indices.numel() != key.size(0):
+                # Without compaction, equal counts mean no prefix keys were repeated.
+                key = key.index_select(0, indices)
+                value = value.index_select(0, indices)
         if self.attn_kernel == "flash_attention_3":
             from flash_attn_3.flash_attn_interface import flash_attn_varlen_func
 
-            layout = params.genrec_layout
-            self.scored_indices = None
-            if getattr(self, "score_final_queries", False) and layout is not None:
-                self.scored_indices = layout.score_indices.reshape(-1)
-                query = query.index_select(0, self.scored_indices)
-                indices = params.genrec_final_kv_indices
-                if self.fp32_kv_grad:
-                    key = _GatherFP32Grad.apply(key, indices)
-                    value = _GatherFP32Grad.apply(value, indices)
-                else:
-                    key = key.index_select(0, indices)
-                    value = value.index_select(0, indices)
-                return flash_attn_varlen_func(
-                    query.to(value.dtype),
-                    key.to(value.dtype),
-                    value,
-                    cu_seqlens_q=params.genrec_final_cu_q,
-                    cu_seqlens_k=params.genrec_final_cu_k,
-                    max_seqlen_q=layout.score_indices.shape[1],
-                    max_seqlen_k=params.max_seqlen_kv,
-                    causal=True,
-                    num_splits=1,
-                )
-            if layout is not None:
-                if self.fp32_kv_grad:
-                    key = _GatherFP32Grad.apply(key, layout.kv_indices)
-                    value = _GatherFP32Grad.apply(value, layout.kv_indices)
-                else:
-                    key = key.index_select(0, layout.kv_indices)
-                    value = value.index_select(0, layout.kv_indices)
-            return flash_attn_varlen_func(
-                query.to(value.dtype),
-                key.to(value.dtype),
-                value,
-                cu_seqlens_q=params.cu_seqlens_q,
-                cu_seqlens_k=params.cu_seqlens_kv,
-                max_seqlen_q=params.max_seqlen_q,
-                max_seqlen_k=params.max_seqlen_kv,
-                causal=True,
-                num_splits=1,
-            )
-        from flash_attn import flash_attn_varlen_func
+            options = {"num_splits": 1}
+        else:
+            from flash_attn import flash_attn_varlen_func
 
-        if params.genrec_layout is not None:
-            output, _ = _shared_prefix_attention(
-                self,
-                query.transpose(0, 1).unsqueeze(0),
-                key.transpose(0, 1).unsqueeze(0),
-                value.transpose(0, 1).unsqueeze(0),
-                None,
-                dropout=dropout,
-                multi_target_layout=params.genrec_layout,
-            )
-            return output[0]
+            options = {"dropout_p": self.dropout if self.training else 0.0}
         return flash_attn_varlen_func(
             query.to(value.dtype),
             key.to(value.dtype),
             value,
-            cu_seqlens_q=params.cu_seqlens_q,
-            cu_seqlens_k=params.cu_seqlens_kv,
-            max_seqlen_q=params.max_seqlen_q,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=max_q,
             max_seqlen_k=params.max_seqlen_kv,
-            dropout_p=dropout,
             causal=True,
+            **options,
         )
 
 
@@ -495,7 +480,6 @@ class GenRecCausalLMModel(BaseGenRecModel):
         from megatron.core.models.gpt.gpt_layer_specs import (
             get_gpt_layer_with_transformer_engine_spec,
         )
-        from megatron.core.process_groups_config import ProcessGroupCollection
         from megatron.core.transformer.spec_utils import ModuleSpec
         from megatron.core.transformer.transformer_block import (
             TransformerBlock,
@@ -525,18 +509,6 @@ class GenRecCausalLMModel(BaseGenRecModel):
         if not torch.distributed.is_initialized():
             raise RuntimeError("Initialize torch.distributed before MEGATRON_CORE.")
 
-        group = cast(
-            torch.distributed.ProcessGroup,
-            torch.distributed.new_group(
-                ranks=[torch.distributed.get_rank()], use_local_synchronization=True
-            ),
-        )
-        groups = ProcessGroupCollection()
-        groups.tp = groups.pp = groups.cp = groups.ep = groups.expt_tp = group
-        groups.gtp_remat = groups.expt_gtp_remat = group
-        groups.dp = groups.dp_cp = cast(
-            torch.distributed.ProcessGroup, torch.distributed.group.WORLD
-        )
         config = TransformerConfig(
             num_layers=hf_config.num_hidden_layers,
             hidden_size=hf_config.hidden_size,
@@ -560,9 +532,21 @@ class GenRecCausalLMModel(BaseGenRecModel):
             params_dtype=_PARAM_DTYPE[lm_parameter_dtype],
             use_cpu_initialization=True,
             gradient_accumulation_fusion=False,
+            disable_parameter_transpose_cache=self._model_config.mcore_mlp_fp8,
             bias_activation_fusion=True,
             bias_dropout_fusion=self._model_config.mcore_fused_residual,
         )
+        if self._model_config.mcore_fused_norm:
+            from flash_attn.ops.triton.layer_norm import _layer_norm_bwd
+            from transformer_engine_torch import rmsnorm_fwd
+
+            required = {"x_dtype", "is_rms_norm", "zero_centered_weight"}
+            if not callable(rmsnorm_fwd) or not required.issubset(
+                inspect.signature(_layer_norm_bwd).parameters
+            ):
+                raise RuntimeError(
+                    "Incompatible Transformer Engine or FlashAttention RMSNorm API."
+                )
         spec = get_gpt_layer_with_transformer_engine_spec()
 
         def build_norm(config: Any, hidden_size: int, eps: float) -> torch.nn.Module:
@@ -643,25 +627,45 @@ class GenRecCausalLMModel(BaseGenRecModel):
         self.lm.embedding.word_embeddings = torch.nn.Embedding(
             hf_config.vocab_size, hf_config.hidden_size, dtype=config.params_dtype
         )
-        self.lm.decoder = TransformerBlock(config, block_spec, pg_collection=groups)
+        self.lm.decoder = TransformerBlock(
+            config,
+            block_spec,
+            pg_collection=_single_rank_groups(
+                cast(torch.distributed.ProcessGroup, torch.distributed.group.WORLD)
+            ),
+        )
         if self._model_config.mcore_mlp_fp8:
             for layer in self.lm.decoder.layers:
-                _enable_mlp_fp8(layer.mlp.linear_fc1)
-                _enable_mlp_fp8(layer.mlp.linear_fc2)
+                _enable_mlp_fp8(layer.mlp)
         self._prune_final_layer = self._model_config.mcore_prune_final_layer
         if self._prune_final_layer:
             last = self.lm.decoder.layers[-1]
             core = last.self_attention.core_attention
             core.score_final_queries = True
-            core.scored_indices = None
+            attention_forward = last.self_attention.forward
             original_bda = last.attention_bda_and_cross_attention
 
-            def scored_attention_residual(output, residual, *args, **kwargs):
-                """Align the residual with the supervised attention queries."""
-                if core.scored_indices is not None:
-                    residual = residual.index_select(0, core.scored_indices)
+            def scored_attention(*args, packed_seq_params, **kwargs):
+                """Pass the residual indices alongside this invocation's output."""
+                output = attention_forward(
+                    *args, packed_seq_params=packed_seq_params, **kwargs
+                )
+                layout = packed_seq_params.genrec_layout
+                return (
+                    output,
+                    layout.score_indices.flatten() if layout is not None else None,
+                )
+
+            def scored_attention_residual(
+                output_and_indices, residual, *args, **kwargs
+            ):
+                """Align the residual with this call's supervised attention queries."""
+                output, indices = output_and_indices
+                if indices is not None:
+                    residual = residual.index_select(0, indices)
                 return original_bda(output, residual, *args, **kwargs)
 
+            last.self_attention.forward = scored_attention
             last.attention_bda_and_cross_attention = scored_attention_residual
         self.lm.output_layer = torch.nn.Linear(
             hf_config.hidden_size,
@@ -740,34 +744,6 @@ class GenRecCausalLMModel(BaseGenRecModel):
             params.genrec_fused_rope_cos = cos[0, :, :half].contiguous()
             params.genrec_fused_rope_sin = sin[0, :, :half].contiguous()
         params.genrec_layout = layout
-        if self._prune_final_layer and layout is not None:
-            segments = torch.searchsorted(
-                layout.cu_seqlens_q[1:].long(),
-                layout.score_indices[:, -1].contiguous(),
-                right=True,
-            )
-            key_lengths = layout.cu_seqlens_k.long().diff()[segments] - 1
-            total_keys = int(key_lengths.sum())
-            cu_keys = torch.nn.functional.pad(key_lengths.cumsum(0), (1, 0))
-            key_segments = torch.repeat_interleave(
-                torch.arange(segments.numel(), device=embeds.device),
-                key_lengths,
-                output_size=total_keys,
-            )
-            offsets = (
-                torch.arange(total_keys, device=embeds.device) - cu_keys[key_segments]
-            )
-            old_positions = layout.cu_seqlens_k.long()[segments[key_segments]] + offsets
-            params.genrec_final_kv_indices = layout.kv_indices[old_positions]
-            params.genrec_final_cu_k = cu_keys.int()
-            params.genrec_final_cu_q = (
-                torch.arange(
-                    segments.numel() + 1,
-                    device=embeds.device,
-                    dtype=torch.int32,
-                )
-                * layout.score_indices.shape[1]
-            )
         return self.lm.decoder(
             hidden_states=embeds.unsqueeze(1),
             attention_mask=None,
@@ -926,6 +902,9 @@ class GenRecCausalLMModel(BaseGenRecModel):
             score_indices=mapping[layout.score_indices],
             target_weights=layout.target_weights,
             token_targets=layout.token_targets[keep],
+            final_keys=(mapping[layout.final_keys[0]], layout.final_keys[1])
+            if layout.final_keys is not None
+            else None,
         )
         return embeds.index_select(0, keep), compact
 
@@ -1026,7 +1005,18 @@ class GenRecCausalLMModel(BaseGenRecModel):
         score_indices = label_indices - 1
         score_indices[:, 0] = cu_seqlens[target_rows] + prefix_lengths[target_rows] - 1
 
+        final_keys = None
+        if self._use_mcore and self._prune_final_layer:
+            keep_key = (target_counts[key_rows] > 0) & (
+                key_offsets < key_lengths[key_segments] - 1
+            )
+            final_lengths = key_lengths[target_segments] - 1
+            final_keys = (
+                kv_indices[keep_key],
+                torch.nn.functional.pad(final_lengths.cumsum(0), (1, 0)).int(),
+            )
         return _MultiTargetLayout(
+            final_keys=final_keys,
             position_ids=position_ids,
             cu_seqlens_q=cu_seqlens_q.to(torch.int32),
             cu_seqlens_k=cu_seqlens_k.to(torch.int32),
@@ -1273,8 +1263,8 @@ def _fx_wrapped_forward(
 
     ``TrainPipelineSparseDist`` symbolically traces the model whenever a
     sharded module exists, and the LM call reads ``max_seqlen`` as a host int.
-    A SID-only response whose batch has a row with several SIDs takes the
-    multi-target forward; every other batch keeps the response window.
+    MCore scores packed SID targets directly. HF also uses this layout for
+    batches containing multiple targets per row.
 
     Args:
         model: the model whose response window to compute.
@@ -1298,7 +1288,7 @@ def _fx_wrapped_forward(
     max_length = int(lengths.max())
     if max_length == 0:
         raise ValueError("No valid SID targets remain in this batch.")
-    if max_length > num_levels:
+    if model._use_mcore or max_length > num_levels:
         return model._multi_target_predictions(embeds, batch)
     logits, labels = model._forward(embeds, batch)
     return {

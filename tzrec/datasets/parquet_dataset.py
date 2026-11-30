@@ -327,6 +327,47 @@ class ParquetReader(BaseReader):
             if self._row_assignment.shape[1:] != (world_size, batch_size):
                 raise ValueError("Parquet row plan world size or batch size changed.")
 
+    def _parquet_intervals(self, worker_id, num_workers, world_size):
+        """Apply this reader's tail and resume settings to the shared partition."""
+        return self._worker_intervals(
+            [(self._input_path, sum(self._num_rows))],
+            worker_id,
+            num_workers,
+            world_size,
+        )[0]
+
+    def row_plan_inputs(self, world_size: int, num_workers: int):
+        """Return ordered files, row counts and original rank batches for balancing."""
+        from itertools import zip_longest
+
+        rank_batches = []
+        for rank in range(world_size):
+            streams = []
+            for worker in range(rank * num_workers, (rank + 1) * num_workers):
+                intervals = self._parquet_intervals(
+                    worker, world_size * num_workers, world_size
+                )
+                rows = (
+                    np.concatenate([np.arange(start, end) for start, end in intervals])
+                    if intervals
+                    else np.empty(0, dtype=np.int64)
+                )
+                streams.append(
+                    [
+                        rows[i : i + self._batch_size]
+                        for i in range(0, len(rows), self._batch_size)
+                    ]
+                )
+            rank_batches.append(
+                [
+                    batch
+                    for group in zip_longest(*streams)
+                    for batch in group
+                    if batch is not None
+                ]
+            )
+        return self._input_files, self._num_rows, rank_batches
+
     def _planned_batches(
         self, worker_id: int, num_workers: int
     ) -> Iterator[pa.RecordBatch]:
@@ -400,12 +441,11 @@ class ParquetReader(BaseReader):
         tasks = []
         planned_rows = 0
         for reader_id in range(num_readers):
-            intervals = self._worker_intervals(
-                [(self._input_path, sum(self._num_rows))],
+            intervals = self._parquet_intervals(
                 rank * num_readers + reader_id,
                 num_readers * world_size,
                 world_size,
-            )[0]
+            )
             planned_rows += sum(end - start for start, end in intervals)
             for start, end in intervals:
                 tasks.append(
@@ -447,12 +487,11 @@ class ParquetReader(BaseReader):
 
         worker_intervals = [(0, sys.maxsize)]
         if self._rebalance:
-            worker_intervals = self._worker_intervals(
-                [(self._input_path, sum(self._num_rows))],
+            worker_intervals = self._parquet_intervals(
                 worker_id,
                 num_workers,
                 world_size,
-            )[0]
+            )
 
         def _combined_reader() -> Iterator[pa.RecordBatch]:
             for start, end in worker_intervals:

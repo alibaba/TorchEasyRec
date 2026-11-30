@@ -728,6 +728,11 @@ class MCoreCausalLMTest(unittest.TestCase):
         if multi_target:
             answers[0] = GENREC_ANSWER_CODES + _OTHERGENREC_ANSWER_CODES
         batch = _packed_batch(compiled, _TWO_ROWS[0], answers).to(torch.device("cuda"))
+        last_mlp_rows = []
+        if compact and response == "{{answer}}":
+            mcore.lm.decoder.layers[-1].mlp.register_forward_pre_hook(
+                lambda module, args: last_mlp_rows.append(args[0].size(0))
+            )
         results = []
         for model in (hf, mcore):
             with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -735,10 +740,17 @@ class MCoreCausalLMTest(unittest.TestCase):
                 loss = model.loss(predictions, batch)["ce_loss"]
             loss.backward()
             results.append((predictions, loss))
+        reference_logits = results[0][0]["logits"]
+        reference_labels = results[0][0]["labels"]
+        if not multi_target and response == "{{answer}}":
+            reference_logits = reference_logits[:, :-1]
+            reference_labels = reference_labels[:, 1:]
+        if compact and response == "{{answer}}":
+            self.assertEqual(last_mlp_rows, [reference_labels.numel()])
         torch.testing.assert_close(
-            results[0][0]["logits"], results[1][0]["logits"], atol=8e-3, rtol=3e-2
+            reference_logits, results[1][0]["logits"], atol=8e-3, rtol=3e-2
         )
-        torch.testing.assert_close(results[0][0]["labels"], results[1][0]["labels"])
+        torch.testing.assert_close(reference_labels, results[1][0]["labels"])
         torch.testing.assert_close(results[0][1], results[1][1], atol=3e-3, rtol=3e-3)
         gradients = convert_qwen_mcore_state(
             {
