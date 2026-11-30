@@ -542,10 +542,10 @@ def create_genrec_test_model(
     lm_config = model_config.genrec_causal_lm_model
     lm_config.hf_model_name_or_path = backbone
     lm_config.lm_backend = lm_backend
-    lm_config.mcore_fused_rope = mcore_fused_rope
-    lm_config.mcore_fused_norm = mcore_fused_norm_residual
-    lm_config.mcore_fused_residual = mcore_fused_norm_residual
-    lm_config.mcore_mlp_fp8 = mcore_mlp_fp8
+    lm_config.mcore.fused_rope = mcore_fused_rope
+    lm_config.mcore.fused_norm = mcore_fused_norm_residual
+    lm_config.mcore.fused_residual = mcore_fused_norm_residual
+    lm_config.mcore.mlp_fp8 = mcore_mlp_fp8
     lm_config.common.beam_widths.extend(beam_widths)
     if lm_parameter_dtype is not None:
         lm_config.common.lm_parameter_dtype = lm_parameter_dtype

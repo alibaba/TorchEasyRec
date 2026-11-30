@@ -52,6 +52,17 @@ from tzrec.protos.models.genrec_model_pb2 import (
 )
 
 
+def _resolve_mcore_config(config: CausalLMConfig) -> CausalLMConfig.MCoreConfig:
+    """Read legacy flat flags, giving explicit nested options precedence."""
+    options = CausalLMConfig.MCoreConfig()
+    for name in ("fused_rope", "fused_norm", "fused_residual", "mlp_fp8"):
+        legacy = f"mcore_{name}"
+        if config.HasField(legacy):
+            setattr(options, name, getattr(config, legacy))
+    options.MergeFrom(config.mcore)
+    return options
+
+
 @lru_cache(maxsize=1)
 def _single_rank_groups(world: torch.distributed.ProcessGroup) -> Any:
     """Reuse local parallel groups for the lifetime of this distributed world."""
@@ -401,11 +412,12 @@ class GenRecCausalLMModel(BaseGenRecModel):
             lm_parameter_dtype: parameter precision, independent of autocast.
             attn_kernel: attention implementation; MCore supports FA2 and FA3.
         """
+        self._mcore_config = _resolve_mcore_config(self._model_config)
         self._use_mcore = self._model_config.lm_backend == CausalLMConfig.MEGATRON_CORE
         if (
-            self._model_config.mcore_fused_norm
-            or self._model_config.mcore_fused_residual
-            or self._model_config.mcore_mlp_fp8
+            self._mcore_config.fused_norm
+            or self._mcore_config.fused_residual
+            or self._mcore_config.mlp_fp8
         ) and not self._use_mcore:
             raise ValueError("MCore compute options require MEGATRON_CORE.")
         if not self._use_mcore:
@@ -473,11 +485,11 @@ class GenRecCausalLMModel(BaseGenRecModel):
             params_dtype=_PARAM_DTYPE[lm_parameter_dtype],
             use_cpu_initialization=True,
             gradient_accumulation_fusion=False,
-            disable_parameter_transpose_cache=self._model_config.mcore_mlp_fp8,
+            disable_parameter_transpose_cache=self._mcore_config.mlp_fp8,
             bias_activation_fusion=True,
-            bias_dropout_fusion=self._model_config.mcore_fused_residual,
+            bias_dropout_fusion=self._mcore_config.fused_residual,
         )
-        if self._model_config.mcore_fused_norm:
+        if self._mcore_config.fused_norm:
             from flash_attn.ops.triton.layer_norm import _layer_norm_bwd
             from transformer_engine_torch import rmsnorm_fwd
 
@@ -502,7 +514,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
                 Transformer Engine RMSNorm preserving input and weight precision.
             """
             norm = cast(torch.nn.Module, TENorm(config, hidden_size, eps))
-            if self._model_config.mcore_fused_norm:
+            if self._mcore_config.fused_norm:
 
                 def te_norm_output(x):
                     """Preserve forward statistics and fuse the backward cast."""
@@ -571,7 +583,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
                 cast(torch.distributed.ProcessGroup, torch.distributed.group.WORLD)
             ),
         )
-        if self._model_config.mcore_mlp_fp8:
+        if self._mcore_config.mlp_fp8:
             for layer in self.lm.decoder.layers:
                 _enable_mlp_fp8(layer.mlp)
         self.lm.output_layer = torch.nn.Linear(
@@ -646,7 +658,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
         )
         cos, sin = self.lm.rotary_emb(embeds.unsqueeze(0), position_ids.reshape(1, -1))
         params.genrec_cos, params.genrec_sin = cos[0], sin[0]
-        if self._model_config.mcore_fused_rope:
+        if self._mcore_config.fused_rope:
             half = cos.shape[-1] // 2
             params.genrec_fused_rope_cos = cos[0, :, :half].contiguous()
             params.genrec_fused_rope_sin = sin[0, :, :half].contiguous()

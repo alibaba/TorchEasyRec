@@ -198,7 +198,7 @@ class GenRecIntegrationTest(unittest.TestCase):
         config = config_util.load_pipeline_config(config_path)
         lm_config = config.model_config.genrec_causal_lm_model
         lm_config.lm_backend = GenRecCausalLMModel.MEGATRON_CORE
-        lm_config.mcore_fused_residual = True
+        lm_config.mcore.fused_residual = True
         config.train_config.sparse_optimizer.adagrad_optimizer.lr = 0.01
         config.train_config.dense_optimizer.adam_optimizer.fused = True
         config.train_config.ClearField("num_epochs")

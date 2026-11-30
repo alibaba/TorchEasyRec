@@ -27,6 +27,7 @@ from tzrec.models.genrec_causal_lm_model import (
     GenRecCausalLMModel,
     _left_pad,
     _padded_sdpa_attention,
+    _resolve_mcore_config,
     generate_codes,
 )
 from tzrec.prompt.assembler import (
@@ -265,6 +266,18 @@ class GenerateCodesTest(unittest.TestCase):
 
 class GenRecCausalLMModelTest(unittest.TestCase):
     """The decode schedule and the training forward, both subclass-owned."""
+
+    @parameterized.expand(
+        [(name,) for name in ("fused_rope", "fused_norm", "fused_residual", "mlp_fp8")],
+        name_func=parameterized_name_func,
+    )
+    def test_mcore_config_reads_legacy_flags(self, name):
+        config = CausalLMConfig()
+        self.assertFalse(getattr(_resolve_mcore_config(config), name))
+        setattr(config, f"mcore_{name}", True)
+        self.assertTrue(getattr(_resolve_mcore_config(config), name))
+        setattr(config.mcore, name, False)
+        self.assertFalse(getattr(_resolve_mcore_config(config), name))
 
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
