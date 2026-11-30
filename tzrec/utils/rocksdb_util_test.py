@@ -17,10 +17,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 from parameterized import parameterized
+from torch import nn
+from torch.distributed.checkpoint import save
 
 from tzrec.protos import train_pb2
-from tzrec.utils import rocksdb_util
-from tzrec.utils.test_util import make_test_dir, parameterized_name_func
+from tzrec.utils import checkpoint_util, rocksdb_util
+from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
 
 
 def _backend_config():
@@ -143,6 +145,85 @@ class RocksDBRuntimeTest(unittest.TestCase):
         self.assertFalse(os.path.exists(work))
         self.assertEqual(sorted(os.listdir(rt.rank_dir)), existing)
 
+    def test_checkpoint_save_uses_the_bound_background_io_rate(self):
+        from tzrec_ext.rocksdb import RocksDBSession
+
+        rt = rocksdb_util.RocksDBRuntime(
+            self.train_config.rocksdb_config, self.test_dir, "train"
+        )
+        self.addCleanup(rt.close)
+        manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=rt)
+        self.addCleanup(manager.close)
+        model = nn.Linear(1, 1)
+
+        with mock.patch("tzrec.utils.checkpoint_util.save_model"):
+            unbound_checkpoint = manager.save(1, model)
+        self.assertTrue(os.path.isfile(os.path.join(unbound_checkpoint, "_SUCCESS")))
+
+        config = dataclasses.replace(
+            _backend_config(),
+            background_io_base_rate_mib_per_sec=96,
+            background_io_max_rate_mib_per_sec=512,
+        )
+        session = RocksDBSession(config, os.path.join(self.test_dir, "working"))
+        rt.session = session
+        db = session.db
+        self.assertEqual(db.background_io_rate, 96 << 20)
+
+        def save_model(*_):
+            self.assertEqual(db.background_io_rate, 512 << 20)
+            self.assertEqual(session.writeback_source, "checkpoint")
+
+        with mock.patch(
+            "tzrec.utils.checkpoint_util.save_model", side_effect=save_model
+        ):
+            bound_checkpoint = manager.save(2, model)
+        self.assertTrue(os.path.isfile(os.path.join(bound_checkpoint, "_SUCCESS")))
+        self.assertEqual(db.background_io_rate, 96 << 20)
+        self.assertEqual(session.writeback_source, "train")
+
+    @mark_ci_scope("gpu")
+    @unittest.skipUnless(checkpoint_util.has_dynamicemb, "DynamicEmb is required.")
+    def test_checkpoint_restore_replaces_the_db_only_for_dynamicemb(self):
+        from tzrec_ext.rocksdb import RocksDBSession
+
+        rt = rocksdb_util.RocksDBRuntime(
+            self.train_config.rocksdb_config, self.test_dir, "train"
+        )
+        self.addCleanup(rt.close)
+        session = RocksDBSession(
+            _backend_config(), os.path.join(self.test_dir, "warmup")
+        )
+        rt.session = session
+        warmup_namespaces = session.get_or_create_namespace_ids(["warmup"])
+        old_db = session.db
+        manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=rt)
+        self.addCleanup(manager.close)
+
+        checkpoint_dir = os.path.join(self.test_dir, "model.ckpt-1")
+        model = nn.Linear(1, 1)
+        save(model.state_dict(), checkpoint_id=os.path.join(checkpoint_dir, "model"))
+
+        def load_dynamicemb(*_, **__):
+            self.assertEqual(session.all_namespaces(), {})
+            self.assertTrue(old_db.closed)
+
+        with (
+            mock.patch.object(
+                rocksdb_util, "rocksdb_modules", return_value=[mock.Mock()]
+            ),
+            mock.patch(
+                "dynamicemb.dump_load.DynamicEmbLoad", side_effect=load_dynamicemb
+            ) as load_embeddings,
+        ):
+            manager.restore(checkpoint_dir, model)
+            self.assertEqual(session.all_namespaces(), warmup_namespaces)
+            load_embeddings.assert_not_called()
+
+            os.makedirs(os.path.join(checkpoint_dir, "dynamicemb"))
+            manager.restore(checkpoint_dir, model)
+            load_embeddings.assert_called_once()
+
 
 class SharedStorageTest(unittest.TestCase):
     """Shared resources reserved per rank for RocksDB planning."""
@@ -157,30 +238,123 @@ class SharedStorageTest(unittest.TestCase):
         from tzrec_ext.rocksdb import disk_overheads
 
         shared = rocksdb_util.shared_storage(local_world_size=1)
+        backend = rocksdb_util.backend_config(1, import_budget_bytes=0)
         self.assertEqual(shared.hbm, 0)
-        self.assertEqual(shared.ddr, int(4.25 * (1 << 30)))
-        overheads = disk_overheads(
-            rocksdb_util.backend_config(1, block_cache_bytes=0, import_budget_bytes=0)
+        self.assertEqual(shared.ddr, 9 * (1 << 28))
+        self.assertEqual(shared.ssd, disk_overheads(backend))
+        tuned = train_pb2.RocksDBConfig(
+            root_dir="/tmp",
+            num_db_shards_per_rank=2,
+            async_writeback=True,
+            score_cache_bytes_per_rank=3000,
+            score_cache_bucket_capacity=12,
+            write_buffer_bytes_per_rank=2 << 30,
+            block_cache_data_bytes_per_rank=3 << 30,
         )
+        tuned_storage = rocksdb_util.shared_storage(1, tuned)
+        # Each DB has 1500 bytes of score budget, fitting four 12-entry buckets.
         self.assertEqual(
-            shared.ssd, overheads["compaction_headroom"] + overheads["other_files"]
+            tuned_storage.ddr,
+            shared.ddr + (3 << 30) + (512 << 20) + 2 * 4 * 12 * 24,
+        )
+        tuned.ClearField("write_buffer_bytes_per_rank")
+        self.assertGreater(
+            tuned_storage.ssd,
+            rocksdb_util.shared_storage(1, tuned).ssd,
         )
 
     @parameterized.expand(
+        [("master_default", 32, None, 16), ("shard_floor", 8, 8, 8)],
+        name_func=parameterized_name_func,
+    )
+    def test_default_backend_io_threads(self, _, cpus, num_shards, expected):
+        config = (
+            train_pb2.RocksDBConfig(root_dir="/tmp", num_db_shards_per_rank=num_shards)
+            if num_shards is not None
+            else None
+        )
+        with mock.patch("os.sched_getaffinity", return_value=set(range(cpus))):
+            backend = rocksdb_util.backend_config(
+                2,
+                import_budget_bytes=64 << 20,
+                config=config,
+            )
+        self.assertEqual(backend.io_threads, expected)
+
+    def test_io_config_sets_rank_budget_and_increases_per_database_ssd_reserve(self):
+        config = train_pb2.RocksDBConfig(
+            root_dir="/tmp",
+            num_db_shards_per_rank=4,
+            io_threads_per_rank=24,
+            sst_block_size_bytes=2048,
+            block_align=True,
+            use_direct_reads=True,
+            direct_read_alignment_bytes=512,
+            background_io_base_rate_per_rank_mib_per_sec=96,
+            background_io_max_rate_per_rank_mib_per_sec=512,
+        )
+        with mock.patch("os.sched_getaffinity", return_value=set(range(16))):
+            backend = rocksdb_util.backend_config(
+                1,
+                import_budget_bytes=64 << 20,
+                config=config,
+            )
+            sharded = rocksdb_util.shared_storage(1, config)
+            baseline = rocksdb_util.shared_storage(1)
+        self.assertEqual(backend.max_background_jobs, 8)
+        self.assertEqual(backend.io_threads, 24)
+        self.assertEqual(backend.num_db_shards, 4)
+        self.assertEqual(backend.sst_block_size_bytes, 2048)
+        self.assertTrue(backend.block_align)
+        self.assertTrue(backend.use_direct_reads)
+        self.assertEqual(backend.direct_read_alignment_bytes, 512)
+        self.assertEqual(backend.background_io_base_rate_mib_per_sec, 96)
+        self.assertEqual(backend.background_io_max_rate_mib_per_sec, 512)
+        self.assertEqual(sharded.ddr, baseline.ddr)
+        self.assertGreater(sharded.ssd, baseline.ssd)
+
+    @parameterized.expand(
         [
-            ("uneven", [3, 7], 35),
-            ("borrowed_rank", [20, 0], 15),
-            ("two_nodes", [20, 0, 1, 1], 15),
+            ("zero_sst_block_size", {"sst_block_size_bytes": 0}, "SST block size"),
+            (
+                "zero_write_buffer",
+                {"write_buffer_bytes_per_rank": 0},
+                "write_buffer_bytes_per_rank",
+            ),
         ],
         name_func=parameterized_name_func,
     )
-    def test_configure_backend_budgets(self, name, builtin_gib, import_quarters):
+    def test_shared_storage_rejects_invalid_settings(self, _, settings, error):
+        config = train_pb2.RocksDBConfig(root_dir="/tmp", **settings)
+        with self.assertRaisesRegex(ValueError, error):
+            rocksdb_util.shared_storage(1, config)
+
+    @parameterized.expand(
+        [
+            ("uneven", [3, 7], 43, 3),
+            ("borrowed_rank", [20, 0], 23, 0),
+            ("two_nodes", [20, 0, 1, 1], 23, 3),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_configure_backend_budgets(
+        self, name, builtin_gib, import_quarters, data_cache_gib
+    ):
         try:
             from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
         except ModuleNotFoundError as e:
             self.skipTest(f"tzrec_ext.rocksdb.storage needs {e.name}")
 
         gib = 1 << 30
+        config = train_pb2.RocksDBConfig(
+            root_dir="/tmp",
+            num_db_shards_per_rank=2,
+            async_writeback=True,
+            score_cache_bytes_per_rank=3000,
+            score_cache_bucket_capacity=12,
+            write_buffer_bytes_per_rank=2 * gib,
+            block_cache_data_bytes_per_rank=data_cache_gib * gib,
+        )
         selected = [
             SimpleNamespace(
                 fqn=name,
@@ -204,13 +378,25 @@ class SharedStorageTest(unittest.TestCase):
             )
         ]
         configured = rocksdb_util.configure_backend(
-            selected, ddr_caps=(16 * gib,) * len(builtin_gib), local_world_size=2
+            selected,
+            ddr_caps=(16 * gib,) * len(builtin_gib),
+            local_world_size=2,
+            config=config,
         )
         self.assertIsNone(configured[0].dynamicemb_options.external_storage)
         for option in configured[1:]:
             factory = option.dynamicemb_options.external_storage
             self.assertEqual(factory.table_namespace, option.fqn)
-            self.assertEqual(factory.backend_config.block_cache_bytes, 5 * gib // 2)
+            self.assertEqual(factory.backend_config.num_db_shards, 2)
+            self.assertTrue(factory.backend_config.async_writeback)
+            self.assertEqual(factory.backend_config.score_cache_bytes, 3000)
+            self.assertEqual(factory.backend_config.score_cache_bucket_capacity, 12)
+            self.assertEqual(factory.backend_config.write_buffer_bytes, 2 * gib)
+            self.assertEqual(factory.backend_config.staging_buffer_bytes, gib // 4)
+            self.assertEqual(
+                factory.backend_config.block_cache_bytes,
+                data_cache_gib * gib + 3 * gib // 2,
+            )
             self.assertEqual(
                 factory.backend_config.import_budget_bytes, import_quarters * gib // 4
             )
