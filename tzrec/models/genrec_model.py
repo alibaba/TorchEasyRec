@@ -107,6 +107,7 @@ class BaseGenRecModel(BaseModel):
         labels: data_config label fields.
         sample_weights: optional sample weight fields.
         compiled_prompt: the compiled prompt; required.
+        frontend_only: build only front-end weights and HF export metadata.
     """
 
     def __init__(
@@ -116,6 +117,7 @@ class BaseGenRecModel(BaseModel):
         labels: List[str],
         sample_weights: Optional[List[str]] = None,
         compiled_prompt: Optional[CompiledPrompt] = None,
+        frontend_only: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(model_config, features, labels, sample_weights, **kwargs)
@@ -140,11 +142,16 @@ class BaseGenRecModel(BaseModel):
         # the forward picks its layout from this: only the varlen kernel reads
         # cu_seq_lens, so every other kernel has to be handed padded rows
         self._attn_kernel = cfg.common.attn_kernel
-        self.init_backbone(
-            cfg.hf_model_name_or_path,
-            cfg.common.lm_parameter_dtype,
-            cfg.common.attn_kernel,
-        )
+        backbone_path = cfg.hf_model_name_or_path
+        parameter_dtype = cfg.common.lm_parameter_dtype
+        if frontend_only:
+            # Preserve HF generation defaults without allocating backbone weights.
+            with torch.device("meta"):
+                BaseGenRecModel.init_backbone(
+                    self, backbone_path, parameter_dtype, "eager"
+                )
+        else:
+            self.init_backbone(backbone_path, parameter_dtype, self._attn_kernel)
         self.init_input()
 
     def init_input(self) -> None:

@@ -137,8 +137,7 @@ def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
 
     with torch.device("meta"):
         empty = AutoModelForCausalLM.from_config(config)
-    target_shapes = {k: tuple(v.shape) for k, v in empty.state_dict().items()}
-    target_keys: Set[str] = set(target_shapes)
+    target_state = empty.state_dict()
     tied_keys: Set[str] = set(getattr(empty, "_tied_weights_keys", None) or [])
 
     # the mapping is decided on names alone, so the load below reads the
@@ -150,19 +149,14 @@ def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
         key.endswith("lm.embedding.word_embeddings.weight") for key in ckpt_keys
     )
     if is_mcore:
-        target_shapes = {
-            key: tuple(value.shape)
-            for key, value in convert_qwen_mcore_state(
-                empty.state_dict(), config, to_mcore=True
-            ).items()
-        }
-        target_keys = set(target_shapes)
-    del empty
+        target_state = convert_qwen_mcore_state(target_state, config, to_mcore=True)
+    target_shapes = {key: tuple(value.shape) for key, value in target_state.items()}
+    del empty, target_state
 
     def _derive_by_suffix() -> Optional[Dict[str, str]]:
         """Each target key is a unique suffix of exactly one DCP key; None if not."""
         out: Dict[str, str] = {}
-        for tk in target_keys:
+        for tk in target_shapes:
             matches = [k for k in ckpt_keys if k == tk or k.endswith("." + tk)]
             if len(matches) != 1:
                 return None
@@ -176,8 +170,8 @@ def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
     if key_map is None:
         raise RuntimeError(
             "dcp_to_hf: cannot map the DCP state dict onto the backbone "
-            f"architecture. Wanted {len(target_keys)} keys like "
-            f"{sorted(target_keys)[:3]}; the checkpoint holds {len(ckpt_keys)} "
+            f"architecture. Wanted {len(target_shapes)} keys like "
+            f"{sorted(target_shapes)[:3]}; the checkpoint holds {len(ckpt_keys)} "
             f"like {sorted(ckpt_keys)[:3]}. Refusing to write a partially-loaded "
             "HF model."
         )

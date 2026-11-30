@@ -185,6 +185,7 @@ def _create_model(
     sample_weights: Optional[List[str]] = None,
     sampler_type: Optional[str] = None,
     compiled_prompt: Optional[CompiledPrompt] = None,
+    for_export: bool = False,
 ) -> BaseModel:
     """Build model.
 
@@ -195,12 +196,16 @@ def _create_model(
         sample_weights (list): list of sample weight names.
         sampler_type (str): negative sampler type
         compiled_prompt (CompiledPrompt, optional): forwarded to prompt-native models.
+        for_export (bool): build only the served front-end for GenRec export.
 
     Return:
         model: a EasyRec Model.
     """
     model_cls = _get_model_class(model_config)
 
+    model_kwargs = {}
+    if for_export and model_config.HasField("genrec_causal_lm_model"):
+        model_kwargs["frontend_only"] = True
     model: BaseModel = model_cls(
         model_config,
         features,
@@ -208,6 +213,7 @@ def _create_model(
         sample_weights=sample_weights,
         sampler_type=sampler_type,
         compiled_prompt=compiled_prompt,
+        **model_kwargs,
     )
 
     kernel = Kernel[KernelProto.Name(model_config.kernel)]
@@ -1366,17 +1372,13 @@ def export(
         use_distributed_embedding=use_dist_emb, input_tile=create_input_tile
     ):
         # Build model
-        model_config = pipeline_config.model_config
-        if model_config.HasField("genrec_causal_lm_model"):
-            # Export reads decoder weights from DCP and only needs its HF config.
-            model_config = copy.deepcopy(model_config)
-            model_config.genrec_causal_lm_model.ClearField("lm_backend")
         model = _create_model(
-            model_config,
+            pipeline_config.model_config,
             features,
             list(data_config.label_fields),
             sampler_type=None,
             compiled_prompt=compiled_prompt,
+            for_export=True,
         )
         InferWrapper = ScriptWrapper
         # Flip to inference *before* wrapping so view-dependent state
@@ -1424,7 +1426,8 @@ def export(
                     use_distributed_embedding=tower_dist_emb,
                     input_tile=tower_input_tile,
                 )
-    elif isinstance(model.model, TDM):
+        return
+    if isinstance(model.model, TDM):
         for name, module in model.model.named_children():
             if isinstance(module, EmbeddingGroup):
                 with acc_utils.export_env_scope(
@@ -1450,7 +1453,10 @@ def export(
             use_distributed_embedding=use_dist_emb,
             input_tile=model_input_tile,
         )
-    elif isinstance(model.model, BaseGenRecModel):
+        return
+
+    hf_assets = None
+    if isinstance(model.model, BaseGenRecModel):
         # tzrec serves the prompt front-end; the LM rides beside it as
         # HuggingFace weights for the engine that decodes
         if config_util.use_dense_ema(
@@ -1468,11 +1474,7 @@ def export(
             input_tile=model_input_tile,
         ):
             front_end = InferWrapper(GenRecFrontEnd(model.model))
-        # the front-end carries no backbone: the engine serves the LM from the
-        # HuggingFace weights, so the copy built here is dead weight on every
-        # rank once its config is read
-        lm = model.model.lm
-        backbone_config = lm.config
+        backbone_config = model.model.lm.config
         # the engine runs the LM at the export precision, not in the parameter
         # dtype training kept its weights in
         export_dtype = acc_utils.mixed_precision_to_dtype(
@@ -1480,37 +1482,24 @@ def export(
         )
         if export_dtype is not None:
             backbone_config.dtype = export_dtype
-        generation_config = getattr(lm, "generation_config", None)
-        del model.model.lm, lm
-        export_model(
-            ori_pipeline_config,
-            front_end,
-            checkpoint_path,
-            export_dir,
-            assets=assets,
-            additional_export_config=additional_export_config,
-            use_distributed_embedding=use_dist_emb,
-            input_tile=model_input_tile,
+        hf_assets = (
+            backbone_config,
+            getattr(model.model.lm, "generation_config", None),
         )
-        if is_rank_zero:
-            export_hf_assets(
-                checkpoint_path,
-                export_dir,
-                compiled_prompt,
-                backbone_config,
-                generation_config,
-            )
-    else:
-        export_model(
-            ori_pipeline_config,
-            model,
-            checkpoint_path,
-            export_dir,
-            assets=assets,
-            additional_export_config=additional_export_config,
-            use_distributed_embedding=use_dist_emb,
-            input_tile=model_input_tile,
-        )
+        del model.model.lm
+        model = front_end
+    export_model(
+        ori_pipeline_config,
+        model,
+        checkpoint_path,
+        export_dir,
+        assets=assets,
+        additional_export_config=additional_export_config,
+        use_distributed_embedding=use_dist_emb,
+        input_tile=model_input_tile,
+    )
+    if is_rank_zero and hf_assets is not None:
+        export_hf_assets(checkpoint_path, export_dir, compiled_prompt, *hf_assets)
 
 
 def _write_predictions(

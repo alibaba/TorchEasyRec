@@ -312,18 +312,9 @@ class _MCoreFlashAttention(torch.nn.Module):
         if getattr(params, "genrec_fused_rope_cos", None) is not None:
             from flash_attn.layers.rotary import apply_rotary_emb
 
-            query = apply_rotary_emb(
-                query.unsqueeze(0),
-                params.genrec_fused_rope_cos,
-                params.genrec_fused_rope_sin,
-                inplace=False,
-            )[0]
-            key = apply_rotary_emb(
-                key.unsqueeze(0),
-                params.genrec_fused_rope_cos,
-                params.genrec_fused_rope_sin,
-                inplace=False,
-            )[0]
+            cos, sin = params.genrec_fused_rope_cos, params.genrec_fused_rope_sin
+            query = apply_rotary_emb(query.unsqueeze(0), cos, sin, inplace=False)[0]
+            key = apply_rotary_emb(key.unsqueeze(0), cos, sin, inplace=False)[0]
         else:
             from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
@@ -717,19 +708,25 @@ class GenRecCausalLMModel(BaseGenRecModel):
             infos[RESPONSE_LENGTHS],
             embeds.shape[0],
         )
+        return {
+            "logits": self._multi_target_logits(embeds, infos[CU_SEQLENS], layout),
+            "labels": infos[INPUT_IDS][layout.label_indices],
+            "target_weights": layout.target_weights,
+        }
+
+    def _multi_target_logits(
+        self, embeds: torch.Tensor, cu_seqlens: torch.Tensor, layout: _MultiTargetLayout
+    ) -> torch.Tensor:
+        """Score the same packed target positions with the selected decoder."""
         if self._use_mcore:
             hidden = self._mcore_hidden(
                 embeds,
                 layout.position_ids,
-                infos[CU_SEQLENS],
+                cu_seqlens,
                 layout.max_seqlen,
                 layout,
             )
-            return {
-                "logits": self.lm.output_layer(hidden[layout.score_indices]),
-                "labels": infos[INPUT_IDS][layout.label_indices],
-                "target_weights": layout.target_weights,
-            }
+            return self.lm.output_layer(hidden[layout.score_indices])
         if self._attn_kernel == "flash_attention_2":
             attention, attention_mask = _SHARED_PREFIX_ATTENTION, None
             inputs_embeds = embeds.unsqueeze(0)
@@ -738,7 +735,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
         else:
             attention = _PADDED_SDPA_ATTENTION
             inputs_embeds, padding_mask = _left_pad(
-                embeds, infos[CU_SEQLENS], layout.max_seqlen
+                embeds, cu_seqlens, layout.max_seqlen
             )
             token_mask = padding_mask.bool()
             position_ids = torch.zeros_like(padding_mask)
@@ -763,11 +760,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
         ).last_hidden_state
         self.lm.set_attn_implementation(previous_attention)
         hidden = hidden[0] if token_mask is None else hidden[token_mask]
-        return {
-            "logits": self.lm.get_output_embeddings()(hidden[layout.score_indices]),
-            "labels": infos[INPUT_IDS][layout.label_indices],
-            "target_weights": layout.target_weights,
-        }
+        return self.lm.get_output_embeddings()(hidden[layout.score_indices])
 
     def _build_multi_target_layout(
         self,

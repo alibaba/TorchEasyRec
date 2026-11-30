@@ -660,6 +660,15 @@ class LayoutInvarianceTest(unittest.TestCase):
             )
 
 
+_MCORE_KERNEL_CASES = [
+    (False, "flash_attention_2", False),
+    (False, "flash_attention_3", False),
+    (True, "flash_attention_2", False),
+    (True, "flash_attention_3", False),
+    (True, "flash_attention_3", True),
+]
+
+
 @unittest.skipIf(*nv_gpu_unavailable)
 @unittest.skipIf(*flash_attn_unavailable)
 @unittest.skipUnless(
@@ -682,22 +691,24 @@ class MCoreCausalLMTest(unittest.TestCase):
             self.addCleanup(torch.distributed.destroy_process_group)
         self.addCleanup(shutil.rmtree, self.test_dir, True)
 
+    def _mcore_model(self, attn_kernel="flash_attention_2", **kwargs):
+        if (
+            attn_kernel == "flash_attention_3"
+            and importlib.util.find_spec("flash_attn_3") is None
+        ):
+            self.skipTest("FlashAttention-3 is required")
+        return create_genrec_test_model(
+            self.test_dir,
+            lm_backend=CausalLMConfig.MEGATRON_CORE,
+            attn_kernel=attn_kernel,
+            **kwargs,
+        )
+
     @parameterized.expand(
         [
-            [
-                multi_target,
-                response,
-                model_type,
-                fused_rope,
-                attn_kernel,
-                fused_norm_residual,
-            ]
+            [multi_target, response, model_type, *kernel_case]
             for model_type in ("qwen2", "qwen3")
-            for fused_rope in (False, True)
-            for attn_kernel in ("flash_attention_2", "flash_attention_3")
-            for fused_norm_residual in (False, True)
-            if not fused_norm_residual
-            or (attn_kernel == "flash_attention_3" and fused_rope)
+            for kernel_case in _MCORE_KERNEL_CASES
             for multi_target, response in (
                 (False, "{{answer}}"),
                 (True, "{{answer}}"),
@@ -715,11 +726,6 @@ class MCoreCausalLMTest(unittest.TestCase):
         attn_kernel,
         fused_norm_residual,
     ) -> None:
-        if (
-            attn_kernel == "flash_attention_3"
-            and importlib.util.find_spec("flash_attn_3") is None
-        ):
-            self.skipTest("FlashAttention-3 is required")
         hf, compiled = create_genrec_test_model(
             self.test_dir,
             response=response,
@@ -727,11 +733,9 @@ class MCoreCausalLMTest(unittest.TestCase):
             init_seed=0,
             model_type=model_type,
         )
-        mcore, _ = create_genrec_test_model(
-            self.test_dir,
+        mcore, _ = self._mcore_model(
             response=response,
             attn_kernel=attn_kernel,
-            lm_backend=CausalLMConfig.MEGATRON_CORE,
             model_type=model_type,
             mcore_fused_rope=fused_rope,
             mcore_fused_norm_residual=fused_norm_residual,
@@ -780,13 +784,7 @@ class MCoreCausalLMTest(unittest.TestCase):
         self.assertLess(((actual - reference).norm() / reference.norm()).item(), 0.05)
 
     @parameterized.expand(
-        [
-            [fused, kernel, fused_norm_residual, False]
-            for fused in (False, True)
-            for kernel in ("flash_attention_2", "flash_attention_3")
-            for fused_norm_residual in (False, True)
-            if not fused_norm_residual or (kernel == "flash_attention_3" and fused)
-        ]
+        [[*case, False] for case in _MCORE_KERNEL_CASES]
         + [
             [True, "flash_attention_2", False, True],
             [True, "flash_attention_3", True, True],
@@ -796,21 +794,14 @@ class MCoreCausalLMTest(unittest.TestCase):
     def test_sparse_projection_and_decoder_update_together(
         self, fused_rope, attn_kernel, fused_norm_residual, mlp_fp8
     ) -> None:
-        if (
-            attn_kernel == "flash_attention_3"
-            and importlib.util.find_spec("flash_attn_3") is None
-        ):
-            self.skipTest("FlashAttention-3 is required")
         from tzrec.models.genrec_model_test import _hist, _projected, _projected_batch
         from tzrec.models.model import TrainWrapper
         from tzrec.utils.state_dict_util import init_parameters
 
-        model, compiled = create_genrec_test_model(
-            self.test_dir,
+        model, compiled = self._mcore_model(
             feature_configs=[_hist(), _projected("prof", 8)],
             prompt="History : {{hist}} . Predict {{prof}} :",
             attn_kernel=attn_kernel,
-            lm_backend=CausalLMConfig.MEGATRON_CORE,
             mcore_fused_rope=fused_rope,
             mcore_fused_norm_residual=fused_norm_residual,
             mcore_mlp_fp8=mlp_fp8,
@@ -854,10 +845,7 @@ class MCoreCausalLMTest(unittest.TestCase):
 
     @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
     def test_fp8_updated_weights_export_and_reload(self, model_type) -> None:
-        model, compiled = create_genrec_test_model(
-            self.test_dir,
-            attn_kernel="flash_attention_2",
-            lm_backend=CausalLMConfig.MEGATRON_CORE,
+        model, compiled = self._mcore_model(
             model_type=model_type,
             mcore_mlp_fp8=True,
         )
@@ -881,10 +869,7 @@ class MCoreCausalLMTest(unittest.TestCase):
         self.assertTrue(
             all(value.dtype == torch.float32 for value in exported.values())
         )
-        restored, _ = create_genrec_test_model(
-            self.test_dir,
-            attn_kernel="flash_attention_2",
-            lm_backend=CausalLMConfig.MEGATRON_CORE,
+        restored, _ = self._mcore_model(
             model_type=model_type,
             mcore_mlp_fp8=True,
         )
