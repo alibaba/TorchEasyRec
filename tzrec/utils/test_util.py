@@ -499,7 +499,7 @@ def create_genrec_test_model(
     init_seed: Optional[int] = None,
     lm_backend: "GenRecCausalLMModel.LMBackend" = GenRecCausalLMModel.HUGGING_FACE,
     mcore_fused_rope: bool = False,
-    mcore_compact_training: bool = False,
+    mcore_fused_norm_residual: bool = False,
     mcore_mlp_fp8: bool = False,
 ) -> Tuple[BaseModel, CompiledPrompt]:
     """Build a GenRecCausalLMModel over a tiny backbone and a compiled prompt.
@@ -523,7 +523,7 @@ def create_genrec_test_model(
             caller needs two builds to agree.
         lm_backend (int): causal LM compute backend.
         mcore_fused_rope (bool): enable fused rotary in the MCore backend.
-        mcore_compact_training (bool): enable packed compute and Norm/residual fusion.
+        mcore_fused_norm_residual (bool): enable Norm and residual fusion.
         mcore_mlp_fp8 (bool): enable experimental FP8 MLP computation.
 
     Returns:
@@ -543,10 +543,8 @@ def create_genrec_test_model(
     lm_config.hf_model_name_or_path = backbone
     lm_config.lm_backend = lm_backend
     lm_config.mcore_fused_rope = mcore_fused_rope
-    lm_config.mcore_share_batch_prefix = mcore_compact_training
-    lm_config.mcore_prune_final_layer = mcore_compact_training
-    lm_config.mcore_fused_norm = mcore_compact_training
-    lm_config.mcore_fused_residual = mcore_compact_training
+    lm_config.mcore_fused_norm = mcore_fused_norm_residual
+    lm_config.mcore_fused_residual = mcore_fused_norm_residual
     lm_config.mcore_mlp_fp8 = mcore_mlp_fp8
     lm_config.common.beam_widths.extend(beam_widths)
     if lm_parameter_dtype is not None:

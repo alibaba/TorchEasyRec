@@ -684,12 +684,20 @@ class MCoreCausalLMTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            [multi_target, response, model_type, fused_rope, attn_kernel, compact]
+            [
+                multi_target,
+                response,
+                model_type,
+                fused_rope,
+                attn_kernel,
+                fused_norm_residual,
+            ]
             for model_type in ("qwen2", "qwen3")
             for fused_rope in (False, True)
             for attn_kernel in ("flash_attention_2", "flash_attention_3")
-            for compact in (False, True)
-            if not compact or (attn_kernel == "flash_attention_3" and fused_rope)
+            for fused_norm_residual in (False, True)
+            if not fused_norm_residual
+            or (attn_kernel == "flash_attention_3" and fused_rope)
             for multi_target, response in (
                 (False, "{{answer}}"),
                 (True, "{{answer}}"),
@@ -699,7 +707,13 @@ class MCoreCausalLMTest(unittest.TestCase):
         name_func=parameterized_name_func,
     )
     def test_logits_loss_and_gradients_match_hf_fa2(
-        self, multi_target, response, model_type, fused_rope, attn_kernel, compact
+        self,
+        multi_target,
+        response,
+        model_type,
+        fused_rope,
+        attn_kernel,
+        fused_norm_residual,
     ) -> None:
         if (
             attn_kernel == "flash_attention_3"
@@ -720,7 +734,7 @@ class MCoreCausalLMTest(unittest.TestCase):
             lm_backend=CausalLMConfig.MEGATRON_CORE,
             model_type=model_type,
             mcore_fused_rope=fused_rope,
-            mcore_compact_training=compact,
+            mcore_fused_norm_residual=fused_norm_residual,
         )
         mcore.load_hf_state_dict(hf.lm.state_dict())
         hf, mcore = hf.cuda().eval(), mcore.cuda().eval()
@@ -728,11 +742,6 @@ class MCoreCausalLMTest(unittest.TestCase):
         if multi_target:
             answers[0] = GENREC_ANSWER_CODES + _OTHERGENREC_ANSWER_CODES
         batch = _packed_batch(compiled, _TWO_ROWS[0], answers).to(torch.device("cuda"))
-        last_mlp_rows = []
-        if compact and response == "{{answer}}":
-            mcore.lm.decoder.layers[-1].mlp.register_forward_pre_hook(
-                lambda module, args: last_mlp_rows.append(args[0].size(0))
-            )
         results = []
         for model in (hf, mcore):
             with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -745,8 +754,6 @@ class MCoreCausalLMTest(unittest.TestCase):
         if not multi_target and response == "{{answer}}":
             reference_logits = reference_logits[:, :-1]
             reference_labels = reference_labels[:, 1:]
-        if compact and response == "{{answer}}":
-            self.assertEqual(last_mlp_rows, [reference_labels.numel()])
         torch.testing.assert_close(
             reference_logits, results[1][0]["logits"], atol=8e-3, rtol=3e-2
         )
@@ -774,11 +781,11 @@ class MCoreCausalLMTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            [fused, kernel, compact, False]
+            [fused, kernel, fused_norm_residual, False]
             for fused in (False, True)
             for kernel in ("flash_attention_2", "flash_attention_3")
-            for compact in (False, True)
-            if not compact or (kernel == "flash_attention_3" and fused)
+            for fused_norm_residual in (False, True)
+            if not fused_norm_residual or (kernel == "flash_attention_3" and fused)
         ]
         + [
             [True, "flash_attention_2", False, True],
@@ -787,7 +794,7 @@ class MCoreCausalLMTest(unittest.TestCase):
         name_func=parameterized_name_func,
     )
     def test_sparse_projection_and_decoder_update_together(
-        self, fused_rope, attn_kernel, compact, mlp_fp8
+        self, fused_rope, attn_kernel, fused_norm_residual, mlp_fp8
     ) -> None:
         if (
             attn_kernel == "flash_attention_3"
@@ -805,7 +812,7 @@ class MCoreCausalLMTest(unittest.TestCase):
             attn_kernel=attn_kernel,
             lm_backend=CausalLMConfig.MEGATRON_CORE,
             mcore_fused_rope=fused_rope,
-            mcore_compact_training=compact,
+            mcore_fused_norm_residual=fused_norm_residual,
             mcore_mlp_fp8=mlp_fp8,
         )
         init_parameters(model, torch.device("cpu"))

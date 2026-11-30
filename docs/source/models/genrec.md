@@ -206,24 +206,22 @@ genrec_causal_lm_model {
 
 上述为字段片段，合入原有 `model_config`，并设置 `train_config.mixed_precision: "BF16"`。验证 FA3 依赖可用后，可将 `attn_kernel` 改为 `"flash_attention_3"`。融合 RoPE 仍依赖 FA2 的 rotary 扩展，即使 attention 选择 FA3 也需保留该依赖。HF 和 MCore 均可通过现有 dense optimizer 的 Adam 配置启用 `fused`，无需使用 Megatron 优化器。训练 checkpoint 的骨干参数布局随后端变化，切换后端时应通过现有 `dcp_to_hf` 导出再加载；不应直接将另一后端的 optimizer 状态当作续训状态。
 
-### MCore 紧凑计算
+### MCore Norm 与残差融合
 
 在已有 MCore 配置上可按需开启以下选项，默认均为 `false`：
 
-| 参数                       | 作用                                                                                             |
-| -------------------------- | ------------------------------------------------------------------------------------------------ |
-| `mcore_share_batch_prefix` | 在当前 batch 内复用 prompt 的静态前缀，重复 K/V 的梯度使用 FP32 累加；不跨参数更新缓存           |
-| `mcore_prune_final_layer`  | 末层仅计算监督位置的 attention 输出及 MLP，保留必要 K/V、全部 SID 标签及多目标权重               |
-| `mcore_fused_norm`         | 保留 Transformer Engine 的 RMSNorm 前向与统计量，直接输出计算 dtype，并调用 FA2 反向算子减少转换 |
-| `mcore_fused_residual`     | 启用 MCore 自带的 bias/dropout/residual 融合                                                     |
+| 参数                   | 作用                                                                                             |
+| ---------------------- | ------------------------------------------------------------------------------------------------ |
+| `mcore_fused_norm`     | 保留 Transformer Engine 的 RMSNorm 前向与统计量，直接输出计算 dtype，并调用 FA2 反向算子减少转换 |
+| `mcore_fused_residual` | 启用 MCore 自带的 bias/dropout/residual 融合                                                     |
 
-前两项要求 `lm_backend: MEGATRON_CORE` 和 `common.attn_kernel: "flash_attention_3"`，作用于纯 SID response 的单目标和多目标 packed 路径；普通文本 response 沿用完整计算。Norm 融合使用外部库的内部接口，已验证 MCore 0.21、Transformer Engine 2.21、FA2 2.8.3；更新依赖后应重新运行数值回归。以上选项保持参数名称、形状及 HF 导出映射，稀疏参数和 dense optimizer 仍由框架管理。建议保持 FP32 参数和 BF16 混合精度，先验证业务效果再用于长期训练。
+Norm 融合使用外部库的内部接口，已验证 MCore 0.21、Transformer Engine 2.21、FA2 2.8.3；更新依赖后应重新运行数值回归。以上选项保持参数名称、形状及 HF 导出映射，稀疏参数和 dense optimizer 仍由框架管理。建议保持 FP32 参数和 BF16 混合精度，先验证业务效果再用于长期训练。
 
 模型自动计算交叉熵损失 `ce_loss`，并在评估时输出同名指标，无需额外声明 `model_config.losses` 或 `metrics`。召回的 HitRate、Recall 等指标需将预测 SID 映射为物品后，与真实物品另行计算。
 
 ### 实验性 MLP FP8
 
-在 `genrec_causal_lm_model` 中设置 `mcore_mlp_fp8: true`，可仅对 MCore MLP 的两个线性层使用 Transformer Engine 的 E4M3 current scaling FP8。默认关闭；使用时保持 `train_config.mixed_precision: "BF16"`。注意力、Norm、参数 dtype、稀疏参数和框架优化器仍沿用原配置，支持与上述紧凑计算选项组合。该选项使用 Transformer Engine 2.21 的接口，要求设备支持 FP8。
+在 `genrec_causal_lm_model` 中设置 `mcore_mlp_fp8: true`，可仅对 MCore MLP 的两个线性层使用 Transformer Engine 的 E4M3 current scaling FP8。默认关闭；使用时保持 `train_config.mixed_precision: "BF16"`。注意力、Norm、参数 dtype、稀疏参数和框架优化器仍沿用原配置，支持与上述融合选项组合。该选项使用 Transformer Engine 2.21 的接口，要求设备支持 FP8。
 
 FP8 会引入量化偏差，并非无损加速。量化缩放依赖当前线性层输入，batch 组成可能影响数值；多目标 attention 的边界和标签不变。开启前需单独验证 loss、梯度和业务指标，短期吞吐提升不能证明训练效果一致。checkpoint 参数名称、形状以及 HF 权重导出映射不变；关闭此选项可恢复原有 BF16 计算路径。
 
