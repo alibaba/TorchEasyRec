@@ -171,62 +171,43 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 ### genrec_causal_lm_model
 
-| 参数                        | 说明                                                                                                                  |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `hf_model_name_or_path`     | 可选，预训练骨干模型的 HuggingFace 模型 ID 或本地目录，默认 `Qwen/Qwen2.5-0.5B`                                       |
-| `lm_backend`                | 可选，默认 `HUGGING_FACE`；`MEGATRON_CORE` 使用 MCore 执行稠密 Qwen2.5/3 训练，稀疏特征及优化器仍由 TorchEasyRec 管理 |
-| `common.lm_parameter_dtype` | 可选，LM 参数精度，`FP32`、`BF16` 或 `FP16`，默认 `FP32`；计算的混合精度由 `train_config.mixed_precision` 控制        |
-| `common.attn_kernel`        | 可选，注意力计算方式，默认 `"sdpa"`；MCore 支持 `"flash_attention_2"` 和 `"flash_attention_3"`                        |
-| `common.beam_widths`        | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选           |
-| `common.generated_sids_key` | 可选，预测输出列名，默认 `"generated_sids"`                                                                           |
+| 参数                        | 说明                                                                                                           |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `hf_model_name_or_path`     | 可选，预训练骨干模型的 HuggingFace 模型 ID 或本地目录，默认 `Qwen/Qwen2.5-0.5B`                                |
+| `lm_backend`                | 训练后端，默认 `HUGGING_FACE`；使用 Megatron Core 时设为 `MEGATRON_CORE`                                       |
+| `common.lm_parameter_dtype` | 可选，LM 参数精度，`FP32`、`BF16` 或 `FP16`，默认 `FP32`；计算的混合精度由 `train_config.mixed_precision` 控制 |
+| `common.attn_kernel`        | 可选，注意力计算方式，默认 `"sdpa"`；MCore 支持 `"flash_attention_2"` 和 `"flash_attention_3"`                 |
+| `common.beam_widths`        | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选    |
+| `common.generated_sids_key` | 可选，预测输出列名，默认 `"generated_sids"`                                                                    |
 
 `hf_model_name_or_path` 指定模型 ID 时，所需配置和预训练权重会自动下载并缓存。
 
 示例使用 FP32 参数，并通过 `train_config.mixed_precision: "BF16"` 开启混合精度计算。使用 `flash_attention_2` 时，需要 NVIDIA GPU、与项目环境匹配的 FlashAttention 依赖，并将混合精度设置为 BF16 或 FP16。
 
-使用 `MEGATRON_CORE` 时，还需在项目环境中提供匹配的 Megatron Core 和 Transformer Engine，并选择 FA2 或 FA3。FA3 还需提供与当前 Torch/CUDA 匹配的 `flash_attn_3`，模型的 `attention_dropout` 必须为 0；实际支持的 GPU 和 head dimension 由该扩展的构建决定。缺少扩展时会报错，不会自动回退到 FA2。
+模型自动计算交叉熵损失 `ce_loss`，并在评估时输出同名指标，无需额外声明 `model_config.losses` 或 `metrics`。召回的 HitRate、Recall 等指标需将预测 SID 映射为物品后，与真实物品另行计算。
 
-在 `mcore` 中设置 `fused_rope: true` 可启用 FA2 提供的融合 RoPE，与 FA2/FA3 attention 均可组合；它保持模型参数和 checkpoint 权重布局不变。MCore 用于联合训练与损失评估，生成 SID 前需将权重导出为 Hugging Face 格式。`train_config.dense_optimizer` 继续控制稠密优化器，切换 attention 或融合 RoPE 不会切换优化器。
+#### 使用 Megatron Core 训练
 
-MCore 接入复用 TorchRec 的稀疏参数管理和训练流水线，稀疏嵌入、投影及稠密骨干在同一计算图中联合更新。当前接入固定 TP/PP/CP 为 1，支持 dense Qwen2/2.5/3，不支持 sliding-window attention；更大模型的分片和流水线并行留待后续评估。Megatron Core、Transformer Engine 及 FlashAttention 均为外部依赖，本仓库不包含 Megatron-LM 或 opt 源码。
+MCore 支持稠密 Qwen2、Qwen2.5 和 Qwen3 的数据并行训练。选择关闭滑动窗口注意力的模型，并安装与 Torch/CUDA 匹配的 Megatron Core、Transformer Engine 和 FlashAttention。
 
-在现有配置中修改以下字段即可启用 MCore；保留原有 prompt、特征和优化器配置：
+在现有配置中设置 `train_config.mixed_precision: "BF16"`，并将以下字段合入 `model_config.genrec_causal_lm_model`。示例使用 FlashAttention 2。四个 `mcore` 开关可独立设置，省略时均为 `false`。
 
 ```protobuf
-genrec_causal_lm_model {
-  lm_backend: MEGATRON_CORE
-  mcore {
-    fused_rope: true
-  }
-  common {
-    lm_parameter_dtype: FP32
-    attn_kernel: "flash_attention_2"
-  }
+lm_backend: MEGATRON_CORE
+common {
+  attn_kernel: "flash_attention_2"
+}
+mcore {
+  fused_rope: true       # 融合旋转位置编码，需要 FlashAttention 2
+  fused_norm: false      # 融合 RMSNorm，需要 FlashAttention 2
+  fused_residual: false  # 融合残差连接中的偏置、dropout 和加法
+  mlp_fp8: false         # 实验性选项，仅对 MLP 线性层使用 FP8；需 GPU 支持 FP8，启用后请验证召回指标
 }
 ```
 
-上述为字段片段，合入原有 `model_config`，并设置 `train_config.mixed_precision: "BF16"`。验证 FA3 依赖可用后，可将 `attn_kernel` 改为 `"flash_attention_3"`。融合 RoPE 仍依赖 FA2 的 rotary 扩展，即使 attention 选择 FA3 也需保留该依赖。HF 和 MCore 均可通过现有 dense optimizer 的 Adam 配置启用 `fused`，无需使用 Megatron 优化器。训练 checkpoint 的骨干参数布局随后端变化，切换后端时应通过现有 `dcp_to_hf` 导出再加载；不应直接将另一后端的 optimizer 状态当作续训状态。
+使用 FlashAttention 3 时，安装 `flash_attn_3`，将 `common.attn_kernel` 改为 `"flash_attention_3"`，并确保骨干模型的 `attention_dropout` 为 `0`。
 
-### MCore 计算选项
-
-在 `genrec_causal_lm_model.mcore` 中可按需开启以下选项，默认均为 `false`。已有 `pipeline.config` 中的旧版顶层 `mcore_*` 字段仍可读取。两种写法并存时，每一项以 `mcore` 中显式设置的值为准。
-
-| 参数             | 作用                                                                                             |
-| ---------------- | ------------------------------------------------------------------------------------------------ |
-| `fused_rope`     | 使用 FA2 rotary 扩展计算旋转位置编码，可搭配 FA2 或 FA3 attention                                |
-| `fused_norm`     | 保留 Transformer Engine 的 RMSNorm 前向与统计量，直接输出计算 dtype，并调用 FA2 反向算子减少转换 |
-| `fused_residual` | 启用 MCore 自带的 bias/dropout/residual 融合                                                     |
-| `mlp_fp8`        | 对 MLP 的两个线性层启用实验性 FP8 计算，会改变数值精度                                           |
-
-Norm 融合使用外部库的内部接口，已验证 MCore 0.21、Transformer Engine 2.21、FA2 2.8.3；更新依赖后应重新运行数值回归。以上选项保持参数名称、形状及 HF 导出映射，稀疏参数和 dense optimizer 仍由框架管理。建议保持 FP32 参数和 BF16 混合精度，先验证业务效果再用于长期训练。
-
-模型自动计算交叉熵损失 `ce_loss`，并在评估时输出同名指标，无需额外声明 `model_config.losses` 或 `metrics`。召回的 HitRate、Recall 等指标需将预测 SID 映射为物品后，与真实物品另行计算。
-
-### 实验性 MLP FP8
-
-在 `mcore` 中设置 `mlp_fp8: true`，可仅对 MCore MLP 的两个线性层使用 Transformer Engine 的 E4M3 current scaling FP8。默认关闭；使用时保持 `train_config.mixed_precision: "BF16"`。注意力、Norm、参数 dtype、稀疏参数和框架优化器仍沿用原配置，支持与上述融合选项组合。该选项使用 Transformer Engine 2.21 的接口，要求设备支持 FP8。
-
-FP8 会引入量化偏差，并非无损加速。量化缩放依赖当前线性层输入，batch 组成可能影响数值；多目标 attention 的边界和标签不变。开启前需单独验证 loss、梯度和业务指标，短期吞吐提升不能证明训练效果一致。checkpoint 参数名称、形状以及 HF 权重导出映射不变；关闭此选项可恢复原有 BF16 计算路径。
+MCore 可直接训练和评估损失。生成 SID 或切换训练后端前，先用 `tzrec.export` 导出 Hugging Face 权重。切换后端时使用导出的权重初始化模型，并重新初始化优化器。参见[模型导出](../usage/export.md)。
 
 ## 模型输出
 
