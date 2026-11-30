@@ -198,14 +198,14 @@ common {
   attn_kernel: "flash_attention_2"
 }
 mcore {
-  fused_rope: true       # 融合旋转位置编码，需要 FlashAttention 2
-  fused_norm: false      # 融合 RMSNorm，需要 FlashAttention 2
+  fused_rope: true       # 融合旋转位置编码
+  fused_norm: false      # 融合 RMSNorm
   fused_residual: false  # 融合残差连接中的偏置、dropout 和加法
   mlp_fp8: false         # 实验性选项，仅对 MLP 线性层使用 FP8；需 GPU 支持 FP8，启用后请验证召回指标
 }
 ```
 
-使用 FlashAttention 3 时，安装 `flash_attn_3`，将 `common.attn_kernel` 改为 `"flash_attention_3"`，并确保骨干模型的 `attention_dropout` 为 `0`。
+使用 FlashAttention 3 时，安装 `flash_attn_3`，将 `common.attn_kernel` 改为 `"flash_attention_3"`，并确保骨干模型的 `attention_dropout` 为 `0`。FA3 注意力可同时启用 `fused_rope` 和 `fused_norm`。启用其中任一项时，还需安装 FlashAttention 2 的 `flash_attn` 包以提供融合算子；`common.attn_kernel` 保持 `"flash_attention_3"`。
 
 MCore 可直接训练和评估损失。生成 SID 或切换训练后端前，先用 `tzrec.export` 导出 Hugging Face 权重。切换后端时使用导出的权重初始化模型，并重新初始化优化器。参见[模型导出](../usage/export.md)。
 
