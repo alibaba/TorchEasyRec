@@ -21,21 +21,26 @@ forward has no ``logits_to_keep``, or which returns a legacy tuple cache, is
 not supported; Qwen2.5/Qwen3 are what CI covers.
 """
 
-import inspect
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from transformers import AttentionInterface, AutoConfig
+from transformers import AttentionInterface
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
 from tzrec.datasets.utils import Batch
 from tzrec.features.feature import BaseFeature
-from tzrec.models.genrec_model import _PARAM_DTYPE, BaseGenRecModel
+from tzrec.models.genrec_model import BaseGenRecModel
 from tzrec.modules.beam_cache import create_beam_cache
 from tzrec.modules.dynamic_beam import capped_beam_widths, dynamic_beam_search
+from tzrec.modules.mcore.backbone import (
+    build_mcore_backbone,
+    load_hf_pretrained_into_mcore,
+    load_hf_state_dict_into_mcore,
+    validate_mcore_config,
+)
+from tzrec.modules.mcore.shared_prefix_attention import packed_rotary_angles
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     INPUT_IDS,
@@ -50,120 +55,7 @@ from tzrec.protos.models.genrec_model_pb2 import (
 from tzrec.protos.models.genrec_model_pb2 import (
     GenRecModelConfig,
 )
-
-
-def _resolve_mcore_config(config: CausalLMConfig) -> CausalLMConfig.MCoreConfig:
-    """Read legacy flat flags, giving explicit nested options precedence."""
-    options = CausalLMConfig.MCoreConfig()
-    for name in ("fused_rope", "fused_norm", "fused_residual", "mlp_fp8"):
-        legacy = f"mcore_{name}"
-        if config.HasField(legacy):
-            setattr(options, name, getattr(config, legacy))
-    options.MergeFrom(config.mcore)
-    return options
-
-
-@lru_cache(maxsize=1)
-def _single_rank_groups(world: torch.distributed.ProcessGroup) -> Any:
-    """Reuse local parallel groups for the lifetime of this distributed world."""
-    from megatron.core.process_groups_config import ProcessGroupCollection
-
-    group = cast(
-        torch.distributed.ProcessGroup,
-        torch.distributed.new_group(
-            ranks=[torch.distributed.get_rank()], use_local_synchronization=True
-        ),
-    )
-    groups = ProcessGroupCollection()
-    groups.tp = groups.pp = groups.cp = groups.ep = groups.expt_tp = group
-    groups.gtp_remat = groups.expt_gtp_remat = group
-    groups.dp = groups.dp_cp = world
-    return groups
-
-
-def _enable_mlp_fp8(mlp: torch.nn.Module) -> None:
-    """Use current-scaling FP8 for both linear operations in a dense Qwen MLP.
-
-    Args:
-        mlp: MCore dense MLP with framework-owned parameters.
-    """
-    from transformer_engine.common.recipe import Float8CurrentScaling, Format
-    from transformer_engine.pytorch import fp8_autocast
-
-    recipe = Float8CurrentScaling(fp8_format=Format.E4M3)
-    original_forward = mlp.forward
-
-    def fp8_forward(value: torch.Tensor, **kwargs: Any) -> Tuple[torch.Tensor, Any]:
-        """Pad token rows for FP8 GEMMs without changing attention boundaries."""
-        rows = value.size(0)
-        padding = -rows % 16
-        if padding:
-            value = torch.nn.functional.pad(value, (0, 0, 0, 0, 0, padding))
-        with fp8_autocast(enabled=True, fp8_recipe=recipe):
-            output, bias = original_forward(value, **kwargs)
-        if padding:
-            output = output[:rows]
-        return output, bias
-
-    mlp.forward = fp8_forward
-
-
-class _TENormOutput(torch.autograd.Function):
-    """Keep native FP32 RMSNorm math while selecting its output storage dtype."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        x,
-        weight,
-        eps,
-        output_dtype,
-        forward_margin,
-        zero_centered,
-    ):
-        """Preserve native forward input and weight precision."""
-        from transformer_engine.pytorch.constants import TE_DType
-        from transformer_engine_torch import rmsnorm_fwd
-
-        flat = x.contiguous().view(-1, weight.numel())
-        output, _, rstdev = rmsnorm_fwd(
-            flat,
-            weight,
-            eps,
-            None,
-            None,
-            TE_DType[output_dtype],
-            forward_margin,
-            zero_centered,
-        )
-        ctx.save_for_backward(flat, weight, rstdev)
-        ctx.shape = x.shape
-        ctx.eps = eps
-
-        ctx.zero_centered = zero_centered
-        return output.view(x.shape)
-
-    @staticmethod
-    def backward(ctx: Any, *grad_outputs: Any) -> Any:
-        """Read the upstream gradient directly and accumulate dx/dw in FP32."""
-        (grad,) = grad_outputs
-        x, weight, rstdev = ctx.saved_tensors
-        grad = grad.contiguous().view_as(x)
-        from flash_attn.ops.triton.layer_norm import _layer_norm_bwd
-
-        dx, dw = _layer_norm_bwd(
-            grad,
-            x,
-            weight,
-            None,
-            ctx.eps,
-            None,
-            rstdev,
-            is_rms_norm=True,
-            x_dtype=x.dtype,
-            zero_centered_weight=ctx.zero_centered,
-        )[:2]
-        return dx.view(ctx.shape), dw.view_as(weight), None, None, None, None
+from tzrec.utils.logging_util import logger
 
 
 @dataclass
@@ -275,92 +167,6 @@ _PADDED_SDPA_ATTENTION = "genrec_padded_sdpa"
 AttentionInterface.register(_PADDED_SDPA_ATTENTION, _padded_sdpa_attention)
 
 
-class _MCoreFlashAttention(torch.nn.Module):
-    """Use packed FlashAttention inside an MCore attention layer.
-
-    Args:
-        config: MCore transformer configuration.
-        attn_kernel: FA2 or FA3 implementation for the packed attention core.
-        **kwargs: attention construction arguments supplied by MCore.
-    """
-
-    def __init__(
-        self,
-        config: Any,
-        attn_kernel: str = "flash_attention_2",
-        **kwargs: Any,
-    ) -> None:
-        super().__init__()
-        self.dropout = config.attention_dropout
-        self.attn_kernel = attn_kernel
-        if attn_kernel == "flash_attention_3" and self.dropout != 0:
-            raise ValueError("FlashAttention-3 requires attention_dropout=0.")
-
-    def forward(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attention_mask: Any,
-        *,
-        packed_seq_params: Any,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        """Rotate unique tokens before gathering each target's prefix K/V.
-
-        Args:
-            query: packed queries, shaped (tokens, query heads, head dim).
-            key: unique packed keys with grouped KV heads.
-            value: unique packed values with grouped KV heads.
-            attention_mask: unused; the packed segments define visibility.
-            packed_seq_params: boundaries, rotary values and optional target layout.
-            **kwargs: unused MCore attention options.
-
-        Returns:
-            Attention output in the packed query order.
-        """
-        params = packed_seq_params
-        if getattr(params, "genrec_fused_rope_cos", None) is not None:
-            from flash_attn.layers.rotary import apply_rotary_emb
-
-            cos, sin = params.genrec_fused_rope_cos, params.genrec_fused_rope_sin
-            query = apply_rotary_emb(query.unsqueeze(0), cos, sin, inplace=False)[0]
-            key = apply_rotary_emb(key.unsqueeze(0), cos, sin, inplace=False)[0]
-        else:
-            from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
-
-            query, key = apply_rotary_pos_emb(
-                query,
-                key,
-                params.genrec_cos,
-                params.genrec_sin,
-                unsqueeze_dim=1,
-            )
-        layout = params.genrec_layout
-        if layout is not None and layout.kv_indices.numel() != key.size(0):
-            key = key.index_select(0, layout.kv_indices)
-            value = value.index_select(0, layout.kv_indices)
-        if self.attn_kernel == "flash_attention_3":
-            from flash_attn_3.flash_attn_interface import flash_attn_varlen_func
-
-            options = {"num_splits": 1}
-        else:
-            from flash_attn import flash_attn_varlen_func
-
-            options = {"dropout_p": self.dropout if self.training else 0.0}
-        return flash_attn_varlen_func(
-            query.to(value.dtype),
-            key.to(value.dtype),
-            value,
-            cu_seqlens_q=params.cu_seqlens_q,
-            cu_seqlens_k=params.cu_seqlens_kv,
-            max_seqlen_q=params.max_seqlen_q,
-            max_seqlen_k=params.max_seqlen_kv,
-            causal=True,
-            **options,
-        )
-
-
 class GenRecCausalLMModel(BaseGenRecModel):
     """A causal LM driven by a compiled prompt and the selected compute backend.
 
@@ -373,6 +179,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
     """
 
     _use_mcore = False
+    _mcore_bridge: Any = None
 
     def __init__(
         self,
@@ -412,189 +219,39 @@ class GenRecCausalLMModel(BaseGenRecModel):
             lm_parameter_dtype: parameter precision, independent of autocast.
             attn_kernel: attention implementation; MCore supports FA2 and FA3.
         """
-        self._mcore_config = _resolve_mcore_config(self._model_config)
+        self._mcore_config = self._model_config.mcore
         self._use_mcore = self._model_config.lm_backend == CausalLMConfig.MEGATRON_CORE
-        if (
-            self._mcore_config.fused_norm
-            or self._mcore_config.fused_residual
-            or self._mcore_config.mlp_fp8
-        ) and not self._use_mcore:
-            raise ValueError("MCore compute options require MEGATRON_CORE.")
+        validate_mcore_config(self._mcore_config, self._use_mcore, attn_kernel)
         if not self._use_mcore:
+            self._mcore_bridge = None
             super().init_backbone(
                 hf_model_name_or_path, lm_parameter_dtype, attn_kernel
             )
             return
 
-        from megatron.core.extensions.transformer_engine import (
-            TEColumnParallelLinear,
-            TENorm,
+        self.lm, self._mcore_bridge = build_mcore_backbone(
+            hf_model_name_or_path=hf_model_name_or_path,
+            target_vocab_size=self._prompt.sid_space.target_vocab_size,
+            lm_parameter_dtype=lm_parameter_dtype,
+            attn_kernel=attn_kernel,
+            mcore_cfg=self._mcore_config,
         )
-        from megatron.core.models.gpt.gpt_layer_specs import (
-            get_gpt_layer_with_transformer_engine_spec,
+
+    def init_from_pretrained(self) -> None:
+        """Load pretrained HF weights at cold start (streamed via Bridge for MCore)."""
+        if not self._use_mcore:
+            super().init_from_pretrained()
+            return
+        source = self._model_config.hf_model_name_or_path
+        logger.info(
+            f"streaming pretrained weights from [{source}] into MCore backbone."
         )
-        from megatron.core.transformer.spec_utils import ModuleSpec
-        from megatron.core.transformer.transformer_block import (
-            TransformerBlock,
-            TransformerBlockSubmodules,
+        load_hf_pretrained_into_mcore(
+            self.lm,
+            self._mcore_bridge,
+            source=source,
+            target_vocab_size=self._prompt.sid_space.target_vocab_size,
         )
-        from megatron.core.transformer.transformer_config import TransformerConfig
-
-        hf_config = AutoConfig.from_pretrained(hf_model_name_or_path)
-        if hf_config.model_type not in ("qwen2", "qwen3") or attn_kernel not in (
-            "flash_attention_2",
-            "flash_attention_3",
-        ):
-            raise ValueError(
-                "MEGATRON_CORE supports dense Qwen2/2.5/3 with FA2 or FA3."
-            )
-        is_qwen3 = hf_config.model_type == "qwen3"
-        if is_qwen3:
-            from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
-
-            rotary_class = Qwen3RotaryEmbedding
-        else:
-            from transformers.models.qwen2.modeling_qwen2 import Qwen2RotaryEmbedding
-
-            rotary_class = Qwen2RotaryEmbedding
-        if getattr(hf_config, "use_sliding_window", False):
-            raise ValueError("MEGATRON_CORE does not support sliding-window attention.")
-        if not torch.distributed.is_initialized():
-            raise RuntimeError("Initialize torch.distributed before MEGATRON_CORE.")
-
-        config = TransformerConfig(
-            num_layers=hf_config.num_hidden_layers,
-            hidden_size=hf_config.hidden_size,
-            ffn_hidden_size=hf_config.intermediate_size,
-            num_attention_heads=hf_config.num_attention_heads,
-            num_query_groups=hf_config.num_key_value_heads,
-            kv_channels=getattr(
-                hf_config,
-                "head_dim",
-                hf_config.hidden_size // hf_config.num_attention_heads,
-            ),
-            normalization="RMSNorm",
-            layernorm_epsilon=hf_config.rms_norm_eps,
-            activation_func=torch.nn.functional.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            add_qkv_bias=getattr(hf_config, "attention_bias", not is_qwen3),
-            qk_layernorm=is_qwen3,
-            hidden_dropout=0.0,
-            attention_dropout=hf_config.attention_dropout,
-            params_dtype=_PARAM_DTYPE[lm_parameter_dtype],
-            use_cpu_initialization=True,
-            gradient_accumulation_fusion=False,
-            disable_parameter_transpose_cache=self._mcore_config.mlp_fp8,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=self._mcore_config.fused_residual,
-        )
-        if self._mcore_config.fused_norm:
-            from flash_attn.ops.triton.layer_norm import _layer_norm_bwd
-            from transformer_engine_torch import rmsnorm_fwd
-
-            required = {"x_dtype", "is_rms_norm", "zero_centered_weight"}
-            if not callable(rmsnorm_fwd) or not required.issubset(
-                inspect.signature(_layer_norm_bwd).parameters
-            ):
-                raise RuntimeError(
-                    "Incompatible Transformer Engine or FlashAttention RMSNorm API."
-                )
-        spec = get_gpt_layer_with_transformer_engine_spec()
-
-        def build_norm(config: Any, hidden_size: int, eps: float) -> torch.nn.Module:
-            """Preserve Qwen's parameter precision for RMSNorm under autocast.
-
-            Args:
-                config: transformer configuration and parameter precision.
-                hidden_size: normalized channel count.
-                eps: variance stabilizer from the pretrained configuration.
-
-            Returns:
-                Transformer Engine RMSNorm preserving input and weight precision.
-            """
-            norm = cast(torch.nn.Module, TENorm(config, hidden_size, eps))
-            if self._mcore_config.fused_norm:
-
-                def te_norm_output(x):
-                    """Preserve forward statistics and fuse the backward cast."""
-                    output_dtype = (
-                        torch.get_autocast_dtype("cuda")
-                        if torch.is_autocast_enabled()
-                        else x.dtype
-                    )
-                    stage = "forward" if torch.is_grad_enabled() else "inference"
-                    return _TENormOutput.apply(
-                        x,
-                        norm.weight,
-                        eps,
-                        output_dtype,
-                        cast(Dict[str, int], norm._sm_margins)[stage],
-                        norm.zero_centered_gamma,
-                    )
-
-                norm.forward = te_norm_output
-            else:
-                norm.forward = torch.autocast("cuda", enabled=False)(norm.forward)
-            return norm
-
-        spec.submodules.input_layernorm = build_norm
-        spec.submodules.pre_mlp_layernorm = build_norm
-        spec.submodules.self_attention.submodules.linear_qkv = TEColumnParallelLinear
-        spec.submodules.self_attention.submodules.core_attention = ModuleSpec(
-            module=_MCoreFlashAttention,
-            params={"attn_kernel": attn_kernel},
-        )
-        if is_qwen3:
-            from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
-
-            def build_qk_norm(
-                config: Any, hidden_size: int, eps: float
-            ) -> torch.nn.Module:
-                """Keep Qwen3's rounding before its FP32 Q/K norm weight multiply.
-
-                Args:
-                    config: transformer configuration and parameter precision.
-                    hidden_size: channels per attention head.
-                    eps: variance stabilizer from the pretrained configuration.
-
-                Returns:
-                    The HF Qwen3 per-head normalization module.
-                """
-                return Qwen3RMSNorm(hidden_size, eps=eps).to(dtype=config.params_dtype)
-
-            spec.submodules.self_attention.submodules.q_layernorm = build_qk_norm
-            spec.submodules.self_attention.submodules.k_layernorm = build_qk_norm
-        spec.submodules.mlp.keywords["submodules"].linear_fc1 = TEColumnParallelLinear
-        block_spec = TransformerBlockSubmodules(
-            layer_specs=[spec] * config.num_layers, layer_norm=build_norm
-        )
-        hf_config.vocab_size = self._prompt.sid_space.target_vocab_size
-        self.lm = torch.nn.Module()
-        self.lm.config = hf_config
-        self.lm.embedding = torch.nn.Module()
-        self.lm.embedding.word_embeddings = torch.nn.Embedding(
-            hf_config.vocab_size, hf_config.hidden_size, dtype=config.params_dtype
-        )
-        self.lm.decoder = TransformerBlock(
-            config,
-            block_spec,
-            pg_collection=_single_rank_groups(
-                cast(torch.distributed.ProcessGroup, torch.distributed.group.WORLD)
-            ),
-        )
-        if self._mcore_config.mlp_fp8:
-            for layer in self.lm.decoder.layers:
-                _enable_mlp_fp8(layer.mlp)
-        self.lm.output_layer = torch.nn.Linear(
-            hf_config.hidden_size,
-            hf_config.vocab_size,
-            bias=False,
-            dtype=config.params_dtype,
-        )
-        if hf_config.tie_word_embeddings:
-            self.lm.output_layer.weight = self.lm.embedding.word_embeddings.weight
-        self.lm.rotary_emb = rotary_class(config=hf_config)
 
     def input_embeddings(self) -> torch.nn.Module:
         """Return the same token lookup used by the selected decoder."""
@@ -611,21 +268,16 @@ class GenRecCausalLMModel(BaseGenRecModel):
         return super().causal_lm_loss(**kwargs)
 
     def load_hf_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
-        """Load HF weights using the same layout mapping as export."""
+        """Load HF weights via Megatron-Bridge when using MCore."""
         if not self._use_mcore:
             super().load_hf_state_dict(state)
             return
-        from tzrec.utils.hf_export_util import convert_qwen_mcore_state
+        load_hf_state_dict_into_mcore(self.lm, self._mcore_bridge, state)
 
-        converted = convert_qwen_mcore_state(state, self.lm.config, to_mcore=True)
-        converted.update(
-            {
-                key: value
-                for key, value in self.lm.state_dict().items()
-                if key.endswith("_extra_state")
-            }
-        )
-        self.lm.load_state_dict(converted)
+    def _mcore_lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Run MCore output_layer, unpacking (logits, bias) tuples."""
+        out = self.lm.output_layer(hidden)
+        return out[0] if isinstance(out, tuple) else out
 
     def _mcore_hidden(
         self,
@@ -656,12 +308,9 @@ class GenRecCausalLMModel(BaseGenRecModel):
             max_seqlen_q=max_seqlen,
             max_seqlen_kv=max_seqlen,
         )
-        cos, sin = self.lm.rotary_emb(embeds.unsqueeze(0), position_ids.reshape(1, -1))
-        params.genrec_cos, params.genrec_sin = cos[0], sin[0]
-        if self._mcore_config.fused_rope:
-            half = cos.shape[-1] // 2
-            params.genrec_fused_rope_cos = cos[0, :, :half].contiguous()
-            params.genrec_fused_rope_sin = sin[0, :, :half].contiguous()
+        rotary = self.lm.rotary_emb
+        params.genrec_angles = packed_rotary_angles(rotary, embeds, position_ids)
+        params.genrec_mscale = rotary.attention_scaling
         params.genrec_layout = layout
         return self.lm.decoder(
             hidden_states=embeds.unsqueeze(1),
@@ -738,7 +387,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
                 layout.max_seqlen,
                 layout,
             )
-            return self.lm.output_layer(hidden[layout.score_indices])
+            return self._mcore_lm_head(hidden[layout.score_indices])
         if self._attn_kernel == "flash_attention_2":
             attention, attention_mask = _SHARED_PREFIX_ATTENTION, None
             inputs_embeds = embeds.unsqueeze(0)
@@ -948,7 +597,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
             hidden = self._mcore_hidden(
                 embeds, position_ids, flash_cu_seqlens, max_seqlen
             )
-            return self.lm.output_layer(hidden[keep])
+            return self._mcore_lm_head(hidden[keep])
         outputs = self.lm(
             inputs_embeds=embeds.unsqueeze(0),
             attention_mask=None,

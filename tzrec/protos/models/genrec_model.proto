@@ -1,6 +1,8 @@
 syntax = "proto2";
 package tzrec.protos;
 
+import "tzrec/protos/module.proto";
+
 message GenRecModelConfig {
     // Nested so it does not collide with another model's dtype enum: proto2
     // enum values are siblings of their enclosing scope.
@@ -32,17 +34,6 @@ message GenRecCausalLMModel {
         MEGATRON_CORE = 1;
     }
 
-    message MCoreConfig {
-        // Use the FlashAttention rotary kernel.
-        optional bool fused_rope = 1 [default = false];
-        // Keep the Transformer Engine FP32 RMSNorm forward and use FA2 backward.
-        optional bool fused_norm = 2 [default = false];
-        // Fuse the MCore bias/dropout/residual operation.
-        optional bool fused_residual = 3 [default = false];
-        // Use experimental E4M3 current-scaling FP8 for MLP GEMMs.
-        optional bool mlp_fp8 = 4 [default = false];
-    }
-
     optional GenRecModelConfig common = 1;
 
     // HF hub id or local path. Names the architecture used for every model build
@@ -53,12 +44,5 @@ message GenRecCausalLMModel {
     // Training compute backend; both use the same prompt and TorchRec pipeline.
     optional LMBackend lm_backend = 3 [default = HUGGING_FACE];
 
-    optional MCoreConfig mcore = 10;
-
-    // Read older training configurations and checkpoints with flat option names.
-    optional bool mcore_fused_rope = 4 [deprecated = true];
-    reserved 5, 6;
-    optional bool mcore_fused_norm = 7 [deprecated = true];
-    optional bool mcore_fused_residual = 8 [deprecated = true];
-    optional bool mcore_mlp_fp8 = 9 [deprecated = true];
+    optional MCoreConfig mcore = 4;
 }

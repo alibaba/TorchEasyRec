@@ -24,6 +24,8 @@ ignore-missing-imports = [
     "easy_rec.*",
     "pangudfs_client.*",
     "transformer_engine_torch",
+    "megatron.bridge",
+    "megatron.bridge.*",
 ]
 
 # faiss ships SWIG-generated stubs that describe the C++ signatures rather than the

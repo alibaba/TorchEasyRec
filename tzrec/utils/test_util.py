@@ -29,6 +29,7 @@ from tzrec.models.model import BaseModel, ScriptWrapper
 from tzrec.prompt.types import CompiledPrompt
 from tzrec.protos import feature_pb2
 from tzrec.protos.models.genrec_model_pb2 import GenRecCausalLMModel, GenRecModelConfig
+from tzrec.protos.module_pb2 import MCoreConfig
 from tzrec.protos.prompt_pb2 import PromptSlot
 from tzrec.utils.export_util import split_model
 
@@ -498,9 +499,7 @@ def create_genrec_test_model(
     model_type: str = "qwen2",
     init_seed: Optional[int] = None,
     lm_backend: "GenRecCausalLMModel.LMBackend" = GenRecCausalLMModel.HUGGING_FACE,
-    mcore_fused_rope: bool = False,
-    mcore_fused_norm_residual: bool = False,
-    mcore_mlp_fp8: bool = False,
+    mcore: Optional[MCoreConfig] = None,
 ) -> Tuple[BaseModel, CompiledPrompt]:
     """Build a GenRecCausalLMModel over a tiny backbone and a compiled prompt.
 
@@ -522,9 +521,7 @@ def create_genrec_test_model(
         init_seed (int, optional): seed the random init draws from, when the
             caller needs two builds to agree.
         lm_backend (int): causal LM compute backend.
-        mcore_fused_rope (bool): enable fused rotary in the MCore backend.
-        mcore_fused_norm_residual (bool): enable Norm and residual fusion.
-        mcore_mlp_fp8 (bool): enable experimental FP8 MLP computation.
+        mcore: optional MCore backend configuration.
 
     Returns:
         Tuple[BaseModel, CompiledPrompt]: the model and the prompt it was built on.
@@ -542,10 +539,8 @@ def create_genrec_test_model(
     lm_config = model_config.genrec_causal_lm_model
     lm_config.hf_model_name_or_path = backbone
     lm_config.lm_backend = lm_backend
-    lm_config.mcore.fused_rope = mcore_fused_rope
-    lm_config.mcore.fused_norm = mcore_fused_norm_residual
-    lm_config.mcore.fused_residual = mcore_fused_norm_residual
-    lm_config.mcore.mlp_fp8 = mcore_mlp_fp8
+    if mcore is not None:
+        lm_config.mcore.CopyFrom(mcore)
     lm_config.common.beam_widths.extend(beam_widths)
     if lm_parameter_dtype is not None:
         lm_config.common.lm_parameter_dtype = lm_parameter_dtype

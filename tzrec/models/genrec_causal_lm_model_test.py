@@ -9,6 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import importlib.util
 import os
 import shutil
@@ -27,9 +28,13 @@ from tzrec.models.genrec_causal_lm_model import (
     GenRecCausalLMModel,
     _left_pad,
     _padded_sdpa_attention,
-    _resolve_mcore_config,
     generate_codes,
 )
+from tzrec.modules.mcore.backbone import (
+    _build_hf_rotary_embedding,
+    validate_mcore_config,
+)
+from tzrec.modules.mcore.shared_prefix_attention import packed_rotary_angles
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     INPUT_IDS,
@@ -43,13 +48,14 @@ from tzrec.protos.models.genrec_model_pb2 import (
 from tzrec.protos.models.genrec_model_pb2 import (
     GenRecModelConfig,
 )
-from tzrec.utils.hf_export_util import convert_qwen_mcore_state
+from tzrec.protos.module_pb2 import MCoreConfig
 from tzrec.utils.test_util import (
     GENREC_ANSWER_CODES,
     GENREC_HIST_CODES,
     GENREC_LONG_HIST_CODES,
     create_genrec_test_model,
     create_genrec_test_prompt,
+    create_tiny_causal_lm,
     flash_attn_unavailable,
     make_test_dir,
     mark_ci_scope,
@@ -266,18 +272,6 @@ class GenerateCodesTest(unittest.TestCase):
 
 class GenRecCausalLMModelTest(unittest.TestCase):
     """The decode schedule and the training forward, both subclass-owned."""
-
-    @parameterized.expand(
-        [(name,) for name in ("fused_rope", "fused_norm", "fused_residual", "mlp_fp8")],
-        name_func=parameterized_name_func,
-    )
-    def test_mcore_config_reads_legacy_flags(self, name):
-        config = CausalLMConfig()
-        self.assertFalse(getattr(_resolve_mcore_config(config), name))
-        setattr(config, f"mcore_{name}", True)
-        self.assertTrue(getattr(_resolve_mcore_config(config), name))
-        setattr(config.mcore, name, False)
-        self.assertFalse(getattr(_resolve_mcore_config(config), name))
 
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
@@ -673,6 +667,46 @@ class LayoutInvarianceTest(unittest.TestCase):
             )
 
 
+class MCoreConfigTest(unittest.TestCase):
+    """CPU-only checks for MCore config switching and rotary angle helpers."""
+
+    def setUp(self) -> None:
+        self.test_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, self.test_dir, True)
+
+    def test_mcore_options_ignored_under_hf_and_validated_under_mcore(self) -> None:
+        with mock.patch("tzrec.modules.mcore.backbone.logger") as mock_logger:
+            model, _ = create_genrec_test_model(
+                self.test_dir,
+                mcore=MCoreConfig(mlp_fp8=True, apply_rope_fusion=True),
+            )
+            self.assertFalse(model._use_mcore)
+            mock_logger.warning.assert_called_once()
+            mock_logger.reset_mock()
+            validate_mcore_config(MCoreConfig(), use_mcore=False, attn_kernel="sdpa")
+            mock_logger.warning.assert_not_called()
+
+        with self.assertRaisesRegex(
+            ValueError, "flash_attention_2 or flash_attention_3"
+        ):
+            validate_mcore_config(MCoreConfig(), use_mcore=True, attn_kernel="sdpa")
+        validate_mcore_config(
+            MCoreConfig(fused_norm=True),
+            use_mcore=True,
+            attn_kernel="flash_attention_3",
+        )
+
+    def test_hf_rotary_and_packed_angles_for_qwen2_and_qwen3(self) -> None:
+        for model_type in ("qwen2", "qwen3"):
+            lm = create_tiny_causal_lm(64, model_type=model_type)
+            rotary = _build_hf_rotary_embedding(lm.config)
+            self.assertEqual(type(rotary), type(lm.model.rotary_emb))
+            x = torch.zeros(5, lm.config.hidden_size)
+            angles = packed_rotary_angles(rotary, x, torch.arange(5))
+            head_dim = lm.config.hidden_size // lm.config.num_attention_heads
+            self.assertEqual(angles.shape, (5, 1, 1, head_dim))
+
+
 _MCORE_KERNEL_CASES = [
     (False, "flash_attention_2", False),
     (False, "flash_attention_3", False),
@@ -686,8 +720,9 @@ _MCORE_KERNEL_CASES = [
 @unittest.skipIf(*flash_attn_unavailable)
 @unittest.skipUnless(
     importlib.util.find_spec("megatron") is not None
+    and importlib.util.find_spec("megatron.bridge") is not None
     and importlib.util.find_spec("transformer_engine") is not None,
-    "MCore and Transformer Engine are required",
+    "MCore, Megatron-Bridge and Transformer Engine are required",
 )
 @mark_ci_scope("gpu")
 class MCoreCausalLMTest(unittest.TestCase):
@@ -717,6 +752,22 @@ class MCoreCausalLMTest(unittest.TestCase):
             **kwargs,
         )
 
+    @staticmethod
+    def _export_mcore_grads(mcore):
+        saved = {n: p.data.clone() for n, p in mcore.lm.named_parameters()}
+        with torch.no_grad():
+            for p in mcore.lm.parameters():
+                if p.grad is not None:
+                    p.data.copy_(p.grad)
+            grads = dict(
+                mcore._mcore_bridge.export_hf_weights(
+                    [mcore.lm], cpu=True, show_progress=False
+                )
+            )
+            for n, p in mcore.lm.named_parameters():
+                p.data.copy_(saved[n])
+        return grads
+
     @parameterized.expand(
         [
             [multi_target, response, model_type, *kernel_case]
@@ -727,6 +778,10 @@ class MCoreCausalLMTest(unittest.TestCase):
                 (True, "{{answer}}"),
                 (False, "{{answer}} ."),
             )
+        ]
+        + [
+            [True, "{{answer}}", "qwen2", True, "flash_attention_3", False, rope_type]
+            for rope_type in ("dynamic", "yarn")
         ],
         name_func=parameterized_name_func,
     )
@@ -735,9 +790,10 @@ class MCoreCausalLMTest(unittest.TestCase):
         multi_target,
         response,
         model_type,
-        fused_rope,
+        apply_rope_fusion,
         attn_kernel,
         fused_norm_residual,
+        rope_type=None,
     ) -> None:
         hf, compiled = create_genrec_test_model(
             self.test_dir,
@@ -750,9 +806,25 @@ class MCoreCausalLMTest(unittest.TestCase):
             response=response,
             attn_kernel=attn_kernel,
             model_type=model_type,
-            mcore_fused_rope=fused_rope,
-            mcore_fused_norm_residual=fused_norm_residual,
+            mcore=MCoreConfig(
+                apply_rope_fusion=apply_rope_fusion,
+                fused_norm=fused_norm_residual,
+                bias_dropout_fusion=fused_norm_residual,
+            ),
         )
+        if rope_type:
+            config = copy.deepcopy(hf.lm.config)
+            config.max_position_embeddings = 4
+            config.rope_parameters = {
+                **config.rope_parameters,
+                "rope_type": rope_type,
+                "factor": 4.0,
+            }
+            if rope_type == "yarn":
+                config.rope_parameters["original_max_position_embeddings"] = 4
+            rotary = type(mcore.lm.rotary_emb)
+            hf.lm.model.rotary_emb = rotary(config)
+            mcore.lm.rotary_emb = rotary(config)
         mcore.load_hf_state_dict(hf.lm.state_dict())
         hf, mcore = hf.cuda().eval(), mcore.cuda().eval()
         answers = [GENREC_ANSWER_CODES, _OTHERGENREC_ANSWER_CODES]
@@ -776,21 +848,13 @@ class MCoreCausalLMTest(unittest.TestCase):
         )
         torch.testing.assert_close(reference_labels, results[1][0]["labels"])
         torch.testing.assert_close(results[0][1], results[1][1], atol=3e-3, rtol=3e-3)
-        gradients = convert_qwen_mcore_state(
-            {
-                key: mcore.lm.get_parameter(key).grad
-                for key in mcore.lm.state_dict()
-                if not key.endswith("_extra_state")
-            },
-            mcore.lm.config,
-            to_mcore=False,
-        )
+        gradients = self._export_mcore_grads(mcore)
         for key, parameter in hf.lm.named_parameters():
             self.assertIsNotNone(gradients[key], key)
             torch.testing.assert_close(
-                gradients[key], parameter.grad, atol=2e-3, rtol=5e-2, msg=key
+                gradients[key], parameter.grad.cpu(), atol=2e-3, rtol=5e-2, msg=key
             )
-        reference = torch.cat([p.grad.flatten() for p in hf.lm.parameters()])
+        reference = torch.cat([p.grad.cpu().flatten() for p in hf.lm.parameters()])
         actual = torch.cat(
             [gradients[k].flatten() for k, _ in hf.lm.named_parameters()]
         )
@@ -805,7 +869,7 @@ class MCoreCausalLMTest(unittest.TestCase):
         name_func=parameterized_name_func,
     )
     def test_sparse_projection_and_decoder_update_together(
-        self, fused_rope, attn_kernel, fused_norm_residual, mlp_fp8
+        self, apply_rope_fusion, attn_kernel, fused_norm_residual, mlp_fp8
     ) -> None:
         from tzrec.models.genrec_model_test import _hist, _projected, _projected_batch
         from tzrec.models.model import TrainWrapper
@@ -815,9 +879,12 @@ class MCoreCausalLMTest(unittest.TestCase):
             feature_configs=[_hist(), _projected("prof", 8)],
             prompt="History : {{hist}} . Predict {{prof}} :",
             attn_kernel=attn_kernel,
-            mcore_fused_rope=fused_rope,
-            mcore_fused_norm_residual=fused_norm_residual,
-            mcore_mlp_fp8=mlp_fp8,
+            mcore=MCoreConfig(
+                apply_rope_fusion=apply_rope_fusion,
+                fused_norm=fused_norm_residual,
+                bias_dropout_fusion=fused_norm_residual,
+                mlp_fp8=mlp_fp8,
+            ),
         )
         init_parameters(model, torch.device("cpu"))
         model.init_from_pretrained()
@@ -852,15 +919,11 @@ class MCoreCausalLMTest(unittest.TestCase):
                 prefix,
             )
 
-    def test_fp8_requires_mcore(self) -> None:
-        with self.assertRaisesRegex(ValueError, "require MEGATRON_CORE"):
-            create_genrec_test_model(self.test_dir, mcore_mlp_fp8=True)
-
     @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
     def test_fp8_updated_weights_export_and_reload(self, model_type) -> None:
         model, compiled = self._mcore_model(
             model_type=model_type,
-            mcore_mlp_fp8=True,
+            mcore=MCoreConfig(mlp_fp8=True),
         )
         model = model.cuda().train()
         batch = _packed_batch(
@@ -876,15 +939,17 @@ class MCoreCausalLMTest(unittest.TestCase):
             self.assertTrue(torch.isfinite(loss))
             loss.backward()
             optimizer.step()
-        exported = convert_qwen_mcore_state(
-            model.lm.state_dict(), model.lm.config, to_mcore=False
+        exported = dict(
+            model._mcore_bridge.export_hf_weights(
+                [model.lm], cpu=True, show_progress=False
+            )
         )
         self.assertTrue(
             all(value.dtype == torch.float32 for value in exported.values())
         )
         restored, _ = self._mcore_model(
             model_type=model_type,
-            mcore_mlp_fp8=True,
+            mcore=MCoreConfig(mlp_fp8=True),
         )
         restored.load_hf_state_dict(exported)
         restored = restored.cuda().eval()

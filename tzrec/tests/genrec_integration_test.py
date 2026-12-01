@@ -183,8 +183,9 @@ class GenRecIntegrationTest(unittest.TestCase):
     @unittest.skipIf(*flash_attn_unavailable)
     @unittest.skipUnless(
         importlib.util.find_spec("megatron") is not None
+        and importlib.util.find_spec("megatron.bridge") is not None
         and importlib.util.find_spec("transformer_engine") is not None,
-        "MCore and Transformer Engine are required",
+        "MCore, Megatron-Bridge and Transformer Engine are required",
     )
     @mark_ci_scope("gpu")
     def test_mcore_sparse_train_resume_export(self):
@@ -198,7 +199,8 @@ class GenRecIntegrationTest(unittest.TestCase):
         config = config_util.load_pipeline_config(config_path)
         lm_config = config.model_config.genrec_causal_lm_model
         lm_config.lm_backend = GenRecCausalLMModel.MEGATRON_CORE
-        lm_config.mcore.fused_residual = True
+        lm_config.mcore.apply_rope_fusion = True
+        lm_config.mcore.bias_dropout_fusion = True
         config.train_config.sparse_optimizer.adagrad_optimizer.lr = 0.01
         config.train_config.dense_optimizer.adam_optimizer.fused = True
         config.train_config.ClearField("num_epochs")

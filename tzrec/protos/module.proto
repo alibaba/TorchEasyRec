@@ -317,3 +317,14 @@ message HSTU {
     // tables multiply sparse-param + TBE + all-to-all cost by N.
     optional string name = 9 [default = ""];
 }
+
+message MCoreConfig {
+    // Use MCore's fused rotary position embedding.
+    optional bool apply_rope_fusion = 1 [default = false];
+    // Keep the Transformer Engine FP32 RMSNorm forward and use FA2 backward.
+    optional bool fused_norm = 2 [default = false];
+    // Fuse the MCore bias/dropout/residual operation.
+    optional bool bias_dropout_fusion = 3 [default = false];
+    // Use experimental E4M3 current-scaling FP8 for MLP GEMMs.
+    optional bool mlp_fp8 = 4 [default = false];
+}
