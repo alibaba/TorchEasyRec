@@ -60,15 +60,18 @@ if __name__ == "__main__":
         "--read_chunk_size_mb",
         type=int,
         default=64,
-        help="Streaming chunk budget in MiB for compaction and NPZ merging.",
+        help=(
+            "Streaming chunk budget in MiB for compaction, baseline score "
+            "scans, and NPZ merging."
+        ),
     )
     parser.add_argument(
         "--keep_versions",
         type=int,
         default=3,
         help=(
-            "Maximum historical versions to keep under "
-            "sparse_fs_dump/versions (0 keeps all)."
+            "Maximum READY versions retained under sparse_fs_dump/versions, "
+            "including the newly published one (0 keeps all)."
         ),
     )
     args, _ = parser.parse_known_args()

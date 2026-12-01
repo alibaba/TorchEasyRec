@@ -365,10 +365,21 @@ def _run_distributed_worker(
         ],
         1: [
             _make_arrow_batch(
-                ["ebc.embedding_bags.dyn_a", "ebc.embedding_bags.dyn_a"],
-                [4, 9],
-                np.array([[0.0, 0.0, 0.0, 0.0], [99.0, 99.0, 99.0, 99.0]], np.float32),
-                scores=[0, 990],
+                [
+                    "ebc.embedding_bags.stat_tbl",
+                    "ebc.embedding_bags.dyn_a",
+                    "ebc.embedding_bags.dyn_a",
+                ],
+                [2, 4, 9],
+                np.array(
+                    [
+                        [7.0, 7.0, 7.0, 7.0],
+                        [0.0, 0.0, 0.0, 0.0],
+                        [99.0, 99.0, 99.0, 99.0],
+                    ],
+                    np.float32,
+                ),
+                scores=[None, 0, 990],
             )
         ],
         2: [
@@ -482,6 +493,15 @@ class FsviewDumpUtilTest(unittest.TestCase):
         self.assertEqual(payload["end_ts"], 1_764_000_000_123)
         self.assertEqual(payload["fs_version"], "ol_v1")
         self.assertTrue(payload["has_score"])
+        self.assertEqual({c["shard_id"] for c in view.calls}, {0, 1, 2})
+        for call in view.calls:
+            self.assertEqual(call["ts"], 0)
+            self.assertEqual(call["version"], "ol_v1")
+            self.assertEqual(call["end_ts"], 1_764_000_000_123)
+            self.assertEqual(
+                call["output_fields"],
+                ["embedding_name", "key_id", "embedding", "score"],
+            )
 
         dump_root = os.path.join(model_dir, SPARSE_FS_DUMP_DIR)
         version_dir = os.path.join(dump_root, VERSIONS_DIR, payload["version"])
@@ -871,19 +891,27 @@ class FsviewDumpUtilTest(unittest.TestCase):
             dmeta = json.load(f)["ebc.embedding_bags.dyn_fp16"]
         self.assertEqual(dmeta["memory"], 2 * 4)
 
-        # Plant two incomplete newer directories without READY; pruning with
-        # keep_versions=1 must NOT count them or delete the valid READY v1!
+        # Plant two incomplete newer directories without READY plus fresh/stale
+        # temp files; pruning must keep READY v1 and fresh temps, and drop stale temps.
         versions_root = os.path.join(model_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR)
         for broken in ("20990101000001", "20990101000002"):
             os.makedirs(os.path.join(versions_root, broken), exist_ok=True)
+        fresh_tmp = os.path.join(versions_root, "inflight.part.123")
+        stale_tmp = os.path.join(versions_root, "old.tmp.999")
+        for path in (fresh_tmp, stale_tmp):
+            with open(path, "w") as f:
+                f.write("tmp")
+        os.utime(stale_tmp, (1_000_000, 1_000_000))
         fsview_dump_util._prune_old_versions(
             os.path.join(model_dir, SPARSE_FS_DUMP_DIR),
             versions_root,
             keep_versions=1,
             active_version="other_version",
-            stale_incomplete_secs=999999,
+            stale_incomplete_secs=3600,
         )
         self.assertTrue(os.path.isdir(v1_dir))
+        self.assertTrue(os.path.exists(fresh_tmp))
+        self.assertFalse(os.path.exists(stale_tmp))
 
     @parameterized.expand(
         [
@@ -951,6 +979,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
         with np.load(os.path.join(version_dir, "sparse_embeddings-00-of-01.npz")) as st:
             stat = st["ebc.embedding_bags.stat_tbl"]
             np.testing.assert_allclose(stat[1], [9.0, 9.0, 9.0, 9.0])
+            np.testing.assert_allclose(stat[2], [7.0, 7.0, 7.0, 7.0])
             np.testing.assert_allclose(stat[3], [0.0, 0.0, 0.0, 0.0])
 
         merged = _collect_dynamic_entries(version_dir)
@@ -1050,6 +1079,62 @@ class FsviewDumpUtilTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(remote_ver_dir, READY_FILE)))
         with open(os.path.join(remote_backing, SPARSE_FS_DUMP_DIR, CURRENT_JSON)) as f:
             self.assertEqual(json.load(f)["version"], payload["version"])
+
+        # A second oss:// dump allocates a strictly newer version and prunes the first.
+        view2 = _FakeDynamicEmbeddingView(
+            {
+                0: [
+                    _make_arrow_batch(
+                        ["ebc.embedding_bags.dyn_a"],
+                        [89],
+                        np.array([[9.0, 9.0, 9.0, 9.0]], dtype=np.float32),
+                        scores=[890],
+                    )
+                ]
+            },
+            additional_fields={"score": "INT64"},
+            server_now_ms=778_000,
+        )
+        with (
+            mock.patch.object(
+                fsview_dump_util.filesystem_util,
+                "url_to_fs",
+                side_effect=_fake_url_to_fs,
+            ),
+            mock.patch.object(
+                fsview_dump_util, "_open_feature_view", return_value=(view2, True)
+            ),
+        ):
+            payload2 = dump_fsview(
+                "oss://test-bucket/fake_oss_cfg/pipeline.config",
+                "oss://test-bucket/fake_oss_bucket/exp_model",
+                keep_versions=1,
+            )
+        assert payload2 is not None
+        self.assertGreater(payload2["version"], payload["version"])
+        self.assertFalse(os.path.exists(remote_ver_dir))
+        remote_ver_dir2 = os.path.join(
+            remote_backing, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, payload2["version"]
+        )
+        self.assertTrue(os.path.isfile(os.path.join(remote_ver_dir2, READY_FILE)))
+
+        # Multi-node remote URI model_dir must be rejected upfront.
+        with (
+            mock.patch.object(
+                fsview_dump_util.filesystem_util,
+                "url_to_fs",
+                side_effect=_fake_url_to_fs,
+            ),
+            mock.patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "1"}),
+            self.assertRaisesRegex(ValueError, "Multi-node dump_fsview"),
+        ):
+            with fsview_dump_util._resolve_working_model_dir(
+                "oss://test-bucket/fake_oss_bucket/exp_model",
+                rank=0,
+                world_size=2,
+                keep_versions=1,
+            ):
+                pass
 
     def _write_full_model_pipeline_config(
         self,
@@ -1444,6 +1529,382 @@ class FsviewDumpUtilTest(unittest.TestCase):
             FileNotFoundError, "sparse_dynamic_embedding-\\*\\.npz"
         ):
             dump_fsview(plain_cfg, corrupt_dir)
+
+    def test_fail_closed_preserves_existing_published_version_and_cleans_leftover(
+        self,
+    ) -> None:
+        model_dir = os.path.join(self.test_dir, "model_fail_preserve")
+        config_path = os.path.join(self.test_dir, "pipeline.config")
+        _create_fp32_baseline(model_dir)
+        _write_pipeline_config(config_path)
+
+        good_view = _FakeDynamicEmbeddingView(
+            {
+                0: [
+                    _make_arrow_batch(
+                        ["ebc.embedding_bags.dyn_a"],
+                        [10],
+                        np.array([[10.0, 10.0, 10.0, 10.0]], dtype=np.float32),
+                        scores=[100],
+                    )
+                ]
+            },
+            additional_fields={"score": "INT64"},
+            server_now_ms=10_000,
+        )
+        with mock.patch.object(
+            fsview_dump_util, "_open_feature_view", return_value=(good_view, True)
+        ):
+            first = dump_fsview(config_path, model_dir)
+        assert first is not None
+
+        current_path = os.path.join(model_dir, SPARSE_FS_DUMP_DIR, CURRENT_JSON)
+        versions_root = os.path.join(model_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR)
+        with open(current_path, "rb") as f:
+            prev_current_bytes = f.read()
+
+        bad_view = _FakeDynamicEmbeddingView(
+            {
+                0: [
+                    _make_arrow_batch(
+                        ["ebc.embedding_bags.dyn_a"],
+                        [11],
+                        np.array([[float("nan"), 1.0, 1.0, 1.0]], dtype=np.float32),
+                        scores=[101],
+                    )
+                ]
+            },
+            additional_fields={"score": "INT64"},
+            server_now_ms=20_000,
+        )
+        with (
+            mock.patch.object(
+                fsview_dump_util, "_open_feature_view", return_value=(bad_view, True)
+            ),
+            self.assertRaisesRegex(ValueError, "NaN or Inf"),
+        ):
+            dump_fsview(config_path, model_dir)
+
+        with open(current_path, "rb") as f:
+            self.assertEqual(f.read(), prev_current_bytes)
+        self.assertEqual(os.listdir(versions_root), [first["version"]])
+
+    def test_multi_chunk_compaction_and_static_streaming_merge(self) -> None:
+        model_dir = os.path.join(self.test_dir, "model_multichunk")
+        sparse_dir = os.path.join(model_dir, "sparse")
+        os.makedirs(sparse_dir, exist_ok=True)
+        config_path = os.path.join(self.test_dir, "pipeline.config")
+        _write_pipeline_config(config_path)
+
+        num_static = 90
+        base_static = np.arange(num_static * 4, dtype=np.float32).reshape(num_static, 4)
+        npz_util.savez_streaming(
+            os.path.join(sparse_dir, "sparse_embeddings-00-of-01.npz"),
+            {"ebc.embedding_bags.stat_tbl": base_static},
+        )
+        base_dyn_keys = np.arange(1, 121, dtype=np.int64)
+        base_dyn_vals = np.repeat(base_dyn_keys[:, None].astype(np.float32), 4, axis=1)
+        base_dyn_scores = base_dyn_keys * 10
+        npz_util.savez_streaming(
+            os.path.join(sparse_dir, "sparse_dynamic_embedding-00-of-01.npz"),
+            {
+                "ebc.embedding_bags.dyn_a.keys": base_dyn_keys,
+                "ebc.embedding_bags.dyn_a.values": base_dyn_vals,
+                "ebc.embedding_bags.dyn_a.scores": base_dyn_scores,
+            },
+        )
+        emb_meta = {
+            "ebc.embedding_bags.stat_tbl": {
+                "feat_name_impl": ["sf__ebc"],
+                "dense": False,
+                "is_dynamic": False,
+                "dimension": 4,
+                "dtype": "float32",
+                "memory": num_static * 16,
+                "shape": [num_static, 4],
+            },
+            "ebc.embedding_bags.dyn_a": {
+                "feat_name_impl": ["df__ebc"],
+                "dense": False,
+                "is_dynamic": True,
+                "dimension": 4,
+                "dtype": "float32",
+                "memory": len(base_dyn_keys) * 16,
+                "shape": [len(base_dyn_keys), 4],
+                "key_dtype": "int64",
+                "score_dtype": "int64",
+                "key_name": "ebc.embedding_bags.dyn_a.keys",
+                "value_name": "ebc.embedding_bags.dyn_a.values",
+                "score_name": "ebc.embedding_bags.dyn_a.scores",
+            },
+        }
+        for fname in ("sparse_embedding.json", "sparse_embeddings-00-of-01.json"):
+            with open(os.path.join(sparse_dir, fname), "w") as f:
+                json.dump(emb_meta, f)
+        with open(os.path.join(sparse_dir, "sparse_features.json"), "w") as f:
+            json.dump(
+                {
+                    "sf__ebc": {"embedding_name": "ebc.embedding_bags.stat_tbl"},
+                    "df__ebc": {"embedding_name": "ebc.embedding_bags.dyn_a"},
+                },
+                f,
+            )
+
+        # Build interleaved multi-table updates spanning many 256-byte chunks:
+        # - Static keys 0..89 step 3 updated twice (second write wins).
+        # - Dynamic keys 1..40 overwritten twice, 41..70 tombstoned, 200..249 inserted.
+        pks: List[str] = []
+        sks: List[int] = []
+        vals: List[List[float]] = []
+        scores: List[Optional[int]] = []
+        expected_static = base_static.copy()
+        for k in range(0, num_static, 3):
+            pks.append("ebc.embedding_bags.stat_tbl")
+            sks.append(k)
+            vals.append([float(k + 1000)] * 4)
+            scores.append(None)
+            pks.append("ebc.embedding_bags.stat_tbl")
+            sks.append(k)
+            vals.append([float(k + 2000)] * 4)
+            scores.append(None)
+            expected_static[k] = float(k + 2000)
+
+        for k in range(1, 41):
+            pks.append("ebc.embedding_bags.dyn_a")
+            sks.append(k)
+            vals.append([float(-k)] * 4)
+            scores.append(k)
+            pks.append("ebc.embedding_bags.dyn_a")
+            sks.append(k)
+            vals.append([float(k + 500)] * 4)
+            scores.append(k + 5000)
+        for k in range(41, 71):
+            pks.append("ebc.embedding_bags.dyn_a")
+            sks.append(k)
+            vals.append([0.0, 0.0, 0.0, 0.0])
+            scores.append(0)
+        for k in range(200, 250):
+            pks.append("ebc.embedding_bags.dyn_a")
+            sks.append(k)
+            vals.append([float(k)] * 4)
+            scores.append(k * 2)
+
+        batch = _make_arrow_batch(
+            pks, sks, np.array(vals, dtype=np.float32), scores=scores
+        )
+        view = _FakeDynamicEmbeddingView(
+            {0: [batch]},
+            additional_fields={"score": "INT64"},
+            server_now_ms=555_000,
+        )
+        with (
+            mock.patch.object(fsview_dump_util, "_BYTES_PER_MIB", 256),
+            mock.patch.object(
+                fsview_dump_util, "_open_feature_view", return_value=(view, True)
+            ),
+        ):
+            payload = dump_fsview(config_path, model_dir, read_chunk_size_mb=1)
+
+        assert payload is not None
+        vdir = os.path.join(
+            model_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, payload["version"]
+        )
+        with np.load(os.path.join(vdir, "sparse_embeddings-00-of-01.npz")) as st:
+            np.testing.assert_allclose(
+                st["ebc.embedding_bags.stat_tbl"], expected_static
+            )
+
+        merged = _collect_dynamic_entries(vdir)["ebc.embedding_bags.dyn_a"]
+        rows = {
+            int(k): (v, int(s))
+            for k, v, s in zip(merged["keys"], merged["values"], merged["scores"])
+        }
+        expected_keys = set(range(1, 41)) | set(range(71, 121)) | set(range(200, 250))
+        self.assertEqual(set(rows.keys()), expected_keys)
+        for k in range(1, 41):
+            np.testing.assert_allclose(rows[k][0], [float(k + 500)] * 4)
+            self.assertEqual(rows[k][1], k + 5000)
+        for k in range(71, 121):
+            np.testing.assert_allclose(rows[k][0], [float(k)] * 4)
+            self.assertEqual(rows[k][1], k * 10)
+        for k in range(200, 250):
+            np.testing.assert_allclose(rows[k][0], [float(k)] * 4)
+            self.assertEqual(rows[k][1], k * 2)
+
+    def test_resolve_server_end_ts_retry_echo_and_exhaustion(self) -> None:
+        class _ProbeView:
+            def __init__(self, responses: Sequence[Any]) -> None:
+                self._responses = list(responses)
+                self.probe_ts_calls: List[int] = []
+
+            def iterate_features(
+                self, ts: int, version: str, output_fields: List[str]
+            ) -> _FakeEKKVStream:
+                self.probe_ts_calls.append(ts)
+                resp = self._responses.pop(0)
+                if isinstance(resp, Exception):
+                    raise resp
+                return _FakeEKKVStream([], ts if resp == "echo" else int(resp))
+
+        client_ns = 1_764_000_000_000_000_000
+        # Echo on first probe, authoritative server timestamp on second probe.
+        echo_then_ok = _ProbeView(["echo", 1_763_999_980_000])
+        with mock.patch(
+            "tzrec.utils.fsview_dump_util.time.time_ns", return_value=client_ns
+        ):
+            ts = fsview_dump_util._resolve_server_end_ts(
+                echo_then_ok, "ol_v1", ["embedding_name", "key_id", "embedding"]
+            )
+        self.assertEqual(ts, 1_763_999_980_000)
+        self.assertEqual(len(echo_then_ok.probe_ts_calls), 2)
+
+        # Transient error on first probe, success on second probe.
+        err_then_ok = _ProbeView([RuntimeError("transient"), 1_763_999_970_000])
+        with mock.patch(
+            "tzrec.utils.fsview_dump_util.time.time_ns", return_value=client_ns
+        ):
+            ts2 = fsview_dump_util._resolve_server_end_ts(
+                err_then_ok, "ol_v1", ["embedding_name", "key_id", "embedding"]
+            )
+        self.assertEqual(ts2, 1_763_999_970_000)
+
+        # All three probes echo probe_ts -> fail closed rather than fabricating end_ts.
+        all_echo = _ProbeView(["echo", "echo", "echo"])
+        with (
+            mock.patch(
+                "tzrec.utils.fsview_dump_util.time.time_ns", return_value=client_ns
+            ),
+            self.assertRaisesRegex(RuntimeError, "echoed probe_ts"),
+        ):
+            fsview_dump_util._resolve_server_end_ts(
+                all_echo, "ol_v1", ["embedding_name", "key_id", "embedding"]
+            )
+
+    def test_input_validation_and_truncated_static_file_errors(self) -> None:
+        model_dir = os.path.join(self.test_dir, "model_val_err")
+        config_path = os.path.join(self.test_dir, "pipeline.config")
+        _create_fp32_baseline(model_dir)
+        _write_pipeline_config(config_path)
+
+        cases = [
+            (
+                "static_out_of_range",
+                _make_arrow_batch(
+                    ["ebc.embedding_bags.stat_tbl"],
+                    [99],
+                    np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32),
+                ),
+                "out-of-range key_id",
+            ),
+            (
+                "null_pk",
+                pa.RecordBatch.from_arrays(
+                    [
+                        pa.array([None], type=pa.string()),
+                        pa.array([1], type=pa.int64()),
+                        pa.array([[1.0, 2.0, 3.0, 4.0]], type=pa.list_(pa.float32())),
+                    ],
+                    names=["embedding_name", "key_id", "embedding"],
+                ),
+                "null primary_key",
+            ),
+            (
+                "null_sk",
+                pa.RecordBatch.from_arrays(
+                    [
+                        pa.array(["ebc.embedding_bags.dyn_a"], type=pa.string()),
+                        pa.array([None], type=pa.int64()),
+                        pa.array([[1.0, 2.0, 3.0, 4.0]], type=pa.list_(pa.float32())),
+                    ],
+                    names=["embedding_name", "key_id", "embedding"],
+                ),
+                "null sub_key",
+            ),
+            (
+                "width_mismatch",
+                _make_arrow_batch(
+                    ["ebc.embedding_bags.dyn_a"],
+                    [10],
+                    np.array([[1.0, 2.0]], dtype=np.float32),
+                ),
+                "width mismatch",
+            ),
+        ]
+        for case_name, batch, err_regex in cases:
+            with self.subTest(case=case_name):
+                view = _FakeDynamicEmbeddingView({0: [batch]}, server_now_ms=5000)
+                with (
+                    mock.patch.object(
+                        fsview_dump_util,
+                        "_open_feature_view",
+                        return_value=(view, False),
+                    ),
+                    self.assertRaisesRegex(ValueError, err_regex),
+                ):
+                    dump_fsview(config_path, model_dir)
+
+        # Truncated raw static values spill file must raise naming the file path.
+        shard_dir = os.path.join(self.test_dir, "trunc_static")
+        os.makedirs(shard_dir, exist_ok=True)
+        np.array([0, 1], dtype=np.int64).tofile(os.path.join(shard_dir, "0.keys"))
+        val_path = os.path.join(shard_dir, "0.values")
+        with open(val_path, "wb") as f:
+            f.write(b"\x00" * 10)
+        spec = fsview_dump_util._TableSpec(
+            index=0,
+            name="ebc.embedding_bags.stat_tbl",
+            is_dynamic=False,
+            dimension=4,
+            row_cols=4,
+            row_bytes=16,
+            storage_dtype=np.dtype(np.float32),
+            num_embeddings=4,
+            key_name="",
+            value_name="",
+            score_name="",
+            default_value_name="",
+            quantized=False,
+        )
+        with self.assertRaisesRegex(ValueError, "0\\.values"):
+            fsview_dump_util._read_static_shard_updates(shard_dir, spec, chunk_rows=1)
+
+    def test_direct_dump_without_dynamicemb_installed(self) -> None:
+        from tzrec.utils import dynamicemb_util
+
+        model_dir = os.path.join(self.test_dir, "model_cpu_no_dynemb")
+        os.makedirs(model_dir, exist_ok=True)
+        config_path = os.path.join(self.test_dir, "pipeline_cpu.config")
+        self._write_full_model_pipeline_config(config_path)
+
+        dyn_a_fqn = "model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.dyn_a"
+        view = _FakeDynamicEmbeddingView(
+            {
+                0: [
+                    _make_arrow_batch(
+                        [dyn_a_fqn],
+                        [7],
+                        np.array([[7.0, 7.0, 7.0, 7.0]], dtype=np.float32),
+                        scores=[70],
+                    )
+                ]
+            },
+            additional_fields={"score": "INT64"},
+            server_now_ms=123_000,
+        )
+        with (
+            mock.patch.object(dynamicemb_util, "has_dynamicemb", False),
+            mock.patch.object(
+                fsview_dump_util, "_open_feature_view", return_value=(view, True)
+            ),
+        ):
+            payload = dump_fsview(config_path, model_dir)
+        assert payload is not None
+        vdir = os.path.join(
+            model_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, payload["version"]
+        )
+        merged = _collect_dynamic_entries(vdir)[dyn_a_fqn]
+        self.assertEqual(merged["keys"].tolist(), [7])
+        self.assertEqual(merged["scores"].tolist(), [70])
 
 
 if __name__ == "__main__":

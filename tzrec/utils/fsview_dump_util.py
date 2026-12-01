@@ -58,6 +58,7 @@ FEATURE_STORE_SCORE_FIELD = "score"
 
 _DEFAULT_READ_TIMEOUT_SECS = 600
 _DEFAULT_READ_CHUNK_SIZE_MB = 64
+_BYTES_PER_MIB = 1024 * 1024
 _DEFAULT_KEEP_VERSIONS = 3
 _STALE_INCOMPLETE_VERSION_SECS = 3600
 _VERSION_TIME_FORMAT = "%Y%m%d%H%M%S"
@@ -189,6 +190,7 @@ def _prune_old_versions(
     stale_incomplete_secs: float = _STALE_INCOMPLETE_VERSION_SECS,
 ) -> None:
     """Sweep stale temp artifacts and prune READY versions beyond *keep_versions*."""
+    now_ts = time.time()
     for base in (dump_root, versions_root):
         try:
             entries = os.listdir(base)
@@ -199,6 +201,9 @@ def _prune_old_versions(
                 continue
             path = os.path.join(base, name)
             try:
+                age_secs = max(0.0, now_ts - os.path.getmtime(path))
+                if age_secs < stale_incomplete_secs:
+                    continue
                 if os.path.isdir(path):
                     shutil.rmtree(path)
                 else:
@@ -211,7 +216,6 @@ def _prune_old_versions(
     except FileNotFoundError:
         return
 
-    now_ts = time.time()
     ready_dirs: List[str] = []
     for name in sorted(entries):
         if _is_temp_artifact_name(name):
@@ -356,6 +360,7 @@ def _infer_sparse_metadata_from_config(
     """Derive sparse_embedding.json and sparse_features.json from pipeline_config."""
     from collections import defaultdict
 
+    from torchrec.distributed.planner.types import ParameterConstraints
     from torchrec.types import DataType
 
     from tzrec.acc import utils as acc_utils
@@ -371,7 +376,7 @@ def _infer_sparse_metadata_from_config(
     from tzrec.models.model import ScriptWrapper
     from tzrec.models.tdm import TDM, TDMEmbedding
     from tzrec.modules.embedding import EmbeddingGroup
-    from tzrec.utils import checkpoint_util
+    from tzrec.utils import checkpoint_util, dynamicemb_util
     from tzrec.utils.export_util import (
         _get_sparse_table_to_embedding_info,
         _get_zch_export_tables,
@@ -422,9 +427,32 @@ def _infer_sparse_metadata_from_config(
     is_genrec = model_oneof == "genrec_causal_lm_model" or pipeline_config.HasField(
         "prompt_config"
     )
+
+    @contextlib.contextmanager
+    def _metadata_only_dynamicemb_scope() -> Iterator[None]:
+        """Stub dynamicemb constraints when inspecting metadata without dynamicemb."""
+        if dynamicemb_util.has_dynamicemb:
+            yield
+            return
+        orig_builder = dynamicemb_util.build_dynamicemb_constraints
+
+        def _stub_constraints(
+            dynamicemb_cfg: Any, emb_config: Any
+        ) -> ParameterConstraints:
+            """Return minimal planner constraints without requiring dynamicemb."""
+            del dynamicemb_cfg, emb_config
+            return ParameterConstraints(pooling_factors=[1.0])
+
+        dynamicemb_util.build_dynamicemb_constraints = _stub_constraints
+        try:
+            yield
+        finally:
+            dynamicemb_util.build_dynamicemb_constraints = orig_builder
+
     dev_ctx: Any = torch.device("meta") if is_genrec else contextlib.nullcontext()
     with (
         dev_ctx,
+        _metadata_only_dynamicemb_scope(),
         acc_utils.export_env_scope(
             use_distributed_embedding=True,
             input_tile=create_input_tile,
@@ -743,6 +771,15 @@ def _resolve_sparse_contract(
     return base_emb_meta, base_feat_meta, table_specs, [], [], False
 
 
+def _close_view_session(view: Any) -> None:
+    """Close the underlying FeatureDB HTTP session on *view*, if present."""
+    fdb_client = getattr(view, "_featuredb_client", None)
+    session = getattr(fdb_client, "_session", None)
+    if session is not None:
+        with contextlib.suppress(Exception):
+            session.close()
+
+
 def _open_feature_view(
     settings: FeatureStoreUploadSettings,
     expected_field_type: str,
@@ -753,7 +790,7 @@ def _open_feature_view(
         from feature_store_py import FeatureStoreClient
     except ImportError as exc:
         raise RuntimeError(
-            "feature_store_py is required for tzrec.dump_fsview"
+            "feature_store_py is required for tzrec.tools.dump_fsview"
         ) from exc
 
     cred_client = FeatureStoreWriter._create_credentials_client()
@@ -803,7 +840,10 @@ def _open_feature_view(
             f"FeatureView {settings.feature_view_name!r} field "
             f"{FEATURE_STORE_SCORE_FIELD!r} has type {actual_type!r}, expected 'INT64'"
         )
-    return _clone_view_for_worker(view, read_timeout_secs), has_score
+    cloned = _clone_view_for_worker(view, read_timeout_secs)
+    if cloned is not view:
+        _close_view_session(view)
+    return cloned, has_score
 
 
 class _WorkerViewPool:
@@ -817,6 +857,7 @@ class _WorkerViewPool:
         self._sessions: List[Any] = []
 
     def get(self) -> Any:
+        """Return this thread's isolated FeatureView handle."""
         view = getattr(self._local, "view", None)
         if view is None:
             view = _clone_view_for_worker(self._base_view, self._read_timeout_secs)
@@ -829,6 +870,7 @@ class _WorkerViewPool:
         return view
 
     def close(self) -> None:
+        """Close all tracked worker HTTP sessions."""
         with self._lock:
             sessions = list(self._sessions)
             self._sessions.clear()
@@ -852,7 +894,6 @@ def _resolve_server_end_ts(
     """Obtain FeatureDB's authoritative server timestamp via an incremental probe."""
     client_ms = max(1, time.time_ns() // 1_000_000)
     last_exc: Optional[Exception] = None
-    probe_ts = 1
     for lookback_ms in (5_000, 60_000, 3_600_000):
         probe_ts = max(1, client_ms - lookback_ms)
         try:
@@ -866,22 +907,28 @@ def _resolve_server_end_ts(
                 next_ts = int(stream.next_ts)
         except Exception as exc:
             last_exc = exc
-            if probe_ts == 1:
-                break
             continue
         if next_ts <= 0:
             raise ValueError(f"FeatureDB returned non-positive Next-Ts: {next_ts}")
-        if next_ts != probe_ts or probe_ts == 1:
+        if next_ts != probe_ts:
             return next_ts
     if last_exc is not None:
         raise last_exc
-    return probe_ts
+    raise RuntimeError(
+        "FeatureDB echoed probe_ts on all end_ts probes; cannot determine "
+        "authoritative server timestamp"
+    )
 
 
 def _clone_view_for_worker(view: Any, read_timeout_secs: int) -> Any:
     """Create a thread-isolated view handle with an enlarged HTTP read timeout."""
     fdb_client = getattr(view, "_featuredb_client", None)
     if fdb_client is None:
+        logger.warning(
+            "FeatureView %s has no _featuredb_client; sharing view handle "
+            "without per-thread session isolation",
+            type(view).__name__,
+        )
         return view
 
     from feature_store_py.fs_dynamic_embedding_feature_view import (
@@ -981,9 +1028,9 @@ def _extract_group_values(
     spec: _TableSpec,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Extract contiguous (rows, row_cols) stored values and tombstone flags."""
-    sub_col = list_col if indices is None else pc.take(list_col, indices)
-    if sub_col.offset != 0 or sub_col.null_count != 0:
-        sub_col = cast(pa.ListArray, sub_col)
+    sub_col = (
+        list_col if indices is None else cast(pa.ListArray, pc.take(list_col, indices))
+    )
     lengths = pc.list_value_length(sub_col).to_numpy(zero_copy_only=False)
     if bool((lengths != spec.row_cols).any()):
         bad = int(lengths[lengths != spec.row_cols][0])
@@ -1051,8 +1098,9 @@ def _spill_batch_to_shard_dir(
         else None
     )
 
-    pks = pk_col.to_pylist()
-    unique_pks = list(dict.fromkeys(pks))
+    dict_arr = cast(pa.DictionaryArray, pc.dictionary_encode(pk_col))
+    unique_pks = dict_arr.dictionary.to_pylist()
+    codes = dict_arr.indices.to_numpy(zero_copy_only=False)
 
     def _get_fp(table_idx: int, suffix: str) -> Any:
         key = (table_idx, suffix)
@@ -1081,15 +1129,21 @@ def _spill_batch_to_shard_dir(
                 _get_fp(spec.index, "scores").write(score_arr.tobytes())
         return
 
-    pk_arr = np.asarray(pks, dtype=object)
-    for pk in unique_pks:
+    order = np.argsort(codes, kind="stable")
+    counts = np.bincount(codes, minlength=len(unique_pks))
+    offset = 0
+    for code, pk in enumerate(unique_pks):
+        cnt = int(counts[code])
+        if cnt == 0:
+            continue
+        idx = order[offset : offset + cnt]
+        offset += cnt
         spec = table_specs.get(pk)
         if spec is None:
             raise ValueError(
                 f"FeatureDB returned unknown table {pk!r} absent from "
                 "sparse_embedding.json"
             )
-        idx = np.flatnonzero(pk_arr == pk)
         values, tombstones = _extract_group_values(emb_col, idx, spec)
         _get_fp(spec.index, "keys").write(np.ascontiguousarray(sk_arr[idx]).tobytes())
         _get_fp(spec.index, "values").write(values.tobytes())
@@ -1104,7 +1158,7 @@ def _spill_batch_to_shard_dir(
 
 
 def _is_tombstone_rows(values: np.ndarray, quantized: bool) -> np.ndarray:
-    """Identify deletion tombstone rows matching Processor IsDeletionTombstoneRow."""
+    """Identify deletion tombstone rows (all-zero floats or zero codes+offset)."""
     if quantized:
         # QUint8RowwiseF16: all uint8 codes == 0 and fp16 offset (last 2B) == 0.
         return (
@@ -1115,12 +1169,13 @@ def _is_tombstone_rows(values: np.ndarray, quantized: bool) -> np.ndarray:
     return np.all(values == 0.0, axis=1)
 
 
-def _dedup_last_positions(raw_keys: np.ndarray) -> np.ndarray:
-    """Return ascending row positions keeping the last occurrence of each key."""
+def _dedup_last_positions(raw_keys: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Return sorted unique keys and ascending positions of each key's last row."""
     if len(raw_keys) == 0:
-        return np.empty(0, dtype=np.int64)
-    _, rev_idx = np.unique(raw_keys[::-1], return_index=True)
-    return np.sort(len(raw_keys) - 1 - rev_idx)
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty
+    uniq_keys, rev_idx = np.unique(raw_keys[::-1], return_index=True)
+    return uniq_keys, np.sort(len(raw_keys) - 1 - rev_idx)
 
 
 def _compact_dynamic_shard(
@@ -1146,12 +1201,8 @@ def _compact_dynamic_shard(
             f"Truncated raw tombstones file {raw_tombs_path}: expected "
             f"{num_raw} rows, got {len(raw_tombs)}"
         )
-    dedup_pos = _dedup_last_positions(raw_keys)
-    touched_keys = (
-        np.sort(raw_keys[dedup_pos])
-        if need_touched_keys
-        else np.empty(0, dtype=np.int64)
-    )
+    uniq_keys, dedup_pos = _dedup_last_positions(raw_keys)
+    touched_keys = uniq_keys if need_touched_keys else np.empty(0, dtype=np.int64)
     live_pos = dedup_pos[raw_tombs[dedup_pos] == 0]
 
     live_keys_path = os.path.join(shard_dir, f"{spec.index}.live.keys")
@@ -1215,7 +1266,9 @@ def _compact_dynamic_shard(
     return _DynamicShardStats(live_rows=live_rows, touched_keys=touched_keys)
 
 
-def _read_static_shard_updates(shard_dir: str, spec: _TableSpec) -> _StaticShardUpdates:
+def _read_static_shard_updates(
+    shard_dir: str, spec: _TableSpec, chunk_rows: int
+) -> _StaticShardUpdates:
     """Load and deduplicate spilled static key/value updates for one shard."""
     raw_keys_path = os.path.join(shard_dir, f"{spec.index}.keys")
     raw_values_path = os.path.join(shard_dir, f"{spec.index}.values")
@@ -1225,17 +1278,47 @@ def _read_static_shard_updates(shard_dir: str, spec: _TableSpec) -> _StaticShard
             values=np.empty((0, spec.row_cols), dtype=spec.storage_dtype),
         )
     raw_keys = np.fromfile(raw_keys_path, dtype=np.int64)
+    num_raw = len(raw_keys)
     if bool((raw_keys < 0).any()) or bool((raw_keys >= spec.num_embeddings).any()):
         raise ValueError(
             f"Static table {spec.name!r} received out-of-range key_id outside "
             f"[0, {spec.num_embeddings})"
         )
-    dedup_pos = _dedup_last_positions(raw_keys)
-    raw_vals = np.fromfile(raw_values_path, dtype=spec.storage_dtype).reshape(
-        len(raw_keys), spec.row_cols
-    )
+    expected_bytes = num_raw * spec.row_bytes
+    if (
+        not os.path.exists(raw_values_path)
+        or os.path.getsize(raw_values_path) != expected_bytes
+    ):
+        actual_bytes = (
+            os.path.getsize(raw_values_path) if os.path.exists(raw_values_path) else 0
+        )
+        raise ValueError(
+            f"Truncated raw static values file {raw_values_path}: expected "
+            f"{expected_bytes} bytes, got {actual_bytes}"
+        )
+    _, dedup_pos = _dedup_last_positions(raw_keys)
     keys = np.ascontiguousarray(raw_keys[dedup_pos], dtype=np.int64)
-    values = np.ascontiguousarray(raw_vals[dedup_pos], dtype=spec.storage_dtype)
+    values = np.empty((len(dedup_pos), spec.row_cols), dtype=spec.storage_dtype)
+    pos_cursor = 0
+    with open(raw_values_path, "rb") as vf:
+        for chunk_start in range(0, num_raw, chunk_rows):
+            rows = min(chunk_rows, num_raw - chunk_start)
+            chunk_end = chunk_start + rows
+            raw_val_bytes = vf.read(rows * spec.row_bytes)
+            if len(raw_val_bytes) != rows * spec.row_bytes:
+                raise ValueError(
+                    f"Truncated raw static values file {raw_values_path}: expected "
+                    f"{rows * spec.row_bytes} bytes, got {len(raw_val_bytes)}"
+                )
+            next_cursor = int(np.searchsorted(dedup_pos, chunk_end, side="left"))
+            if next_cursor == pos_cursor:
+                continue
+            raw_vals = np.frombuffer(raw_val_bytes, dtype=spec.storage_dtype).reshape(
+                rows, spec.row_cols
+            )
+            kept_idx = dedup_pos[pos_cursor:next_cursor] - chunk_start
+            values[pos_cursor:next_cursor] = raw_vals[kept_idx]
+            pos_cursor = next_cursor
     for path in (raw_keys_path, raw_values_path):
         if os.path.exists(path):
             os.remove(path)
@@ -1291,8 +1374,8 @@ def _pull_and_compact_shard(
     dyn_stats: Dict[str, _DynamicShardStats] = {}
     static_updates: Dict[str, _StaticShardUpdates] = {}
     for spec in table_specs.values():
+        chunk_rows = max(1, read_chunk_bytes // max(1, 8 + spec.row_bytes))
         if spec.is_dynamic:
-            chunk_rows = max(1, read_chunk_bytes // max(1, 8 + spec.row_bytes))
             dyn_stats[spec.name] = _compact_dynamic_shard(
                 shard_dir,
                 spec,
@@ -1301,7 +1384,9 @@ def _pull_and_compact_shard(
                 need_touched_keys=need_touched_keys,
             )
         else:
-            static_updates[spec.name] = _read_static_shard_updates(shard_dir, spec)
+            static_updates[spec.name] = _read_static_shard_updates(
+                shard_dir, spec, chunk_rows
+            )
     return shard_id, dyn_stats, static_updates
 
 
@@ -1433,7 +1518,7 @@ def _compute_default_live_scores(
     world_size: int,
     rank: int,
 ) -> Dict[str, int]:
-    """Compute fallback live scores above baseline max when view lacks score."""
+    """Compute fallback live scores (baseline max + 1, clamped to INT64_MAX - 1)."""
     if not dynamic_specs:
         return {}
     if not base_dynamic_files:
@@ -1558,19 +1643,21 @@ def _write_merged_dynamic_part(
         for spec in dynamic_specs:
             chunk_rows = max(1, read_chunk_bytes // max(1, 8 + spec.row_bytes))
             if base_zf is not None:
-                base_keys_chunks = list(
-                    npz_util.iter_npz_entry(base_zf, spec.key_name, chunk_rows)
-                )
-                base_keys = (
-                    np.concatenate(base_keys_chunks)
-                    if base_keys_chunks
-                    else np.empty(0, dtype=np.int64)
-                )
-                keep_mask = _compute_keep_mask(
-                    base_keys, delta_keys_by_table[spec.name]
-                )
+                delta_keys = delta_keys_by_table[spec.name]
+                mask_chunks = [
+                    _compute_keep_mask(chunk, delta_keys)
+                    for chunk in npz_util.iter_npz_entry(
+                        base_zf, spec.key_name, chunk_rows
+                    )
+                ]
+                if not mask_chunks:
+                    keep_mask = np.empty(0, dtype=bool)
+                elif len(mask_chunks) == 1:
+                    keep_mask = mask_chunks[0]
+                else:
+                    keep_mask = np.concatenate(mask_chunks)
                 kept_base_rows = int(np.count_nonzero(keep_mask))
-                del base_keys_chunks, base_keys
+                del mask_chunks
             else:
                 keep_mask = np.empty(0, dtype=bool)
                 kept_base_rows = 0
@@ -1653,6 +1740,101 @@ def _write_merged_dynamic_part(
     return part_rows_by_table
 
 
+def _coalesce_sorted_static_updates(
+    updates: Sequence[_StaticShardUpdates], spec: _TableSpec
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Deduplicate shard static updates in order and sort ascending by key."""
+    non_empty = [u for u in updates if len(u.keys) > 0]
+    if not non_empty:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty((0, spec.row_cols), dtype=spec.storage_dtype),
+        )
+    if len(non_empty) == 1:
+        keys = non_empty[0].keys
+        vals = non_empty[0].values
+    else:
+        all_keys = np.concatenate([u.keys for u in non_empty])
+        all_vals = np.concatenate([u.values for u in non_empty], axis=0)
+        _, dedup_pos = _dedup_last_positions(all_keys)
+        keys = all_keys[dedup_pos]
+        vals = all_vals[dedup_pos]
+    order = np.argsort(keys)
+    return (
+        np.ascontiguousarray(keys[order], dtype=np.int64),
+        np.ascontiguousarray(vals[order], dtype=spec.storage_dtype),
+    )
+
+
+def _iter_merged_static_table(
+    spec: _TableSpec,
+    base_static_files: Sequence[str],
+    upd_keys: np.ndarray,
+    upd_values: np.ndarray,
+    chunk_rows: int,
+) -> Iterator[np.ndarray]:
+    """Stream one merged static table in bounded chunks with sorted update scatter."""
+    if base_static_files:
+        offset = 0
+        for path in base_static_files:
+            with zipfile.ZipFile(path, "r") as zf:
+                if f"{spec.name}.npy" not in zf.namelist():
+                    continue
+                for chunk in npz_util.iter_npz_entry(zf, spec.name, chunk_rows):
+                    if chunk.ndim != 2 or chunk.shape[1] != spec.row_cols:
+                        raise ValueError(
+                            f"Baseline static table {spec.name!r} has unexpected "
+                            f"chunk shape {chunk.shape}"
+                        )
+                    end = offset + len(chunk)
+                    if end > spec.num_embeddings:
+                        raise ValueError(
+                            f"Baseline static table {spec.name!r} exceeds "
+                            f"declared rows {spec.num_embeddings}"
+                        )
+                    if chunk.dtype != spec.storage_dtype:
+                        chunk = np.ascontiguousarray(chunk, dtype=spec.storage_dtype)
+                    if len(upd_keys) > 0:
+                        lo = int(np.searchsorted(upd_keys, offset, side="left"))
+                        hi = int(np.searchsorted(upd_keys, end, side="left"))
+                        if hi > lo:
+                            if not chunk.flags.writeable:
+                                chunk = chunk.copy()
+                            chunk[upd_keys[lo:hi] - offset] = upd_values[lo:hi]
+                    yield chunk
+                    offset = end
+        if offset != spec.num_embeddings:
+            raise ValueError(
+                f"Baseline static table {spec.name!r} loaded {offset} rows, "
+                f"expected {spec.num_embeddings}"
+            )
+        return
+
+    zero_row = (
+        distributed_quantize_embeddings(
+            np.zeros((1, spec.dimension), dtype=np.float32),
+            emb_dim=spec.dimension,
+            emb_name=spec.name,
+            quant_format=DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0],
+        )
+        if spec.quantized
+        else None
+    )
+    for offset in range(0, spec.num_embeddings, chunk_rows):
+        cur = min(chunk_rows, spec.num_embeddings - offset)
+        end = offset + cur
+        if zero_row is not None:
+            chunk = np.broadcast_to(zero_row, (cur, spec.row_cols)).copy()
+        else:
+            chunk = np.zeros((cur, spec.row_cols), dtype=spec.storage_dtype)
+        if len(upd_keys) > 0:
+            lo = int(np.searchsorted(upd_keys, offset, side="left"))
+            hi = int(np.searchsorted(upd_keys, end, side="left"))
+            if hi > lo:
+                chunk[upd_keys[lo:hi] - offset] = upd_values[lo:hi]
+        yield chunk
+
+
 def _write_merged_static_npz(
     version_dir: str,
     base_static_files: Sequence[str],
@@ -1660,61 +1842,25 @@ def _write_merged_static_npz(
     updates_by_table: Mapping[str, Sequence[_StaticShardUpdates]],
     read_chunk_bytes: int,
 ) -> None:
-    """Merge baseline static tables with FeatureDB updates and write NPZ."""
+    """Merge baseline static tables with FeatureDB updates and stream to NPZ."""
     out_path = os.path.join(version_dir, "sparse_embeddings-00-of-01.npz")
     if not static_specs:
         npz_util.savez_streaming(out_path, {})
         return
 
-    static_arrays: Dict[str, np.ndarray] = {}
+    static_arrays: Dict[str, Any] = {}
     for spec in static_specs:
         chunk_rows = max(1, read_chunk_bytes // max(1, spec.row_bytes))
-        if base_static_files:
-            table_arr = np.empty(
-                (spec.num_embeddings, spec.row_cols), dtype=spec.storage_dtype
-            )
-            offset = 0
-            for path in base_static_files:
-                with zipfile.ZipFile(path, "r") as zf:
-                    if f"{spec.name}.npy" not in zf.namelist():
-                        continue
-                    for chunk in npz_util.iter_npz_entry(zf, spec.name, chunk_rows):
-                        if chunk.ndim != 2 or chunk.shape[1] != spec.row_cols:
-                            raise ValueError(
-                                f"Baseline static table {spec.name!r} has unexpected "
-                                f"chunk shape {chunk.shape}"
-                            )
-                        end = offset + len(chunk)
-                        if end > spec.num_embeddings:
-                            raise ValueError(
-                                f"Baseline static table {spec.name!r} exceeds "
-                                f"declared rows {spec.num_embeddings}"
-                            )
-                        table_arr[offset:end] = chunk
-                        offset = end
-            if offset != spec.num_embeddings:
-                raise ValueError(
-                    f"Baseline static table {spec.name!r} loaded {offset} rows, "
-                    f"expected {spec.num_embeddings}"
-                )
-        elif spec.quantized:
-            zero_row = distributed_quantize_embeddings(
-                np.zeros((1, spec.dimension), dtype=np.float32),
-                emb_dim=spec.dimension,
-                emb_name=spec.name,
-                quant_format=DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0],
-            )
-            table_arr = np.broadcast_to(
-                zero_row, (spec.num_embeddings, spec.row_cols)
-            ).copy()
-        else:
-            table_arr = np.zeros(
-                (spec.num_embeddings, spec.row_cols), dtype=spec.storage_dtype
-            )
-        for upd in updates_by_table.get(spec.name, ()):
-            if len(upd.keys) > 0:
-                table_arr[upd.keys] = upd.values
-        static_arrays[spec.name] = table_arr
+        upd_keys, upd_values = _coalesce_sorted_static_updates(
+            updates_by_table.get(spec.name, ()), spec
+        )
+        static_arrays[spec.name] = npz_util.StreamingArray(
+            spec.storage_dtype,
+            (spec.num_embeddings, spec.row_cols),
+            _iter_merged_static_table(
+                spec, base_static_files, upd_keys, upd_values, chunk_rows
+            ),
+        )
     npz_util.savez_streaming(out_path, static_arrays)
 
 
@@ -1859,6 +2005,7 @@ def _resolve_working_model_dir(
         stage_dir = str(bcast[0])
 
     def _publish_remote(dump_version: str, payload: Mapping[str, Any]) -> None:
+        """Upload staged version artifacts, READY, and current.json to remote FS."""
         local_ver_dir = os.path.join(
             stage_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, dump_version
         )
@@ -1892,10 +2039,14 @@ def _resolve_working_model_dir(
                     with contextlib.suppress(Exception):
                         fs.rm(f"{remote_versions}/{old_ver}", recursive=True)
 
+    failed = False
     try:
         yield stage_dir, remote_existing, _publish_remote
+    except BaseException:
+        failed = True
+        raise
     finally:
-        if world_size > 1 and dist.is_initialized():
+        if not failed and world_size > 1 and dist.is_initialized():
             dist.barrier()
         if rank == 0 and stage_dir:
             shutil.rmtree(stage_dir, ignore_errors=True)
@@ -1914,18 +2065,25 @@ def dump_fsview(
 
     Pulls ``[0, end_ts]`` concurrently across shards from the FeatureView
     configured in ``pipeline_config_path``, merges with the baseline
-    ``<model_dir>/sparse`` snapshot using zero-shuffle filtering, writes
-    ``sparse_dynamic_embedding-*.npz``, ``sparse_embeddings-00-of-01.npz``,
-    updated ``sparse_embedding.json``, ``fsview_dump_meta.json``, and ``READY``,
-    then atomically flips ``sparse_fs_dump/current.json``.
+    ``<model_dir>/sparse`` snapshot using zero-shuffle filtering (or builds a
+    standalone snapshot directly from FeatureDB when no baseline ``sparse/``
+    data exists), writes ``sparse_dynamic_embedding-*.npz``,
+    ``sparse_embeddings-00-of-01.npz``, updated ``sparse_embedding.json``,
+    ``fsview_dump_meta.json``, and ``READY``, then publishes
+    ``sparse_fs_dump/current.json`` (atomically via temp-and-replace locally,
+    or via direct write for remote URIs such as ``oss://``).
 
     Args:
         pipeline_config_path: Path to the streaming training pipeline config.
-        model_dir: Full-export model directory containing baseline ``sparse/``.
+        model_dir: Exported model directory (with or without baseline
+            ``sparse/``) where ``sparse_fs_dump/`` will be written.
         edit_config_json: Optional JSON string overrides for ``pipeline_config``.
         max_workers: Concurrent shard/part worker threads per rank.
-        read_chunk_size_mb: Streaming chunk budget in MiB.
-        keep_versions: Maximum historical dump versions to retain (0 = keep all).
+        read_chunk_size_mb: Streaming chunk budget in MiB for compaction,
+            baseline score scans, and NPZ merging.
+        keep_versions: Maximum READY versions retained under
+            ``sparse_fs_dump/versions``, including the newly published one
+            (0 keeps all).
         read_timeout_secs: HTTP read timeout per shard stream in seconds.
 
     Returns:
@@ -2058,7 +2216,7 @@ def dump_fsview(
                 my_parts = [
                     p for p in range(num_output_parts) if p % world_size == rank
                 ]
-                read_chunk_bytes = int(read_chunk_size_mb) * 1024 * 1024
+                read_chunk_bytes = int(read_chunk_size_mb) * _BYTES_PER_MIB
 
                 if my_parts:
                     os.makedirs(version_dir, exist_ok=True)
@@ -2319,6 +2477,8 @@ def dump_fsview(
                 ):
                     shutil.rmtree(created_version_dir, ignore_errors=True)
                 raise
+            finally:
+                _close_view_session(view)
     finally:
         if initialized_pg and dist.is_initialized():
             dist.destroy_process_group()
