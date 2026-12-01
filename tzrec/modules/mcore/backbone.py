@@ -54,28 +54,6 @@ def validate_mcore_config(
         )
 
 
-def _enable_mlp_fp8(mlp: torch.nn.Module) -> None:
-    """Use current-scaling FP8 for both linear operations in a dense MCore MLP."""
-    from transformer_engine.common.recipe import Float8CurrentScaling, Format
-    from transformer_engine.pytorch import fp8_autocast
-
-    recipe = Float8CurrentScaling(fp8_format=Format.E4M3)
-    original_forward = mlp.forward
-
-    def fp8_forward(value: torch.Tensor, **kwargs: Any) -> Tuple[torch.Tensor, Any]:
-        rows = value.size(0)
-        padding = -rows % 16
-        if padding:
-            value = torch.nn.functional.pad(value, (0, 0, 0, 0, 0, padding))
-        with fp8_autocast(enabled=True, fp8_recipe=recipe):
-            output, bias = original_forward(value, **kwargs)
-        if padding:
-            output = output[:rows]
-        return output, bias
-
-    mlp.forward = fp8_forward
-
-
 def _build_layer_spec(base_spec_fn: Any, cfg: Any, attn_kernel: str) -> Any:
     """Replace only ``core_attention`` in Megatron-Bridge's default LayerSpec."""
     from megatron.core.transformer.spec_utils import ModuleSpec
@@ -184,7 +162,6 @@ def build_mcore_backbone(
             "use_cpu_initialization": not for_export_meta,
             "perform_initialization": not for_export_meta,
             "gradient_accumulation_fusion": False,
-            "disable_parameter_transpose_cache": mcore_cfg.mlp_fp8,
             "bias_activation_fusion": True,
             "bias_dropout_fusion": mcore_cfg.bias_dropout_fusion,
             "apply_rope_fusion": mcore_cfg.apply_rope_fusion,
@@ -198,10 +175,6 @@ def build_mcore_backbone(
     _ensure_single_rank_mpu()
     provider._pg_collection = ProcessGroupCollection.use_mpu_process_groups()
     mcore_model: Any = provider.provide(pre_process=True, post_process=True)
-
-    if not for_export_meta and mcore_cfg.mlp_fp8:
-        for layer in mcore_model.decoder.layers:
-            _enable_mlp_fp8(layer.mlp)
 
     mcore_model.config = resolved_config
     if not for_export_meta:

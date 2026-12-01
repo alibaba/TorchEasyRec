@@ -190,7 +190,7 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 MCore 后端通过 `Megatron-Bridge` 构建标准 MCore 骨干模型并支持数据并行训练（覆盖 Qwen2、Qwen2.5、Qwen3 及 `Megatron-Bridge` 支持的其他 Decoder-Only 架构）。请选择关闭滑动窗口注意力的模型，并在镜像中安装与 Torch/CUDA 匹配的 `megatron-core`、`megatron-bridge`、`transformer-engine` 和 FlashAttention。
 
-在现有配置中设置 `train_config.mixed_precision: "BF16"`，并将以下字段合入 `model_config.genrec_causal_lm_model`。示例使用 FlashAttention 2。`lm_backend` 为顶层开关（为 `HUGGING_FACE` 时直接走 HF 路径并忽略 `mcore` 子选项）；四个 `mcore` 开关可独立设置，省略时均为 `false`。
+在现有配置中设置 `train_config.mixed_precision: "BF16"`，并将以下字段合入 `model_config.genrec_causal_lm_model`。示例使用 FlashAttention 2。`lm_backend` 为顶层开关（为 `HUGGING_FACE` 时直接走 HF 路径并忽略 `mcore` 子选项）；三个 `mcore` 开关可独立设置，省略时均为 `false`。
 
 ```protobuf
 lm_backend: MEGATRON_CORE
@@ -201,7 +201,6 @@ mcore {
   apply_rope_fusion: true     # 融合旋转位置编码
   fused_norm: false           # 默认已复用 MCore / Transformer Engine 原生融合 RMSNorm + Linear
   bias_dropout_fusion: false  # 融合残差连接中的偏置、dropout 和加法
-  mlp_fp8: false              # 实验性选项，仅对 MLP 线性层使用 FP8；需 GPU 支持 FP8，启用后请验证召回指标
 }
 ```
 

@@ -678,7 +678,7 @@ class MCoreConfigTest(unittest.TestCase):
         with mock.patch("tzrec.modules.mcore.backbone.logger") as mock_logger:
             model, _ = create_genrec_test_model(
                 self.test_dir,
-                mcore=MCoreConfig(mlp_fp8=True, apply_rope_fusion=True),
+                mcore=MCoreConfig(bias_dropout_fusion=True, apply_rope_fusion=True),
             )
             self.assertFalse(model._use_mcore)
             mock_logger.warning.assert_called_once()
@@ -860,16 +860,9 @@ class MCoreCausalLMTest(unittest.TestCase):
         )
         self.assertLess(((actual - reference).norm() / reference.norm()).item(), 0.05)
 
-    @parameterized.expand(
-        [[*case, False] for case in _MCORE_KERNEL_CASES]
-        + [
-            [True, "flash_attention_2", False, True],
-            [True, "flash_attention_3", True, True],
-        ],
-        name_func=parameterized_name_func,
-    )
+    @parameterized.expand(_MCORE_KERNEL_CASES, name_func=parameterized_name_func)
     def test_sparse_projection_and_decoder_update_together(
-        self, apply_rope_fusion, attn_kernel, fused_norm_residual, mlp_fp8
+        self, apply_rope_fusion, attn_kernel, fused_norm_residual
     ) -> None:
         from tzrec.models.genrec_model_test import _hist, _projected, _projected_batch
         from tzrec.models.model import TrainWrapper
@@ -883,7 +876,6 @@ class MCoreCausalLMTest(unittest.TestCase):
                 apply_rope_fusion=apply_rope_fusion,
                 fused_norm=fused_norm_residual,
                 bias_dropout_fusion=fused_norm_residual,
-                mlp_fp8=mlp_fp8,
             ),
         )
         init_parameters(model, torch.device("cpu"))
@@ -920,11 +912,8 @@ class MCoreCausalLMTest(unittest.TestCase):
             )
 
     @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
-    def test_fp8_updated_weights_export_and_reload(self, model_type) -> None:
-        model, compiled = self._mcore_model(
-            model_type=model_type,
-            mcore=MCoreConfig(mlp_fp8=True),
-        )
+    def test_updated_weights_export_and_reload(self, model_type) -> None:
+        model, compiled = self._mcore_model(model_type=model_type)
         model = model.cuda().train()
         batch = _packed_batch(
             compiled,
@@ -947,10 +936,7 @@ class MCoreCausalLMTest(unittest.TestCase):
         self.assertTrue(
             all(value.dtype == torch.float32 for value in exported.values())
         )
-        restored, _ = self._mcore_model(
-            model_type=model_type,
-            mcore=MCoreConfig(mlp_fp8=True),
-        )
+        restored, _ = self._mcore_model(model_type=model_type)
         restored.load_hf_state_dict(exported)
         restored = restored.cuda().eval()
         for key, parameter in model.lm.named_parameters():

@@ -325,6 +325,4 @@ message MCoreConfig {
     optional bool fused_norm = 2 [default = false];
     // Fuse the MCore bias/dropout/residual operation.
     optional bool bias_dropout_fusion = 3 [default = false];
-    // Use experimental E4M3 current-scaling FP8 for MLP GEMMs.
-    optional bool mlp_fp8 = 4 [default = false];
 }
