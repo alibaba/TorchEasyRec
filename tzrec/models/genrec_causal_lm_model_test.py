@@ -847,6 +847,18 @@ class TokenResponseTest(unittest.TestCase):
             packed["logits"], padded["logits"], atol=1e-2, rtol=1e-2
         )
 
+    def test_inference_is_refused(self) -> None:
+        model, _ = create_genrec_test_model(
+            self.test_dir,
+            response_type="TOKEN_IDS",
+            response_max_length=8,
+        )
+        with self.assertRaisesRegex(ValueError, "inference is not implemented"):
+            model.set_is_inference(True)
+        # training and eval still construct and run with the flag off
+        model.set_is_inference(False)
+        self.assertFalse(model.is_inference)
+
     def test_training_forward_survives_fx_tracing(self) -> None:
         model, _ = create_genrec_test_model(
             self.test_dir,

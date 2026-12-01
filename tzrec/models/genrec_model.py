@@ -38,7 +38,7 @@ from tzrec.prompt.assembler import (
     INPUT_IDS,
 )
 from tzrec.prompt.hole_keys import HOLE_KEYS
-from tzrec.prompt.types import CompiledPrompt, PromptPlan
+from tzrec.prompt.types import CompiledPrompt, PromptPlan, ResponseType
 from tzrec.protos.model_pb2 import FeatureGroupConfig, ModelConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils import env_util
@@ -382,6 +382,12 @@ class GenRecFrontEnd(nn.Module):
 
     def __init__(self, model: BaseGenRecModel) -> None:
         super().__init__()
+        if model._prompt.prompt_plan.response_type is not ResponseType.SID_CODES:
+            raise ValueError(
+                "the genrec front-end is exported for SID decoding; a "
+                "response_type TOKEN_IDS model has no token-response serving "
+                "path."
+            )
         if (
             (acc_utils.is_aot() and not acc_utils.use_distributed_embedding())
             or acc_utils.is_trt()

@@ -421,39 +421,13 @@ class PromptAssemblerTest(unittest.TestCase):
 
 
 class ValidateResponseTokensTest(unittest.TestCase):
-    """Token labels are arbitrary data, so the collator bounds them."""
+    """The collator bounds token labels; the dataset tests cover each bound."""
 
     def _batch(self, values, lengths) -> dict:
         return {
             "answer.values": torch.tensor(values, dtype=torch.int64),
             "answer.lengths": torch.tensor(lengths, dtype=torch.int64),
         }
-
-    def test_accepts_base_words_and_sid_atoms(self) -> None:
-        # [0, base_vocab_size + sum(codebook)) is the whole content vocabulary
-        validate_response_tokens(
-            self._batch([0, _BASE_VOCAB_SIZE, _BASE_VOCAB_SIZE + 11], [1, 1, 1]),
-            _token_plan(),
-            _sid_space(),
-        )
-
-    def test_rejects_a_row_over_the_ceiling(self) -> None:
-        batch = self._batch([0] * 9, [9])
-        with self.assertRaisesRegex(ValueError, "response_max_length is 8"):
-            validate_response_tokens(batch, _token_plan(), _sid_space())
-
-    def test_rejects_negative_and_non_content_ids(self) -> None:
-        for value in (-1, _BASE_VOCAB_SIZE + 12, _SENTINEL):
-            with self.assertRaisesRegex(ValueError, "outside the content vocabulary"):
-                validate_response_tokens(
-                    self._batch([value], [1]), _token_plan(), _sid_space()
-                )
-
-    def test_requires_a_sequence_label_column(self) -> None:
-        with self.assertRaisesRegex(ValueError, "list<int> label column"):
-            validate_response_tokens(
-                {"answer": torch.tensor([1, 2])}, _token_plan(), _sid_space()
-            )
 
     def test_a_sid_response_is_not_checked(self) -> None:
         plan = _plan(

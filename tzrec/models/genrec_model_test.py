@@ -373,6 +373,16 @@ class GenRecFrontEndTest(unittest.TestCase):
         }
         self.wrapped = ScriptWrapper(GenRecFrontEnd(self.model))
 
+    def test_front_end_refuses_a_token_response(self) -> None:
+        """The served artifact has no token-response decode path."""
+        model, _ = create_genrec_test_model(
+            self.test_dir,
+            response_type="TOKEN_IDS",
+            response_max_length=8,
+        )
+        with self.assertRaisesRegex(ValueError, "no token-response serving"):
+            GenRecFrontEnd(model)
+
     def test_front_end_returns_the_walk_and_the_projected_slots(self) -> None:
         out = self.wrapped(self.data)
         compiled = self.compiled_prompt

@@ -33,7 +33,7 @@ from tzrec.datasets.utils import (
     NEG_DATA_GROUP,
 )
 from tzrec.features.feature import BaseFeature, create_features
-from tzrec.prompt.assembler import RESPONSE_LENGTHS
+from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
 from tzrec.utils.test_util import (
     ci_resources,
@@ -1440,7 +1440,7 @@ class PromptResponseValidationTest(unittest.TestCase):
             response_max_length=4,
         )
 
-    def _build_batch(self, answers):
+    def _build_batch(self, answers: pa.Array):
         dataset = _TestDataset(
             data_config=data_pb2.DataConfig(
                 batch_size=len(answers),
@@ -1463,48 +1463,43 @@ class PromptResponseValidationTest(unittest.TestCase):
                             [[0, 5, 10]] * len(answers), type=pa.list_(pa.int64())
                         ),
                     ),
-                    ("answer", pa.array(answers, type=pa.list_(pa.int64()))),
+                    ("answer", answers),
                 ]
             )
         )
 
     def test_a_valid_token_response_reaches_the_assembler(self) -> None:
-        batch = self._build_batch([[1, 6, 11], [2]])
+        batch = self._build_batch(
+            pa.array([[1, 6, 11], [2]], type=pa.list_(pa.int64()))
+        )
         # base word ids and SID atoms are both content
         self.assertEqual(batch.additional_infos[RESPONSE_LENGTHS].tolist(), [3, 1])
+        # token ids pass through without the SID base-vocab shift
+        ids = batch.additional_infos[INPUT_IDS].tolist()
+        ends = batch.additional_infos[CU_SEQLENS].tolist()[1:]
+        self.assertEqual(
+            [ids[end - n : end] for end, n in zip(ends, [3, 1])],
+            [[1, 6, 11], [2]],
+        )
 
     def test_a_response_over_the_ceiling_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "response_max_length is 4"):
-            self._build_batch([[1, 2, 3, 4, 5]])
+            self._build_batch(pa.array([[1, 2, 3, 4, 5]], type=pa.list_(pa.int64())))
 
-    def test_a_non_content_token_is_rejected(self) -> None:
+    def test_non_content_tokens_are_rejected(self) -> None:
         # content_vocab_size is 6 base words + 12 SID atoms
-        with self.assertRaisesRegex(ValueError, "outside the content vocabulary"):
-            self._build_batch([[18]])
+        for value in (-1, 18):
+            with self.assertRaisesRegex(ValueError, "outside the content vocabulary"):
+                self._build_batch(pa.array([[value]], type=pa.list_(pa.int64())))
 
     def test_a_scalar_label_is_rejected(self) -> None:
-        dataset = _TestDataset(
-            data_config=data_pb2.DataConfig(
-                batch_size=1,
-                dataset_type=data_pb2.DatasetType.OdpsDataset,
-                fg_mode=data_pb2.FgMode.FG_NONE,
-                label_fields=["answer"],
-            ),
-            features=self.features,
-            input_path="",
-            input_fields=[],
-            mode=Mode.TRAIN,
-            compiled_prompt=self.compiled_prompt,
-        )
         with self.assertRaisesRegex(ValueError, "list<int> label column"):
-            dataset._build_batch(
-                OrderedDict(
-                    [
-                        ("hist", pa.array([[0, 5, 10]], type=pa.list_(pa.int64()))),
-                        ("answer", pa.array([1], type=pa.int64())),
-                    ]
-                )
-            )
+            self._build_batch(pa.array([1], type=pa.int64()))
+
+    def test_a_float_label_is_rejected(self) -> None:
+        # these would round to content ids, so truncation must be refused
+        with self.assertRaisesRegex(ValueError, "float32 token ids"):
+            self._build_batch(pa.array([[1.0, 6.0]], type=pa.list_(pa.float64())))
 
 
 if __name__ == "__main__":

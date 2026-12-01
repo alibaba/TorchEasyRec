@@ -202,6 +202,24 @@ class GenRecCausalLMModel(BaseGenRecModel):
         self._bands: List[Tuple[int, int]] = list(zip(space.band_lo, space.band_hi))
         self._capped_widths = resolve_beam_config(common, space.codebook)
 
+    def set_is_inference(self, is_inference: bool) -> None:
+        """Refuse inference for a token response, which has no decode path.
+
+        Args:
+            is_inference: whether the model is entering inference.
+
+        Raises:
+            ValueError: a TOKEN_IDS response is set to inference. Every export
+                and predict entry point flips this flag before wrapping, so
+                the refusal lands before any artifact is written.
+        """
+        if is_inference and self._response_type is not ResponseType.SID_CODES:
+            raise ValueError(
+                "token response inference is not implemented; a response_type "
+                "TOKEN_IDS model supports training and evaluation only."
+            )
+        super().set_is_inference(is_inference)
+
     def predict(self, batch: Batch) -> Dict[str, torch.Tensor]:
         """Run teacher-forced loss or inference decode over the assembled stream.
 
@@ -419,34 +437,6 @@ class GenRecCausalLMModel(BaseGenRecModel):
         ).tolist()
         if total_response == 0:
             raise ValueError("No response tokens remain in this batch.")
-        if self._attn_kernel == "flash_attention_2":
-            row_starts = torch.repeat_interleave(
-                cu_seqlens[:-1], torch.diff(cu_seqlens), output_size=embeds.shape[0]
-            )
-            position_ids = (
-                torch.arange(embeds.shape[0], device=embeds.device) - row_starts
-            ).unsqueeze(0)
-            flash_cu_seqlens = cu_seqlens.to(torch.int32)
-            hidden = self.lm.base_model(
-                inputs_embeds=embeds.unsqueeze(0),
-                attention_mask=None,
-                position_ids=position_ids,
-                use_cache=False,
-                cu_seq_lens_q=flash_cu_seqlens,
-                cu_seq_lens_k=flash_cu_seqlens,
-                max_length_q=max_seqlen,
-                max_length_k=max_seqlen,
-            ).last_hidden_state[0]
-        else:
-            padded, mask = _left_pad(embeds, cu_seqlens, max_seqlen)
-            position_ids = (mask.cumsum(-1) - 1).clamp(min=0)
-            hidden = self.lm.base_model(
-                inputs_embeds=padded,
-                attention_mask=mask,
-                position_ids=position_ids,
-                use_cache=False,
-            ).last_hidden_state[mask.bool()]
-
         # each label is the response token at its packed index and each score
         # is the packed position before it, which the assembler guarantees
         # exists for every row whose response length survived
@@ -462,8 +452,23 @@ class GenRecCausalLMModel(BaseGenRecModel):
         )
         label_indices = resp_starts[row_ids] + within
         score_indices = label_indices - 1
+
+        if self._attn_kernel == "flash_attention_2":
+            logits = self._varlen_logits(
+                embeds, batch, score_indices, max_seqlen=max_seqlen
+            )
+        else:
+            padded, mask = _left_pad(embeds, cu_seqlens, max_seqlen)
+            position_ids = (mask.cumsum(-1) - 1).clamp(min=0)
+            hidden = self.lm.base_model(
+                inputs_embeds=padded,
+                attention_mask=mask,
+                position_ids=position_ids,
+                use_cache=False,
+            ).last_hidden_state[mask.bool()]
+            logits = self.lm.get_output_embeddings()(hidden[score_indices])
         return {
-            "logits": self.lm.get_output_embeddings()(hidden[score_indices]),
+            "logits": logits,
             "labels": infos[INPUT_IDS][label_indices],
         }
 
@@ -501,7 +506,11 @@ class GenRecCausalLMModel(BaseGenRecModel):
         return logits, labels
 
     def _varlen_logits(
-        self, embeds: torch.Tensor, batch: Batch, keep: torch.Tensor
+        self,
+        embeds: torch.Tensor,
+        batch: Batch,
+        keep: torch.Tensor,
+        max_seqlen: Optional[int] = None,
     ) -> torch.Tensor:
         """Score every row in one varlen call, with no padding at all.
 
@@ -512,10 +521,12 @@ class GenRecCausalLMModel(BaseGenRecModel):
         Args:
             embeds: the assembled prompt embeddings, packed.
             batch: carries the row boundaries and the collator's width.
-            keep: ``(rows, suffix)`` absolute positions of the response window.
+            keep: absolute packed positions whose logits are needed, shaped
+                ``(rows, suffix)`` or ``(pairs,)``.
+            max_seqlen: the widest row, when the caller already read it.
 
         Returns:
-            ``(rows, suffix, vocab)`` logits over the response window.
+            Logits at ``keep``'s positions, shaped ``(*keep.shape, vocab)``.
         """
         infos = batch.additional_infos
         cu_seqlens = infos[CU_SEQLENS]
@@ -527,7 +538,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
         ).unsqueeze(0)
         # varlen flash-attention wants int32 boundaries
         flash_cu_seqlens = cu_seqlens.to(torch.int32)
-        max_seqlen = int(infos[MAX_SEQLEN])
+        max_seqlen = int(infos[MAX_SEQLEN]) if max_seqlen is None else max_seqlen
         outputs = self.lm(
             inputs_embeds=embeds.unsqueeze(0),
             attention_mask=None,
@@ -539,7 +550,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
             max_length_q=max_seqlen,
             max_length_k=max_seqlen,
         )
-        return outputs.logits.reshape(keep.shape[0], keep.shape[1], -1)
+        return outputs.logits.reshape(*keep.shape, -1)
 
     def _padded_logits(
         self, embeds: torch.Tensor, batch: Batch, suffix: int
@@ -585,12 +596,6 @@ class GenRecCausalLMModel(BaseGenRecModel):
         Returns:
             ``(B, self._capped_widths[-1], num_levels)`` local codes, best first.
         """
-        if self._response_type is not ResponseType.SID_CODES:
-            raise ValueError(
-                "token response generation is not implemented; train a "
-                "response_type TOKEN_IDS model and decode it with the LM's own "
-                "generation loop."
-            )
         infos = batch.additional_infos
         return generate_codes(
             self.lm,

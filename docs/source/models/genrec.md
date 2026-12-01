@@ -167,9 +167,9 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 #### Token 序列监督
 
-`response_type: TOKEN_IDS` 将 `response` 声明为任意长度的 LM token id 序列，可用于自然语言 token、连续多个 SID 或两者混合；训练按标准自回归因果损失，每个 response token 由它前一个位置的 token 预测，同一 response 内的 token 互相可见。
+`response_type: TOKEN_IDS` 将 `response` 声明为任意长度的 LM token id 序列，可用于自然语言 token；每个 response token 由它前一个位置的 token 预测，同一 response 内的 token 互相可见。
 
-`response_max_length` 须大于 `0`，样本中 response 的实际长度可以小于该值，也可以为空；超过该值、或出现 `[0, 词表大小 + SID 码本总数)` 之外的 token id（包括 sentinel 与对齐填充行）时，在数据拼接阶段报错。每个 token 的损失等权平均。
+`response_max_length` 须大于 `0`，超过该值、或出现非法token id时报错。每个 token 的损失等权平均。
 
 `response_type: TOKEN_IDS` 当前仅支持训练与评估，预测/导出阶段不支持 token 生成。
 

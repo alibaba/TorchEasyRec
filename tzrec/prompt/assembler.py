@@ -116,6 +116,18 @@ def validate_response_tokens(
                 f"response_type is TOKEN_IDS."
             )
         lengths, values = batch[name + ".lengths"], batch[name + ".values"]
+        if values.dtype not in (
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError(
+                f"response [{name}] carries {values.dtype} token ids; a "
+                f"response_type TOKEN_IDS response must be an integer "
+                f"list<int> label column."
+            )
         max_length = int(lengths.max()) if lengths.numel() else 0
         limit = seg.width.num_positions
         assert limit is not None
