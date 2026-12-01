@@ -22,11 +22,13 @@ from tzrec.prompt.assembler import (
     MAX_SEQLEN,
     RESPONSE_LENGTHS,
     PromptAssembler,
+    validate_response_tokens,
 )
 from tzrec.prompt.types import (
     FillMode,
     PromptPlan,
     ResolvedSidSpace,
+    ResponseType,
     SlotSeg,
     Static,
     Width,
@@ -90,7 +92,7 @@ def _slot(
     )
 
 
-def _plan(segments, response=()) -> PromptPlan:
+def _plan(segments, response=(), response_type=ResponseType.SID_CODES) -> PromptPlan:
     projected = tuple(
         s
         for s in segments + tuple(response)
@@ -105,6 +107,16 @@ def _plan(segments, response=()) -> PromptPlan:
         logits_suffix_len=None,
         static_prefix_len=0,
         projected_slots=projected,
+        response_type=response_type,
+    )
+
+
+def _token_plan(response_max_length: int = 8) -> PromptPlan:
+    """A token-response plan: the answer is unshifted and bounded."""
+    return _plan(
+        (Static((7,)), _slot("hist", FillMode.INLINE)),
+        response=(_slot("answer", FillMode.INLINE, response_max_length, id_shift=0),),
+        response_type=ResponseType.TOKEN_IDS,
     )
 
 
@@ -406,6 +418,74 @@ class PromptAssemblerTest(unittest.TestCase):
         scripted = torch.jit.script(module)
         for key, value in scripted(batch).items():
             self.assertTrue(torch.equal(eager[key], value), key)
+
+
+class ValidateResponseTokensTest(unittest.TestCase):
+    """Token labels are arbitrary data, so the collator bounds them."""
+
+    def _batch(self, values, lengths) -> dict:
+        return {
+            "answer.values": torch.tensor(values, dtype=torch.int64),
+            "answer.lengths": torch.tensor(lengths, dtype=torch.int64),
+        }
+
+    def test_accepts_base_words_and_sid_atoms(self) -> None:
+        # [0, base_vocab_size + sum(codebook)) is the whole content vocabulary
+        validate_response_tokens(
+            self._batch([0, _BASE_VOCAB_SIZE, _BASE_VOCAB_SIZE + 11], [1, 1, 1]),
+            _token_plan(),
+            _sid_space(),
+        )
+
+    def test_rejects_a_row_over_the_ceiling(self) -> None:
+        batch = self._batch([0] * 9, [9])
+        with self.assertRaisesRegex(ValueError, "response_max_length is 8"):
+            validate_response_tokens(batch, _token_plan(), _sid_space())
+
+    def test_rejects_negative_and_non_content_ids(self) -> None:
+        for value in (-1, _BASE_VOCAB_SIZE + 12, _SENTINEL):
+            with self.assertRaisesRegex(ValueError, "outside the content vocabulary"):
+                validate_response_tokens(
+                    self._batch([value], [1]), _token_plan(), _sid_space()
+                )
+
+    def test_requires_a_sequence_label_column(self) -> None:
+        with self.assertRaisesRegex(ValueError, "list<int> label column"):
+            validate_response_tokens(
+                {"answer": torch.tensor([1, 2])}, _token_plan(), _sid_space()
+            )
+
+    def test_a_sid_response_is_not_checked(self) -> None:
+        plan = _plan(
+            (Static((7,)), _slot("hist", FillMode.INLINE)),
+            response=(_slot("answer", FillMode.INLINE),),
+        )
+        # arbitrary ids are fine: the SID band is a compile-time contract
+        validate_response_tokens(self._batch([99], [1]), plan, _sid_space())
+
+    def test_token_response_is_walked_without_a_shift(self) -> None:
+        asm = PromptAssembler(_token_plan(), _sid_space())
+        out = asm(
+            _parsed(
+                {
+                    "hist": [np.array([1, 6, 11])],
+                    "answer": [np.array([0, _BASE_VOCAB_SIZE + 5, 2])],
+                }
+            )
+        )
+        self.assertEqual(
+            out[INPUT_IDS].tolist(),
+            [
+                7,
+                _BASE_VOCAB_SIZE + 1,
+                _BASE_VOCAB_SIZE + 6,
+                _BASE_VOCAB_SIZE + 11,
+                0,
+                _BASE_VOCAB_SIZE + 5,
+                2,
+            ],
+        )
+        self.assertEqual(out[RESPONSE_LENGTHS].tolist(), [3])
 
 
 if __name__ == "__main__":

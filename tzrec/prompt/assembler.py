@@ -29,6 +29,7 @@ from tzrec.prompt.types import (
     FillMode,
     PromptPlan,
     ResolvedSidSpace,
+    ResponseType,
     SlotSeg,
     Static,
 )
@@ -80,6 +81,58 @@ def batch_device(batch: Dict[str, torch.Tensor]) -> torch.device:
     for value in batch.values():
         return value.device
     return torch.device("cpu")
+
+
+def validate_response_tokens(
+    batch: Dict[str, torch.Tensor],
+    prompt_plan: PromptPlan,
+    sid_space: ResolvedSidSpace,
+) -> None:
+    """Reject token responses the model cannot score.
+
+    Runs on the host in the collator, outside the exported graph: token labels
+    are arbitrary data, so neither their length nor their ids can be proven by
+    the plan. SID responses are left alone; the codebook fixes them.
+
+    Args:
+        batch: the parsed batch, keyed ``{label}.values`` / ``.lengths``.
+        prompt_plan: the compiled plan naming the response slots.
+        sid_space: the resolved token space the labels must fall inside.
+
+    Raises:
+        ValueError: a response is not a sequence column, is longer than its
+            declared ceiling, or carries a token id that is not content.
+    """
+    if prompt_plan.response_type is not ResponseType.TOKEN_IDS:
+        return
+    content_vocab_size = sid_space.content_vocab_size
+    for seg in prompt_plan.response_segments:
+        if not isinstance(seg, SlotSeg):
+            continue
+        name = seg.feature_names[0]
+        if name + ".values" not in batch or name + ".lengths" not in batch:
+            raise ValueError(
+                f"response [{name}] must be a list<int> label column when "
+                f"response_type is TOKEN_IDS."
+            )
+        lengths, values = batch[name + ".lengths"], batch[name + ".values"]
+        max_length = int(lengths.max()) if lengths.numel() else 0
+        limit = seg.width.num_positions
+        assert limit is not None
+        if max_length > limit:
+            raise ValueError(
+                f"response [{name}] has a row of {max_length} tokens but "
+                f"response_max_length is {limit}."
+            )
+        if values.numel():
+            lo, hi = int(values.min()), int(values.max())
+            if lo < 0 or hi >= content_vocab_size:
+                raise ValueError(
+                    f"response [{name}] carries token ids in [{lo}, {hi}], "
+                    f"outside the content vocabulary [0, {content_vocab_size}); "
+                    f"a token response may name base words or SID atoms, not "
+                    f"padding or the projected-position sentinel."
+                )
 
 
 def _destinations(

@@ -23,7 +23,13 @@ from tokenizers import Tokenizer
 from tzrec.datasets.data_parser import DataParser
 from tzrec.features.feature import FgMode, create_features
 from tzrec.prompt.compile import compile_prompt, save_tokenizer_dir
-from tzrec.prompt.types import FillMode, SlotSeg, Static, WidthKind
+from tzrec.prompt.types import (
+    FillMode,
+    ResponseType,
+    SlotSeg,
+    Static,
+    WidthKind,
+)
 from tzrec.protos import feature_pb2
 from tzrec.protos.prompt_pb2 import PromptConfig
 from tzrec.utils.test_util import (
@@ -406,10 +412,58 @@ class CompilePromptTest(unittest.TestCase):
         # the answer is one SID item, so its width needs no sequence_length
         self.assertIs(seg.width.kind, WidthKind.STATIC)
         self.assertEqual(seg.width.num_positions, 3)
+        self.assertIs(compiled.prompt_plan.response_type, ResponseType.SID_CODES)
         # +1 because HF shifts logits: the window opens one column before the
         # first supervised label
         self.assertEqual(compiled.prompt_plan.logits_suffix_len, 4)
         self.assertEqual(seg.id_shift, compiled.sid_space.base_vocab_size)
+
+    def test_token_response_is_bounded_by_its_declared_ceiling(self) -> None:
+        cfg = self._config(prompt="History : {{prof}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.response_type = "TOKEN_IDS"
+        cfg.response_max_length = 256
+        compiled = self._compile(cfg, [_feature(_PROF)])
+
+        seg = next(
+            s for s in compiled.prompt_plan.response_segments if isinstance(s, SlotSeg)
+        )
+        self.assertIs(compiled.prompt_plan.response_type, ResponseType.TOKEN_IDS)
+        self.assertIs(seg.width.kind, WidthKind.BOUNDED)
+        self.assertEqual(seg.width.num_positions, 256)
+        # token ids are LM ids already; only offset SID codes are shifted
+        self.assertEqual(seg.id_shift, 0)
+        self.assertEqual(compiled.prompt_plan.logits_suffix_len, 257)
+
+    def test_token_response_requires_a_ceiling(self) -> None:
+        cfg = self._config(prompt="History : {{prof}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.response_type = "TOKEN_IDS"
+        with self.assertRaisesRegex(ValueError, "response_max_length > 0"):
+            self._compile(cfg, [_feature(_PROF)])
+
+    def test_sid_response_rejects_a_token_ceiling(self) -> None:
+        cfg = self._config(prompt="History : {{prof}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.response_max_length = 8
+        with self.assertRaisesRegex(ValueError, "only meaningful"):
+            self._compile(cfg, [_feature(_PROF)])
+
+    def test_unknown_response_type_is_rejected(self) -> None:
+        cfg = self._config(prompt="History : {{prof}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.response_type = "SID"
+        with self.assertRaisesRegex(ValueError, "must be SID_CODES or TOKEN_IDS"):
+            self._compile(cfg, [_feature(_PROF)])
+
+    def test_token_response_counts_against_max_length(self) -> None:
+        cfg = self._config(prompt="History : {{prof}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.response_type = "TOKEN_IDS"
+        cfg.response_max_length = 256
+        cfg.max_length = 100
+        with self.assertRaisesRegex(ValueError, "can reach"):
+            self._compile(cfg, [_feature(_PROF)])
 
     def test_response_must_name_a_label_field(self) -> None:
         cfg = self._config(prompt="History : {{hist}}", response="{{prof}}")

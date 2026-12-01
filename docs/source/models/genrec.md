@@ -117,16 +117,18 @@ model_config {
 
 ### prompt_config
 
-| 参数                      | 说明                                                                                                       |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `tokenizer_path`          | 必填，基础 tokenizer JSON 文件的本地路径。使用未扩展 SID token 的词表，并与骨干模型对应                    |
-| `prompt`                  | 必填，输入模板，使用 `{{name}}` 引用特征或槽位；需要的提示文本直接写入模板                                 |
-| `response`                | 必填，监督目标模板，示例为 `{{answer}}`，其中的占位符引用 `data_config.label_fields`；预测时也必须保留配置 |
-| `slots`                   | 可选，配置模板中槽位的名称、所引用的特征及投影方式                                                         |
-| `sid_space.codebook`      | 必填，每层的码本大小，各项必须为正数；列表长度决定生成 SID 的层数                                          |
-| `sid_space.token_format`  | 可选，SID token 的文本格式，默认 `<\|sid_{i}\|>`，必须包含 `{i}`；`i` 是按层偏移后的编码                   |
-| `sid_space.manifest_path` | 可选，SID 冲突后处理产出的 manifest JSON 文件本地路径，其中的码本大小须与 `sid_space.codebook` 一致        |
-| `max_length`              | 可选，配置校验时的总长度上限，默认 `0`。计算范围包含 Prompt 和 response；不用于自动截断输入                |
+| 参数                      | 说明                                                                                                             |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `tokenizer_path`          | 必填，基础 tokenizer JSON 文件的本地路径。使用未扩展 SID token 的词表，并与骨干模型对应                          |
+| `prompt`                  | 必填，输入模板，使用 `{{name}}` 引用特征或槽位；需要的提示文本直接写入模板                                       |
+| `response`                | 必填，监督目标模板，示例为 `{{answer}}`，其中的占位符引用 `data_config.label_fields`；预测时也必须保留配置       |
+| `slots`                   | 可选，配置模板中槽位的名称、所引用的特征及投影方式                                                               |
+| `sid_space.codebook`      | 必填，每层的码本大小，各项必须为正数；列表长度决定生成 SID 的层数                                                |
+| `sid_space.token_format`  | 可选，SID token 的文本格式，默认 `<\|sid_{i}\|>`，必须包含 `{i}`；`i` 是按层偏移后的编码                         |
+| `sid_space.manifest_path` | 可选，SID 冲突后处理产出的 manifest JSON 文件本地路径，其中的码本大小须与 `sid_space.codebook` 一致              |
+| `response_type`           | 可选，`response` 的语义，默认 `SID_CODES`（按层偏移的 SID 编码）；设为 `TOKEN_IDS` 时按 token id 序列训练        |
+| `response_max_length`     | `response_type` 为 `TOKEN_IDS` 时必填且须大于 `0`，表示单个样本 response 的最大 token 数；`SID_CODES` 下不可设置 |
+| `max_length`              | 可选，配置校验时的总长度上限，默认 `0`。计算范围包含 Prompt 和 response；不用于自动截断输入                      |
 
 `sid_space.codebook` 应与生成样本 SID 时使用的各层码本大小一致；使用冲突后处理结果时，应与工具的 `--codebook` 一致。
 
@@ -162,6 +164,14 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 每个样本的损失取其各目标损失的平均，不同样本可以包含不同数量的目标。
 
 `answer` 长度不是码本层数整数倍的样本不参与损失计算；若整批没有有效的 SID 目标，则报错。
+
+#### Token 序列监督
+
+`response_type: TOKEN_IDS` 将 `response` 声明为任意长度的 LM token id 序列，可用于自然语言 token、连续多个 SID 或两者混合；训练按标准自回归因果损失，每个 response token 由它前一个位置的 token 预测，同一 response 内的 token 互相可见。
+
+`response_max_length` 须大于 `0`，样本中 response 的实际长度可以小于该值，也可以为空；超过该值、或出现 `[0, 词表大小 + SID 码本总数)` 之外的 token id（包括 sentinel 与对齐填充行）时，在数据拼接阶段报错。每个 token 的损失等权平均。
+
+`response_type: TOKEN_IDS` 当前仅支持训练与评估，预测/导出阶段不支持 token 生成。
 
 #### 长度配置
 

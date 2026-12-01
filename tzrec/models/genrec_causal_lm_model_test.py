@@ -26,6 +26,7 @@ from tzrec.models.genrec_causal_lm_model import (
     _padded_sdpa_attention,
     generate_codes,
 )
+from tzrec.models.model import TrainWrapper
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     INPUT_IDS,
@@ -649,6 +650,210 @@ class LayoutInvarianceTest(unittest.TestCase):
                 torch.device("cuda"),
                 GenRecModelConfig.BF16,
             )
+
+
+class TokenResponseTest(unittest.TestCase):
+    """A token response is scored packed, at exactly its supervised pairs.
+
+    The default tokenizer has six word ids and the codebook adds twelve SID
+    atoms, so [0, 18) is the content vocabulary. A six-token answer is also two
+    three-level SIDs, which the causal pass must train as one sequence.
+    """
+
+    def setUp(self) -> None:
+        self.test_dir = make_test_dir()
+
+    def _model(self, model_type, attn_kernel, device, lm_parameter_dtype):
+        model, compiled_prompt = create_genrec_test_model(
+            self.test_dir,
+            model_type=model_type,
+            attn_kernel=attn_kernel,
+            lm_parameter_dtype=lm_parameter_dtype,
+            init_seed=0,
+            response_type="TOKEN_IDS",
+            response_max_length=8,
+        )
+        return model.to(device).eval(), compiled_prompt
+
+    def _assert_packed_predictions(
+        self,
+        model_type: str,
+        attn_kernel: str,
+        device: torch.device,
+        lm_parameter_dtype: "GenRecModelConfig.ParamDtype",
+    ) -> None:
+        model, compiled_prompt = self._model(
+            model_type, attn_kernel, device, lm_parameter_dtype
+        )
+        hist_rows = [[0, 5, 10], [0, 5, 10, 3, 4, 9]]
+        # 6 is base_vocab_size: [7, 12, 17, 8, 13, 14] is two SID items
+        answer_rows = [[1, 6, 11], [7, 12, 17, 8, 13, 14]]
+        batch = _packed_batch(compiled_prompt, hist_rows, answer_rows).to(device)
+
+        predictions = model.predict(batch)
+        self.assertEqual(
+            predictions["labels"].tolist(),
+            [token for answer in answer_rows for token in answer],
+        )
+        self.assertEqual(
+            tuple(predictions["logits"].shape),
+            (9, model.lm.config.vocab_size),
+        )
+        with torch.no_grad():
+            solos = [
+                model.predict(
+                    _packed_batch(compiled_prompt, [hist], [answer]).to(device)
+                )
+                for hist, answer in zip(hist_rows, answer_rows)
+            ]
+        tolerance = (
+            {"atol": 1e-5, "rtol": 1e-5}
+            if lm_parameter_dtype == GenRecModelConfig.FP32
+            else {"atol": 1e-2, "rtol": 1e-2}
+        )
+        torch.testing.assert_close(
+            predictions["logits"][:3], solos[0]["logits"], **tolerance
+        )
+        torch.testing.assert_close(
+            predictions["logits"][3:], solos[1]["logits"], **tolerance
+        )
+
+        # rewriting row 0 must not move row 1: both its history and its tokens
+        changed = model.predict(
+            _packed_batch(
+                compiled_prompt,
+                [[3, 4, 9], hist_rows[1]],
+                [[2, 2, 2], answer_rows[1]],
+            ).to(device)
+        )
+        torch.testing.assert_close(
+            changed["logits"][3:], predictions["logits"][3:], atol=0, rtol=0
+        )
+
+    def _assert_loss_matches_hf(
+        self,
+        model_type: str,
+        attn_kernel: str,
+        device: torch.device,
+        lm_parameter_dtype: "GenRecModelConfig.ParamDtype",
+        tolerance: dict,
+    ) -> None:
+        model, compiled_prompt = self._model(
+            model_type, attn_kernel, device, lm_parameter_dtype
+        )
+        hist_rows = [[0, 5, 10], [0, 5, 10], [0, 5, 10], [0, 5, 10, 3, 4, 9]]
+        # an empty response, a single token, one SID, and two SIDs
+        answer_rows = [[], [3], [1, 6, 11], [7, 12, 17, 8, 13, 14]]
+        batch = _packed_batch(compiled_prompt, hist_rows, answer_rows).to(device)
+        infos = batch.additional_infos
+
+        predictions = model.predict(batch)
+        loss = model.loss(predictions, batch)["ce_loss"]
+        loss.backward()
+        gradients = {
+            name: parameter.grad.clone()
+            for name, parameter in model.named_parameters()
+            if parameter.grad is not None
+        }
+        model.zero_grad(set_to_none=True)
+
+        total = sum(len(answer) for answer in answer_rows)
+        reference_loss = torch.zeros((), dtype=torch.float64, device=device)
+        for row, answer in enumerate(answer_rows):
+            if not answer:
+                continue
+            start, end = int(infos[CU_SEQLENS][row]), int(infos[CU_SEQLENS][row + 1])
+            ids = infos[INPUT_IDS][start:end]
+            labels = torch.full_like(ids, -100)
+            labels[-len(answer) :] = torch.tensor(answer, device=device)
+            # the same full-sequence causal pass, shifting inside the backend
+            row_loss = model.lm(
+                input_ids=ids.unsqueeze(0), labels=labels.unsqueeze(0)
+            ).loss
+            reference_loss = reference_loss + row_loss.detach().double() * len(answer)
+            (row_loss * len(answer)).backward()
+
+        torch.testing.assert_close(
+            loss, (reference_loss / total).to(loss.dtype), **tolerance
+        )
+        for name, parameter in model.named_parameters():
+            if parameter.grad is not None:
+                torch.testing.assert_close(
+                    parameter.grad / total, gradients[name], msg=name, **tolerance
+                )
+
+    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
+    def test_sdpa_packed_predictions_match_solo_runs(self, model_type: str) -> None:
+        self._assert_packed_predictions(
+            model_type, "sdpa", torch.device("cpu"), GenRecModelConfig.FP32
+        )
+
+    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
+    @unittest.skipIf(*nv_gpu_unavailable)
+    @unittest.skipIf(*flash_attn_unavailable)
+    @mark_ci_scope("gpu")
+    def test_flash_packed_predictions_match_solo_runs(self, model_type: str) -> None:
+        self._assert_packed_predictions(
+            model_type,
+            "flash_attention_2",
+            torch.device("cuda"),
+            GenRecModelConfig.BF16,
+        )
+
+    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
+    def test_sdpa_loss_and_gradients_match_hf(self, model_type: str) -> None:
+        self._assert_loss_matches_hf(
+            model_type,
+            "sdpa",
+            torch.device("cpu"),
+            GenRecModelConfig.FP32,
+            {"atol": 1e-5, "rtol": 1e-4},
+        )
+
+    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
+    @unittest.skipIf(*nv_gpu_unavailable)
+    @unittest.skipIf(*flash_attn_unavailable)
+    @mark_ci_scope("gpu")
+    def test_flash_loss_and_gradients_match_hf(self, model_type: str) -> None:
+        self._assert_loss_matches_hf(
+            model_type,
+            "flash_attention_2",
+            torch.device("cuda"),
+            GenRecModelConfig.BF16,
+            {"atol": 5e-3, "rtol": 3e-2},
+        )
+
+    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
+    @unittest.skipIf(*nv_gpu_unavailable)
+    @unittest.skipIf(*flash_attn_unavailable)
+    @mark_ci_scope("gpu")
+    def test_the_two_kernels_agree_on_tokens(self, model_type: str) -> None:
+        outputs = []
+        for attn_kernel in ("sdpa", "flash_attention_2"):
+            model, compiled_prompt = self._model(
+                model_type, attn_kernel, torch.device("cuda"), GenRecModelConfig.BF16
+            )
+            batch = _packed_batch(
+                compiled_prompt,
+                [[0, 5, 10], [0, 5, 10, 3, 4, 9]],
+                [[1, 6, 11], [7, 12, 17, 8, 13, 14]],
+            ).to(torch.device("cuda"))
+            with torch.no_grad():
+                outputs.append(model.predict(batch))
+
+        padded, packed = outputs
+        torch.testing.assert_close(packed["labels"], padded["labels"])
+        torch.testing.assert_close(
+            packed["logits"], padded["logits"], atol=1e-2, rtol=1e-2
+        )
+
+    def test_training_forward_survives_fx_tracing(self) -> None:
+        model, _ = create_genrec_test_model(
+            self.test_dir,
+            response_type="TOKEN_IDS",
+            response_max_length=8,
+        )
+        torch.fx.symbolic_trace(TrainWrapper(model))
 
 
 if __name__ == "__main__":

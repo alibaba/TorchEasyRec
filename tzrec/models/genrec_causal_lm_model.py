@@ -39,7 +39,7 @@ from tzrec.prompt.assembler import (
     MAX_SEQLEN,
     RESPONSE_LENGTHS,
 )
-from tzrec.prompt.types import CompiledPrompt, SlotSeg
+from tzrec.prompt.types import CompiledPrompt, ResponseType, SlotSeg
 from tzrec.protos.model_pb2 import ModelConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 
@@ -184,9 +184,12 @@ class GenRecCausalLMModel(BaseGenRecModel):
         common = self._model_config.common
         self._generated_sids_key = common.generated_sids_key
         self._read_beam_config(common)
+        self._response_type = self._prompt.prompt_plan.response_type
         response = self._prompt.prompt_plan.response_segments
-        self._sid_only_response = len(response) == 1 and isinstance(
-            response[0], SlotSeg
+        self._sid_only_response = (
+            self._response_type is ResponseType.SID_CODES
+            and len(response) == 1
+            and isinstance(response[0], SlotSeg)
         )
 
     def _read_beam_config(self, common: GenRecModelConfig) -> None:
@@ -388,6 +391,82 @@ class GenRecCausalLMModel(BaseGenRecModel):
             token_targets=token_targets,
         )
 
+    def _packed_response_predictions(
+        self, embeds: torch.Tensor, batch: Batch
+    ) -> Dict[str, torch.Tensor]:
+        """Score a variable-length token response in one packed pass.
+
+        Every response token is supervised by the packed position before it, so
+        the LM head runs on exactly those positions: logits never grow to
+        ``(batch, max_response, vocab)``.
+
+        Args:
+            embeds: packed embeddings of the whole assembled prompt.
+            batch: carries the row boundaries, response lengths and labels.
+
+        Returns:
+            ``(total_response, vocab)`` logits and ``(total_response,)`` labels.
+
+        Raises:
+            ValueError: no row in the batch carries a response token.
+        """
+        infos = batch.additional_infos
+        cu_seqlens = infos[CU_SEQLENS]
+        response_lengths = infos[RESPONSE_LENGTHS]
+        # one host read sizes the varlen call and the index math below
+        max_seqlen, total_response = torch.stack(
+            (infos[MAX_SEQLEN], response_lengths.sum())
+        ).tolist()
+        if total_response == 0:
+            raise ValueError("No response tokens remain in this batch.")
+        if self._attn_kernel == "flash_attention_2":
+            row_starts = torch.repeat_interleave(
+                cu_seqlens[:-1], torch.diff(cu_seqlens), output_size=embeds.shape[0]
+            )
+            position_ids = (
+                torch.arange(embeds.shape[0], device=embeds.device) - row_starts
+            ).unsqueeze(0)
+            flash_cu_seqlens = cu_seqlens.to(torch.int32)
+            hidden = self.lm.base_model(
+                inputs_embeds=embeds.unsqueeze(0),
+                attention_mask=None,
+                position_ids=position_ids,
+                use_cache=False,
+                cu_seq_lens_q=flash_cu_seqlens,
+                cu_seq_lens_k=flash_cu_seqlens,
+                max_length_q=max_seqlen,
+                max_length_k=max_seqlen,
+            ).last_hidden_state[0]
+        else:
+            padded, mask = _left_pad(embeds, cu_seqlens, max_seqlen)
+            position_ids = (mask.cumsum(-1) - 1).clamp(min=0)
+            hidden = self.lm.base_model(
+                inputs_embeds=padded,
+                attention_mask=mask,
+                position_ids=position_ids,
+                use_cache=False,
+            ).last_hidden_state[mask.bool()]
+
+        # each label is the response token at its packed index and each score
+        # is the packed position before it, which the assembler guarantees
+        # exists for every row whose response length survived
+        resp_starts = cu_seqlens[1:] - response_lengths
+        cum_response = response_lengths.cumsum(0) - response_lengths
+        row_ids = torch.repeat_interleave(
+            torch.arange(response_lengths.numel(), device=embeds.device),
+            response_lengths,
+            output_size=total_response,
+        )
+        within = (
+            torch.arange(total_response, device=embeds.device) - cum_response[row_ids]
+        )
+        label_indices = resp_starts[row_ids] + within
+        score_indices = label_indices - 1
+        return {
+            "logits": self.lm.get_output_embeddings()(hidden[score_indices]),
+            "labels": infos[INPUT_IDS][label_indices],
+        }
+
     def _forward(
         self, embeds: torch.Tensor, batch: Batch
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -506,6 +585,12 @@ class GenRecCausalLMModel(BaseGenRecModel):
         Returns:
             ``(B, self._capped_widths[-1], num_levels)`` local codes, best first.
         """
+        if self._response_type is not ResponseType.SID_CODES:
+            raise ValueError(
+                "token response generation is not implemented; train a "
+                "response_type TOKEN_IDS model and decode it with the LM's own "
+                "generation loop."
+            )
         infos = batch.additional_infos
         return generate_codes(
             self.lm,
@@ -616,8 +701,9 @@ def _fx_wrapped_forward(
 
     ``TrainPipelineSparseDist`` symbolically traces the model whenever a
     sharded module exists, and the LM call reads ``max_seqlen`` as a host int.
-    A SID-only response whose batch has a row with several SIDs takes the
-    multi-target forward; every other batch keeps the response window.
+    A token response scores its packed supervised pairs directly; a SID-only
+    response whose batch has a row with several SIDs takes the multi-target
+    forward; every other batch keeps the response window.
 
     Args:
         model: the model whose response window to compute.
@@ -631,6 +717,8 @@ def _fx_wrapped_forward(
     Raises:
         ValueError: no valid SID targets remain after masking incomplete responses.
     """
+    if model._response_type is ResponseType.TOKEN_IDS:
+        return model._packed_response_predictions(embeds, batch)
     if not model._sid_only_response:
         logits, labels = model._forward(embeds, batch)
         return {"logits": logits, "labels": labels}

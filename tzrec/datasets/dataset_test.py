@@ -33,8 +33,13 @@ from tzrec.datasets.utils import (
     NEG_DATA_GROUP,
 )
 from tzrec.features.feature import BaseFeature, create_features
+from tzrec.prompt.assembler import RESPONSE_LENGTHS
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
-from tzrec.utils.test_util import ci_resources
+from tzrec.utils.test_util import (
+    ci_resources,
+    create_genrec_test_prompt,
+    make_test_dir,
+)
 
 
 class _TestReader(BaseReader):
@@ -1413,6 +1418,93 @@ class DatasetTest(unittest.TestCase):
         iterator = iter(dataloader)
         batch = next(iterator)
         self.assertEqual(batch.sparse_features[BASE_DATA_GROUP].lengths().size(), (6,))
+
+
+class PromptResponseValidationTest(unittest.TestCase):
+    """Token responses are bounded by the collator, before the assembler."""
+
+    def setUp(self) -> None:
+        self.test_dir = make_test_dir()
+        feature = feature_pb2.FeatureConfig(
+            sequence_id_feature=feature_pb2.IdFeature(
+                feature_name="hist",
+                expression="user:hist",
+                value_dim=3,
+                sequence_length=4,
+            )
+        )
+        self.compiled_prompt, self.features = create_genrec_test_prompt(
+            self.test_dir,
+            feature_configs=[feature],
+            response_type="TOKEN_IDS",
+            response_max_length=4,
+        )
+
+    def _build_batch(self, answers):
+        dataset = _TestDataset(
+            data_config=data_pb2.DataConfig(
+                batch_size=len(answers),
+                dataset_type=data_pb2.DatasetType.OdpsDataset,
+                fg_mode=data_pb2.FgMode.FG_NONE,
+                label_fields=["answer"],
+            ),
+            features=self.features,
+            input_path="",
+            input_fields=[],
+            mode=Mode.TRAIN,
+            compiled_prompt=self.compiled_prompt,
+        )
+        return dataset._build_batch(
+            OrderedDict(
+                [
+                    (
+                        "hist",
+                        pa.array(
+                            [[0, 5, 10]] * len(answers), type=pa.list_(pa.int64())
+                        ),
+                    ),
+                    ("answer", pa.array(answers, type=pa.list_(pa.int64()))),
+                ]
+            )
+        )
+
+    def test_a_valid_token_response_reaches_the_assembler(self) -> None:
+        batch = self._build_batch([[1, 6, 11], [2]])
+        # base word ids and SID atoms are both content
+        self.assertEqual(batch.additional_infos[RESPONSE_LENGTHS].tolist(), [3, 1])
+
+    def test_a_response_over_the_ceiling_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "response_max_length is 4"):
+            self._build_batch([[1, 2, 3, 4, 5]])
+
+    def test_a_non_content_token_is_rejected(self) -> None:
+        # content_vocab_size is 6 base words + 12 SID atoms
+        with self.assertRaisesRegex(ValueError, "outside the content vocabulary"):
+            self._build_batch([[18]])
+
+    def test_a_scalar_label_is_rejected(self) -> None:
+        dataset = _TestDataset(
+            data_config=data_pb2.DataConfig(
+                batch_size=1,
+                dataset_type=data_pb2.DatasetType.OdpsDataset,
+                fg_mode=data_pb2.FgMode.FG_NONE,
+                label_fields=["answer"],
+            ),
+            features=self.features,
+            input_path="",
+            input_fields=[],
+            mode=Mode.TRAIN,
+            compiled_prompt=self.compiled_prompt,
+        )
+        with self.assertRaisesRegex(ValueError, "list<int> label column"):
+            dataset._build_batch(
+                OrderedDict(
+                    [
+                        ("hist", pa.array([[0, 5, 10]], type=pa.list_(pa.int64()))),
+                        ("answer", pa.array([1], type=pa.int64())),
+                    ]
+                )
+            )
 
 
 if __name__ == "__main__":

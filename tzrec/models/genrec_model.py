@@ -55,6 +55,7 @@ _PARAM_DTYPE: Dict[int, torch.dtype] = {
 _REQUIRED_LM_ATTRS: Tuple[str, ...] = (
     "loss_function",
     "get_input_embeddings",
+    "get_output_embeddings",
     "resize_token_embeddings",
 )
 
@@ -63,20 +64,30 @@ _REQUIRED_LM_ATTRS: Tuple[str, ...] = (
 def _fx_wrapped_genrec_loss(
     model: "BaseGenRecModel", predictions: Dict[str, torch.Tensor]
 ) -> torch.Tensor:
-    """Keep the shape-dependent SID target loss outside symbolic tracing.
+    """Keep the shape-dependent response loss outside symbolic tracing.
 
     Args:
         model: model owning the LM loss and ignore index.
         predictions: logits and labels, plus per-target row weights for a SID
-            response.
+            response. A token response arrives already packed as one (pairs,
+            vocab) score per supervised pair.
 
     Returns:
-        Scalar cross entropy, averaging targets within each row first.
+        Scalar cross entropy: a token response averages over supervised pairs;
+        SID targets average within each row first.
     """
     if "target_weights" not in predictions:
+        logits, labels = predictions["logits"], predictions["labels"]
+        if logits.ndim == 2:
+            return nn.functional.cross_entropy(
+                logits.float(),
+                labels,
+                ignore_index=model._ignore_index,
+                reduction="mean",
+            )
         return model.lm.loss_function(
-            logits=predictions["logits"],
-            labels=predictions["labels"],
+            logits=logits,
+            labels=labels,
             vocab_size=model.lm.config.vocab_size,
             ignore_index=model._ignore_index,
         )

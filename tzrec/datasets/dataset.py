@@ -47,7 +47,11 @@ from tzrec.datasets.utils import (
     remove_nullable,
 )
 from tzrec.features.feature import BaseFeature
-from tzrec.prompt.assembler import OUTPUT_KEYS, PromptAssembler
+from tzrec.prompt.assembler import (
+    OUTPUT_KEYS,
+    PromptAssembler,
+    validate_response_tokens,
+)
 from tzrec.prompt.types import CompiledPrompt
 from tzrec.protos import data_pb2
 from tzrec.utils import config_util
@@ -131,6 +135,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             if compiled_prompt is not None
             else None
         )
+        self._compiled_prompt = compiled_prompt
         self._data_config = data_config
         self._features = features
         self._input_path = input_path
@@ -428,7 +433,13 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         else:
             batch = self._data_parser.to_batch(output_data)
 
-        if self._prompt_assembler is not None:
+        if self._prompt_assembler is not None and self._compiled_prompt is not None:
+            if self._mode != Mode.PREDICT:
+                validate_response_tokens(
+                    output_data,
+                    self._compiled_prompt.prompt_plan,
+                    self._compiled_prompt.sid_space,
+                )
             streams = self._prompt_assembler(output_data)
             batch.additional_infos.update({k: streams[k] for k in OUTPUT_KEYS})
 
