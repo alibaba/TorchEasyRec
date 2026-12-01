@@ -124,7 +124,7 @@ def _extract_constraints_for_param(
 
 
 _DYNAMICEMB_WORKING_SET_MULTIPLIER = 5
-_ROCKSDB_ROW_CACHE_RATIOS = (0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75)
+_ROCKSDB_ROW_CACHE_RATIOS = tuple(np.geomspace(0.01, 0.75, num=7).tolist())
 
 
 def _dynamicemb_partial_ratios(low: float) -> List[float]:
