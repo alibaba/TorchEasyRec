@@ -14,7 +14,7 @@ import json
 import os
 from functools import partial
 from queue import Queue
-from typing import List, Optional, cast
+from typing import List, Optional, Tuple, cast
 
 import torch
 from torch import distributed as dist
@@ -193,13 +193,12 @@ def create_planner(
         )
 
     rocksdb_mode = getattr(rocksdb, "mode", "train") if rocksdb is not None else "train"
-    allow_rocksdb_row_cache = (
-        allow_rocksdb
-        and cfg is not None
-        and cfg.enable_row_cache
-        and rocksdb_mode != "export"
-    )
-    rocksdb_row_cache_indexed_only = rocksdb_mode in ("eval", "predict_checkpoint")
+    rocksdb_row_cache_strategies: Tuple[str, ...] = ()
+    if allow_rocksdb and cfg is not None and cfg.enable_row_cache:
+        if rocksdb_mode in ("eval", "predict_checkpoint"):
+            rocksdb_row_cache_strategies = ("STEP", "TIMESTAMP", "LFU")
+        elif rocksdb_mode != "export":
+            rocksdb_row_cache_strategies = ("STEP", "TIMESTAMP", "LFU", "NO_EVICTION")
 
     enumerator = EmbeddingEnumerator(
         topology=topology,
@@ -212,8 +211,7 @@ def create_planner(
             if cfg is not None and cfg.HasField("sst_block_size_bytes")
             else None
         ),
-        allow_rocksdb_row_cache=allow_rocksdb_row_cache,
-        rocksdb_row_cache_indexed_only=rocksdb_row_cache_indexed_only,
+        rocksdb_row_cache_strategies=rocksdb_row_cache_strategies,
     )
     callbacks = None
     if allow_rocksdb:
