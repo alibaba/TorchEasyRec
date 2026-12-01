@@ -93,11 +93,15 @@ def _build_layer_spec(base_spec_fn: Any, cfg: Any, attn_kernel: str) -> Any:
 
 
 def _ensure_single_rank_mpu() -> bool:
-    """Initialize global Megatron parallel state to TP=PP=1 if uninitialized."""
+    """Initialize global Megatron parallel state to TP=PP=1 if missing or stale."""
     from megatron.core import parallel_state as mpu
 
     if mpu.model_parallel_is_initialized():
-        return False
+        try:
+            dist.get_rank(group=mpu.get_pipeline_model_parallel_group())
+            return False
+        except ValueError:
+            mpu.destroy_model_parallel()
     mpu.initialize_model_parallel(
         tensor_model_parallel_size=1,
         pipeline_model_parallel_size=1,
@@ -181,7 +185,8 @@ def build_mcore_backbone(
             "tensor_model_parallel_size": 1,
             "pipeline_model_parallel_size": 1,
             "context_parallel_size": 1,
-            "use_cpu_initialization": True,
+            "use_cpu_initialization": not for_export_meta,
+            "perform_initialization": not for_export_meta,
             "gradient_accumulation_fusion": False,
             "disable_parameter_transpose_cache": mcore_cfg.mlp_fp8,
             "bias_activation_fusion": True,
@@ -196,7 +201,7 @@ def build_mcore_backbone(
 
     _ensure_single_rank_mpu()
     provider._pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    mcore_model = provider.provide(pre_process=True, post_process=True)
+    mcore_model: Any = provider.provide(pre_process=True, post_process=True)
 
     if not for_export_meta and mcore_cfg.mlp_fp8:
         for layer in mcore_model.decoder.layers:
