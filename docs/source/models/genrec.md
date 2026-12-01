@@ -199,7 +199,7 @@ common {
 }
 mcore {
   apply_rope_fusion: true     # 融合旋转位置编码
-  fused_norm: false           # 默认已复用 MCore/TE 原生融合 RMSNorm + Linear
+  fused_norm: false           # 默认已复用 MCore / Transformer Engine 原生融合 RMSNorm + Linear
   bias_dropout_fusion: false  # 融合残差连接中的偏置、dropout 和加法
   mlp_fp8: false              # 实验性选项，仅对 MLP 线性层使用 FP8；需 GPU 支持 FP8，启用后请验证召回指标
 }

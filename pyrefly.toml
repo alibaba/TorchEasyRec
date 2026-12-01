@@ -23,7 +23,11 @@ ignore-missing-imports = [
     "hstu.*",
     "easy_rec.*",
     "pangudfs_client.*",
+    "transformer_engine.*",
     "transformer_engine_torch",
+    "flash_attn_3.*",
+    "megatron.core",
+    "megatron.core.*",
     "megatron.bridge",
     "megatron.bridge.*",
 ]

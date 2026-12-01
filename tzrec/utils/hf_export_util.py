@@ -127,23 +127,18 @@ def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
             target_shapes = {
                 key: tuple(value.shape)
                 for key, value in mcore_model.state_dict().items()
-                if not key.endswith("_extra_state")
-                and isinstance(value, torch.Tensor)
+                if not key.endswith("_extra_state") and isinstance(value, torch.Tensor)
             }
             mapped = _load_matched_dcp_state(
                 model_ckpt_path, target_shapes, ckpt_keys, metadata
             )
             mcore_model.load_state_dict(mapped, strict=False, assign=True)
             exported = dict(
-                bridge.export_hf_weights(
-                    [mcore_model], cpu=True, show_progress=False
-                )
+                bridge.export_hf_weights([mcore_model], cpu=True, show_progress=False)
             )
             del mapped
     else:
-        target_shapes = {
-            key: tuple(value.shape) for key, value in target_state.items()
-        }
+        target_shapes = {key: tuple(value.shape) for key, value in target_state.items()}
         del empty, target_state
         exported = _load_matched_dcp_state(
             model_ckpt_path, target_shapes, ckpt_keys, metadata

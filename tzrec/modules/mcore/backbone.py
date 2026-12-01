@@ -80,11 +80,7 @@ def _build_layer_spec(base_spec_fn: Any, cfg: Any, attn_kernel: str) -> Any:
     """Replace only ``core_attention`` in Megatron-Bridge's default LayerSpec."""
     from megatron.core.transformer.spec_utils import ModuleSpec
 
-    spec = (
-        base_spec_fn(cfg)
-        if callable(base_spec_fn)
-        else copy.deepcopy(base_spec_fn)
-    )
+    spec = base_spec_fn(cfg) if callable(base_spec_fn) else copy.deepcopy(base_spec_fn)
     spec.submodules.self_attention.submodules.core_attention = ModuleSpec(
         module=MCoreSharedPrefixFlashAttention,
         params={"attn_kernel": attn_kernel},
