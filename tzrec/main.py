@@ -204,7 +204,7 @@ def _create_model(
     model_cls = _get_model_class(model_config)
 
     model_kwargs = {}
-    if for_export and model_config.HasField("genrec_causal_lm_model"):
+    if for_export and issubclass(model_cls, BaseGenRecModel):
         model_kwargs["frontend_only"] = True
     model: BaseModel = model_cls(
         model_config,

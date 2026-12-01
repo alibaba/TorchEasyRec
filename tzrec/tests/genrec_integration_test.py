@@ -35,7 +35,7 @@ from tzrec.prompt.assembler import (
 )
 from tzrec.prompt.compile import compile_prompt
 from tzrec.prompt.hole_keys import HOLE_KEYS, HoleKeyBuilder
-from tzrec.protos.models.genrec_model_pb2 import GenRecCausalLMModel
+from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.tests import utils
 from tzrec.utils import config_util
@@ -197,10 +197,10 @@ class GenRecIntegrationTest(unittest.TestCase):
 
         config_path = self._prepare_config("flash_attention_2", num_rows=256)
         config = config_util.load_pipeline_config(config_path)
-        lm_config = config.model_config.genrec_causal_lm_model
-        lm_config.lm_backend = GenRecCausalLMModel.MEGATRON_CORE
-        lm_config.mcore.apply_rope_fusion = True
-        lm_config.mcore.bias_dropout_fusion = True
+        common = config.model_config.genrec_causal_lm_model.common
+        common.lm_backend = GenRecModelConfig.MEGATRON_CORE
+        common.mcore.apply_rope_fusion = True
+        common.mcore.bias_dropout_fusion = True
         config.train_config.sparse_optimizer.adagrad_optimizer.lr = 0.01
         config.train_config.dense_optimizer.adam_optimizer.fused = True
         config.train_config.ClearField("num_epochs")

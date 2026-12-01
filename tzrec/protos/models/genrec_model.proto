@@ -12,6 +12,11 @@ message GenRecModelConfig {
         FP16 = 2;
     }
 
+    enum LMBackend {
+        HUGGING_FACE = 0;
+        MEGATRON_CORE = 1;
+    }
+
     // Label value outside the supervised span.
     optional int32 ignore_index = 1 [default = -100];
 
@@ -26,23 +31,18 @@ message GenRecModelConfig {
     optional ParamDtype lm_parameter_dtype = 4 [default = FP32];
 
     optional string attn_kernel = 5 [default = "sdpa"];
+
+    // Training compute backend; both use the same prompt and TorchRec pipeline.
+    optional LMBackend lm_backend = 6 [default = HUGGING_FACE];
+
+    optional MCoreConfig mcore = 7;
 }
 
 message GenRecCausalLMModel {
-    enum LMBackend {
-        HUGGING_FACE = 0;
-        MEGATRON_CORE = 1;
-    }
-
     optional GenRecModelConfig common = 1;
 
     // HF hub id or local path. Names the architecture used for every model build
     // and the weights loaded by init_from_pretrained at cold start; the vocabulary
     // is prompt_config's.
     optional string hf_model_name_or_path = 2 [default = "Qwen/Qwen2.5-0.5B"];
-
-    // Training compute backend; both use the same prompt and TorchRec pipeline.
-    optional LMBackend lm_backend = 3 [default = HUGGING_FACE];
-
-    optional MCoreConfig mcore = 4;
 }

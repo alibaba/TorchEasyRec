@@ -34,12 +34,6 @@ from tzrec.features.feature import BaseFeature
 from tzrec.models.genrec_model import BaseGenRecModel
 from tzrec.modules.beam_cache import create_beam_cache
 from tzrec.modules.dynamic_beam import capped_beam_widths, dynamic_beam_search
-from tzrec.modules.mcore.backbone import (
-    build_mcore_backbone,
-    load_hf_pretrained_into_mcore,
-    load_hf_state_dict_into_mcore,
-    validate_mcore_config,
-)
 from tzrec.modules.mcore.shared_prefix_attention import packed_rotary_angles
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
@@ -49,13 +43,7 @@ from tzrec.prompt.assembler import (
 )
 from tzrec.prompt.types import CompiledPrompt, SlotSeg
 from tzrec.protos.model_pb2 import ModelConfig
-from tzrec.protos.models.genrec_model_pb2 import (
-    GenRecCausalLMModel as CausalLMConfig,
-)
-from tzrec.protos.models.genrec_model_pb2 import (
-    GenRecModelConfig,
-)
-from tzrec.utils.logging_util import logger
+from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 
 
 @dataclass
@@ -178,9 +166,6 @@ class GenRecCausalLMModel(BaseGenRecModel):
         compiled_prompt: the compiled prompt; required.
     """
 
-    _use_mcore = False
-    _mcore_bridge: Any = None
-
     def __init__(
         self,
         model_config: ModelConfig,
@@ -205,79 +190,6 @@ class GenRecCausalLMModel(BaseGenRecModel):
         self._sid_only_response = len(response) == 1 and isinstance(
             response[0], SlotSeg
         )
-
-    def init_backbone(
-        self,
-        hf_model_name_or_path: str,
-        lm_parameter_dtype: int,
-        attn_kernel: str,
-    ) -> None:
-        """Construct the selected decoder inside the existing GenRec model.
-
-        Args:
-            hf_model_name_or_path: local HF architecture and pretrained weights.
-            lm_parameter_dtype: parameter precision, independent of autocast.
-            attn_kernel: attention implementation; MCore supports FA2 and FA3.
-        """
-        self._mcore_config = self._model_config.mcore
-        self._use_mcore = self._model_config.lm_backend == CausalLMConfig.MEGATRON_CORE
-        validate_mcore_config(self._mcore_config, self._use_mcore, attn_kernel)
-        if not self._use_mcore:
-            self._mcore_bridge = None
-            super().init_backbone(
-                hf_model_name_or_path, lm_parameter_dtype, attn_kernel
-            )
-            return
-
-        self.lm, self._mcore_bridge = build_mcore_backbone(
-            hf_model_name_or_path=hf_model_name_or_path,
-            target_vocab_size=self._prompt.sid_space.target_vocab_size,
-            lm_parameter_dtype=lm_parameter_dtype,
-            attn_kernel=attn_kernel,
-            mcore_cfg=self._mcore_config,
-        )
-
-    def init_from_pretrained(self) -> None:
-        """Load pretrained HF weights at cold start (streamed via Bridge for MCore)."""
-        if not self._use_mcore:
-            super().init_from_pretrained()
-            return
-        source = self._model_config.hf_model_name_or_path
-        logger.info(
-            f"streaming pretrained weights from [{source}] into MCore backbone."
-        )
-        load_hf_pretrained_into_mcore(
-            self.lm,
-            self._mcore_bridge,
-            source=source,
-            target_vocab_size=self._prompt.sid_space.target_vocab_size,
-        )
-
-    def input_embeddings(self) -> torch.nn.Module:
-        """Return the same token lookup used by the selected decoder."""
-        if self._use_mcore:
-            return self.lm.embedding.word_embeddings
-        return super().input_embeddings()
-
-    def causal_lm_loss(self, **kwargs: Any) -> torch.Tensor:
-        """Retain HF causal shifting for non-SID response windows."""
-        if self._use_mcore:
-            from transformers.loss.loss_utils import ForCausalLMLoss
-
-            return ForCausalLMLoss(**kwargs)
-        return super().causal_lm_loss(**kwargs)
-
-    def load_hf_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
-        """Load HF weights via Megatron-Bridge when using MCore."""
-        if not self._use_mcore:
-            super().load_hf_state_dict(state)
-            return
-        load_hf_state_dict_into_mcore(self.lm, self._mcore_bridge, state)
-
-    def _mcore_lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Run MCore output_layer, unpacking (logits, bias) tuples."""
-        out = self.lm.output_layer(hidden)
-        return out[0] if isinstance(out, tuple) else out
 
     def _mcore_hidden(
         self,
@@ -387,7 +299,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
                 layout.max_seqlen,
                 layout,
             )
-            return self._mcore_lm_head(hidden[layout.score_indices])
+            return self.lm_head(hidden[layout.score_indices])
         if self._attn_kernel == "flash_attention_2":
             attention, attention_mask = _SHARED_PREFIX_ATTENTION, None
             inputs_embeds = embeds.unsqueeze(0)
@@ -421,7 +333,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
         ).last_hidden_state
         self.lm.set_attn_implementation(previous_attention)
         hidden = hidden[0] if token_mask is None else hidden[token_mask]
-        return self.lm.get_output_embeddings()(hidden[layout.score_indices])
+        return self.lm_head(hidden[layout.score_indices])
 
     def _build_multi_target_layout(
         self,
@@ -597,7 +509,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
             hidden = self._mcore_hidden(
                 embeds, position_ids, flash_cu_seqlens, max_seqlen
             )
-            return self._mcore_lm_head(hidden[keep])
+            return self.lm_head(hidden[keep])
         outputs = self.lm(
             inputs_embeds=embeds.unsqueeze(0),
             attention_mask=None,

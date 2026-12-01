@@ -171,42 +171,25 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 ### genrec_causal_lm_model
 
-| 参数                        | 说明                                                                                                           |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `hf_model_name_or_path`     | 可选，预训练骨干模型的 HuggingFace 模型 ID 或本地目录，默认 `Qwen/Qwen2.5-0.5B`                                |
-| `lm_backend`                | 训练后端，默认 `HUGGING_FACE`；使用 Megatron Core 时设为 `MEGATRON_CORE`                                       |
-| `common.lm_parameter_dtype` | 可选，LM 参数精度，`FP32`、`BF16` 或 `FP16`，默认 `FP32`；计算的混合精度由 `train_config.mixed_precision` 控制 |
-| `common.attn_kernel`        | 可选，注意力计算方式，默认 `"sdpa"`；MCore 支持 `"flash_attention_2"` 和 `"flash_attention_3"`                 |
-| `common.beam_widths`        | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选    |
-| `common.generated_sids_key` | 可选，预测输出列名，默认 `"generated_sids"`                                                                    |
+| 参数                               | 说明                                                                                                                                                                |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hf_model_name_or_path`            | 可选，预训练骨干模型的 HuggingFace 模型 ID 或本地目录，默认 `Qwen/Qwen2.5-0.5B`                                                                                     |
+| `common.lm_parameter_dtype`        | 可选，LM 参数精度，`FP32`、`BF16` 或 `FP16`，默认 `FP32`；计算的混合精度由 `train_config.mixed_precision` 控制                                                      |
+| `common.attn_kernel`               | 可选，注意力计算方式，默认 `"sdpa"`；`MEGATRON_CORE` 支持 `"flash_attention_2"` 和 `"flash_attention_3"`（FA3 需安装 `flash_attn_3` 且 `attention_dropout` 为 `0`） |
+| `common.lm_backend`                | 可选，训练计算后端，默认 `HUGGING_FACE`；设为 `MEGATRON_CORE` 时通过 Megatron Core 进行数据并行训练（需关闭滑动窗口注意力，并安装对应 MCore/Bridge 依赖）           |
+| `common.mcore.apply_rope_fusion`   | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，开启融合旋转位置编码                                                                                                   |
+| `common.mcore.fused_norm`          | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效（默认已使用 Transformer Engine 融合 RMSNorm 与线性层）                                                                  |
+| `common.mcore.bias_dropout_fusion` | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，融合残差连接中的偏置、dropout 和加法                                                                                   |
+| `common.beam_widths`               | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选                                                         |
+| `common.generated_sids_key`        | 可选，预测输出列名，默认 `"generated_sids"`                                                                                                                         |
 
 `hf_model_name_or_path` 指定模型 ID 时，所需配置和预训练权重会自动下载并缓存。
 
-示例使用 FP32 参数，并通过 `train_config.mixed_precision: "BF16"` 开启混合精度计算。使用 `flash_attention_2` 时，需要 NVIDIA GPU、与项目环境匹配的 FlashAttention 依赖，并将混合精度设置为 BF16 或 FP16。
+示例使用 FP32 参数，并通过 `train_config.mixed_precision: "BF16"` 开启混合精度计算。使用 `flash_attention_2` / `flash_attention_3` 时，需要 NVIDIA GPU、与项目环境匹配的 FlashAttention 依赖，并将混合精度设置为 BF16 或 FP16。
+
+当 `common.lm_backend` 为 `HUGGING_FACE` 时，会忽略 `common.mcore` 下的子选项；当 `common.lm_backend` 为 `MEGATRON_CORE` 时，支持训练和评估损失，生成 SID 或切换训练后端前需先用 `tzrec.export` 导出 HuggingFace 权重（参见[模型导出](../usage/export.md)）。
 
 模型自动计算交叉熵损失 `ce_loss`，并在评估时输出同名指标，无需额外声明 `model_config.losses` 或 `metrics`。召回的 HitRate、Recall 等指标需将预测 SID 映射为物品后，与真实物品另行计算。
-
-#### 使用 Megatron Core 训练
-
-MCore 后端通过 `Megatron-Bridge` 构建标准 MCore 骨干模型并支持数据并行训练（覆盖 Qwen2、Qwen2.5、Qwen3 及 `Megatron-Bridge` 支持的其他 Decoder-Only 架构）。请选择关闭滑动窗口注意力的模型，并在镜像中安装与 Torch/CUDA 匹配的 `megatron-core`、`megatron-bridge`、`transformer-engine` 和 FlashAttention。
-
-在现有配置中设置 `train_config.mixed_precision: "BF16"`，并将以下字段合入 `model_config.genrec_causal_lm_model`。示例使用 FlashAttention 2。`lm_backend` 为顶层开关（为 `HUGGING_FACE` 时直接走 HF 路径并忽略 `mcore` 子选项）；三个 `mcore` 开关可独立设置，省略时均为 `false`。
-
-```protobuf
-lm_backend: MEGATRON_CORE
-common {
-  attn_kernel: "flash_attention_2"
-}
-mcore {
-  apply_rope_fusion: true     # 融合旋转位置编码
-  fused_norm: false           # 默认已复用 MCore / Transformer Engine 原生融合 RMSNorm + Linear
-  bias_dropout_fusion: false  # 融合残差连接中的偏置、dropout 和加法
-}
-```
-
-使用 FlashAttention 3 时，安装 `flash_attn_3`，将 `common.attn_kernel` 改为 `"flash_attention_3"`，并确保骨干模型的 `attention_dropout` 为 `0`。FA3 可与上述开关组合使用。对于采用非单位注意力缩放的 RoPE（例如部分 YaRN 配置），MCore 使用非融合算子保留模型的缩放设置。
-
-MCore 可直接训练和评估损失。生成 SID 或切换训练后端前，先用 `tzrec.export` 导出 Hugging Face 权重。切换后端时使用导出的权重初始化模型，并重新初始化优化器。参见[模型导出](../usage/export.md)。
 
 ## 模型输出
 

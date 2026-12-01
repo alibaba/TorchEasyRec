@@ -22,11 +22,9 @@ from safetensors.torch import save_file
 from torch import distributed as dist
 from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
 
-from tzrec.models.genrec_model import _PARAM_DTYPE
 from tzrec.modules.mcore.shared_prefix_attention import (
     MCoreSharedPrefixFlashAttention,
 )
-from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.protos.module_pb2 import MCoreConfig
 from tzrec.utils.logging_util import logger
 
@@ -117,7 +115,7 @@ def _build_hf_rotary_embedding(hf_config: PretrainedConfig) -> torch.nn.Module:
 
 def build_mcore_backbone(
     target_vocab_size: int,
-    lm_parameter_dtype: int = GenRecModelConfig.FP32,
+    param_dtype: torch.dtype = torch.float32,
     attn_kernel: str = "flash_attention_2",
     mcore_cfg: Optional[MCoreConfig] = None,
     hf_model_name_or_path: Optional[str] = None,
@@ -151,7 +149,7 @@ def build_mcore_backbone(
     provider = bridge.to_megatron_provider(load_weights=False)
     base_spec_fn = provider.transformer_layer_spec
     provider.apply_overrides_and_finalize(
-        dtype=_PARAM_DTYPE[lm_parameter_dtype],
+        dtype=param_dtype,
         overrides={
             "vocab_size": target_vocab_size,
             "should_pad_vocab": False,

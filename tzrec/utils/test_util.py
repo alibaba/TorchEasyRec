@@ -28,7 +28,7 @@ from tzrec.acc.aot_utils import export_model_aot, load_model_aot
 from tzrec.models.model import BaseModel, ScriptWrapper
 from tzrec.prompt.types import CompiledPrompt
 from tzrec.protos import feature_pb2
-from tzrec.protos.models.genrec_model_pb2 import GenRecCausalLMModel, GenRecModelConfig
+from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.protos.module_pb2 import MCoreConfig
 from tzrec.protos.prompt_pb2 import PromptSlot
 from tzrec.utils.export_util import split_model
@@ -498,7 +498,7 @@ def create_genrec_test_model(
     attn_kernel: Optional[str] = None,
     model_type: str = "qwen2",
     init_seed: Optional[int] = None,
-    lm_backend: "GenRecCausalLMModel.LMBackend" = GenRecCausalLMModel.HUGGING_FACE,
+    lm_backend: "GenRecModelConfig.LMBackend" = GenRecModelConfig.HUGGING_FACE,
     mcore: Optional[MCoreConfig] = None,
 ) -> Tuple[BaseModel, CompiledPrompt]:
     """Build a GenRecCausalLMModel over a tiny backbone and a compiled prompt.
@@ -538,9 +538,9 @@ def create_genrec_test_model(
     model_config = ModelConfig()
     lm_config = model_config.genrec_causal_lm_model
     lm_config.hf_model_name_or_path = backbone
-    lm_config.lm_backend = lm_backend
+    lm_config.common.lm_backend = lm_backend
     if mcore is not None:
-        lm_config.mcore.CopyFrom(mcore)
+        lm_config.common.mcore.CopyFrom(mcore)
     lm_config.common.beam_widths.extend(beam_widths)
     if lm_parameter_dtype is not None:
         lm_config.common.lm_parameter_dtype = lm_parameter_dtype

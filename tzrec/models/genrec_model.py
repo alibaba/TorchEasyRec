@@ -30,6 +30,12 @@ from tzrec.datasets.utils import Batch
 from tzrec.features.feature import BaseFeature
 from tzrec.models.model import BaseModel
 from tzrec.modules.embedding import EmbeddingGroup
+from tzrec.modules.mcore.backbone import (
+    build_mcore_backbone,
+    load_hf_pretrained_into_mcore,
+    load_hf_state_dict_into_mcore,
+    validate_mcore_config,
+)
 from tzrec.modules.prompt_projection import PromptProjection
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
@@ -99,7 +105,7 @@ def _fx_wrapped_genrec_loss(
 
 
 class BaseGenRecModel(BaseModel):
-    """An HF backbone driven by a compiled prompt.
+    """A causal-LM backbone (HF or MCore) driven by a compiled prompt.
 
     Args:
         model_config: the model oneof.
@@ -138,18 +144,17 @@ class BaseGenRecModel(BaseModel):
 
         self._ignore_index = int(cfg.common.ignore_index)
         self.lm: nn.Module
-        self._attn_kernel: str
         # the forward picks its layout from this: only the varlen kernel reads
         # cu_seq_lens, so every other kernel has to be handed padded rows
-        self._attn_kernel = cfg.common.attn_kernel
+        self._attn_kernel: str = cfg.common.attn_kernel
+        self._use_mcore: bool = False
+        self._mcore_bridge: Any = None
         backbone_path = cfg.hf_model_name_or_path
         parameter_dtype = cfg.common.lm_parameter_dtype
         if frontend_only:
             # Preserve HF generation defaults without allocating backbone weights.
             with torch.device("meta"):
-                BaseGenRecModel.init_backbone(
-                    self, backbone_path, parameter_dtype, "eager"
-                )
+                self._init_hf_backbone(backbone_path, parameter_dtype, "eager")
         else:
             self.init_backbone(backbone_path, parameter_dtype, self._attn_kernel)
         self.init_input()
@@ -161,20 +166,13 @@ class BaseGenRecModel(BaseModel):
         )
         self.init_projections()
 
-    def init_backbone(
+    def _init_hf_backbone(
         self,
         hf_model_name_or_path: str,
         lm_parameter_dtype: int,
         attn_kernel: str,
     ) -> None:
-        """Assign ``self.lm`` from config, so HF weights load only on cold start.
-
-        Args:
-            hf_model_name_or_path: hub id or local directory naming the
-                architecture and cold-start weights.
-            lm_parameter_dtype: dtype of the LM parameters.
-            attn_kernel: transformers attn_implementation name.
-        """
+        """Assign an HF ``self.lm`` from config and resize its vocabulary."""
         config = AutoConfig.from_pretrained(hf_model_name_or_path)
         self.lm = AutoModelForCausalLM.from_config(
             config,
@@ -186,16 +184,63 @@ class BaseGenRecModel(BaseModel):
             self._prompt.sid_space.target_vocab_size, mean_resizing=False
         )
 
+    def init_backbone(
+        self,
+        hf_model_name_or_path: str,
+        lm_parameter_dtype: int,
+        attn_kernel: str,
+    ) -> None:
+        """Assign ``self.lm`` from config, using HF or MCore per ``lm_backend``.
+
+        Args:
+            hf_model_name_or_path: hub id or local directory naming the
+                architecture and cold-start weights.
+            lm_parameter_dtype: dtype of the LM parameters.
+            attn_kernel: attention implementation; MCore supports FA2 and FA3.
+        """
+        common = self._model_config.common
+        self._use_mcore = common.lm_backend == GenRecModelConfig.MEGATRON_CORE
+        validate_mcore_config(common.mcore, self._use_mcore, attn_kernel)
+        if not self._use_mcore:
+            self._mcore_bridge = None
+            self._init_hf_backbone(
+                hf_model_name_or_path, lm_parameter_dtype, attn_kernel
+            )
+            return
+        self.lm, self._mcore_bridge = build_mcore_backbone(
+            hf_model_name_or_path=hf_model_name_or_path,
+            target_vocab_size=self._prompt.sid_space.target_vocab_size,
+            param_dtype=_PARAM_DTYPE[lm_parameter_dtype],
+            attn_kernel=attn_kernel,
+            mcore_cfg=common.mcore,
+        )
+
     def input_embeddings(self) -> nn.Module:
         """Return the backbone's token embedding lookup."""
+        if self._use_mcore:
+            return self.lm.embedding.word_embeddings
         return self.lm.get_input_embeddings()
+
+    def lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Project hidden states to vocabulary logits for the active backend."""
+        if self._use_mcore:
+            out = self.lm.output_layer(hidden)
+            return out[0] if isinstance(out, tuple) else out
+        return self.lm.get_output_embeddings()(hidden)
 
     def causal_lm_loss(self, **kwargs: Any) -> torch.Tensor:
         """Score a shifted text response using the backbone's loss function."""
+        if self._use_mcore:
+            from transformers.loss.loss_utils import ForCausalLMLoss
+
+            return ForCausalLMLoss(**kwargs)
         return self.lm.loss_function(**kwargs)
 
     def load_hf_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
-        """Load resized HF backbone weights at cold start."""
+        """Load resized HF backbone weights into the active backend."""
+        if self._use_mcore:
+            load_hf_state_dict_into_mcore(self.lm, self._mcore_bridge, state)
+            return
         self.lm.load_state_dict(state)
 
     def _check_backbone_interfaces(self, hf_model_name_or_path: str) -> None:
@@ -332,6 +377,17 @@ class BaseGenRecModel(BaseModel):
     def init_from_pretrained(self) -> None:
         """Load HF weights once, on a cold start only."""
         source = self._model_config.hf_model_name_or_path
+        if self._use_mcore:
+            logger.info(
+                f"streaming pretrained weights from [{source}] into MCore backbone."
+            )
+            load_hf_pretrained_into_mcore(
+                self.lm,
+                self._mcore_bridge,
+                source=source,
+                target_vocab_size=self._prompt.sid_space.target_vocab_size,
+            )
+            return
         logger.info(f"loading pretrained weights from [{source}].")
         pretrained = AutoModelForCausalLM.from_pretrained(source)
         pretrained.resize_token_embeddings(

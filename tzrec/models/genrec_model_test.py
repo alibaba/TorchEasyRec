@@ -115,6 +115,23 @@ class BaseGenRecModelTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs a compiled prompt"):
             _create_model(model_config, [], ["answer"], compiled_prompt=None)
 
+    def test_frontend_only_builds_meta_hf_skeleton_under_mcore_config(self) -> None:
+        model_config = ModelConfig()
+        lm_config = model_config.genrec_causal_lm_model
+        lm_config.hf_model_name_or_path = os.path.join(self.test_dir, "backbone")
+        lm_config.common.beam_widths.extend([2, 2, 2])
+        lm_config.common.lm_backend = GenRecModelConfig.MEGATRON_CORE
+        model = _create_model(
+            model_config,
+            [],
+            ["answer"],
+            compiled_prompt=self.compiled_prompt,
+            for_export=True,
+        )
+        self.assertFalse(model._use_mcore)
+        self.assertIsNone(model._mcore_bridge)
+        self.assertEqual(next(model.lm.parameters()).device.type, "meta")
+
     @parameterized.expand(
         [
             ["sdpa"],

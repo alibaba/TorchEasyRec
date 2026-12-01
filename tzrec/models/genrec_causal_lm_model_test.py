@@ -42,12 +42,7 @@ from tzrec.prompt.assembler import (
     RESPONSE_LENGTHS,
     PromptAssembler,
 )
-from tzrec.protos.models.genrec_model_pb2 import (
-    GenRecCausalLMModel as CausalLMConfig,
-)
-from tzrec.protos.models.genrec_model_pb2 import (
-    GenRecModelConfig,
-)
+from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.protos.module_pb2 import MCoreConfig
 from tzrec.utils.test_util import (
     GENREC_ANSWER_CODES,
@@ -138,6 +133,7 @@ def _stub_model(lm: Optional[nn.Module] = None) -> GenRecCausalLMModel:
     model = GenRecCausalLMModel.__new__(GenRecCausalLMModel)
     nn.Module.__init__(model)
     model.lm = _CapturingLM() if lm is None else lm
+    model._use_mcore = False
     model._attn_kernel = "flash_attention_2"
     model._ignore_index = -7
     model._prompt = SimpleNamespace(prompt_plan=SimpleNamespace(logits_suffix_len=4))
@@ -747,7 +743,7 @@ class MCoreCausalLMTest(unittest.TestCase):
             self.skipTest("FlashAttention-3 is required")
         return create_genrec_test_model(
             self.test_dir,
-            lm_backend=CausalLMConfig.MEGATRON_CORE,
+            lm_backend=GenRecModelConfig.MEGATRON_CORE,
             attn_kernel=attn_kernel,
             **kwargs,
         )
