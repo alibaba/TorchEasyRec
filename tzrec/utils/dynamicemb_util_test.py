@@ -1056,6 +1056,11 @@ class RocksDBTableTest(unittest.TestCase):
         self.assertEqual(with_rc.storage.ddr, meta + expected_rc)
         self.assertEqual(with_rc.storage.hbm, memory.storage.hbm)
         self.assertEqual(with_rc.storage.ssd, memory.storage.ssd)
+        options.external_storage = RocksDBStorageFactory(BackendConfig(0, 0, 0, 0), "")
+        by_ratio = DynamicEmbTableStorage.from_options(
+            tensor, options, ratio=ratio, row_cache_ratio=0.2
+        )
+        self.assertEqual(by_ratio, with_rc)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required.")
     def test_fused_cache_matches_the_plan(self):

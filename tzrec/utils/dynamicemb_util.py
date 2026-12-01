@@ -101,6 +101,7 @@ class DynamicEmbTableStorage(NamedTuple):
         *,
         ratio: float,
         rocksdb_block_size: Optional[int] = None,
+        row_cache_ratio: Optional[float] = None,
     ) -> "DynamicEmbTableStorage":
         """Estimate the value budget and HBM, DDR and SSD costs for one shard.
 
@@ -158,6 +159,9 @@ class DynamicEmbTableStorage(NamedTuple):
             options: Candidate table options.
             ratio: Fraction of the value budget requested for HBM.
             rocksdb_block_size: Effective RocksDB SST data block size in bytes.
+            row_cache_ratio: Optional fraction of compact value bytes requested
+                for RocksDB host row cache; when ``None``, falls back to
+                ``options.external_storage.row_cache_bytes``.
         """
         caching = options.caching
         rocksdb_backing = rocksdb_util.is_rocksdb_options(options)
@@ -218,7 +222,7 @@ class DynamicEmbTableStorage(NamedTuple):
                     index = max(index, full_index)
         storage = Storage(hbm=hbm * row_bytes + index, ddr=host * row_bytes, ssd=0)
         row_cache_allocated = 0
-        row_cache_ratio = 0.0
+        realized_row_cache_ratio = 0.0
         if rocksdb_backing:
             from tzrec_ext.rocksdb import (
                 index_entry_bytes,
@@ -245,16 +249,23 @@ class DynamicEmbTableStorage(NamedTuple):
                     else {}
                 ),
             )
-            requested_row_cache = getattr(
-                options.external_storage, "row_cache_bytes", 0
-            )
+            full_val_bytes = shard_rows * val_record_bytes
+            if row_cache_ratio is not None:
+                if not 0.0 <= row_cache_ratio <= 1.0:
+                    raise ValueError(f"invalid row_cache_ratio: {row_cache_ratio}")
+                requested_row_cache = int(row_cache_ratio * full_val_bytes)
+            else:
+                requested_row_cache = getattr(
+                    options.external_storage, "row_cache_bytes", 0
+                )
             if requested_row_cache > 0:
                 row_cache_allocated = row_cache_capacity_bytes(
                     requested_row_cache, val_record_bytes, not no_eviction
                 )
-                full_val_bytes = shard_rows * val_record_bytes
                 if row_cache_allocated > 0 and full_val_bytes > 0:
-                    row_cache_ratio = min(1.0, row_cache_allocated / full_val_bytes)
+                    realized_row_cache_ratio = min(
+                        1.0, row_cache_allocated / full_val_bytes
+                    )
             storage.ddr = metadata_ddr + row_cache_allocated
             live_bytes = shard_rows * (db_row_bytes + index_bytes)
             storage.ssd = (
@@ -267,55 +278,8 @@ class DynamicEmbTableStorage(NamedTuple):
             local_hbm_for_values=budget,
             storage=storage,
             row_cache_bytes=row_cache_allocated,
-            row_cache_ratio=row_cache_ratio,
+            row_cache_ratio=realized_row_cache_ratio,
         )
-
-
-def rocksdb_row_cache_budgets(
-    tensor: torch.Tensor,
-    options: "dynamicemb.DynamicEmbTableOptions",
-    ratios: tuple[float, ...],
-) -> List[int]:
-    """Return deduplicated exact host row-cache byte budgets for a RocksDB table.
-
-    Always includes ``0`` first, followed by distinct positive budgets produced
-    by rounding each fraction of the shard's compact value bytes through
-    ``row_cache_capacity_bytes``.
-
-    Args:
-        tensor: Embedding parameter with optimizer metadata.
-        options: Candidate table options carrying per-rank ``max_capacity``.
-        ratios: Positive host row-cache byte fractions to sample.
-
-    Returns:
-        Deduplicated list of exact host row-cache budgets starting with ``0``.
-    """
-    from tzrec_ext.rocksdb import row_cache_capacity_bytes, value_record_bytes
-
-    shard_rows = options.max_capacity
-    assert shard_rows is not None
-    dim = tensor.shape[1]
-    multiplier = _get_optimizer_multipler(
-        getattr(tensor, "_optimizer_classes", [None])[0], tensor.shape, tensor.dtype
-    )
-    optimizer_state_dim = round(dim * multiplier)
-    val_record_bytes = value_record_bytes(
-        dim, optimizer_state_dim, tensor.element_size()
-    )
-    indexed = options.score_strategy != DynamicEmbScoreStrategy.NO_EVICTION
-    full_val_bytes = shard_rows * val_record_bytes
-    budgets = [0]
-    seen = {0}
-    for ratio in ratios:
-        if ratio <= 0.0:
-            continue
-        budget = row_cache_capacity_bytes(
-            int(ratio * full_val_bytes), val_record_bytes, indexed
-        )
-        if budget not in seen:
-            seen.add(budget)
-            budgets.append(budget)
-    return budgets
 
 
 def _bucket_rounded_rows(rows: int, width: int) -> int:

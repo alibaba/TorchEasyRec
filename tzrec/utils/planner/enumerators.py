@@ -10,6 +10,7 @@
 # limitations under the License.
 
 import copy
+import dataclasses
 import math
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -52,10 +53,7 @@ from torchrec.modules.embedding_modules import (
     EmbeddingCollection,
 )
 
-from tzrec.utils.dynamicemb_util import (
-    DynamicEmbTableStorage,
-    rocksdb_row_cache_budgets,
-)
+from tzrec.utils.dynamicemb_util import DynamicEmbTableStorage
 from tzrec.utils.logging_util import logger
 from tzrec.utils.planner.shard_estimators import EmbeddingStorageEstimator
 
@@ -213,27 +211,28 @@ def _emit_dynamicemb_variants(
         builtin_floor = rocksdb_floor = max(required, 1) / rows
 
     params = base_option.cache_params
-    requests: List[Tuple[bool, float, Any]]
+    requests: List[Tuple[bool, float, Any, Optional[float]]]
     rocksdb_ratios: List[float] = []
     if params is None:
-        requests = [(False, 0.0, None)]
+        requests = [(False, 0.0, None, None)]
         requests.extend(
-            (False, r, None)
+            (False, r, None, None)
             for r in _dynamicemb_partial_ratios(min(builtin_floor, 0.1))
         )
         requests.extend(
-            (True, r, None) for r in _dynamicemb_partial_ratios(max(builtin_floor, 0.1))
+            (True, r, None, None)
+            for r in _dynamicemb_partial_ratios(max(builtin_floor, 0.1))
         )
-        requests.append((False, 1.0, None))
+        requests.append((False, 1.0, None, None))
         if allow_rocksdb and rocksdb_floor <= 0.5:
             rocksdb_ratios = sorted(
                 set(np.geomspace(rocksdb_floor, 0.5, num=10).tolist())
             )
     else:
         ratio = float(params.load_factor)
-        requests = [(False, ratio, None)]
+        requests = [(False, ratio, None, None)]
         if 0 < ratio < 1:
-            requests.append((True, ratio, None))
+            requests.append((True, ratio, None, None))
             rocksdb_ratios = [ratio]
 
     strategy_name = getattr(options.score_strategy, "name", None)
@@ -244,28 +243,32 @@ def _emit_dynamicemb_variants(
     ):
         from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
 
+        factory = RocksDBStorageFactory(None, base_option.fqn)
         use_row_cache = allow_rocksdb_row_cache and (
             not rocksdb_row_cache_indexed_only or strategy_name != "NO_EVICTION"
         )
-        row_cache_budgets = (
-            rocksdb_row_cache_budgets(tensor, options, _ROCKSDB_ROW_CACHE_RATIOS)
-            if use_row_cache
-            else [0]
+        row_cache_ratios = (
+            (0.0, *_ROCKSDB_ROW_CACHE_RATIOS) if use_row_cache else (0.0,)
         )
-        for row_cache_bytes in row_cache_budgets:
-            factory = RocksDBStorageFactory(
-                None, base_option.fqn, row_cache_bytes=row_cache_bytes
-            )
-            requests.extend((True, ratio, factory) for ratio in rocksdb_ratios)
+        requests.extend(
+            (True, ratio, factory, rc_ratio)
+            for rc_ratio in row_cache_ratios
+            for ratio in rocksdb_ratios
+        )
 
     candidates = []
     seen = set()
-    for caching, requested, external_storage in requests:
+    seen_rocksdb: set[Tuple[float, int]] = set()
+    for caching, requested, external_storage, rc_ratio in requests:
         options.caching = caching
         options.external_storage = external_storage
         ratio = requested
         dynamicemb_storage = DynamicEmbTableStorage.from_options(
-            tensor, options, ratio=ratio, rocksdb_block_size=rocksdb_block_size
+            tensor,
+            options,
+            ratio=ratio,
+            rocksdb_block_size=rocksdb_block_size,
+            row_cache_ratio=rc_ratio,
         )
         if ratio > 0 and dynamicemb_storage.local_hbm_for_values == 0:
             if options.caching:
@@ -285,7 +288,12 @@ def _emit_dynamicemb_variants(
             )
         if options.caching and dynamicemb_storage.resident_rows < required:
             continue
-        if params is None and external_storage is None:
+        if external_storage is not None:
+            rocksdb_key = (requested, dynamicemb_storage.row_cache_bytes)
+            if rocksdb_key in seen_rocksdb:
+                continue
+            seen_rocksdb.add(rocksdb_key)
+        elif params is None:
             endpoint = ratio if ratio in (0, 1) else None
             key = (
                 options.caching,
@@ -308,6 +316,11 @@ def _emit_dynamicemb_variants(
         else:
             allocated = ratio
         option = copy.deepcopy(template)
+        if external_storage is not None and dynamicemb_storage.row_cache_bytes > 0:
+            option.dynamicemb_options.external_storage = dataclasses.replace(
+                external_storage,
+                row_cache_bytes=dynamicemb_storage.row_cache_bytes,
+            )
         option.cache_params = CacheParams(
             load_factor=allocated, stats=params.stats if params else None
         )
