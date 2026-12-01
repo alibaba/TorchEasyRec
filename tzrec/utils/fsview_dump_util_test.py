@@ -1051,6 +1051,400 @@ class FsviewDumpUtilTest(unittest.TestCase):
         with open(os.path.join(remote_backing, SPARSE_FS_DUMP_DIR, CURRENT_JSON)) as f:
             self.assertEqual(json.load(f)["version"], payload["version"])
 
+    def _write_full_model_pipeline_config(
+        self,
+        path: str,
+        quant_type: int = train_pb2.DELTA_EMBEDDING_QUANT_NONE,
+    ) -> None:
+        from google.protobuf import text_format
+
+        cfg_text = """
+        train_input_path: "dummy"
+        eval_input_path: "dummy"
+        data_config {
+            batch_size: 4
+            dataset_type: ParquetDataset
+            fg_mode: FG_NORMAL
+            label_fields: "clk"
+        }
+        train_config {
+            sparse_optimizer {
+                adam_optimizer { lr: 0.001 }
+                constant_learning_rate {}
+            }
+            dense_optimizer {
+                adam_optimizer { lr: 0.001 }
+                constant_learning_rate {}
+            }
+            num_epochs: 1
+            delta_embedding_dump_config {
+                paired_dump_interval_steps: 100
+                feature_store_config {
+                    region: "cn-test"
+                    project_name: "proj_test"
+                    feature_view_name: "fv_test"
+                    version: "ol_full_v1"
+                    max_workers: 2
+                }
+            }
+        }
+        feature_configs {
+            id_feature {
+                feature_name: "user_stat"
+                expression: "user:user_stat"
+                embedding_name: "stat_tbl"
+                num_buckets: 4
+                embedding_dim: 4
+                pooling: "sum"
+            }
+        }
+        feature_configs {
+            id_feature {
+                feature_name: "item_dyn"
+                expression: "item:item_dyn"
+                embedding_name: "dyn_a"
+                embedding_dim: 4
+                pooling: "mean"
+                weighted: true
+                use_weight: true
+                dynamicemb {
+                    max_capacity: 1024
+                }
+            }
+        }
+        feature_configs {
+            sequence_feature {
+                sequence_name: "click_seq"
+                sequence_length: 5
+                sequence_delim: ";"
+                features {
+                    id_feature {
+                        feature_name: "seq_cat"
+                        expression: "user:seq_cat"
+                        embedding_name: "dyn_seq"
+                        embedding_dim: 2
+                        dynamicemb {
+                            max_capacity: 1024
+                        }
+                    }
+                }
+            }
+        }
+        model_config {
+            feature_groups {
+                group_name: "all"
+                feature_names: "user_stat"
+                feature_names: "item_dyn"
+                group_type: DEEP
+                sequence_groups {
+                    group_name: "seq"
+                    feature_names: "click_seq__seq_cat"
+                }
+                sequence_encoders {
+                    pooling_encoder { input: "seq" }
+                }
+            }
+            multi_tower {
+                towers {
+                    input: "all"
+                    mlp { hidden_units: [8] }
+                }
+                final { hidden_units: [4] }
+            }
+            metrics { auc {} }
+            losses { binary_cross_entropy {} }
+        }
+        """
+        cfg = pipeline_pb2.EasyRecConfig()
+        text_format.Parse(cfg_text, cfg)
+        cfg.model_dir = os.path.dirname(path)
+        cfg.train_config.delta_embedding_dump_config.quant_type = quant_type
+        config_util.save_message(cfg, path)
+
+    def test_direct_dump_without_baseline_sparse_dir_and_evicted_keys(self) -> None:
+        model_dir = os.path.join(self.test_dir, "model_no_sparse")
+        os.makedirs(model_dir, exist_ok=True)
+        config_path = os.path.join(self.test_dir, "pipeline_full.config")
+        self._write_full_model_pipeline_config(config_path)
+
+        # Exported model_dir has model_acc.json & dense_meta.json, NO sparse/ dir!
+        with open(os.path.join(model_dir, "model_acc.json"), "w") as f:
+            json.dump(
+                {"SPARSE_INT64": "1", "INPUT_TILE": "3", "DISTRIBUTED_EMBEDDING": "1"},
+                f,
+            )
+        with open(os.path.join(model_dir, "dense_meta.json"), "w") as f:
+            json.dump(
+                {
+                    "all__ebc": ["item_dyn__ebc"],
+                    "all__ebc_user": ["user_stat__ebc"],
+                    "seq.sequence__ec": ["click_seq__seq_cat__ec"],
+                },
+                f,
+            )
+        self.assertFalse(os.path.exists(os.path.join(model_dir, "sparse")))
+
+        stat_fqn = (
+            "model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.stat_tbl"
+        )
+        dyn_a_fqn = "model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.dyn_a"
+        dyn_seq_fqn = (
+            "model.embedding_group.seq_emb_impls.__BASE__.ec_dict.2.embeddings.dyn_seq"
+        )
+
+        shards = {
+            0: [
+                # Initial full upload + updates + eviction tombstones:
+                # - key 1: untouched ([1,1,1,1], score=10)
+                # - key 2: updated ([2,2,2,2] -> [22,22,22,22], score=220)
+                # - key 3: inserted ([3,3,3,3]) then evicted ([0,0,0,0]) -> DROPPED
+                _make_arrow_batch(
+                    [stat_fqn, dyn_a_fqn, dyn_a_fqn, dyn_a_fqn],
+                    [1, 1, 2, 3],
+                    np.array(
+                        [
+                            [11.0, 11.0, 11.0, 11.0],
+                            [1.0, 1.0, 1.0, 1.0],
+                            [2.0, 2.0, 2.0, 2.0],
+                            [3.0, 3.0, 3.0, 3.0],
+                        ],
+                        dtype=np.float32,
+                    ),
+                    scores=[None, 10, 20, 30],
+                ),
+                _make_arrow_batch(
+                    [dyn_a_fqn, dyn_a_fqn],
+                    [2, 3],
+                    np.array(
+                        [[22.0, 22.0, 22.0, 22.0], [0.0, 0.0, 0.0, 0.0]],
+                        dtype=np.float32,
+                    ),
+                    scores=[220, 0],
+                ),
+            ],
+            1: [
+                # - key 4: inserted -> evicted (tombstone) -> re-inserted -> KEPT
+                # - dyn_seq key 99: inserted -> evicted -> table has 0 surviving keys!
+                # - stat_tbl key 3: all-zero static row -> KEPT as 0.0
+                _make_arrow_batch(
+                    [dyn_a_fqn, dyn_a_fqn, dyn_a_fqn],
+                    [4, 4, 4],
+                    np.array(
+                        [
+                            [4.0, 4.0, 4.0, 4.0],
+                            [0.0, 0.0, 0.0, 0.0],
+                            [44.0, 44.0, 44.0, 44.0],
+                        ],
+                        dtype=np.float32,
+                    ),
+                    scores=[40, 0, 440],
+                ),
+                _make_arrow_batch(
+                    [dyn_seq_fqn, dyn_seq_fqn],
+                    [99, 99],
+                    np.array([[9.0, 9.0], [0.0, 0.0]], dtype=np.float32),
+                    scores=[90, 0],
+                ),
+                _make_arrow_batch(
+                    [stat_fqn],
+                    [3],
+                    np.array([[0.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+                    scores=[None],
+                ),
+            ],
+        }
+        view = _FakeDynamicEmbeddingView(
+            shards,
+            embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
+            additional_fields={"score": "INT64"},
+            server_now_ms=888_000,
+        )
+        with mock.patch.object(
+            fsview_dump_util, "_open_feature_view", return_value=(view, True)
+        ):
+            payload = dump_fsview(config_path, model_dir)
+
+        assert payload is not None
+        self.assertEqual(payload["end_ts"], 888_000)
+        vdir = os.path.join(
+            model_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, payload["version"]
+        )
+        with open(os.path.join(vdir, META_JSON)) as f:
+            dmeta = json.load(f)
+        self.assertFalse(dmeta["has_baseline_sparse"])
+        self.assertEqual(dmeta["num_dynamic_parts"], 2)
+
+        with open(os.path.join(vdir, "sparse_embedding.json")) as f:
+            emb_meta = json.load(f)
+        with open(os.path.join(vdir, "sparse_features.json")) as f:
+            feat_meta = json.load(f)
+
+        self.assertEqual(
+            feat_meta["item_dyn__ebc"],
+            {"embedding_name": dyn_a_fqn, "pooling": "MEAN", "use_weight": True},
+        )
+        self.assertEqual(
+            feat_meta["user_stat__ebc"],
+            {"embedding_name": stat_fqn, "pooling": "SUM", "use_weight": False},
+        )
+        self.assertEqual(
+            feat_meta["click_seq__seq_cat__ec"],
+            {"embedding_name": dyn_seq_fqn, "pooling": "NONE", "use_weight": False},
+        )
+        self.assertEqual(emb_meta[dyn_a_fqn]["shape"], [3, 4])
+        self.assertEqual(emb_meta[dyn_a_fqn]["memory"], 3 * 16)
+        self.assertEqual(emb_meta[dyn_seq_fqn]["shape"], [0, 2])
+        self.assertEqual(emb_meta[dyn_seq_fqn]["memory"], 0)
+
+        merged_dyn = _collect_dynamic_entries(vdir)
+        dyn_a_rows = {
+            int(k): (v, int(s))
+            for k, v, s in zip(
+                merged_dyn[dyn_a_fqn]["keys"],
+                merged_dyn[dyn_a_fqn]["values"],
+                merged_dyn[dyn_a_fqn]["scores"],
+            )
+        }
+        # Key 3 (evicted) must be absent; key 4 (evicted then re-inserted) kept!
+        self.assertEqual(set(dyn_a_rows.keys()), {1, 2, 4})
+        np.testing.assert_allclose(dyn_a_rows[2][0], [22.0, 22.0, 22.0, 22.0])
+        self.assertEqual(dyn_a_rows[2][1], 220)
+        np.testing.assert_allclose(dyn_a_rows[4][0], [44.0, 44.0, 44.0, 44.0])
+        self.assertEqual(dyn_a_rows[4][1], 440)
+        self.assertEqual(len(merged_dyn[dyn_seq_fqn]["keys"]), 0)
+
+        with np.load(os.path.join(vdir, "sparse_embeddings-00-of-01.npz")) as st:
+            stat = st[stat_fqn]
+            expected_stat = np.zeros((4, 4), dtype=np.float32)
+            expected_stat[1] = 11.0
+            np.testing.assert_allclose(stat, expected_stat)
+
+    def test_direct_dump_quantized_oss_no_sparse_and_corrupt_partial_guard(
+        self,
+    ) -> None:
+        remote_backing = os.path.join(
+            self.test_dir, "fake_oss_q", "exp_model_no_sparse"
+        )
+        os.makedirs(remote_backing, exist_ok=True)
+        with open(os.path.join(remote_backing, "model_acc.json"), "w") as f:
+            json.dump(
+                {
+                    "SPARSE_INT64": "1",
+                    "INPUT_TILE": "3",
+                    "DISTRIBUTED_EMBEDDING": "1",
+                    "DIST_QUANT": "INT8",
+                },
+                f,
+            )
+        cfg_path = os.path.join(self.test_dir, "pipeline_q_full.config")
+        self._write_full_model_pipeline_config(
+            cfg_path, quant_type=train_pb2.DELTA_EMBEDDING_QUANT_INT8
+        )
+
+        class _LocalBackedRemoteFS:
+            def _map(self, uri: str) -> str:
+                assert uri.startswith("oss://q-bucket/")
+                return os.path.join(self.root, uri[len("oss://q-bucket/") :])
+
+            def __init__(self, root: str) -> None:
+                self.root = root
+
+            def exists(self, uri: str) -> bool:
+                return os.path.exists(self._map(uri))
+
+            def ls(self, uri: str, detail: bool = False) -> List[str]:
+                p = self._map(uri)
+                return [f"{uri.rstrip('/')}/{name}" for name in sorted(os.listdir(p))]
+
+            def makedirs(self, uri: str, exist_ok: bool = False) -> None:
+                os.makedirs(self._map(uri), exist_ok=exist_ok)
+
+            def open(self, uri: str, mode: str = "rb") -> Any:
+                p = self._map(uri)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                return open(p, mode)
+
+            def rm(self, uri: str, recursive: bool = False) -> None:
+                p = self._map(uri)
+                if recursive and os.path.isdir(p):
+                    shutil.rmtree(p)
+                else:
+                    os.remove(p)
+
+        fake_fs = _LocalBackedRemoteFS(self.test_dir)
+
+        def _fake_url_to_fs(path: str) -> Any:
+            if isinstance(path, str) and path.startswith("oss://"):
+                return fake_fs, path
+            return None, path
+
+        def _make_q_row(codes: List[int], scale: float, offset: float) -> np.ndarray:
+            dim = len(codes)
+            arr = np.empty(dim + 4, dtype=np.uint8)
+            arr[:dim] = np.array(codes, dtype=np.uint8)
+            arr[dim : dim + 2] = np.array([scale], dtype=np.float16).view(np.uint8)
+            arr[dim + 2 : dim + 4] = np.array([offset], dtype=np.float16).view(np.uint8)
+            return arr
+
+        dyn_a_fqn = "model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.dyn_a"
+        # key 10 inserted then quantized-tombstoned -> evicted!
+        # key 20 codes=0, offset=0.25 -> live!
+        q_rows = np.stack(
+            [
+                _make_q_row([1, 2, 3, 4], 0.5, -1.0),
+                _make_q_row([0, 0, 0, 0], 1.0, 0.0),
+                _make_q_row([0, 0, 0, 0], 1.0, 0.25),
+            ],
+            axis=0,
+        )
+        view = _FakeDynamicEmbeddingView(
+            {0: [_make_arrow_batch([dyn_a_fqn] * 3, [10, 10, 20], q_rows)]},
+            embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_UINT8,
+            additional_fields={},
+            server_now_ms=999_000,
+        )
+        with (
+            mock.patch.object(
+                fsview_dump_util.filesystem_util,
+                "url_to_fs",
+                side_effect=_fake_url_to_fs,
+            ),
+            mock.patch.object(
+                fsview_dump_util, "_open_feature_view", return_value=(view, False)
+            ),
+        ):
+            payload = dump_fsview(
+                cfg_path,
+                "oss://q-bucket/fake_oss_q/exp_model_no_sparse",
+            )
+
+        assert payload is not None
+        remote_vdir = os.path.join(
+            remote_backing, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, payload["version"]
+        )
+        merged = _collect_dynamic_entries(remote_vdir)[dyn_a_fqn]
+        self.assertEqual(merged["keys"].tolist(), [20])
+        self.assertEqual(merged["scores"].tolist(), [1])
+        np.testing.assert_array_equal(merged["values"][0], q_rows[2])
+        with open(os.path.join(remote_vdir, "sparse_embedding.json")) as f:
+            q_meta = json.load(f)[dyn_a_fqn]
+        self.assertEqual(q_meta["shape"], [1, 4])
+        self.assertEqual(q_meta["storage_shape"], [1, 8])
+        self.assertEqual(q_meta["memory"], 8)
+
+        # Partial/corrupt baseline (static NPZ exists, dynamic NPZ missing) must fail!
+        corrupt_dir = os.path.join(self.test_dir, "model_corrupt_partial")
+        _create_fp32_baseline(corrupt_dir)
+        for name in os.listdir(os.path.join(corrupt_dir, "sparse")):
+            if name.startswith("sparse_dynamic_embedding-"):
+                os.remove(os.path.join(corrupt_dir, "sparse", name))
+        plain_cfg = os.path.join(self.test_dir, "pipeline_plain.config")
+        _write_pipeline_config(plain_cfg)
+        with self.assertRaisesRegex(
+            FileNotFoundError, "sparse_dynamic_embedding-\\*\\.npz"
+        ):
+            dump_fsview(plain_cfg, corrupt_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

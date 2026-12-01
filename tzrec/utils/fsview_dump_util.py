@@ -45,6 +45,7 @@ from tzrec.utils.quant_util import (
     DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES,
     DISTRIBUTED_SPARSE_QUANT_STORAGE_DTYPE,
     DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS,
+    distributed_quantize_embeddings,
 )
 from tzrec.utils.sparse_embedding_contract import SPARSE_EMBEDDING_INVALID_KEY
 
@@ -257,30 +258,19 @@ def _list_sorted_npz_files(sparse_dir: str, pattern: re.Pattern[str]) -> List[st
     return [os.path.join(sparse_dir, name) for name in names]
 
 
-def _load_baseline_contract(
-    base_sparse_dir: str,
-    is_quantized: bool,
-) -> Tuple[
-    Dict[str, Any],
-    Dict[str, Any],
-    Dict[str, _TableSpec],
-    List[str],
-    List[str],
-]:
-    """Load and validate baseline sparse metadata and NPZ shard files."""
-    if not os.path.isdir(base_sparse_dir):
-        raise FileNotFoundError(
-            f"Baseline sparse directory does not exist: {base_sparse_dir}"
-        )
-    emb_json_path = os.path.join(base_sparse_dir, "sparse_embedding.json")
-    feat_json_path = os.path.join(base_sparse_dir, "sparse_features.json")
-    with open(emb_json_path) as f:
-        base_emb_meta = json.load(f)
-    with open(feat_json_path) as f:
-        base_feat_meta = json.load(f)
-    if not isinstance(base_emb_meta, dict) or not isinstance(base_feat_meta, dict):
-        raise ValueError("Baseline sparse_embedding.json/sparse_features.json invalid")
+def _has_non_empty_npz(npz_files: Sequence[str]) -> bool:
+    """Return True if at least one NPZ archive contains a .npy array entry."""
+    for path in npz_files:
+        with zipfile.ZipFile(path, "r") as zf:
+            if any(name.endswith(".npy") for name in zf.namelist()):
+                return True
+    return False
 
+
+def _parse_table_specs(
+    base_emb_meta: Mapping[str, Any], is_quantized: bool
+) -> Dict[str, _TableSpec]:
+    """Validate sparse_embedding.json entries and construct per-table specs."""
     expected_quant_format = DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0]
     table_specs: Dict[str, _TableSpec] = {}
     for idx, (name, meta) in enumerate(base_emb_meta.items()):
@@ -355,29 +345,402 @@ def _load_baseline_contract(
             default_value_name=default_value_name,
             quantized=is_quantized,
         )
+    return table_specs
 
-    base_static_files = _list_sorted_npz_files(base_sparse_dir, _STATIC_NPZ_PATTERN)
-    base_dynamic_files = _list_sorted_npz_files(base_sparse_dir, _DYNAMIC_NPZ_PATTERN)
-    if (
-        any(not spec.is_dynamic for spec in table_specs.values())
-        and not base_static_files
-    ):
-        raise FileNotFoundError(
-            f"Baseline static tables declared but no sparse_embeddings-*.npz in "
-            f"{base_sparse_dir}"
-        )
-    if any(spec.is_dynamic for spec in table_specs.values()) and not base_dynamic_files:
-        raise FileNotFoundError(
-            f"Baseline dynamic tables declared but no sparse_dynamic_embedding-*.npz "
-            f"in {base_sparse_dir}"
-        )
-    return (
-        base_emb_meta,
-        base_feat_meta,
-        table_specs,
-        base_static_files,
-        base_dynamic_files,
+
+def _infer_sparse_metadata_from_config(
+    pipeline_config: Any,
+    working_model_dir: str,
+    is_quantized: bool,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Derive sparse_embedding.json and sparse_features.json from pipeline_config."""
+    from collections import defaultdict
+
+    from torchrec.types import DataType
+
+    from tzrec.acc import utils as acc_utils
+    from tzrec.main import _compile_prompt, _create_features, _create_model
+    from tzrec.models.genrec_model import BaseGenRecModel, GenRecFrontEnd
+    from tzrec.models.match_model import (
+        MatchModel,
+        MatchTower,
+        MatchTowerWoEG,
+        TowerWoEGWrapper,
+        TowerWrapper,
     )
+    from tzrec.models.model import ScriptWrapper
+    from tzrec.models.tdm import TDM, TDMEmbedding
+    from tzrec.modules.embedding import EmbeddingGroup
+    from tzrec.utils import checkpoint_util
+    from tzrec.utils.export_util import (
+        _get_sparse_table_to_embedding_info,
+        _get_zch_export_tables,
+        ensure_input_tile_for_distributed_embedding,
+    )
+
+    acc_json_path = os.path.join(working_model_dir, "model_acc.json")
+    explicit_input_tile: Optional[str] = None
+    if os.path.isfile(acc_json_path):
+        with open(acc_json_path) as f:
+            acc_cfg = json.load(f)
+        if isinstance(acc_cfg, dict):
+            dist_quant = str(acc_cfg.get("DIST_QUANT", "")).strip().upper()
+            acc_is_quant = dist_quant == "INT8"
+            if acc_is_quant != is_quantized:
+                raise ValueError(
+                    f"Quantization mismatch between model_acc.json "
+                    f"(DIST_QUANT={dist_quant!r}) and delta_embedding_dump_config "
+                    f"(is_quantized={is_quantized})"
+                )
+            if "INPUT_TILE" in acc_cfg and acc_cfg["INPUT_TILE"] is not None:
+                explicit_input_tile = str(acc_cfg["INPUT_TILE"])
+
+    _, base_tile = ensure_input_tile_for_distributed_embedding(
+        pipeline_config,
+        use_distributed_embedding=True,
+        input_tile=explicit_input_tile,
+    )
+    with acc_utils.export_env_scope(
+        use_distributed_embedding=True,
+        input_tile=base_tile,
+        world_size=1,
+        rank=0,
+    ):
+        features = _create_features(
+            list(pipeline_config.feature_configs), pipeline_config.data_config
+        )
+        compiled_prompt = _compile_prompt(pipeline_config, features)
+
+    _, model_input_tile = ensure_input_tile_for_distributed_embedding(
+        pipeline_config,
+        features=features,
+        use_distributed_embedding=True,
+        input_tile=explicit_input_tile,
+    )
+    model_oneof = pipeline_config.model_config.WhichOneof("model")
+    create_input_tile = "0" if model_oneof == "match_model" else model_input_tile
+    is_genrec = model_oneof == "genrec_causal_lm_model" or pipeline_config.HasField(
+        "prompt_config"
+    )
+    dev_ctx: Any = torch.device("meta") if is_genrec else contextlib.nullcontext()
+    with (
+        dev_ctx,
+        acc_utils.export_env_scope(
+            use_distributed_embedding=True,
+            input_tile=create_input_tile,
+            world_size=1,
+            rank=0,
+        ),
+    ):
+        raw_model = _create_model(
+            pipeline_config.model_config,
+            features,
+            list(pipeline_config.data_config.label_fields),
+            sampler_type=None,
+            compiled_prompt=compiled_prompt,
+        )
+        raw_model.set_is_inference(True)
+        wrapped: Any = ScriptWrapper(raw_model)
+
+    target_module: Any = wrapped
+    leaf_dir = os.path.basename(os.path.normpath(working_model_dir))
+    if isinstance(wrapped.model, MatchModel):
+        tower_key = f"{leaf_dir}_tower"
+        matched = None
+        for name, module in wrapped.model.named_children():
+            if isinstance(module, (MatchTower, MatchTowerWoEG)) and name == tower_key:
+                matched = (name, module)
+                break
+        if matched is None:
+            raise ValueError(
+                "MatchModel dump_fsview without baseline sparse requires model_dir "
+                f"ending in tower name ('user' or 'item'), got {working_model_dir!r}"
+            )
+        t_name, t_mod = matched
+        _, tower_tile = ensure_input_tile_for_distributed_embedding(
+            pipeline_config,
+            model=t_mod,
+            features=getattr(t_mod, "features", None),
+            use_distributed_embedding=True,
+            input_tile=explicit_input_tile,
+        )
+        t_cls = TowerWrapper if isinstance(t_mod, MatchTower) else TowerWoEGWrapper
+        with acc_utils.export_env_scope(
+            use_distributed_embedding=True,
+            input_tile=tower_tile,
+            world_size=1,
+            rank=0,
+        ):
+            target_module = ScriptWrapper(t_cls(t_mod, t_name))
+    elif isinstance(wrapped.model, TDM) and leaf_dir == "embedding":
+        for name, module in wrapped.model.named_children():
+            if isinstance(module, EmbeddingGroup):
+                with acc_utils.export_env_scope(
+                    use_distributed_embedding=True,
+                    input_tile=model_input_tile,
+                    world_size=1,
+                    rank=0,
+                ):
+                    target_module = ScriptWrapper(TDMEmbedding(module, name))
+                break
+    elif isinstance(wrapped.model, BaseGenRecModel):
+        with acc_utils.export_env_scope(
+            use_distributed_embedding=True,
+            input_tile=model_input_tile,
+            world_size=1,
+            rank=0,
+        ):
+            target_module = ScriptWrapper(GenRecFrontEnd(wrapped.model))
+
+    target_features = getattr(target_module, "features", None) or features
+    name_to_feature = {feat.name: feat for feat in target_features}
+    bag_infos, embedding_infos = _get_sparse_table_to_embedding_info(target_module)
+
+    def _shared_feature_names(table_infos: Mapping[str, Any]) -> set[str]:
+        by_feat: Dict[str, set[str]] = defaultdict(set)
+        for table_fqn, info in table_infos.items():
+            exp_name = checkpoint_util.remap_input_tile_user_key(table_fqn)
+            for fname in info.feature_names:
+                by_feat[fname].add(exp_name)
+        return {fname for fname, tnames in by_feat.items() if len(tnames) > 1}
+
+    shared_ec = _shared_feature_names(embedding_infos)
+    shared_ebc = _shared_feature_names(bag_infos)
+
+    emb_name_to_dim: Dict[str, int] = {}
+    emb_name_to_info: Dict[str, Any] = {}
+    emb_name_to_feat_impl: Dict[str, List[str]] = {}
+    feat_meta: Dict[str, Any] = {}
+
+    for table_fqn, info in embedding_infos.items():
+        exp_name = checkpoint_util.remap_input_tile_user_key(table_fqn)
+        emb_name_to_dim.setdefault(exp_name, int(info.embedding_dim))
+        emb_name_to_info.setdefault(exp_name, info)
+        impl_list = emb_name_to_feat_impl.setdefault(exp_name, [])
+        for fname in info.feature_names:
+            fkey = f"{fname}@{info.name}" if fname in shared_ec else fname
+            f_impl = f"{fkey}__ec"
+            if f_impl not in impl_list:
+                impl_list.append(f_impl)
+            feat_meta[f_impl] = {
+                "embedding_name": exp_name,
+                "pooling": "NONE",
+                "use_weight": False,
+            }
+
+    for table_fqn, info in bag_infos.items():
+        exp_name = checkpoint_util.remap_input_tile_user_key(table_fqn)
+        emb_name_to_dim.setdefault(exp_name, int(info.embedding_dim))
+        emb_name_to_info.setdefault(exp_name, info)
+        impl_list = emb_name_to_feat_impl.setdefault(exp_name, [])
+        for fname in info.feature_names:
+            if fname not in name_to_feature:
+                raise ValueError(
+                    f"Sparse feature {fname!r} in table {exp_name!r} is absent "
+                    "from model features"
+                )
+            fkey = f"{fname}@{info.name}" if fname in shared_ebc else fname
+            f_impl = f"{fkey}__ebc"
+            if f_impl not in impl_list:
+                impl_list.append(f_impl)
+            feat_obj = name_to_feature[fname]
+            feat_meta[f_impl] = {
+                "embedding_name": exp_name,
+                "pooling": feat_obj.pooling_type.name,
+                "use_weight": bool(feat_obj.use_weight),
+            }
+
+    zch_tables = _get_zch_export_tables(target_module, emb_name_to_dim)
+    if zch_tables:
+        raise FileNotFoundError(
+            "ZCH tables export trained default_value rows only in baseline sparse "
+            "NPZs; cannot dump without baseline sparse data: "
+            + ", ".join(sorted(zch_tables))
+        )
+
+    quant_format = DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0]
+    emb_meta: Dict[str, Any] = {}
+    for exp_name, impl_list in emb_name_to_feat_impl.items():
+        info = emb_name_to_info[exp_name]
+        dim = int(info.embedding_dim)
+        is_dyn = bool(getattr(info, "use_dynamicemb", False))
+        rows = 0 if is_dyn else int(info.num_embeddings)
+        t_meta: Dict[str, Any] = {
+            "feat_name_impl": impl_list,
+            "dense": False,
+            "is_dynamic": is_dyn,
+            "dimension": dim,
+        }
+        if is_quantized:
+            row_bytes = dim + DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES
+            if row_bytes % 2 != 0:
+                raise ValueError(
+                    f"Quantized sparse table {exp_name!r} requires even "
+                    f"embedding_dim, got {dim}"
+                )
+            t_meta.update(
+                {
+                    "dtype": quant_format,
+                    "storage_dtype": DISTRIBUTED_SPARSE_QUANT_STORAGE_DTYPE,
+                    "storage_shape": [rows, row_bytes],
+                    "row_bytes": row_bytes,
+                    "memory": rows * row_bytes,
+                    "shape": [rows, dim],
+                    "quant": {
+                        "enabled": True,
+                        "format": quant_format,
+                        "scale_offset_dtype": "float16",
+                        "output_dtype": "float16",
+                    },
+                }
+            )
+        else:
+            dtype_str = (
+                "float16"
+                if (not is_dyn and getattr(info, "data_type", None) == DataType.FP16)
+                else "float32"
+            )
+            elem_bytes = 2 if dtype_str == "float16" else 4
+            t_meta.update(
+                {
+                    "dtype": dtype_str,
+                    "memory": rows * dim * elem_bytes,
+                    "shape": [rows, dim],
+                }
+            )
+        if is_dyn:
+            t_meta.update(
+                {
+                    "key_dtype": "int64",
+                    "score_dtype": "int64",
+                    "key_name": f"{exp_name}.keys",
+                    "value_name": f"{exp_name}.values",
+                    "score_name": f"{exp_name}.scores",
+                }
+            )
+        emb_meta[exp_name] = t_meta
+
+    dense_meta_path = os.path.join(working_model_dir, "dense_meta.json")
+    if os.path.isfile(dense_meta_path):
+        with open(dense_meta_path) as f:
+            dense_meta = json.load(f)
+        if isinstance(dense_meta, dict):
+            for grp_feats in dense_meta.values():
+                if not isinstance(grp_feats, list):
+                    continue
+                for f_impl in grp_feats:
+                    if not isinstance(f_impl, str) or f_impl.endswith("__lengths"):
+                        continue
+                    if (
+                        f_impl.endswith("__ebc") or f_impl.endswith("__ec")
+                    ) and f_impl not in feat_meta:
+                        raise ValueError(
+                            f"dense_meta.json references sparse feature {f_impl!r} "
+                            "absent from pipeline_config sparse features"
+                        )
+    return emb_meta, feat_meta
+
+
+def _resolve_sparse_contract(
+    working_model_dir: str,
+    pipeline_config: Any,
+    is_quantized: bool,
+) -> Tuple[
+    Dict[str, Any],
+    Dict[str, Any],
+    Dict[str, _TableSpec],
+    List[str],
+    List[str],
+    bool,
+]:
+    """Resolve sparse metadata and optional baseline NPZ files."""
+    base_sparse_dir = os.path.join(working_model_dir, "sparse")
+    raw_static_files = _list_sorted_npz_files(base_sparse_dir, _STATIC_NPZ_PATTERN)
+    base_dynamic_files = _list_sorted_npz_files(base_sparse_dir, _DYNAMIC_NPZ_PATTERN)
+    has_static_npz = _has_non_empty_npz(raw_static_files)
+    has_dynamic_npz = len(base_dynamic_files) > 0
+    has_baseline = has_static_npz or has_dynamic_npz
+
+    emb_json_path = os.path.join(base_sparse_dir, "sparse_embedding.json")
+    feat_json_path = os.path.join(base_sparse_dir, "sparse_features.json")
+    has_emb_json = os.path.isfile(emb_json_path)
+    has_feat_json = os.path.isfile(feat_json_path)
+
+    if has_baseline:
+        if not has_emb_json or not has_feat_json:
+            raise FileNotFoundError(
+                f"Baseline sparse metadata missing in {base_sparse_dir}"
+            )
+        with open(emb_json_path) as f:
+            base_emb_meta = json.load(f)
+        with open(feat_json_path) as f:
+            base_feat_meta = json.load(f)
+        if not isinstance(base_emb_meta, dict) or not isinstance(base_feat_meta, dict):
+            raise ValueError(
+                "Baseline sparse_embedding.json/sparse_features.json invalid"
+            )
+        table_specs = _parse_table_specs(base_emb_meta, is_quantized)
+        if not table_specs:
+            raise ValueError("No sparse embedding tables declared in baseline metadata")
+        if (
+            any(
+                not spec.is_dynamic and spec.num_embeddings > 0
+                for spec in table_specs.values()
+            )
+            and not has_static_npz
+        ):
+            raise FileNotFoundError(
+                f"Baseline static tables declared but no non-empty "
+                f"sparse_embeddings-*.npz in {base_sparse_dir}"
+            )
+        if (
+            any(spec.is_dynamic for spec in table_specs.values())
+            and not has_dynamic_npz
+        ):
+            raise FileNotFoundError(
+                f"Baseline dynamic tables declared but no "
+                f"sparse_dynamic_embedding-*.npz in {base_sparse_dir}"
+            )
+        return (
+            base_emb_meta,
+            base_feat_meta,
+            table_specs,
+            raw_static_files,
+            base_dynamic_files,
+            True,
+        )
+
+    if has_emb_json != has_feat_json:
+        raise FileNotFoundError(
+            f"Incomplete sparse metadata in {base_sparse_dir}: expected both "
+            "sparse_embedding.json and sparse_features.json"
+        )
+    if has_emb_json and has_feat_json:
+        with open(emb_json_path) as f:
+            base_emb_meta = json.load(f)
+        with open(feat_json_path) as f:
+            base_feat_meta = json.load(f)
+        if not isinstance(base_emb_meta, dict) or not isinstance(base_feat_meta, dict):
+            raise ValueError(
+                "Sparse sparse_embedding.json/sparse_features.json invalid"
+            )
+    else:
+        base_emb_meta, base_feat_meta = _infer_sparse_metadata_from_config(
+            pipeline_config, working_model_dir, is_quantized
+        )
+
+    table_specs = _parse_table_specs(base_emb_meta, is_quantized)
+    if not table_specs:
+        raise ValueError("No sparse embedding tables declared for dump_fsview")
+    zch_defaults = [
+        spec.name for spec in table_specs.values() if spec.default_value_name
+    ]
+    if zch_defaults:
+        raise FileNotFoundError(
+            "Dynamic tables declaring default_value_name require baseline sparse "
+            "NPZs: " + ", ".join(sorted(zch_defaults))
+        )
+    return base_emb_meta, base_feat_meta, table_specs, [], [], False
 
 
 def _open_feature_view(
@@ -705,7 +1068,7 @@ def _spill_batch_to_shard_dir(
         if spec is None:
             raise ValueError(
                 f"FeatureDB returned unknown table {pk!r} absent from "
-                "baseline sparse_embedding.json"
+                "sparse_embedding.json"
             )
         values, tombstones = _extract_group_values(emb_col, None, spec)
         _get_fp(spec.index, "keys").write(sk_arr.tobytes())
@@ -724,7 +1087,7 @@ def _spill_batch_to_shard_dir(
         if spec is None:
             raise ValueError(
                 f"FeatureDB returned unknown table {pk!r} absent from "
-                "baseline sparse_embedding.json"
+                "sparse_embedding.json"
             )
         idx = np.flatnonzero(pk_arr == pk)
         values, tombstones = _extract_group_values(emb_col, idx, spec)
@@ -765,6 +1128,7 @@ def _compact_dynamic_shard(
     spec: _TableSpec,
     has_score: bool,
     chunk_rows: int,
+    need_touched_keys: bool = True,
 ) -> _DynamicShardStats:
     """Deduplicate and filter tombstones in one spilled dynamic shard table."""
     raw_keys_path = os.path.join(shard_dir, f"{spec.index}.keys")
@@ -783,7 +1147,11 @@ def _compact_dynamic_shard(
             f"{num_raw} rows, got {len(raw_tombs)}"
         )
     dedup_pos = _dedup_last_positions(raw_keys)
-    touched_keys = np.sort(raw_keys[dedup_pos])
+    touched_keys = (
+        np.sort(raw_keys[dedup_pos])
+        if need_touched_keys
+        else np.empty(0, dtype=np.int64)
+    )
     live_pos = dedup_pos[raw_tombs[dedup_pos] == 0]
 
     live_keys_path = os.path.join(shard_dir, f"{spec.index}.live.keys")
@@ -885,6 +1253,7 @@ def _pull_and_compact_shard(
     expected_value_dtype: np.dtype,
     tmp_root: str,
     read_chunk_bytes: int,
+    need_touched_keys: bool = True,
 ) -> Tuple[int, Dict[str, _DynamicShardStats], Dict[str, _StaticShardUpdates]]:
     """Pull one FeatureDB shard, compact dynamic rows, and collect static updates."""
     shard_dir = os.path.join(tmp_root, f"shard_{shard_id}")
@@ -925,7 +1294,11 @@ def _pull_and_compact_shard(
         if spec.is_dynamic:
             chunk_rows = max(1, read_chunk_bytes // max(1, 8 + spec.row_bytes))
             dyn_stats[spec.name] = _compact_dynamic_shard(
-                shard_dir, spec, has_score, chunk_rows
+                shard_dir,
+                spec,
+                has_score,
+                chunk_rows,
+                need_touched_keys=need_touched_keys,
             )
         else:
             static_updates[spec.name] = _read_static_shard_updates(shard_dir, spec)
@@ -1063,6 +1436,8 @@ def _compute_default_live_scores(
     """Compute fallback live scores above baseline max when view lacks score."""
     if not dynamic_specs:
         return {}
+    if not base_dynamic_files:
+        return {spec.name: 1 for spec in dynamic_specs}
     min_i64 = int(np.iinfo(np.int64).min)
     local_max = {spec.name: min_i64 for spec in dynamic_specs}
     for idx, path in enumerate(base_dynamic_files):
@@ -1294,32 +1669,47 @@ def _write_merged_static_npz(
     static_arrays: Dict[str, np.ndarray] = {}
     for spec in static_specs:
         chunk_rows = max(1, read_chunk_bytes // max(1, spec.row_bytes))
-        table_arr = np.empty(
-            (spec.num_embeddings, spec.row_cols), dtype=spec.storage_dtype
-        )
-        offset = 0
-        for path in base_static_files:
-            with zipfile.ZipFile(path, "r") as zf:
-                if f"{spec.name}.npy" not in zf.namelist():
-                    continue
-                for chunk in npz_util.iter_npz_entry(zf, spec.name, chunk_rows):
-                    if chunk.ndim != 2 or chunk.shape[1] != spec.row_cols:
-                        raise ValueError(
-                            f"Baseline static table {spec.name!r} has unexpected chunk "
-                            f"shape {chunk.shape}"
-                        )
-                    end = offset + len(chunk)
-                    if end > spec.num_embeddings:
-                        raise ValueError(
-                            f"Baseline static table {spec.name!r} exceeds "
-                            f"declared rows {spec.num_embeddings}"
-                        )
-                    table_arr[offset:end] = chunk
-                    offset = end
-        if offset != spec.num_embeddings:
-            raise ValueError(
-                f"Baseline static table {spec.name!r} loaded {offset} rows, expected "
-                f"{spec.num_embeddings}"
+        if base_static_files:
+            table_arr = np.empty(
+                (spec.num_embeddings, spec.row_cols), dtype=spec.storage_dtype
+            )
+            offset = 0
+            for path in base_static_files:
+                with zipfile.ZipFile(path, "r") as zf:
+                    if f"{spec.name}.npy" not in zf.namelist():
+                        continue
+                    for chunk in npz_util.iter_npz_entry(zf, spec.name, chunk_rows):
+                        if chunk.ndim != 2 or chunk.shape[1] != spec.row_cols:
+                            raise ValueError(
+                                f"Baseline static table {spec.name!r} has unexpected "
+                                f"chunk shape {chunk.shape}"
+                            )
+                        end = offset + len(chunk)
+                        if end > spec.num_embeddings:
+                            raise ValueError(
+                                f"Baseline static table {spec.name!r} exceeds "
+                                f"declared rows {spec.num_embeddings}"
+                            )
+                        table_arr[offset:end] = chunk
+                        offset = end
+            if offset != spec.num_embeddings:
+                raise ValueError(
+                    f"Baseline static table {spec.name!r} loaded {offset} rows, "
+                    f"expected {spec.num_embeddings}"
+                )
+        elif spec.quantized:
+            zero_row = distributed_quantize_embeddings(
+                np.zeros((1, spec.dimension), dtype=np.float32),
+                emb_dim=spec.dimension,
+                emb_name=spec.name,
+                quant_format=DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0],
+            )
+            table_arr = np.broadcast_to(
+                zero_row, (spec.num_embeddings, spec.row_cols)
+            ).copy()
+        else:
+            table_arr = np.zeros(
+                (spec.num_embeddings, spec.row_cols), dtype=spec.storage_dtype
             )
         for upd in updates_by_table.get(spec.name, ()):
             if len(upd.keys) > 0:
@@ -1418,24 +1808,35 @@ def _resolve_working_model_dir(
             os.makedirs(cache_base, exist_ok=True)
         stage_dir = tempfile.mkdtemp(dir=cache_base, prefix="tzrec_dump_stage_")
         try:
-            if not fs.exists(remote_sparse):
+            has_remote_sparse = bool(fs.exists(remote_sparse))
+            top_meta_files = ("model_acc.json", "dense_meta.json", "pipeline.config")
+            found_any = has_remote_sparse or bool(fs.exists(remote_root))
+            for meta_name in top_meta_files:
+                remote_meta = f"{remote_root}/{meta_name}"
+                if fs.exists(remote_meta):
+                    found_any = True
+                    with fs.open(remote_meta, "rb") as rf:
+                        with open(os.path.join(stage_dir, meta_name), "wb") as wf:
+                            shutil.copyfileobj(rf, wf)
+            if not found_any:
                 raise FileNotFoundError(
-                    f"Remote baseline sparse directory does not exist: {remote_sparse}"
+                    f"Remote model_dir does not exist: {remote_root}"
                 )
-            local_sparse = os.path.join(stage_dir, "sparse")
-            os.makedirs(local_sparse, exist_ok=True)
-            for remote_entry in fs.ls(remote_sparse, detail=False):
-                base_name = os.path.basename(remote_entry.rstrip("/"))
-                if not base_name:
-                    continue
-                src_uri = (
-                    remote_entry
-                    if "://" in remote_entry
-                    else f"{remote_sparse}/{base_name}"
-                )
-                with fs.open(src_uri, "rb") as rf:
-                    with open(os.path.join(local_sparse, base_name), "wb") as wf:
-                        shutil.copyfileobj(rf, wf)
+            if has_remote_sparse:
+                local_sparse = os.path.join(stage_dir, "sparse")
+                os.makedirs(local_sparse, exist_ok=True)
+                for remote_entry in fs.ls(remote_sparse, detail=False):
+                    base_name = os.path.basename(remote_entry.rstrip("/"))
+                    if not base_name:
+                        continue
+                    src_uri = (
+                        remote_entry
+                        if "://" in remote_entry
+                        else f"{remote_sparse}/{base_name}"
+                    )
+                    with fs.open(src_uri, "rb") as rf:
+                        with open(os.path.join(local_sparse, base_name), "wb") as wf:
+                            shutil.copyfileobj(rf, wf)
             if fs.exists(remote_current):
                 local_dump_root = os.path.join(stage_dir, SPARSE_FS_DUMP_DIR)
                 os.makedirs(local_dump_root, exist_ok=True)
@@ -1583,14 +1984,16 @@ def dump_fsview(
             remote_existing_versions,
             remote_publisher,
         ):
-            base_sparse_dir = os.path.join(working_model_dir, "sparse")
             (
                 base_emb_meta,
                 base_feat_meta,
                 table_specs,
                 base_static_files,
                 base_dynamic_files,
-            ) = _load_baseline_contract(base_sparse_dir, is_quantized)
+                has_baseline,
+            ) = _resolve_sparse_contract(
+                working_model_dir, pipeline_config, is_quantized
+            )
             dynamic_specs = [spec for spec in table_specs.values() if spec.is_dynamic]
             static_specs = [
                 spec for spec in table_specs.values() if not spec.is_dynamic
@@ -1664,7 +2067,7 @@ def dump_fsview(
                     logger.info(
                         "Starting sparse_fs_dump: project=%s view=%s fs_version=%s "
                         "dump_version=%s end_ts=%s shards=%s output_parts=%s "
-                        "has_score=%s",
+                        "has_score=%s has_baseline=%s",
                         fs_settings.project_name,
                         fs_settings.feature_view_name,
                         fs_settings.version,
@@ -1673,6 +2076,7 @@ def dump_fsview(
                         shard_count,
                         num_output_parts,
                         has_score,
+                        has_baseline,
                     )
 
                 default_live_scores = (
@@ -1713,6 +2117,7 @@ def dump_fsview(
                                     expected_value_dtype,
                                     tmp_root,
                                     read_chunk_bytes,
+                                    has_baseline,
                                 )
                                 for shard_id in my_shards
                             ]
@@ -1721,19 +2126,20 @@ def dump_fsview(
                                 shard_dyn_stats[shard_id] = dyn_stats
                                 static_updates_by_shard[shard_id] = static_upd
 
-                    # Sync touched dynamic keys globally so baseline filtering drops all
-                    # updated or tombstoned keys.
+                    # Sync touched dynamic keys globally only when filtering a
+                    # baseline NPZ snapshot; full-FS dumps skip this completely.
                     delta_keys_by_table: Dict[str, np.ndarray] = {}
-                    for spec in dynamic_specs:
-                        local_keys = _merge_sorted_unique_int64(
-                            [
-                                shard_dyn_stats[s][spec.name].touched_keys
-                                for s in sorted(shard_dyn_stats)
-                            ]
-                        )
-                        delta_keys_by_table[spec.name] = _gather_global_delta_keys(
-                            local_keys, world_size, rank
-                        )
+                    if has_baseline:
+                        for spec in dynamic_specs:
+                            local_keys = _merge_sorted_unique_int64(
+                                [
+                                    shard_dyn_stats[s][spec.name].touched_keys
+                                    for s in sorted(shard_dyn_stats)
+                                ]
+                            )
+                            delta_keys_by_table[spec.name] = _gather_global_delta_keys(
+                                local_keys, world_size, rank
+                            )
 
                     # Gather static updates onto rank 0 preserving shard order.
                     local_static_updates: Dict[str, _StaticShardUpdates] = {}
@@ -1866,6 +2272,7 @@ def dump_fsview(
                                 delta_cfg.quant_type
                             ),
                             "has_score": bool(has_score),
+                            "has_baseline_sparse": bool(has_baseline),
                             "dumped_at": dumped_at,
                         }
                         _atomic_write_json(

@@ -18,8 +18,8 @@ from tzrec.utils.fsview_dump_util import dump_fsview
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description=(
-            "Dump FeatureDB DynamicEmbedding FeatureView and merge with "
-            "baseline sparse NPZs."
+            "Dump FeatureDB DynamicEmbedding FeatureView into "
+            "sparse_fs_dump (merging with baseline sparse/ when present)."
         )
     )
     parser.add_argument(
@@ -33,8 +33,8 @@ if __name__ == "__main__":
         type=str,
         required=True,
         help=(
-            "Full-export model directory containing baseline sparse/ and "
-            "target sparse_fs_dump/."
+            "Exported model directory (with or without baseline sparse/) where "
+            "sparse_fs_dump/ will be written."
         ),
     )
     parser.add_argument(
