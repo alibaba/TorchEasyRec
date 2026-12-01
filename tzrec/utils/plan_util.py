@@ -192,6 +192,15 @@ def create_planner(
             else None,
         )
 
+    rocksdb_mode = getattr(rocksdb, "mode", "train") if rocksdb is not None else "train"
+    allow_rocksdb_row_cache = (
+        allow_rocksdb
+        and cfg is not None
+        and cfg.enable_row_cache
+        and rocksdb_mode != "export"
+    )
+    rocksdb_row_cache_indexed_only = rocksdb_mode in ("eval", "predict_checkpoint")
+
     enumerator = EmbeddingEnumerator(
         topology=topology,
         batch_size=batch_size,
@@ -203,6 +212,8 @@ def create_planner(
             if cfg is not None and cfg.HasField("sst_block_size_bytes")
             else None
         ),
+        allow_rocksdb_row_cache=allow_rocksdb_row_cache,
+        rocksdb_row_cache_indexed_only=rocksdb_row_cache_indexed_only,
     )
     callbacks = None
     if allow_rocksdb:

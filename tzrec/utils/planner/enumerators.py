@@ -52,7 +52,10 @@ from torchrec.modules.embedding_modules import (
     EmbeddingCollection,
 )
 
-from tzrec.utils.dynamicemb_util import DynamicEmbTableStorage
+from tzrec.utils.dynamicemb_util import (
+    DynamicEmbTableStorage,
+    rocksdb_row_cache_budgets,
+)
 from tzrec.utils.logging_util import logger
 from tzrec.utils.planner.shard_estimators import EmbeddingStorageEstimator
 
@@ -121,6 +124,7 @@ def _extract_constraints_for_param(
 
 
 _DYNAMICEMB_WORKING_SET_MULTIPLIER = 5
+_ROCKSDB_ROW_CACHE_RATIOS = (0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75)
 
 
 def _dynamicemb_partial_ratios(low: float) -> List[float]:
@@ -138,6 +142,8 @@ def _emit_dynamicemb_variants(
     unique_id_factor: Optional[float],
     allow_rocksdb: bool = False,
     rocksdb_block_size: Optional[int] = None,
+    allow_rocksdb_row_cache: bool = False,
+    rocksdb_row_cache_indexed_only: bool = False,
 ) -> List[ShardingOption]:
     """Expand a DynamicEmb sharding option into caching and non-caching candidates.
 
@@ -164,7 +170,9 @@ def _emit_dynamicemb_variants(
     can also use CACHING_PS. An explicit partial ratio requests exactly that
     value budget. Only automatic search uses the ten-point geometric grid
     from the working-set floor to ``0.5``. A cache that cannot cover the
-    batch or already covers the whole shard needs no RocksDB candidate.
+    batch or already covers the whole shard needs no RocksDB candidate. When
+    ``allow_rocksdb_row_cache`` is enabled, each RocksDB GPU ratio is crossed
+    with deduplicated host DDR row-cache budgets starting from ``0``.
 
     The caller supplies base_option.dynamicemb_options. Each emitted option
     owns a deep copy of its table options and reports the allocated share as
@@ -175,6 +183,11 @@ def _emit_dynamicemb_variants(
         unique_id_factor: Deduplicated working-set estimate.
         allow_rocksdb: Whether to offer RocksDB candidates.
         rocksdb_block_size: Effective RocksDB SST data block size in bytes.
+        allow_rocksdb_row_cache: Whether to expand RocksDB candidates with
+            positive host DDR row-cache budgets.
+        rocksdb_row_cache_indexed_only: Restrict positive host row-cache
+            budgets to eviction-enabled tables (read-only modes that only
+            populate the cache through restore prewarm).
     """
     tensor = base_option.tensor
     template = copy.copy(base_option)
@@ -223,16 +236,27 @@ def _emit_dynamicemb_variants(
             requests.append((True, ratio, None))
             rocksdb_ratios = [ratio]
 
+    strategy_name = getattr(options.score_strategy, "name", None)
     if (
         allow_rocksdb
         and rocksdb_ratios
-        and getattr(options.score_strategy, "name", None)
-        in ("STEP", "TIMESTAMP", "LFU", "NO_EVICTION")
+        and strategy_name in ("STEP", "TIMESTAMP", "LFU", "NO_EVICTION")
     ):
         from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
 
-        factory = RocksDBStorageFactory(None, base_option.fqn)
-        requests.extend((True, ratio, factory) for ratio in rocksdb_ratios)
+        use_row_cache = allow_rocksdb_row_cache and (
+            not rocksdb_row_cache_indexed_only or strategy_name != "NO_EVICTION"
+        )
+        row_cache_budgets = (
+            rocksdb_row_cache_budgets(tensor, options, _ROCKSDB_ROW_CACHE_RATIOS)
+            if use_row_cache
+            else [0]
+        )
+        for row_cache_bytes in row_cache_budgets:
+            factory = RocksDBStorageFactory(
+                None, base_option.fqn, row_cache_bytes=row_cache_bytes
+            )
+            requests.extend((True, ratio, factory) for ratio in rocksdb_ratios)
 
     candidates = []
     seen = set()
@@ -311,6 +335,10 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
             ParameterConstraints.
         allow_rocksdb: Whether to enumerate eligible RocksDB candidates.
         rocksdb_block_size: Effective RocksDB SST data block size in bytes.
+        allow_rocksdb_row_cache: Whether to enumerate positive host DDR
+            row-cache budgets for RocksDB candidates.
+        rocksdb_row_cache_indexed_only: Restrict positive host row-cache
+            budgets to eviction-enabled tables.
     """
 
     def __init__(
@@ -324,6 +352,8 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         global_constraints: Optional[ParameterConstraints] = None,
         allow_rocksdb: bool = False,
         rocksdb_block_size: Optional[int] = None,
+        allow_rocksdb_row_cache: bool = False,
+        rocksdb_row_cache_indexed_only: bool = False,
     ) -> None:
         if not estimator:
             estimator = [
@@ -337,6 +367,8 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         self._global_constraints = global_constraints
         self.allow_rocksdb = allow_rocksdb
         self._rocksdb_block_size = rocksdb_block_size
+        self._allow_rocksdb_row_cache = allow_rocksdb_row_cache
+        self._rocksdb_row_cache_indexed_only = rocksdb_row_cache_indexed_only
 
     def _get_constraints(
         self, child_path: str, name: str
@@ -505,6 +537,8 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
                                     unique_id_factor,
                                     self.allow_rocksdb,
                                     self._rocksdb_block_size,
+                                    self._allow_rocksdb_row_cache,
+                                    self._rocksdb_row_cache_indexed_only,
                                 )
                             )
                         else:

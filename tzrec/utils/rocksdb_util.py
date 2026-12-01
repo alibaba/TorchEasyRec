@@ -105,6 +105,7 @@ def backend_config(
         "async_writeback": "async_writeback",
         "score_cache_bytes_per_rank": "score_cache_bytes",
         "score_cache_bucket_capacity": "score_cache_bucket_capacity",
+        "row_cache_admit_prob": "row_cache_admit_prob",
     }
     overrides = {
         backend_field: getattr(config, field)
@@ -146,26 +147,44 @@ def configure_backend(
     """
     rocksdb_options = []
     metadata_bytes_per_rank = [0] * len(ddr_caps)
+    row_cache_bytes_per_rank = [0] * len(ddr_caps)
     import_available_per_node = [
         sum(ddr_caps[start : start + local_world_size])
         for start in range(0, len(ddr_caps), local_world_size)
     ]
     for option in selected:
         is_rocksdb = is_rocksdb_options(getattr(option, "dynamicemb_options", None))
+        row_cache_bytes = 0
         if is_rocksdb:
             rocksdb_options.append(option)
+            table_storage = getattr(option, "dynamicemb_storage", None)
+            if table_storage is not None:
+                row_cache_bytes = table_storage.row_cache_bytes
+            else:
+                row_cache_bytes = getattr(
+                    option.dynamicemb_options.external_storage, "row_cache_bytes", 0
+                )
         for shard in option.shards:
             rank = cast(int, shard.rank)
             ddr_bytes = shard.storage.ddr or 0
             if is_rocksdb:
-                metadata_bytes_per_rank[rank] += ddr_bytes
+                if row_cache_bytes > ddr_bytes:
+                    raise ValueError(
+                        f"{option.fqn}: row_cache_bytes ({row_cache_bytes}) exceeds "
+                        f"shard DDR estimate ({ddr_bytes})"
+                    )
+                metadata_bytes_per_rank[rank] += ddr_bytes - row_cache_bytes
+                row_cache_bytes_per_rank[rank] += row_cache_bytes
+                # Allocated row caches stay live across subsequent table imports.
+                import_available_per_node[rank // local_world_size] -= row_cache_bytes
             else:
                 import_available_per_node[rank // local_world_size] -= ddr_bytes
 
     if not rocksdb_options:
         return selected
 
-    # Import reuses the fresh DB's write and cache budgets.
+    # Import reuses the fresh DB's write and block/score cache budgets, while
+    # built-in DDR tables and allocated host row caches stay live in RAM.
     backend = backend_config(
         local_world_size,
         import_budget_bytes=min(import_available_per_node) // local_world_size
@@ -178,12 +197,23 @@ def configure_backend(
         options.external_storage = dataclasses.replace(
             options.external_storage, backend_config=backend
         )
+    max_row_cache = max(row_cache_bytes_per_rank)
+    row_cache_summary = (
+        f"; row_cache={max_row_cache / (1 << 30):.3f}GiB/rank"
+        if max_row_cache > 0
+        else ""
+    )
+    table_summaries = []
+    for option in rocksdb_options:
+        rc_bytes = option.dynamicemb_options.external_storage.row_cache_bytes
+        summary = f"{option.fqn} cache ratio {option.cache_load_factor}"
+        if rc_bytes > 0:
+            summary += f" (row_cache={rc_bytes / (1 << 30):.3f}GiB)"
+        table_summaries.append(summary)
     logger.info(
         "dynamicemb tables offloaded to RocksDB (per rank): "
-        + ", ".join(
-            f"{option.fqn} cache ratio {option.cache_load_factor}"
-            for option in rocksdb_options
-        )
+        + ", ".join(table_summaries)
+        + row_cache_summary
         + f"; backend {backend}"
     )
     return selected

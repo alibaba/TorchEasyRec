@@ -538,6 +538,7 @@ class RocksDBPlannerTest(unittest.TestCase):
         ssd_gib=None,
         ssd_mem_bw=None,
         rocksdb_config=None,
+        rocksdb_mode="train",
     ):
         """Build the production planner with deterministic resource capacities."""
         model, constraints = _model_and_constraints(tables)
@@ -583,7 +584,8 @@ class RocksDBPlannerTest(unittest.TestCase):
                 batch_size=128,
                 model=model,
                 rocksdb=mock.Mock(
-                    config=rocksdb_config or train_pb2.RocksDBConfig(root_dir="unused")
+                    config=rocksdb_config or train_pb2.RocksDBConfig(root_dir="unused"),
+                    mode=rocksdb_mode,
                 ),
             )
         return planner, model
@@ -1036,6 +1038,145 @@ class RocksDBPlannerTest(unittest.TestCase):
             ),
             before,
         )
+
+    def test_row_cache_three_tier_bandwidth_ordering(self):
+        model, constraints = _model_and_constraints({"a": self.BIG})
+        topology = Topology(world_size=1, compute_device="cuda", ssd_mem_bw=104857.6)
+        enumerator = plan_util.EmbeddingEnumerator(
+            topology=topology,
+            batch_size=128,
+            fqn_constraints=constraints,
+            allow_rocksdb=True,
+            allow_rocksdb_row_cache=True,
+        )
+        options = enumerator.enumerate(model, plan_util.get_default_sharders())
+        by_gpu_ratio: dict[float, list[tuple[int, float]]] = {}
+        builtin_perf: dict[float, float] = {}
+        for o in options:
+            if rocksdb_util.is_rocksdb_options(o.dynamicemb_options):
+                by_gpu_ratio.setdefault(float(o.cache_load_factor), []).append(
+                    (o.dynamicemb_storage.row_cache_bytes, o.total_perf)
+                )
+            elif o.dynamicemb_options.caching:
+                builtin_perf[float(o.cache_load_factor)] = o.total_perf
+        self.assertTrue(by_gpu_ratio)
+        linear = sorted(builtin_perf)
+        for gpu_ratio, entries in by_gpu_ratio.items():
+            entries.sort(key=lambda item: item[0])
+            self.assertGreater(len(entries), 1)
+            self.assertEqual(entries[0][0], 0)
+            # Increasing host row-cache bytes strictly lowers estimated cost
+            # with diminishing marginal returns per byte, while staying slower
+            # than built-in DDR CACHING at the same or larger GPU ratio.
+            for (rc0, perf0), (rc1, perf1) in zip(entries, entries[1:]):
+                self.assertGreater(rc1, rc0)
+                self.assertLess(perf1, perf0)
+            slopes = [
+                (p0 - p1) / (rc1 - rc0)
+                for (rc0, p0), (rc1, p1) in zip(entries, entries[1:])
+            ]
+            for s0, s1 in zip(slopes, slopes[1:]):
+                self.assertGreater(s0, s1)
+            faster_builtin = min(b for b in linear if b >= gpu_ratio)
+            self.assertGreater(entries[-1][1], builtin_perf[faster_builtin])
+
+    def test_milp_plans_row_cache_and_prioritizes_hotter_table(self):
+        from tzrec_ext.rocksdb import logical_row_bytes, metadata_cache_bytes
+
+        tables = {
+            "hot": (1 << 24, 64, {}, 100.0),
+            "cold": (1 << 24, 64, {}, 1.0),
+        }
+        rocksdb_config = train_pb2.RocksDBConfig(
+            root_dir="unused",
+            enable_row_cache=True,
+            row_cache_admit_prob=0.125,
+        )
+        # 2 GiB HBM + 5.0 GiB DDR leaves ~2.75 GiB DDR after shared reserve
+        # (2.25 GiB), so neither 4 GiB table fits built-in DDR: both offload
+        # to RocksDB and MILP allocates more RowCache to the hotter table.
+        _, offloaded, _ = self._plan_with_ssd_room(
+            tables, 2, 5.0, rocksdb_config=rocksdb_config
+        )
+        self.assertEqual(set(offloaded), {"hot", "cold"})
+        hot_rc = offloaded["hot"].external_storage.row_cache_bytes
+        cold_rc = offloaded["cold"].external_storage.row_cache_bytes
+        self.assertGreater(hot_rc, 0)
+        self.assertGreater(hot_rc, cold_rc)
+        backend = offloaded["hot"].external_storage.backend_config
+        self.assertEqual(backend.row_cache_admit_prob, 0.125)
+        expected_meta = sum(
+            metadata_cache_bytes(
+                o.max_capacity,
+                logical_row_bytes(o.dim, 0, 4),
+                indexed=True,
+                block_size=backend.sst_block_size_bytes,
+            )
+            for o in offloaded.values()
+        )
+        self.assertEqual(
+            backend.block_cache_bytes,
+            rocksdb_config.block_cache_data_bytes_per_rank + expected_meta,
+        )
+        self.assertEqual(
+            backend.import_budget_bytes,
+            int(5.0 * GIB) - hot_rc - cold_rc - rocksdb_util.STAGING_BUFFER_BYTES,
+        )
+        self.assertGreater(backend.import_budget_bytes, 0)
+
+        # With 6.5 GiB DDR, "hot" fits completely in built-in DDR CACHING
+        # (strictly faster than RocksDB + RowCache), so only "cold" offloads.
+        _, mixed_offloaded, _ = self._plan_with_ssd_room(
+            tables, 2, 6.5, rocksdb_config=rocksdb_config
+        )
+        self.assertEqual(set(mixed_offloaded), {"cold"})
+
+        # When DDR only fits shared reserve + metadata (not even the smallest
+        # RowCache tier), MILP stays feasible by selecting zero RowCache.
+        tight_ddr_gib = (
+            rocksdb_util.shared_storage(1, rocksdb_config).ddr + expected_meta
+        ) / GIB + 0.01
+        _, tight_offloaded, _ = self._plan_with_ssd_room(
+            tables, 2, tight_ddr_gib, rocksdb_config=rocksdb_config
+        )
+        self.assertEqual(set(tight_offloaded), {"hot", "cold"})
+        self.assertEqual(tight_offloaded["hot"].external_storage.row_cache_bytes, 0)
+        self.assertEqual(tight_offloaded["cold"].external_storage.row_cache_bytes, 0)
+
+    @parameterized.expand(
+        [
+            ("train", "train", True, True),
+            ("eval", "eval", True, False),
+            ("predict_checkpoint", "predict_checkpoint", True, False),
+            ("export", "export", False, False),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_row_cache_mode_gating(
+        self, _, mode, expect_indexed_rc, expect_no_eviction_rc
+    ):
+        tables = {
+            "evict": (1 << 20, 64, {"score_strategy": "STEP"}),
+            "keep": (1 << 20, 64, {"score_strategy": "NO_EVICTION"}),
+        }
+        rocksdb_config = train_pb2.RocksDBConfig(
+            root_dir="unused", enable_row_cache=True
+        )
+        planner, model = self._planner(
+            tables, 4, 8, rocksdb_config=rocksdb_config, rocksdb_mode=mode
+        )
+        space = planner._enumerator.enumerate(model, plan_util.get_default_sharders())
+        has_rc = {
+            name: any(
+                o.dynamicemb_storage.row_cache_bytes > 0
+                for o in space
+                if o.name == name
+                and rocksdb_util.is_rocksdb_options(o.dynamicemb_options)
+            )
+            for name in ("evict", "keep")
+        }
+        self.assertEqual(has_rc["evict"], expect_indexed_rc)
+        self.assertEqual(has_rc["keep"], expect_no_eviction_rc)
 
 
 if __name__ == "__main__":
