@@ -26,15 +26,14 @@ from transformers.loss.loss_utils import ForCausalLMLoss
 from tzrec.datasets.utils import Batch
 from tzrec.models.genrec_causal_lm_model import (
     GenRecCausalLMModel,
-    _left_pad,
-    _padded_sdpa_attention,
     generate_codes,
 )
-from tzrec.modules.mcore.backbone import (
-    _build_hf_rotary_embedding,
-    validate_mcore_config,
+from tzrec.modules.mcore_backbone import MCoreBackbone, _build_hf_rotary_embedding
+from tzrec.modules.shared_prefix_attention import (
+    _padded_sdpa_attention,
+    left_pad,
+    packed_rotary_angles,
 )
-from tzrec.modules.mcore.shared_prefix_attention import packed_rotary_angles
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     INPUT_IDS,
@@ -77,7 +76,7 @@ class PaddedForwardTest(unittest.TestCase):
 
     def test_packs_rows_of_different_lengths(self) -> None:
         embeds = torch.arange(18, dtype=torch.float32).reshape(9, 2)
-        padded, mask = _left_pad(embeds, torch.tensor([0, 4, 9]), 7)
+        padded, mask = left_pad(embeds, torch.tensor([0, 4, 9]), 7)
 
         self.assertEqual(padded.shape, (2, 7, 2))
         self.assertEqual(
@@ -92,7 +91,7 @@ class PaddedForwardTest(unittest.TestCase):
 
     def test_padded_sdpa_attention_disables_cudnn(self) -> None:
         with mock.patch(
-            "tzrec.models.genrec_causal_lm_model.sdpa_attention_forward",
+            "tzrec.modules.shared_prefix_attention.sdpa_attention_forward",
             side_effect=lambda *args, **kwargs: torch.backends.cuda.cudnn_sdp_enabled(),
         ):
             self.assertFalse(_padded_sdpa_attention())
@@ -133,7 +132,7 @@ def _stub_model(lm: Optional[nn.Module] = None) -> GenRecCausalLMModel:
     model = GenRecCausalLMModel.__new__(GenRecCausalLMModel)
     nn.Module.__init__(model)
     model.lm = _CapturingLM() if lm is None else lm
-    model._use_mcore = False
+    model._mcore = None
     model._attn_kernel = "flash_attention_2"
     model._ignore_index = -7
     model._prompt = SimpleNamespace(prompt_plan=SimpleNamespace(logits_suffix_len=4))
@@ -652,7 +651,7 @@ class LayoutInvarianceTest(unittest.TestCase):
     def test_flash_targets_match_independent_rows(self, model_type: str) -> None:
         # the varlen kernel keeps every batch packed, so nothing may pad
         with mock.patch(
-            "tzrec.models.genrec_causal_lm_model._left_pad",
+            "tzrec.modules.shared_prefix_attention.left_pad",
             side_effect=AssertionError("padded backbone"),
         ):
             self._assert_targets_match_independent_rows(
@@ -671,24 +670,18 @@ class MCoreConfigTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.test_dir, True)
 
     def test_mcore_options_ignored_under_hf_and_validated_under_mcore(self) -> None:
-        with mock.patch("tzrec.modules.mcore.backbone.logger") as mock_logger:
-            model, _ = create_genrec_test_model(
-                self.test_dir,
-                mcore=MCoreConfig(bias_dropout_fusion=True, apply_rope_fusion=True),
-            )
-            self.assertFalse(model._use_mcore)
-            mock_logger.warning.assert_called_once()
-            mock_logger.reset_mock()
-            validate_mcore_config(MCoreConfig(), use_mcore=False, attn_kernel="sdpa")
-            mock_logger.warning.assert_not_called()
+        model, _ = create_genrec_test_model(
+            self.test_dir,
+            mcore=MCoreConfig(bias_dropout_fusion=True, apply_rope_fusion=True),
+        )
+        self.assertIsNone(model._mcore)
 
         with self.assertRaisesRegex(
             ValueError, "flash_attention_2 or flash_attention_3"
         ):
-            validate_mcore_config(MCoreConfig(), use_mcore=True, attn_kernel="sdpa")
-        validate_mcore_config(
+            MCoreBackbone.validate_config(MCoreConfig(), attn_kernel="sdpa")
+        MCoreBackbone.validate_config(
             MCoreConfig(fused_norm=True),
-            use_mcore=True,
             attn_kernel="flash_attention_3",
         )
 
@@ -755,11 +748,7 @@ class MCoreCausalLMTest(unittest.TestCase):
             for p in mcore.lm.parameters():
                 if p.grad is not None:
                     p.data.copy_(p.grad)
-            grads = dict(
-                mcore._mcore_bridge.export_hf_weights(
-                    [mcore.lm], cpu=True, show_progress=False
-                )
-            )
+            grads = mcore._mcore.export_hf_weights()
             for n, p in mcore.lm.named_parameters():
                 p.data.copy_(saved[n])
         return grads
@@ -924,11 +913,7 @@ class MCoreCausalLMTest(unittest.TestCase):
             self.assertTrue(torch.isfinite(loss))
             loss.backward()
             optimizer.step()
-        exported = dict(
-            model._mcore_bridge.export_hf_weights(
-                [model.lm], cpu=True, show_progress=False
-            )
-        )
+        exported = model._mcore.export_hf_weights()
         self.assertTrue(
             all(value.dtype == torch.float32 for value in exported.values())
         )

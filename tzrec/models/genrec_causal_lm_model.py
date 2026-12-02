@@ -21,20 +21,17 @@ forward has no ``logits_to_keep``, or which returns a legacy tuple cache, is
 not supported; Qwen2.5/Qwen3 are what CI covers.
 """
 
-from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import torch
-from torch.nn.attention import SDPBackend, sdpa_kernel
-from transformers import AttentionInterface
-from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
 from tzrec.datasets.utils import Batch
 from tzrec.features.feature import BaseFeature
 from tzrec.models.genrec_model import BaseGenRecModel
+from tzrec.modules import shared_prefix_attention
 from tzrec.modules.beam_cache import create_beam_cache
 from tzrec.modules.dynamic_beam import capped_beam_widths, dynamic_beam_search
-from tzrec.modules.mcore.shared_prefix_attention import packed_rotary_angles
+from tzrec.modules.shared_prefix_attention import SharedPrefixLayout
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     INPUT_IDS,
@@ -44,115 +41,6 @@ from tzrec.prompt.assembler import (
 from tzrec.prompt.types import CompiledPrompt, SlotSeg
 from tzrec.protos.model_pb2 import ModelConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
-
-
-@dataclass
-class _MultiTargetLayout:
-    """Training-only SID branches that share each row's packed prompt prefix.
-
-    Tokens keep the assembler's packed order. Every target is one attention
-    segment whose keys are its row's prefix followed by its own tokens, so
-    causal attention aligned to the last key isolates targets. A row's first
-    segment also holds its prefix queries, so only later targets copy keys.
-
-    Args:
-        position_ids: packed positions, restarting after the prefix per target.
-        cu_seqlens_q: int32 query boundaries of the segments.
-        cu_seqlens_k: int32 key boundaries of the same segments.
-        kv_indices: packed token behind every segment key/value.
-        max_seqlen: upper bound of any segment's query or key length.
-        label_indices: packed indices of target tokens, shaped (targets, levels).
-        score_indices: packed indices whose logits predict those labels.
-        target_weights: inverse target count of each target's row.
-        token_targets: target index of every packed token, -1 in a prefix.
-    """
-
-    position_ids: torch.Tensor
-    cu_seqlens_q: torch.Tensor
-    cu_seqlens_k: torch.Tensor
-    kv_indices: torch.Tensor
-    max_seqlen: int
-    label_indices: torch.Tensor
-    score_indices: torch.Tensor
-    target_weights: torch.Tensor
-    token_targets: torch.Tensor
-
-
-def _shared_prefix_attention(
-    module: torch.nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: Any,
-    scaling: Optional[float] = None,
-    dropout: float = 0.0,
-    *,
-    multi_target_layout: _MultiTargetLayout,
-    **kwargs: Any,
-) -> Tuple[torch.Tensor, None]:
-    """Run one FA2 varlen call over the prefix and target segments.
-
-    Every target segment reads its row's prefix keys before its own, so the
-    causal mask, aligned to the last key, hides the row's other targets.
-
-    Args:
-        module: the calling attention module; unused.
-        query: packed queries shaped (1, query heads, total tokens, head dim).
-        key: packed keys, retaining the backbone's grouped KV heads.
-        value: packed values with the same layout as keys.
-        attention_mask: required by the HF attention interface; always None
-            here, the segments carry the visibility.
-        scaling: backbone attention scale.
-        dropout: attention dropout probability, 0 outside training.
-        multi_target_layout: batch-local segments and key gather indices.
-        **kwargs: unused backbone attention options.
-
-    Returns:
-        Packed attention output and no attention weights.
-    """
-    from flash_attn import flash_attn_varlen_func
-
-    layout = multi_target_layout
-    # rotary embedding may promote q/k to fp32; v keeps the projection dtype
-    query, key = query.to(value.dtype), key.to(value.dtype)
-    output = flash_attn_varlen_func(
-        query[0].transpose(0, 1),
-        key[0].transpose(0, 1).index_select(0, layout.kv_indices),
-        value[0].transpose(0, 1).index_select(0, layout.kv_indices),
-        cu_seqlens_q=layout.cu_seqlens_q,
-        cu_seqlens_k=layout.cu_seqlens_k,
-        max_seqlen_q=layout.max_seqlen,
-        max_seqlen_k=layout.max_seqlen,
-        dropout_p=dropout,
-        softmax_scale=scaling,
-        causal=True,
-    )
-    return output.unsqueeze(0), None
-
-
-_SHARED_PREFIX_ATTENTION = "genrec_shared_prefix_fa2"
-AttentionInterface.register(_SHARED_PREFIX_ATTENTION, _shared_prefix_attention)
-
-
-def _padded_sdpa_attention(*args: Any, **kwargs: Any) -> Tuple[torch.Tensor, None]:
-    """Run HF's SDPA attention without cuDNN for a left-padded multi-target batch.
-
-    cuDNN's masked SDPA backward returns NaN dq at lengths that are odd
-    multiples of 64 (torch 2.14, cuDNN 9.24).
-
-    Args:
-        *args: HF attention interface arguments.
-        **kwargs: HF attention interface options.
-
-    Returns:
-        Attention output and no attention weights.
-    """
-    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
-        return sdpa_attention_forward(*args, **kwargs)
-
-
-_PADDED_SDPA_ATTENTION = "genrec_padded_sdpa"
-AttentionInterface.register(_PADDED_SDPA_ATTENTION, _padded_sdpa_attention)
 
 
 class GenRecCausalLMModel(BaseGenRecModel):
@@ -190,45 +78,6 @@ class GenRecCausalLMModel(BaseGenRecModel):
         self._sid_only_response = len(response) == 1 and isinstance(
             response[0], SlotSeg
         )
-
-    def _mcore_hidden(
-        self,
-        embeds: torch.Tensor,
-        position_ids: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        max_seqlen: int,
-        layout: Optional[_MultiTargetLayout] = None,
-    ) -> torch.Tensor:
-        """Run the decoder with the existing packed positions and target layout.
-
-        Args:
-            embeds: unique input tokens, including differentiable projected slots.
-            position_ids: rotary position of each unique token.
-            cu_seqlens: packed row boundaries for a single-target batch.
-            max_seqlen: maximum query/key segment length.
-            layout: optional shared-prefix target branches.
-
-        Returns:
-            Hidden states in packed order.
-        """
-        from megatron.core.packed_seq_params import PackedSeqParams
-
-        params = PackedSeqParams(
-            qkv_format="thd",
-            cu_seqlens_q=cu_seqlens if layout is None else layout.cu_seqlens_q,
-            cu_seqlens_kv=cu_seqlens if layout is None else layout.cu_seqlens_k,
-            max_seqlen_q=max_seqlen,
-            max_seqlen_kv=max_seqlen,
-        )
-        rotary = self.lm.rotary_emb
-        params.genrec_angles = packed_rotary_angles(rotary, embeds, position_ids)
-        params.genrec_mscale = rotary.attention_scaling
-        params.genrec_layout = layout
-        return self.lm.decoder(
-            hidden_states=embeds.unsqueeze(1),
-            attention_mask=None,
-            packed_seq_params=params,
-        )[:, 0]
 
     def _read_beam_config(self, common: GenRecModelConfig) -> None:
         """Parse the decode knobs; the schedule must match the codebook.
@@ -282,65 +131,19 @@ class GenRecCausalLMModel(BaseGenRecModel):
             embeds.shape[0],
         )
         return {
-            "logits": self._multi_target_logits(embeds, infos[CU_SEQLENS], layout),
+            "logits": self.forward_shared_prefix_logits(
+                embeds, infos[CU_SEQLENS], layout
+            ),
             "labels": infos[INPUT_IDS][layout.label_indices],
             "target_weights": layout.target_weights,
         }
-
-    def _multi_target_logits(
-        self, embeds: torch.Tensor, cu_seqlens: torch.Tensor, layout: _MultiTargetLayout
-    ) -> torch.Tensor:
-        """Score the same packed target positions with the selected decoder."""
-        if self._use_mcore:
-            hidden = self._mcore_hidden(
-                embeds,
-                layout.position_ids,
-                cu_seqlens,
-                layout.max_seqlen,
-                layout,
-            )
-            return self.lm_head(hidden[layout.score_indices])
-        if self._attn_kernel == "flash_attention_2":
-            attention, attention_mask = _SHARED_PREFIX_ATTENTION, None
-            inputs_embeds = embeds.unsqueeze(0)
-            position_ids = layout.position_ids.unsqueeze(0)
-            token_mask = None
-        else:
-            attention = _PADDED_SDPA_ATTENTION
-            inputs_embeds, padding_mask = _left_pad(
-                embeds, cu_seqlens, layout.max_seqlen
-            )
-            token_mask = padding_mask.bool()
-            position_ids = torch.zeros_like(padding_mask)
-            position_ids[token_mask] = layout.position_ids
-            # -2 marks left padding, which causality keeps attending to itself
-            targets = torch.full_like(padding_mask, -2)
-            targets[token_mask] = layout.token_targets
-            key_targets = targets[:, None, :]
-            attention_mask = (
-                ((key_targets == -1) | (key_targets == targets[:, :, None]))
-                .tril()
-                .unsqueeze(1)
-            )
-        previous_attention = self.lm.config._attn_implementation
-        self.lm.set_attn_implementation(attention)
-        hidden = self.lm.base_model(
-            inputs_embeds=inputs_embeds,
-            attention_mask={"full_attention": attention_mask},
-            position_ids=position_ids,
-            use_cache=False,
-            multi_target_layout=layout,
-        ).last_hidden_state
-        self.lm.set_attn_implementation(previous_attention)
-        hidden = hidden[0] if token_mask is None else hidden[token_mask]
-        return self.lm_head(hidden[layout.score_indices])
 
     def _build_multi_target_layout(
         self,
         cu_seqlens: torch.Tensor,
         response_lengths: torch.Tensor,
         num_tokens: int,
-    ) -> _MultiTargetLayout:
+    ) -> SharedPrefixLayout:
         """Split each packed row into its shared prefix and independent SID targets.
 
         Args:
@@ -432,7 +235,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
         score_indices = label_indices - 1
         score_indices[:, 0] = cu_seqlens[target_rows] + prefix_lengths[target_rows] - 1
 
-        return _MultiTargetLayout(
+        return SharedPrefixLayout(
             position_ids=position_ids,
             cu_seqlens_q=cu_seqlens_q.to(torch.int32),
             cu_seqlens_k=cu_seqlens_k.to(torch.int32),
@@ -471,7 +274,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
             suffix_offsets[None, :] < -infos[RESPONSE_LENGTHS][:, None],
             self._ignore_index,
         )
-        if self._use_mcore or self._attn_kernel == "flash_attention_2":
+        if self.uses_varlen_attention:
             logits = self._varlen_logits(embeds, batch, keep)
         else:
             logits = self._padded_logits(embeds, batch, suffix)
@@ -505,23 +308,9 @@ class GenRecCausalLMModel(BaseGenRecModel):
         # varlen flash-attention wants int32 boundaries
         flash_cu_seqlens = cu_seqlens.to(torch.int32)
         max_seqlen = int(infos[MAX_SEQLEN])
-        if self._use_mcore:
-            hidden = self._mcore_hidden(
-                embeds, position_ids, flash_cu_seqlens, max_seqlen
-            )
-            return self.lm_head(hidden[keep])
-        outputs = self.lm(
-            inputs_embeds=embeds.unsqueeze(0),
-            attention_mask=None,
-            position_ids=position_ids,
-            use_cache=False,
-            logits_to_keep=keep.reshape(-1),
-            cu_seq_lens_q=flash_cu_seqlens,
-            cu_seq_lens_k=flash_cu_seqlens,
-            max_length_q=max_seqlen,
-            max_length_k=max_seqlen,
+        return self.forward_packed_logits(
+            embeds, position_ids, flash_cu_seqlens, max_seqlen, keep
         )
-        return outputs.logits.reshape(keep.shape[0], keep.shape[1], -1)
 
     def _padded_logits(
         self, embeds: torch.Tensor, batch: Batch, suffix: int
@@ -537,7 +326,9 @@ class GenRecCausalLMModel(BaseGenRecModel):
             ``(rows, suffix, vocab)`` logits over the response window.
         """
         infos = batch.additional_infos
-        padded, mask = _left_pad(embeds, infos[CU_SEQLENS], int(infos[MAX_SEQLEN]))
+        padded, mask = shared_prefix_attention.left_pad(
+            embeds, infos[CU_SEQLENS], int(infos[MAX_SEQLEN])
+        )
         if padded.shape[1] < suffix:
             raise ValueError(
                 f"{type(self).__name__}: no sample reaches the supervised "
@@ -567,11 +358,9 @@ class GenRecCausalLMModel(BaseGenRecModel):
         Returns:
             ``(B, self._capped_widths[-1], num_levels)`` local codes, best first.
         """
-        if self._use_mcore:
-            raise ValueError("Export MEGATRON_CORE weights to HF before generation.")
         infos = batch.additional_infos
         return generate_codes(
-            self.lm,
+            self.hf_backbone(),
             embeds,
             infos[CU_SEQLENS],
             int(infos[MAX_SEQLEN]),
@@ -608,33 +397,6 @@ def resolve_beam_config(
     return capped_beam_widths(beam_widths, codebook)
 
 
-def _left_pad(
-    embeds: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Pad packed rows into a rectangle, newest token last.
-
-    Args:
-        embeds: packed embeddings, ``(total_tokens, hidden)``.
-        cu_seqlens: row boundaries, ``(rows + 1,)``.
-        max_seqlen: the widest row.
-
-    Returns:
-        Padded embeddings and attention mask.
-    """
-    starts = cu_seqlens[:-1]
-    lengths = cu_seqlens[1:] - starts
-    batch_size = lengths.numel()
-    hidden = embeds.shape[-1]
-
-    columns = torch.arange(max_seqlen, device=embeds.device)
-    mask = columns[None, :] >= (max_seqlen - lengths)[:, None]
-
-    padded = embeds.new_zeros((batch_size, max_seqlen, hidden))
-    # mask selects row-major, which is how embeds and input_ids are packed
-    padded[mask] = embeds
-    return padded, mask.long()
-
-
 def generate_codes(
     lm: torch.nn.Module,
     embeds: torch.Tensor,
@@ -656,7 +418,7 @@ def generate_codes(
     Returns:
         ``(rows, capped_widths[-1], num_levels)`` local codes, best first.
     """
-    padded, mask = _left_pad(embeds, cu_seqlens, max_seqlen)
+    padded, mask = shared_prefix_attention.left_pad(embeds, cu_seqlens, max_seqlen)
     tokens = dynamic_beam_search(
         lm,
         padded,
@@ -704,7 +466,7 @@ def _fx_wrapped_forward(
     max_length = int(lengths.max())
     if max_length == 0:
         raise ValueError("No valid SID targets remain in this batch.")
-    if model._use_mcore or max_length > num_levels:
+    if model.prefers_shared_prefix_layout or max_length > num_levels:
         return model._multi_target_predictions(embeds, batch)
     logits, labels = model._forward(embeds, batch)
     return {

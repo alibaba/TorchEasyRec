@@ -113,6 +113,8 @@ class HfExportUtilTest(unittest.TestCase):
             saved.output_layer.weight.copy_(hf_state["lm_head.weight"])
         ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(saved)))
 
+        from tzrec.modules.mcore_backbone import MCoreBackbone
+
         def _export(models, **kwargs):
             m = models[0]
             out = dict(hf_state)
@@ -120,23 +122,18 @@ class HfExportUtilTest(unittest.TestCase):
             out["lm_head.weight"] = m.output_layer.weight
             return iter(out.items())
 
-        def _build(**kwargs):
+        def _fake_init(self_obj, **kwargs):
             self.assertTrue(kwargs.get("for_export_meta"))
-            return (
-                _StubMCoreLM(device="meta", with_extra=True),
-                SimpleNamespace(export_hf_weights=_export),
-            )
+            self_obj.model = _StubMCoreLM(device="meta", with_extra=True)
+            self_obj.bridge = SimpleNamespace(export_hf_weights=_export)
 
         out_dir = os.path.join(self.test_dir, "mcore_bridge_hf")
         with (
             mock.patch(
-                "tzrec.modules.mcore.backbone.mcore_export_parallel_context",
+                "tzrec.modules.mcore_backbone._export_parallel_context",
                 return_value=nullcontext(),
             ),
-            mock.patch(
-                "tzrec.modules.mcore.backbone.build_mcore_backbone",
-                side_effect=_build,
-            ),
+            mock.patch.object(MCoreBackbone, "__init__", _fake_init),
         ):
             dcp_to_hf(ckpt_dir, out_dir, cfg)
 

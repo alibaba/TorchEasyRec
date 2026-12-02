@@ -128,8 +128,7 @@ class BaseGenRecModelTest(unittest.TestCase):
             compiled_prompt=self.compiled_prompt,
             for_export=True,
         )
-        self.assertFalse(model._use_mcore)
-        self.assertIsNone(model._mcore_bridge)
+        self.assertIsNone(model._mcore)
         self.assertEqual(next(model.lm.parameters()).device.type, "meta")
 
     @parameterized.expand(

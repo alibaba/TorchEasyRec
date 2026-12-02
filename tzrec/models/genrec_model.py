@@ -18,7 +18,7 @@ slots, exported like any tzrec model beside the LM's HuggingFace weights.
 """
 
 import inspect
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torchmetrics
@@ -29,14 +29,14 @@ from tzrec.acc import utils as acc_utils
 from tzrec.datasets.utils import Batch
 from tzrec.features.feature import BaseFeature
 from tzrec.models.model import BaseModel
+from tzrec.modules import shared_prefix_attention
 from tzrec.modules.embedding import EmbeddingGroup
-from tzrec.modules.mcore.backbone import (
-    build_mcore_backbone,
-    load_hf_pretrained_into_mcore,
-    load_hf_state_dict_into_mcore,
-    validate_mcore_config,
-)
 from tzrec.modules.prompt_projection import PromptProjection
+from tzrec.modules.shared_prefix_attention import (
+    PADDED_SDPA_ATTENTION,
+    SHARED_PREFIX_ATTENTION,
+    SharedPrefixLayout,
+)
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     HOLE_POSITIONS,
@@ -49,6 +49,9 @@ from tzrec.protos.model_pb2 import FeatureGroupConfig, ModelConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils import env_util
 from tzrec.utils.logging_util import logger
+
+if TYPE_CHECKING:
+    from tzrec.modules.mcore_backbone import MCoreBackbone
 
 SLOT_EMBEDS = "slot_embeds"
 
@@ -147,8 +150,7 @@ class BaseGenRecModel(BaseModel):
         # the forward picks its layout from this: only the varlen kernel reads
         # cu_seq_lens, so every other kernel has to be handed padded rows
         self._attn_kernel: str = cfg.common.attn_kernel
-        self._use_mcore: bool = False
-        self._mcore_bridge: Any = None
+        self._mcore: Optional["MCoreBackbone"] = None
         backbone_path = cfg.hf_model_name_or_path
         parameter_dtype = cfg.common.lm_parameter_dtype
         if frontend_only:
@@ -199,38 +201,47 @@ class BaseGenRecModel(BaseModel):
             attn_kernel: attention implementation; MCore supports FA2 and FA3.
         """
         common = self._model_config.common
-        self._use_mcore = common.lm_backend == GenRecModelConfig.MEGATRON_CORE
-        validate_mcore_config(common.mcore, self._use_mcore, attn_kernel)
-        if not self._use_mcore:
-            self._mcore_bridge = None
+        if common.lm_backend != GenRecModelConfig.MEGATRON_CORE:
             self._init_hf_backbone(
                 hf_model_name_or_path, lm_parameter_dtype, attn_kernel
             )
             return
-        self.lm, self._mcore_bridge = build_mcore_backbone(
+        from tzrec.modules.mcore_backbone import MCoreBackbone
+
+        self._mcore = MCoreBackbone(
             hf_model_name_or_path=hf_model_name_or_path,
             target_vocab_size=self._prompt.sid_space.target_vocab_size,
             param_dtype=_PARAM_DTYPE[lm_parameter_dtype],
             attn_kernel=attn_kernel,
             mcore_cfg=common.mcore,
         )
+        self.lm = self._mcore.model
+
+    @property
+    def uses_varlen_attention(self) -> bool:
+        """Whether the active backend consumes packed ``cu_seqlens`` directly."""
+        return self._mcore is not None or self._attn_kernel == "flash_attention_2"
+
+    @property
+    def prefers_shared_prefix_layout(self) -> bool:
+        """Whether single-target SID batches also use packed shared-prefix layout."""
+        return self._mcore is not None
 
     def input_embeddings(self) -> nn.Module:
         """Return the backbone's token embedding lookup."""
-        if self._use_mcore:
-            return self.lm.embedding.word_embeddings
+        if self._mcore is not None:
+            return self._mcore.input_embeddings()
         return self.lm.get_input_embeddings()
 
     def lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
         """Project hidden states to vocabulary logits for the active backend."""
-        if self._use_mcore:
-            out = self.lm.output_layer(hidden)
-            return out[0] if isinstance(out, tuple) else out
+        if self._mcore is not None:
+            return self._mcore.lm_head(hidden)
         return self.lm.get_output_embeddings()(hidden)
 
     def causal_lm_loss(self, **kwargs: Any) -> torch.Tensor:
         """Score a shifted text response using the backbone's loss function."""
-        if self._use_mcore:
+        if self._mcore is not None:
             from transformers.loss.loss_utils import ForCausalLMLoss
 
             return ForCausalLMLoss(**kwargs)
@@ -238,10 +249,97 @@ class BaseGenRecModel(BaseModel):
 
     def load_hf_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
         """Load resized HF backbone weights into the active backend."""
-        if self._use_mcore:
-            load_hf_state_dict_into_mcore(self.lm, self._mcore_bridge, state)
+        if self._mcore is not None:
+            self._mcore.load_hf_state_dict(state)
             return
         self.lm.load_state_dict(state)
+
+    def _forward_hf_shared_prefix(
+        self,
+        embeds: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        layout: SharedPrefixLayout,
+    ) -> torch.Tensor:
+        """Run HF's base decoder over shared-prefix multi-target segments."""
+        if self._attn_kernel == "flash_attention_2":
+            attention, attention_mask = SHARED_PREFIX_ATTENTION, None
+            inputs_embeds = embeds.unsqueeze(0)
+            position_ids = layout.position_ids.unsqueeze(0)
+            token_mask = None
+        else:
+            attention = PADDED_SDPA_ATTENTION
+            inputs_embeds, padding_mask = shared_prefix_attention.left_pad(
+                embeds, cu_seqlens, layout.max_seqlen
+            )
+            token_mask = padding_mask.bool()
+            position_ids = torch.zeros_like(padding_mask)
+            position_ids[token_mask] = layout.position_ids
+            # -2 marks left padding, which causality keeps attending to itself
+            targets = torch.full_like(padding_mask, -2)
+            targets[token_mask] = layout.token_targets
+            key_targets = targets[:, None, :]
+            attention_mask = (
+                ((key_targets == -1) | (key_targets == targets[:, :, None]))
+                .tril()
+                .unsqueeze(1)
+            )
+        previous_attention = self.lm.config._attn_implementation
+        self.lm.set_attn_implementation(attention)
+        hidden = self.lm.base_model(
+            inputs_embeds=inputs_embeds,
+            attention_mask={"full_attention": attention_mask},
+            position_ids=position_ids,
+            use_cache=False,
+            multi_target_layout=layout,
+        ).last_hidden_state
+        self.lm.set_attn_implementation(previous_attention)
+        return hidden[0] if token_mask is None else hidden[token_mask]
+
+    def forward_packed_logits(
+        self,
+        embeds: torch.Tensor,
+        position_ids: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        keep: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run packed varlen forward on HF or MCore and project ``keep`` positions."""
+        if self._mcore is not None:
+            hidden = self._mcore.forward_decoder(
+                embeds, position_ids, cu_seqlens, max_seqlen
+            )
+            return self._mcore.lm_head(hidden[keep])
+        outputs = self.lm(
+            inputs_embeds=embeds.unsqueeze(0),
+            attention_mask=None,
+            position_ids=position_ids,
+            use_cache=False,
+            logits_to_keep=keep.reshape(-1),
+            cu_seq_lens_q=cu_seqlens,
+            cu_seq_lens_k=cu_seqlens,
+            max_length_q=max_seqlen,
+            max_length_k=max_seqlen,
+        )
+        return outputs.logits.reshape(keep.shape[0], keep.shape[1], -1)
+
+    def forward_shared_prefix_logits(
+        self,
+        embeds: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        layout: SharedPrefixLayout,
+    ) -> torch.Tensor:
+        """Score packed shared-prefix target positions with the active backend."""
+        if self._mcore is not None:
+            hidden = self._mcore.forward_decoder(
+                embeds,
+                layout.position_ids,
+                cu_seqlens,
+                layout.max_seqlen,
+                layout,
+            )
+            return self._mcore.lm_head(hidden[layout.score_indices])
+        hidden = self._forward_hf_shared_prefix(embeds, cu_seqlens, layout)
+        return self.lm_head(hidden[layout.score_indices])
 
     def _check_backbone_interfaces(self, hf_model_name_or_path: str) -> None:
         """Reject a backbone this model cannot drive.
@@ -297,7 +395,9 @@ class BaseGenRecModel(BaseModel):
         self._slot_projections = aligned_modules
 
     def hf_backbone(self) -> nn.Module:
-        """The HF module export and checkpointing reach for."""
+        """The HF module decode, export, and checkpointing reach for."""
+        if self._mcore is not None:
+            raise ValueError("Export MEGATRON_CORE weights to HF before generation.")
         return self.lm
 
     def build_input(self, batch: Batch) -> torch.Tensor:
@@ -377,13 +477,11 @@ class BaseGenRecModel(BaseModel):
     def init_from_pretrained(self) -> None:
         """Load HF weights once, on a cold start only."""
         source = self._model_config.hf_model_name_or_path
-        if self._use_mcore:
+        if self._mcore is not None:
             logger.info(
                 f"streaming pretrained weights from [{source}] into MCore backbone."
             )
-            load_hf_pretrained_into_mcore(
-                self.lm,
-                self._mcore_bridge,
+            self._mcore.load_hf_pretrained(
                 source=source,
                 target_vocab_size=self._prompt.sid_space.target_vocab_size,
             )

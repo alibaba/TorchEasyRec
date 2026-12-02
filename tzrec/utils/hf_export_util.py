@@ -113,30 +113,14 @@ def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
     )
     if is_mcore:
         del empty, target_state
-        from tzrec.modules.mcore.backbone import (
-            build_mcore_backbone,
-            mcore_export_parallel_context,
-        )
+        from tzrec.modules.mcore_backbone import MCoreBackbone
 
-        with mcore_export_parallel_context():
-            mcore_model, bridge = build_mcore_backbone(
-                target_vocab_size=int(config.vocab_size),
-                hf_config=config,
-                for_export_meta=True,
-            )
-            target_shapes = {
-                key: tuple(value.shape)
-                for key, value in mcore_model.state_dict().items()
-                if not key.endswith("_extra_state") and isinstance(value, torch.Tensor)
-            }
-            mapped = _load_matched_dcp_state(
+        exported = MCoreBackbone.export_hf_from_loader(
+            hf_config=config,
+            load_state=lambda target_shapes: _load_matched_dcp_state(
                 model_ckpt_path, target_shapes, ckpt_keys, metadata
-            )
-            mcore_model.load_state_dict(mapped, strict=False, assign=True)
-            exported = dict(
-                bridge.export_hf_weights([mcore_model], cpu=True, show_progress=False)
-            )
-            del mapped
+            ),
+        )
     else:
         target_shapes = {key: tuple(value.shape) for key, value in target_state.items()}
         del empty, target_state
