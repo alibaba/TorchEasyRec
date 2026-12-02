@@ -147,9 +147,10 @@ class BaseGenRecModel(BaseModel):
 
         self._ignore_index = int(cfg.common.ignore_index)
         self.lm: nn.Module
+        self._attn_kernel: str
         # the forward picks its layout from this: only the varlen kernel reads
         # cu_seq_lens, so every other kernel has to be handed padded rows
-        self._attn_kernel: str = cfg.common.attn_kernel
+        self._attn_kernel = cfg.common.attn_kernel
         self._mcore: Optional["MCoreBackbone"] = None
         backbone_path = cfg.hf_model_name_or_path
         parameter_dtype = cfg.common.lm_parameter_dtype
@@ -213,7 +214,7 @@ class BaseGenRecModel(BaseModel):
         from tzrec.modules.mcore_backbone import MCoreBackbone
 
         self._mcore = MCoreBackbone(
-            hf_model_name_or_path=hf_model_name_or_path,
+            hf_config_or_path=hf_model_name_or_path,
             target_vocab_size=self._prompt.sid_space.target_vocab_size,
             param_dtype=_PARAM_DTYPE[lm_parameter_dtype],
             attn_kernel=attn_kernel,
@@ -495,7 +496,7 @@ class BaseGenRecModel(BaseModel):
         pretrained.resize_token_embeddings(
             self._prompt.sid_space.target_vocab_size, mean_resizing=True
         )
-        self.load_hf_state_dict(pretrained.state_dict())
+        self.lm.load_state_dict(pretrained.state_dict())
         del pretrained
 
 

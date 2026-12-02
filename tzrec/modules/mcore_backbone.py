@@ -14,8 +14,7 @@
 import copy
 import os
 import tempfile
-from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import torch
 from safetensors.torch import save_file
@@ -28,7 +27,6 @@ from tzrec.modules.shared_prefix_attention import (
     packed_rotary_angles,
 )
 from tzrec.protos.module_pb2 import MCoreConfig
-from tzrec.utils.logging_util import logger
 
 
 def _build_layer_spec(base_spec_fn: Any, cfg: Any, attn_kernel: str) -> Any:
@@ -43,42 +41,15 @@ def _build_layer_spec(base_spec_fn: Any, cfg: Any, attn_kernel: str) -> Any:
     return spec
 
 
-def _ensure_single_rank_mpu() -> bool:
-    """Initialize global Megatron parallel state to TP=PP=1 if missing or stale."""
+def _ensure_single_rank_mpu() -> None:
+    """Initialize global Megatron parallel state to TP=PP=1 if uninitialized."""
     from megatron.core import parallel_state as mpu
 
-    if mpu.model_parallel_is_initialized():
-        try:
-            dist.get_rank(group=mpu.get_pipeline_model_parallel_group())
-            return False
-        except ValueError:
-            mpu.destroy_model_parallel()
-    mpu.initialize_model_parallel(
-        tensor_model_parallel_size=1,
-        pipeline_model_parallel_size=1,
-    )
-    return True
-
-
-@contextmanager
-def _export_parallel_context() -> Iterator[None]:
-    """Ensure distributed + Megatron parallel state exists for standalone export."""
-    created_pg = not dist.is_initialized()
-    if created_pg:
-        dist.init_process_group(
-            backend="gloo", store=dist.HashStore(), rank=0, world_size=1
+    if not mpu.model_parallel_is_initialized():
+        mpu.initialize_model_parallel(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
         )
-    created_mpu = _ensure_single_rank_mpu()
-    try:
-        yield
-    finally:
-        if created_mpu:
-            from megatron.core import parallel_state as mpu
-
-            if mpu.model_parallel_is_initialized():
-                mpu.destroy_model_parallel()
-        if created_pg and dist.is_initialized():
-            dist.destroy_process_group()
 
 
 def _meta_hf_model(hf_config: PretrainedConfig) -> Any:
@@ -99,19 +70,6 @@ class MCoreBackbone:
     directly to ``BaseGenRecModel.lm`` preserves DCP parameter key prefixes.
     """
 
-    @staticmethod
-    def validate_config(mcore_cfg: MCoreConfig, attn_kernel: str) -> None:
-        """Validate MCore compute options and attention kernel."""
-        if attn_kernel not in ("flash_attention_2", "flash_attention_3"):
-            raise ValueError(
-                "MEGATRON_CORE requires flash_attention_2 or flash_attention_3."
-            )
-        if mcore_cfg.fused_norm:
-            logger.info(
-                "MEGATRON_CORE uses native Transformer Engine fused RMSNorm + Linear "
-                "(TELayerNormColumnParallelLinear / TENorm) by default."
-            )
-
     @classmethod
     def export_hf_from_loader(
         cls,
@@ -119,45 +77,46 @@ class MCoreBackbone:
         load_state: Callable[[Dict[str, Tuple[int, ...]]], Dict[str, torch.Tensor]],
     ) -> Dict[str, torch.Tensor]:
         """Load MCore weights onto a meta skeleton and export them as HF tensors."""
-        with _export_parallel_context():
-            mcore = cls(
-                target_vocab_size=int(hf_config.vocab_size),
-                hf_config=hf_config,
-                for_export_meta=True,
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo", store=dist.HashStore(), rank=0, world_size=1
             )
-            target_shapes = {
-                key: tuple(value.shape)
-                for key, value in mcore.model.state_dict().items()
-                if not key.endswith("_extra_state") and isinstance(value, torch.Tensor)
-            }
-            mapped = load_state(target_shapes)
-            mcore.model.load_state_dict(mapped, strict=False, assign=True)
-            return mcore.export_hf_weights()
+        mcore = cls(
+            hf_config_or_path=hf_config,
+            target_vocab_size=int(hf_config.vocab_size),
+            for_export_meta=True,
+        )
+        target_shapes = {
+            key: tuple(value.shape)
+            for key, value in mcore.model.state_dict().items()
+            if not key.endswith("_extra_state") and isinstance(value, torch.Tensor)
+        }
+        mapped = load_state(target_shapes)
+        mcore.model.load_state_dict(mapped, strict=False, assign=True)
+        return mcore.export_hf_weights()
 
     def __init__(
         self,
+        hf_config_or_path: Union[str, PretrainedConfig],
         target_vocab_size: int,
         param_dtype: torch.dtype = torch.float32,
         attn_kernel: str = "flash_attention_2",
         mcore_cfg: Optional[MCoreConfig] = None,
-        hf_model_name_or_path: Optional[str] = None,
-        hf_config: Optional[PretrainedConfig] = None,
         for_export_meta: bool = False,
     ) -> None:
+        if attn_kernel not in ("flash_attention_2", "flash_attention_3"):
+            raise ValueError(
+                "MEGATRON_CORE requires flash_attention_2 or flash_attention_3."
+            )
         from megatron.bridge import AutoBridge
         from megatron.core.process_groups_config import ProcessGroupCollection
 
         mcore_cfg = mcore_cfg or MCoreConfig()
-        self.validate_config(mcore_cfg, attn_kernel)
-        if hf_config is None:
-            if not hf_model_name_or_path:
-                raise ValueError(
-                    "Either hf_model_name_or_path or hf_config must be provided."
-                )
-            resolved_config = AutoConfig.from_pretrained(hf_model_name_or_path)
-        else:
-            resolved_config = copy.deepcopy(hf_config)
-
+        resolved_config = (
+            copy.deepcopy(hf_config_or_path)
+            if isinstance(hf_config_or_path, PretrainedConfig)
+            else AutoConfig.from_pretrained(hf_config_or_path)
+        )
         if getattr(resolved_config, "use_sliding_window", False):
             raise ValueError("MEGATRON_CORE does not support sliding-window attention.")
         resolved_config.vocab_size = target_vocab_size
@@ -202,9 +161,8 @@ class MCoreBackbone:
         return self.model.embedding.word_embeddings
 
     def lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Run MCore's output_layer, unpacking ``(logits, bias)`` tuples."""
-        out = self.model.output_layer(hidden)
-        return out[0] if isinstance(out, tuple) else out
+        """Project hidden states to vocabulary logits via MCore's output_layer."""
+        return self.model.output_layer(hidden)[0]
 
     def forward_decoder(
         self,
@@ -259,10 +217,6 @@ class MCoreBackbone:
             vocab_targets.append(("lm_head.weight", self.model.output_layer.weight))
         with torch.no_grad():
             for hf_key, dst in vocab_targets:
-                if hf_key not in hf_state:
-                    if hf_key == "lm_head.weight":
-                        continue
-                    raise KeyError(f"{hf_key} not found in HF weights at [{source}].")
                 emb = torch.nn.Embedding.from_pretrained(hf_state[hf_key])
                 resized = skeleton._get_resized_embeddings(
                     emb, new_num_tokens=target_vocab_size, mean_resizing=True

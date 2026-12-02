@@ -178,7 +178,6 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 | `common.attn_kernel`               | 可选，注意力计算方式，默认 `"sdpa"`；`MEGATRON_CORE` 支持 `"flash_attention_2"` 和 `"flash_attention_3"`（FA3 需安装 `flash_attn_3` 且 `attention_dropout` 为 `0`） |
 | `common.lm_backend`                | 可选，训练计算后端，默认 `HUGGING_FACE`；设为 `MEGATRON_CORE` 时通过 Megatron Core 进行数据并行训练（需关闭滑动窗口注意力，并安装对应 MCore/Bridge 依赖）           |
 | `common.mcore.apply_rope_fusion`   | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，开启融合旋转位置编码                                                                                                   |
-| `common.mcore.fused_norm`          | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效（默认已使用 Transformer Engine 融合 RMSNorm 与线性层）                                                                  |
 | `common.mcore.bias_dropout_fusion` | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，融合残差连接中的偏置、dropout 和加法                                                                                   |
 | `common.beam_widths`               | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选                                                         |
 | `common.generated_sids_key`        | 可选，预测输出列名，默认 `"generated_sids"`                                                                                                                         |

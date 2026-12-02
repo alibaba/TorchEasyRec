@@ -12,7 +12,6 @@
 import os
 import shutil
 import unittest
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -21,7 +20,6 @@ from parameterized import parameterized
 from torch import nn
 
 from tzrec.modules.mcore_backbone import MCoreBackbone, _build_hf_rotary_embedding
-from tzrec.protos.module_pb2 import MCoreConfig
 from tzrec.utils.test_util import (
     create_tiny_causal_lm,
     flash_attn_unavailable,
@@ -35,17 +33,13 @@ from tzrec.utils.test_util import (
 
 
 class MCoreBackboneCpuTest(unittest.TestCase):
-    """CPU unit tests for MCore config validation, rotary builder, and export helper."""
+    """CPU unit tests for MCore kernel guard, rotary builder, and export helper."""
 
-    def test_validate_config(self) -> None:
+    def test_rejects_unsupported_attn_kernel(self) -> None:
         with self.assertRaisesRegex(
             ValueError, "flash_attention_2 or flash_attention_3"
         ):
-            MCoreBackbone.validate_config(MCoreConfig(), attn_kernel="sdpa")
-        MCoreBackbone.validate_config(MCoreConfig(), attn_kernel="flash_attention_2")
-        MCoreBackbone.validate_config(
-            MCoreConfig(fused_norm=True), attn_kernel="flash_attention_3"
-        )
+            MCoreBackbone("unused", target_vocab_size=64, attn_kernel="sdpa")
 
     def test_build_hf_rotary_embedding_matches_hf_models(self) -> None:
         for model_type in ("qwen2", "qwen3"):
@@ -71,9 +65,9 @@ class MCoreBackboneCpuTest(unittest.TestCase):
 
         with (
             mock.patch(
-                "tzrec.modules.mcore_backbone._export_parallel_context",
-                return_value=nullcontext(),
-            ) as parallel_ctx,
+                "tzrec.modules.mcore_backbone.dist.is_initialized", return_value=False
+            ),
+            mock.patch("tzrec.modules.mcore_backbone.dist.init_process_group") as init,
             mock.patch.object(
                 stub,
                 "state_dict",
@@ -86,7 +80,7 @@ class MCoreBackboneCpuTest(unittest.TestCase):
                 load_state=lambda s: seen_shapes.update(s) or {"weight": expected},
             )
 
-        parallel_ctx.assert_called_once()
+        init.assert_called_once()
         self.assertEqual(seen_shapes, {"weight": (cfg.vocab_size, cfg.hidden_size)})
         torch.testing.assert_close(exported["w"], expected, atol=0, rtol=0)
 
@@ -108,7 +102,7 @@ class MCoreBackboneGpuTest(unittest.TestCase):
         source = os.path.join(self.test_dir, f"hf_{model_type}")
         create_tiny_causal_lm(64, model_type=model_type).save_pretrained(source)
 
-        backbone = MCoreBackbone(target_vocab_size=80, hf_model_name_or_path=source)
+        backbone = MCoreBackbone(source, target_vocab_size=80)
         backbone.load_hf_pretrained(source, target_vocab_size=80)
         backbone.model = backbone.model.cuda().train()
 
@@ -135,7 +129,7 @@ class MCoreBackboneGpuTest(unittest.TestCase):
             )
         )
 
-        restored = MCoreBackbone(target_vocab_size=80, hf_model_name_or_path=source)
+        restored = MCoreBackbone(source, target_vocab_size=80)
         restored.load_hf_state_dict(exported)
         restored.model = restored.model.cuda().eval()
         backbone.model.eval()

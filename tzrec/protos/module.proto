@@ -321,8 +321,6 @@ message HSTU {
 message MCoreConfig {
     // Use MCore's fused rotary position embedding.
     optional bool apply_rope_fusion = 1 [default = false];
-    // Keep the Transformer Engine FP32 RMSNorm forward and use FA2 backward.
-    optional bool fused_norm = 2 [default = false];
     // Fuse the MCore bias/dropout/residual operation.
-    optional bool bias_dropout_fusion = 3 [default = false];
+    optional bool bias_dropout_fusion = 2 [default = false];
 }

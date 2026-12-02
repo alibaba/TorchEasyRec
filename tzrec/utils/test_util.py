@@ -12,6 +12,7 @@
 import gc
 import importlib.util
 import os
+import sys
 import tempfile
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -87,7 +88,14 @@ def init_single_rank_nccl_pg(test_case: Any, test_dir: str) -> None:
             world_size=1,
             init_method="file://" + os.path.abspath(os.path.join(test_dir, "pg")),
         )
-        test_case.addCleanup(torch.distributed.destroy_process_group)
+
+        def _cleanup() -> None:
+            mpu = sys.modules.get("megatron.core.parallel_state")
+            if mpu is not None and mpu.model_parallel_is_initialized():
+                mpu.destroy_model_parallel()
+            torch.distributed.destroy_process_group()
+
+        test_case.addCleanup(_cleanup)
 
 
 def get_compare_tolerance(

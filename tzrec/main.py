@@ -1426,8 +1426,7 @@ def export(
                     use_distributed_embedding=tower_dist_emb,
                     input_tile=tower_input_tile,
                 )
-        return
-    if isinstance(model.model, TDM):
+    elif isinstance(model.model, TDM):
         for name, module in model.model.named_children():
             if isinstance(module, EmbeddingGroup):
                 with acc_utils.export_env_scope(
@@ -1453,10 +1452,7 @@ def export(
             use_distributed_embedding=use_dist_emb,
             input_tile=model_input_tile,
         )
-        return
-
-    hf_assets = None
-    if isinstance(model.model, BaseGenRecModel):
+    elif isinstance(model.model, BaseGenRecModel):
         # tzrec serves the prompt front-end; the LM rides beside it as
         # HuggingFace weights for the engine that decodes
         if config_util.use_dense_ema(
@@ -1474,7 +1470,11 @@ def export(
             input_tile=model_input_tile,
         ):
             front_end = InferWrapper(GenRecFrontEnd(model.model))
-        backbone_config = model.model.lm.config
+        # the front-end carries no backbone: the engine serves the LM from the
+        # HuggingFace weights, so the copy built here is dead weight on every
+        # rank once its config is read
+        lm = model.model.lm
+        backbone_config = lm.config
         # the engine runs the LM at the export precision, not in the parameter
         # dtype training kept its weights in
         export_dtype = acc_utils.mixed_precision_to_dtype(
@@ -1482,25 +1482,39 @@ def export(
         )
         if export_dtype is not None:
             backbone_config.dtype = export_dtype
-        hf_assets = (
-            backbone_config,
-            getattr(model.model.lm, "generation_config", None),
-            model.model.is_mcore_backend,
+        generation_config = getattr(lm, "generation_config", None)
+        is_mcore = model.model.is_mcore_backend
+        del model.model.lm, lm
+        export_model(
+            ori_pipeline_config,
+            front_end,
+            checkpoint_path,
+            export_dir,
+            assets=assets,
+            additional_export_config=additional_export_config,
+            use_distributed_embedding=use_dist_emb,
+            input_tile=model_input_tile,
         )
-        del model.model.lm
-        model = front_end
-    export_model(
-        ori_pipeline_config,
-        model,
-        checkpoint_path,
-        export_dir,
-        assets=assets,
-        additional_export_config=additional_export_config,
-        use_distributed_embedding=use_dist_emb,
-        input_tile=model_input_tile,
-    )
-    if is_rank_zero and hf_assets is not None:
-        export_hf_assets(checkpoint_path, export_dir, compiled_prompt, *hf_assets)
+        if is_rank_zero:
+            export_hf_assets(
+                checkpoint_path,
+                export_dir,
+                compiled_prompt,
+                backbone_config,
+                generation_config,
+                is_mcore=is_mcore,
+            )
+    else:
+        export_model(
+            ori_pipeline_config,
+            model,
+            checkpoint_path,
+            export_dir,
+            assets=assets,
+            additional_export_config=additional_export_config,
+            use_distributed_embedding=use_dist_emb,
+            input_tile=model_input_tile,
+        )
 
 
 def _write_predictions(

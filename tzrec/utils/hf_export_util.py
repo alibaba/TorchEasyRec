@@ -106,7 +106,6 @@ def dcp_to_hf(
 
     with torch.device("meta"):
         empty = AutoModelForCausalLM.from_config(config)
-    target_state = empty.state_dict()
     tied_keys: Set[str] = set(getattr(empty, "_tied_weights_keys", None) or [])
 
     # the mapping is decided on names alone, so the load below reads the
@@ -115,30 +114,28 @@ def dcp_to_hf(
     metadata = reader.read_metadata().state_dict_metadata
     ckpt_keys: Set[str] = set(metadata)
     if is_mcore:
-        del empty, target_state
+        del empty
         from tzrec.modules.mcore_backbone import MCoreBackbone
 
-        exported = MCoreBackbone.export_hf_from_loader(
+        mapped = MCoreBackbone.export_hf_from_loader(
             hf_config=config,
             load_state=lambda target_shapes: _load_matched_dcp_state(
                 model_ckpt_path, target_shapes, ckpt_keys, metadata
             ),
         )
     else:
-        target_shapes = {key: tuple(value.shape) for key, value in target_state.items()}
-        del empty, target_state
-        exported = _load_matched_dcp_state(
+        target_shapes = {k: tuple(v.shape) for k, v in empty.state_dict().items()}
+        del empty
+        mapped = _load_matched_dcp_state(
             model_ckpt_path, target_shapes, ckpt_keys, metadata
         )
 
     # from_pretrained re-ties them.
     if getattr(config, "tie_word_embeddings", False):
-        exported = {k: v for k, v in exported.items() if k not in tied_keys}
-    exported = {
-        k: v.contiguous() for k, v in exported.items()
-    }  # save_file rejects views
+        mapped = {k: v for k, v in mapped.items() if k not in tied_keys}
+    mapped = {k: v.contiguous() for k, v in mapped.items()}  # save_file rejects views
     os.makedirs(out_dir, exist_ok=True)
-    save_file(exported, os.path.join(out_dir, "model.safetensors"))
+    save_file(mapped, os.path.join(out_dir, "model.safetensors"))
 
 
 def sid_space_config(space: ResolvedSidSpace) -> Dict[str, Any]:
