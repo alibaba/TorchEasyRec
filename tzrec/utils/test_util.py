@@ -508,6 +508,8 @@ def create_genrec_test_model(
     init_seed: Optional[int] = None,
     response_type: Optional[str] = None,
     response_max_length: int = 0,
+    tie_word_embeddings: bool = False,
+    lm_train_mode: Optional["GenRecModelConfig.LMTrainMode"] = None,
 ) -> Tuple[BaseModel, CompiledPrompt]:
     """Build a GenRecCausalLMModel over a tiny backbone and a compiled prompt.
 
@@ -531,6 +533,9 @@ def create_genrec_test_model(
         response_type (str, optional): "SID_CODES" or "TOKEN_IDS"; the
             config default when None.
         response_max_length (int): ceiling of a TOKEN_IDS response.
+        tie_word_embeddings (bool): tie the LM head to the input embedding.
+        lm_train_mode (optional): ``GenRecModelConfig.LMTrainMode`` value; the
+            config default when None.
 
     Returns:
         Tuple[BaseModel, CompiledPrompt]: the model and the prompt it was built on.
@@ -539,7 +544,9 @@ def create_genrec_test_model(
     from tzrec.protos.model_pb2 import ModelConfig
 
     backbone = os.path.join(test_dir, "backbone")
-    create_tiny_causal_lm(64, model_type=model_type).save_pretrained(backbone)
+    create_tiny_causal_lm(
+        64, model_type=model_type, tie_word_embeddings=tie_word_embeddings
+    ).save_pretrained(backbone)
     compiled_prompt, features = create_genrec_test_prompt(
         test_dir,
         feature_configs,
@@ -558,6 +565,8 @@ def create_genrec_test_model(
         lm_config.common.lm_parameter_dtype = lm_parameter_dtype
     if attn_kernel is not None:
         lm_config.common.attn_kernel = attn_kernel
+    if lm_train_mode is not None:
+        lm_config.common.lm_train_mode = lm_train_mode
     if init_seed is None:
         model = _create_model(
             model_config, features, ["answer"], compiled_prompt=compiled_prompt

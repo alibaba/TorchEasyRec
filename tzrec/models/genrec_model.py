@@ -332,6 +332,57 @@ class BaseGenRecModel(BaseModel):
         self.lm.load_state_dict(pretrained.state_dict())
         del pretrained
 
+    def configure_trainable_parameters(self) -> None:
+        """Freeze the LM parts ``lm_train_mode`` keeps fixed.
+
+        NEW_TOKENS_ONLY freezes the backbone and re-enables only the input and
+        output embedding weights, whose new rows are what the run trains. The
+        optimizer restores the original rows after every step, so re-enabling
+        the whole weight keeps the dense optimizer path unchanged.
+        """
+        if self._model_config.common.lm_train_mode != GenRecModelConfig.NEW_TOKENS_ONLY:
+            return
+        self.lm.requires_grad_(False)
+        for embeddings in (
+            self.lm.get_input_embeddings(),
+            self.lm.get_output_embeddings(),
+        ):
+            if embeddings is not None:
+                embeddings.weight.requires_grad_(True)
+
+    def frozen_vocab_rows(self) -> List[Tuple[nn.Parameter, int]]:
+        """Original vocabulary rows the optimizer must keep fixed.
+
+        Returns:
+            Distinct ``(weight, base_vocab_size)`` pairs under NEW_TOKENS_ONLY,
+            deduplicated so tied input/output embeddings are protected once.
+            Empty under FULL.
+        """
+        if self._model_config.common.lm_train_mode != GenRecModelConfig.NEW_TOKENS_ONLY:
+            return []
+        base_vocab_size = int(self._prompt.sid_space.base_vocab_size)
+        rows: List[Tuple[nn.Parameter, int]] = []
+        seen = set()
+        for embeddings in (
+            self.lm.get_input_embeddings(),
+            self.lm.get_output_embeddings(),
+        ):
+            if embeddings is None:
+                continue
+            weight = embeddings.weight
+            if id(weight) in seen:
+                continue
+            if weight.shape[0] < base_vocab_size:
+                raise ValueError(
+                    f"{type(self).__name__}: the vocabulary weight has "
+                    f"{weight.shape[0]} rows but the base vocabulary is "
+                    f"{base_vocab_size}; NEW_TOKENS_ONLY cannot protect rows "
+                    f"that do not exist."
+                )
+            seen.add(id(weight))
+            rows.append((weight, base_vocab_size))
+        return rows
+
 
 def project_slots(
     embedding_group: EmbeddingGroup,

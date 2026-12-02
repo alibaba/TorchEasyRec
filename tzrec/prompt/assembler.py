@@ -83,6 +83,74 @@ def batch_device(batch: Dict[str, torch.Tensor]) -> torch.device:
     return torch.device("cpu")
 
 
+def _row_token_counts(batch: Dict[str, torch.Tensor], name: str) -> torch.Tensor:
+    """Token count each row contributes for one sequence column.
+
+    For a multi-value sequence -- which is what a SID history is -- the row
+    holds ``lengths`` items and each item holds ``key_lengths`` codes, so the
+    count is a segmented sum rather than ``lengths`` itself.
+    """
+    lengths = batch[name + ".lengths"].to(torch.int64)
+    key = name + ".key_lengths"
+    if key in batch:
+        key_lengths = batch[key].to(torch.int64).reshape(-1)
+        counts = torch.zeros(lengths.numel(), dtype=torch.int64, device=lengths.device)
+        # Relies on parser contract: sum(lengths) == key_lengths.numel().
+        lengths = counts.index_add_(
+            0, _row_ids(lengths, output_size=key_lengths.numel()), key_lengths
+        )
+    return lengths
+
+
+def _validate_token_column(
+    batch: Dict[str, torch.Tensor],
+    seg: SlotSeg,
+    sid_space: ResolvedSidSpace,
+    is_response: bool,
+) -> None:
+    """Reject one token-id column the model cannot score."""
+    name = seg.feature_names[0]
+    subject = f"response [{name}]" if is_response else f"prompt slot [{name}]"
+    column = "label" if is_response else "sequence"
+    condition = (
+        "response_type is TOKEN_IDS" if is_response else "input_type is TOKEN_IDS"
+    )
+    limit_name = "response_max_length" if is_response else "sequence_length"
+    if name + ".values" not in batch or name + ".lengths" not in batch:
+        raise ValueError(
+            f"{subject} must be a list<int> {column} column when {condition}."
+        )
+    lengths, values = _row_token_counts(batch, name), batch[name + ".values"]
+    if values.dtype not in (
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError(
+            f"{subject} carries {values.dtype} token ids; it must be an integer "
+            f"list<int> {column} column."
+        )
+    max_length = int(lengths.max()) if lengths.numel() else 0
+    limit = seg.width.num_positions
+    assert limit is not None
+    if max_length > limit:
+        raise ValueError(
+            f"{subject} has a row of {max_length} tokens but {limit_name} is {limit}."
+        )
+    if values.numel():
+        lo, hi = int(values.min()), int(values.max())
+        content_vocab_size = sid_space.content_vocab_size
+        if lo < 0 or hi >= content_vocab_size:
+            raise ValueError(
+                f"{subject} carries token ids in [{lo}, {hi}], outside the "
+                f"content vocabulary [0, {content_vocab_size}); a token id may "
+                f"name a base word or a SID atom, not padding or the "
+                f"projected-position sentinel."
+            )
+
+
 def validate_response_tokens(
     batch: Dict[str, torch.Tensor],
     prompt_plan: PromptPlan,
@@ -105,46 +173,41 @@ def validate_response_tokens(
     """
     if prompt_plan.response_type is not ResponseType.TOKEN_IDS:
         return
-    content_vocab_size = sid_space.content_vocab_size
     for seg in prompt_plan.response_segments:
-        if not isinstance(seg, SlotSeg):
-            continue
-        name = seg.feature_names[0]
-        if name + ".values" not in batch or name + ".lengths" not in batch:
-            raise ValueError(
-                f"response [{name}] must be a list<int> label column when "
-                f"response_type is TOKEN_IDS."
-            )
-        lengths, values = batch[name + ".lengths"], batch[name + ".values"]
-        if values.dtype not in (
-            torch.uint8,
-            torch.int8,
-            torch.int16,
-            torch.int32,
-            torch.int64,
-        ):
-            raise ValueError(
-                f"response [{name}] carries {values.dtype} token ids; a "
-                f"response_type TOKEN_IDS response must be an integer "
-                f"list<int> label column."
-            )
-        max_length = int(lengths.max()) if lengths.numel() else 0
-        limit = seg.width.num_positions
-        assert limit is not None
-        if max_length > limit:
-            raise ValueError(
-                f"response [{name}] has a row of {max_length} tokens but "
-                f"response_max_length is {limit}."
-            )
-        if values.numel():
-            lo, hi = int(values.min()), int(values.max())
-            if lo < 0 or hi >= content_vocab_size:
-                raise ValueError(
-                    f"response [{name}] carries token ids in [{lo}, {hi}], "
-                    f"outside the content vocabulary [0, {content_vocab_size}); "
-                    f"a token response may name base words or SID atoms, not "
-                    f"padding or the projected-position sentinel."
-                )
+        if isinstance(seg, SlotSeg):
+            _validate_token_column(batch, seg, sid_space, is_response=True)
+
+
+def validate_prompt_tokens(
+    batch: Dict[str, torch.Tensor],
+    prompt_plan: PromptPlan,
+    sid_space: ResolvedSidSpace,
+    include_response: bool = True,
+) -> None:
+    """Reject prompt and response token ids the model cannot score.
+
+    Runs on the host in the collator, outside the exported graph. A body slot
+    with ``input_type TOKEN_IDS`` carries arbitrary pre-tokenized ids, so
+    neither its length nor its ids can be proven by the plan; the same holds
+    for a ``response_type TOKEN_IDS`` response. SID code columns are left
+    alone; the codebook fixes them.
+
+    Args:
+        batch: the parsed batch, keyed ``{feature}.values`` / ``.lengths``.
+        prompt_plan: the compiled plan naming the token-id slots.
+        sid_space: the resolved token space the ids must fall inside.
+        include_response: whether to validate the supervised response too;
+            False in predict, where the response is not assembled.
+
+    Raises:
+        ValueError: a token-id column is not a sequence, is longer than its
+            declared ceiling, or carries an id that is not content.
+    """
+    for seg in prompt_plan.segments:
+        if isinstance(seg, SlotSeg) and seg.is_token_ids:
+            _validate_token_column(batch, seg, sid_space, is_response=False)
+    if include_response:
+        validate_response_tokens(batch, prompt_plan, sid_space)
 
 
 def _destinations(
@@ -282,25 +345,10 @@ class PromptAssembler(nn.Module):
         return batch[self.anchor + ".values"].size(0)
 
     def _inline_counts(
-        self, batch: Dict[str, torch.Tensor], index: int, batch_size: int
+        self, batch: Dict[str, torch.Tensor], index: int
     ) -> torch.Tensor:
-        """Token count each row contributes for one INLINE segment.
-
-        For a multi-value sequence -- which is what a SID history is -- the row
-        holds ``lengths`` items and each item holds ``key_lengths`` codes, so the
-        count is a segmented sum rather than ``lengths`` itself.
-        """
-        member = self.member_names[index][0]
-        lengths = batch[member + ".lengths"].to(torch.int64)
-        key = member + ".key_lengths"
-        if key in batch:
-            key_lengths = batch[key].to(torch.int64).reshape(-1)
-            counts = torch.zeros(batch_size, dtype=torch.int64, device=lengths.device)
-            # Relies on parser contract: sum(lengths) == key_lengths.numel().
-            lengths = counts.index_add_(
-                0, _row_ids(lengths, output_size=key_lengths.numel()), key_lengths
-            )
-        return lengths
+        """Token count each row contributes for one INLINE segment."""
+        return _row_token_counts(batch, self.member_names[index][0])
 
     def _segment(
         self,
@@ -323,7 +371,7 @@ class PromptAssembler(nn.Module):
         member = self.member_names[index][0]
         if kind == self.KIND_INLINE:
             # offset SID codes need the base-vocab shift; tokenizer word ids none
-            counts = self._inline_counts(batch, index, batch_size)
+            counts = self._inline_counts(batch, index)
             values = batch[member + ".values"].to(torch.int64).reshape(-1)
             return counts, values + self.id_shifts[index]
 

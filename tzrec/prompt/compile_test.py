@@ -51,6 +51,10 @@ _SID = (
     'sequence_id_feature { feature_name: "sid" expression: "user:sid" '
     "value_dim: 3 sequence_length: 4 }"
 )
+_PROMPT_IDS = (
+    'sequence_id_feature { feature_name: "prompt_ids" '
+    'expression: "user:prompt_ids" sequence_length: 8 }'
+)
 _GROUPED_SID = """sequence_feature {
      sequence_name: "clk" sequence_length: 16 sequence_delim: ";"
      features { id_feature { feature_name: "sid" expression: "item:sid"
@@ -70,10 +74,10 @@ def _tokenize(vocab_file: str = "", embedding_dim: int = 0) -> str:
     return text + " }"
 
 
-def _feature(text: str):
+def _feature(text: str, fg_mode: FgMode = FgMode.FG_NONE):
     config = feature_pb2.FeatureConfig()
     text_format.Merge(text, config)
-    return create_features([config], fg_mode=FgMode.FG_NONE)[0]
+    return create_features([config], fg_mode=fg_mode)[0]
 
 
 class CompilePromptTest(unittest.TestCase):
@@ -506,6 +510,138 @@ class CompilePromptTest(unittest.TestCase):
         cfg.sid_space.token_format = "<|sid|>"
         with self.assertRaisesRegex(ValueError, "has no '{i}' placeholder"):
             self._compile(cfg, [_feature(_HIST)])
+
+    def test_token_ids_slot_is_inline_without_shift(self) -> None:
+        cfg = self._config(prompt="History : {{prompt_ids}} . Predict :")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        slot = cfg.slots.add(name="prompt_ids")
+        slot.feature_names.append("prompt_ids")
+        slot.input_type = "TOKEN_IDS"
+        compiled = self._compile(cfg, [_feature(_PROMPT_IDS)])
+
+        seg = next(s for s in compiled.prompt_plan.segments if isinstance(s, SlotSeg))
+        self.assertIs(seg.fill, FillMode.INLINE)
+        self.assertTrue(seg.is_token_ids)
+        # token ids are final LM ids already
+        self.assertEqual(seg.id_shift, 0)
+        self.assertIs(seg.width.kind, WidthKind.BOUNDED)
+        self.assertEqual(seg.width.num_positions, 8)
+
+    def test_sid_codes_is_the_default_input_type(self) -> None:
+        cfg = self._config(prompt="History : {{sid}} . Predict :")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        compiled = self._compile(cfg, [_feature(_SID)])
+
+        seg = next(s for s in compiled.prompt_plan.segments if isinstance(s, SlotSeg))
+        self.assertFalse(seg.is_token_ids)
+        # an implicit slot carries the SID_CODES default, so codes are shifted
+        self.assertEqual(seg.id_shift, compiled.sid_space.base_vocab_size)
+
+    @parameterized.expand(
+        [
+            ["not_a_sequence", _AGE, "age", ["age"], r"not\s+INLINE"],
+            [
+                "embedded",
+                _PROMPT_IDS.replace(
+                    "sequence_length: 8", "embedding_dim: 16 sequence_length: 8"
+                ),
+                "prompt_ids",
+                ["prompt_ids"],
+                r"not\s+INLINE",
+            ],
+            [
+                "two_features",
+                _PROMPT_IDS,
+                "prompt_ids",
+                ["prompt_ids", "hist"],
+                r"not\s+INLINE",
+            ],
+            [
+                "value_dim",
+                _PROMPT_IDS.replace("sequence_length: 8", "value_dim: 2"),
+                "prompt_ids",
+                ["prompt_ids"],
+                "value_dim must be 1",
+            ],
+            [
+                "no_ceiling",
+                _PROMPT_IDS.replace("sequence_length: 8", "sequence_length: 0"),
+                "prompt_ids",
+                ["prompt_ids"],
+                "positive sequence_length",
+            ],
+            [
+                "bucketized",
+                _PROMPT_IDS.replace(
+                    "sequence_length: 8", "num_buckets: 8 sequence_length: 8"
+                ),
+                "prompt_ids",
+                ["prompt_ids"],
+                "an id space",
+            ],
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_invalid_token_ids_member_is_rejected(
+        self,
+        _name: str,
+        feature_text: str,
+        slot_name: str,
+        slot_feature_names: list,
+        error: str,
+    ) -> None:
+        feature_texts = [feature_text]
+        if "hist" in slot_feature_names:
+            feature_texts.append(_HIST)
+        features = [_feature(text) for text in feature_texts]
+        cfg = self._config(prompt="History : {{" + slot_name + "}} . Predict :")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        slot = cfg.slots.add(name=slot_name)
+        slot.feature_names.extend(slot_feature_names)
+        slot.input_type = "TOKEN_IDS"
+        with self.assertRaisesRegex(ValueError, error):
+            self._compile(cfg, features)
+
+    def test_token_ids_slot_needs_fg_none(self) -> None:
+        text = _PROMPT_IDS.replace(
+            "sequence_length: 8", "num_buckets: 8 sequence_length: 8"
+        )
+        cfg = self._config(prompt="History : {{prompt_ids}} . Predict :")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        slot = cfg.slots.add(name="prompt_ids")
+        slot.feature_names.append("prompt_ids")
+        slot.input_type = "TOKEN_IDS"
+        with self.assertRaisesRegex(ValueError, "supported only with FG_NONE"):
+            self._compile(cfg, [_feature(text, FgMode.FG_NORMAL)])
+
+    def test_token_ids_slot_must_be_a_sequence_id_feature(self) -> None:
+        cfg = self._config(prompt="History : {{title}} . Predict :")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        slot = cfg.slots.add(name="title")
+        slot.feature_names.append("title")
+        slot.input_type = "TOKEN_IDS"
+        with self.assertRaisesRegex(ValueError, "must be a sequence_id_feature"):
+            self._compile(cfg, [_feature(_tokenize(self.tok_path))])
+
+    def test_token_ids_is_rejected_on_a_response_slot(self) -> None:
+        cfg = self._config(prompt="History : {{hist}}", response="{{answer}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        slot = cfg.slots.add(name="answer")
+        slot.feature_names.append("answer")
+        slot.input_type = "TOKEN_IDS"
+        with self.assertRaisesRegex(
+            ValueError, "governed by prompt_config.response_type"
+        ):
+            self._compile(cfg, [_feature(_HIST)])
+
+    def test_unknown_input_type_is_rejected(self) -> None:
+        cfg = self._config(prompt="History : {{prompt_ids}} . Predict :")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        slot = cfg.slots.add(name="prompt_ids")
+        slot.feature_names.append("prompt_ids")
+        slot.input_type = "SID"
+        with self.assertRaisesRegex(ValueError, "must be SID_CODES or TOKEN_IDS"):
+            self._compile(cfg, [_feature(_PROMPT_IDS)])
 
     def test_a_custom_token_format_with_a_placeholder_compiles(self) -> None:
         cfg = self._config(prompt="History : {{hist}}", response="{{answer}}")

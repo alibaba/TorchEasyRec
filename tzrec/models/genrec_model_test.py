@@ -18,6 +18,7 @@ import torch
 import torch.fx
 from parameterized import parameterized
 from torchrec import KeyedJaggedTensor
+from torchrec.optim.keyed import KeyedOptimizerWrapper
 from transformers import AutoModelForCausalLM
 
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
@@ -29,6 +30,7 @@ from tzrec.models.genrec_model import (
     project_slots,
 )
 from tzrec.models.model import BaseModel, ScriptWrapper, TrainWrapper
+from tzrec.optim.frozen_rows import FrozenRowOptimizer
 from tzrec.prompt.assembler import (
     HOLE_POSITIONS,
     HOLE_SLOT_COUNTS,
@@ -97,6 +99,19 @@ def _projected_batch(compiled_prompt) -> Batch:
         sparse=KeyedJaggedTensor.from_lengths_sync(
             keys=["prof"], values=torch.tensor([5, 9]), lengths=torch.tensor([2])
         ),
+    )
+
+
+def _token_batch(compiled_prompt) -> Batch:
+    """Two rows of pre-tokenized prompt ids with token responses."""
+    return _batch(
+        compiled_prompt,
+        {
+            "prompt_ids.values": torch.tensor([3, 4, 5, 6, 7]),
+            "prompt_ids.lengths": torch.tensor([3, 2]),
+            "answer.values": torch.tensor([1, 2, 3]),
+            "answer.lengths": torch.tensor([2, 1]),
+        },
     )
 
 
@@ -445,6 +460,109 @@ class GenRecFrontEndTest(unittest.TestCase):
                 self.assertTrue(torch.allclose(out[key], value), key)
             else:
                 self.assertTrue(torch.equal(out[key], value), key)
+
+
+class NewTokensOnlyTest(unittest.TestCase):
+    """NEW_TOKENS_ONLY freezes the backbone and protects the old vocabulary."""
+
+    def setUp(self) -> None:
+        self.test_dir = make_test_dir()
+
+    def _token_model(self, tie_word_embeddings: bool = False):
+        return create_genrec_test_model(
+            self.test_dir,
+            feature_configs=[
+                feature_pb2.FeatureConfig(
+                    sequence_id_feature=feature_pb2.IdFeature(
+                        feature_name="prompt_ids",
+                        expression="user:prompt_ids",
+                        sequence_length=8,
+                    )
+                )
+            ],
+            prompt="History : {{prompt_ids}} . Predict :",
+            slots=[
+                PromptSlot(
+                    name="prompt_ids",
+                    feature_names=["prompt_ids"],
+                    input_type="TOKEN_IDS",
+                )
+            ],
+            response_type="TOKEN_IDS",
+            response_max_length=8,
+            tie_word_embeddings=tie_word_embeddings,
+            lm_train_mode=GenRecModelConfig.NEW_TOKENS_ONLY,
+        )
+
+    @parameterized.expand([[False], [True]], name_func=parameterized_name_func)
+    def test_freezes_the_backbone_and_protects_one_row_set(
+        self, tie_word_embeddings: bool
+    ) -> None:
+        model, compiled = self._token_model(tie_word_embeddings)
+        input_weight = model.lm.get_input_embeddings().weight
+        output_weight = model.lm.get_output_embeddings().weight
+
+        model.configure_trainable_parameters()
+
+        for name, param in model.lm.named_parameters():
+            expected = param is input_weight or param is output_weight
+            self.assertEqual(param.requires_grad, expected, name)
+        rows = model.frozen_vocab_rows()
+        # tied input and output embeddings are one parameter, protected once
+        self.assertEqual(len(rows), 1 if tie_word_embeddings else 2)
+        self.assertEqual(
+            {id(weight) for weight, _ in rows},
+            {
+                id(weight)
+                for weight in (input_weight, output_weight)
+                if weight.requires_grad
+            },
+        )
+        for _, num_rows in rows:
+            self.assertEqual(num_rows, compiled.sid_space.base_vocab_size)
+
+    def test_full_mode_leaves_every_parameter_trainable(self) -> None:
+        model, _ = create_genrec_test_model(self.test_dir)
+
+        model.configure_trainable_parameters()
+
+        self.assertTrue(all(param.requires_grad for param in model.lm.parameters()))
+        self.assertEqual(model.frozen_vocab_rows(), [])
+
+    def test_training_step_moves_only_the_appended_rows(self) -> None:
+        model, compiled = self._token_model()
+        model.configure_trainable_parameters()
+        base_vocab_size = compiled.sid_space.base_vocab_size
+        input_weight = model.lm.get_input_embeddings().weight
+        output_weight = model.lm.get_output_embeddings().weight
+        batch = _token_batch(compiled)
+
+        loss = model.loss(model.predict(batch), batch)["ce_loss"]
+        loss.backward()
+
+        for name, param in model.lm.named_parameters():
+            if param is input_weight or param is output_weight:
+                continue
+            self.assertIsNone(param.grad, name)
+        # the prompt still touches old rows, which the optimizer must drop
+        self.assertGreater(float(input_weight.grad[:base_vocab_size].abs().sum()), 0)
+        self.assertGreater(float(input_weight.grad[base_vocab_size:].abs().sum()), 0)
+
+        rows = model.frozen_vocab_rows()
+        before = {id(weight): weight.detach().clone() for weight, _ in rows}
+        frozen = FrozenRowOptimizer(
+            KeyedOptimizerWrapper(
+                {str(index): weight for index, (weight, _) in enumerate(rows)},
+                lambda params: torch.optim.AdamW(params, lr=0.1, weight_decay=0.5),
+            ),
+            rows,
+        )
+        frozen.step()
+
+        for weight, num_rows in rows:
+            original = before[id(weight)]
+            torch.testing.assert_close(weight[:num_rows], original[:num_rows])
+            self.assertFalse(torch.allclose(weight[num_rows:], original[num_rows:]))
 
 
 if __name__ == "__main__":
