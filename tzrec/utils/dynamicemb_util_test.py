@@ -1022,13 +1022,15 @@ class RocksDBTableTest(unittest.TestCase):
         row_bytes = logical_row_bytes(self.EMBEDDING_DIM, 0, 4)
         indexed = strategy == "STEP"
         index_bytes = index_entry_bytes() if indexed else 0
-        meta = metadata_cache_bytes(rows, row_bytes, indexed)
+        meta = metadata_cache_bytes(rows, row_bytes)
         writeback = memory.resident_rows * row_bytes
         live_bytes = math.ceil(
             rocksdb_util.SST_FACTOR * rows * (row_bytes + index_bytes)
         )
         self.assertEqual(memory.storage.ddr, meta)
         self.assertEqual(memory.storage.ssd, live_bytes + writeback)
+        self.assertEqual(memory.row_cache_bytes, 0)
+        self.assertEqual(memory.row_cache_ratio, 0.0)
         for storage in storages:
             # The GPU cache tier alone on HBM -- its values and key maps,
             # without the backing table's map, which stays in the database
@@ -1038,11 +1040,48 @@ class RocksDBTableTest(unittest.TestCase):
             self.assertEqual(storage.ddr, meta)
             self.assertEqual(storage.ssd, live_bytes + writeback)
 
+        from tzrec_ext.rocksdb import row_cache_capacity_bytes, value_record_bytes
+
+        val_bytes = value_record_bytes(self.EMBEDDING_DIM, 0, 4)
+        requested_rc = rows * val_bytes // 5
+        expected_rc = row_cache_capacity_bytes(requested_rc, val_bytes, indexed)
+        options.external_storage = RocksDBStorageFactory(
+            BackendConfig(0, 0, 0, 0), "", row_cache_bytes=requested_rc
+        )
+        with_rc = DynamicEmbTableStorage.from_options(tensor, options, ratio=ratio)
+        self.assertEqual(with_rc.row_cache_bytes, expected_rc)
+        self.assertAlmostEqual(
+            with_rc.row_cache_ratio, expected_rc / (rows * val_bytes)
+        )
+        self.assertEqual(with_rc.storage.ddr, meta + expected_rc)
+        self.assertEqual(with_rc.storage.hbm, memory.storage.hbm)
+        self.assertEqual(with_rc.storage.ssd, memory.storage.ssd)
+        options.external_storage = RocksDBStorageFactory(BackendConfig(0, 0, 0, 0), "")
+        by_ratio = DynamicEmbTableStorage.from_options(
+            tensor, options, ratio=ratio, row_cache_ratio=0.2
+        )
+        self.assertEqual(by_ratio, with_rc)
+        aligned = DynamicEmbTableStorage.from_options(
+            tensor,
+            options,
+            ratio=ratio,
+            rocksdb_block_size=1024,
+            rocksdb_block_align=True,
+        )
+        self.assertEqual(
+            aligned.storage.ddr,
+            metadata_cache_bytes(rows, row_bytes, block_size=1024, block_align=True),
+        )
+        self.assertNotEqual(
+            aligned.storage.ddr,
+            metadata_cache_bytes(rows, row_bytes, block_size=1024),
+        )
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required.")
     def test_fused_cache_matches_the_plan(self):
-        # Tables of different widths planned at different ratios still
-        # fuse, and every table keeps the cache capacity its own planned
-        # budget buys -- the planner's DynamicEmbTableStorage estimate.
+        # Tables of different widths planned at different ratios (and distinct
+        # host row-cache budgets) still fuse, and every table keeps the GPU
+        # and host cache capacities its own planned budget buys.
         from dynamicemb import (
             DynamicEmbPoolingMode,
             DynamicEmbScoreStrategy,
@@ -1059,8 +1098,11 @@ class RocksDBTableTest(unittest.TestCase):
         config = BackendConfig(32 << 20, 32 << 20, 1 << 20, 64 << 20, io_threads=2)
         session = RocksDBSession(config, os.path.join(test_dir, "db"))
         ratios, tables = [0.01, 0.04], [(300_000, 16), (700_000, 48)]
-        options, estimates = [], []
-        for i, ((rows, dim), ratio) in enumerate(zip(tables, ratios)):
+        rc_requests = [1 << 18, 1 << 19]
+        options, estimates, expected_rc_bytes = [], [], 0
+        for i, ((rows, dim), ratio, rc_req) in enumerate(
+            zip(tables, ratios, rc_requests)
+        ):
             option = DynamicEmbTableOptions(
                 dim=dim,
                 max_capacity=rows,
@@ -1069,7 +1111,9 @@ class RocksDBTableTest(unittest.TestCase):
                 device_id=0,
                 caching=True,
                 score_strategy=DynamicEmbScoreStrategy.STEP,
-                external_storage=RocksDBStorageFactory(config, f"m.t{i}", session),
+                external_storage=RocksDBStorageFactory(
+                    config, f"m.t{i}", session, row_cache_bytes=rc_req
+                ),
             )
             # An Adam table carries 2 x dim optimizer state per row.
             tensor = torch.empty(rows, dim)
@@ -1078,6 +1122,7 @@ class RocksDBTableTest(unittest.TestCase):
             option.local_hbm_for_values = memory.local_hbm_for_values
             options.append(option)
             estimates.append(memory.resident_rows)
+            expected_rc_bytes += memory.row_cache_bytes
         self.assertEqual(options[0], options[1])
         module = BatchedDynamicEmbeddingTablesV2(
             table_options=options,
@@ -1091,6 +1136,13 @@ class RocksDBTableTest(unittest.TestCase):
                 list(module.cache._state.key_index_map.per_table_capacity_),
                 estimates,
             )
+            # Touch both tables and flush so both lazy row caches allocate.
+            module.tables.bind_cache(module.cache)
+            indices = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
+            offsets = torch.tensor([0, 1, 2], dtype=torch.int64, device="cuda")
+            module(indices, offsets).sum().backward()
+            module.flush()
+            self.assertEqual(session.stats()["row_cache"]["bytes"], expected_rc_bytes)
         finally:
             session.close()
 

@@ -321,6 +321,16 @@ class SharedStorageTest(unittest.TestCase):
                 {"write_buffer_bytes_per_rank": 0},
                 "write_buffer_bytes_per_rank",
             ),
+            (
+                "negative_admit_prob",
+                {"row_cache_admit_prob": -0.1},
+                "row_cache_admit_prob",
+            ),
+            (
+                "admit_prob_above_one",
+                {"row_cache_admit_prob": 1.1},
+                "row_cache_admit_prob",
+            ),
         ],
         name_func=parameterized_name_func,
     )
@@ -328,6 +338,108 @@ class SharedStorageTest(unittest.TestCase):
         config = train_pb2.RocksDBConfig(root_dir="/tmp", **settings)
         with self.assertRaisesRegex(ValueError, error):
             rocksdb_util.shared_storage(1, config)
+
+    def test_configure_backend_separates_row_cache_from_block_and_import_budgets(self):
+        try:
+            from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
+        except ModuleNotFoundError as e:
+            self.skipTest(f"tzrec_ext.rocksdb.storage needs {e.name}")
+
+        gib = 1 << 30
+        config = train_pb2.RocksDBConfig(
+            root_dir="/tmp",
+            enable_row_cache=True,
+            row_cache_admit_prob=0.125,
+            write_buffer_bytes_per_rank=2 * gib,
+            block_cache_data_bytes_per_rank=gib,
+        )
+        # Rank 0 & 1 share 32 GiB DDR: plain takes 4 GiB, sparse.a has 0.25 GiB
+        # metadata + 2 GiB row cache per rank, sparse.b has 0.5 GiB metadata +
+        # 3 GiB row cache per rank.
+        selected = [
+            SimpleNamespace(
+                fqn="plain",
+                cache_load_factor=0.1,
+                dynamicemb_options=SimpleNamespace(external_storage=None),
+                shards=[
+                    SimpleNamespace(rank=0, storage=SimpleNamespace(ddr=2 * gib)),
+                    SimpleNamespace(rank=1, storage=SimpleNamespace(ddr=2 * gib)),
+                ],
+            ),
+            SimpleNamespace(
+                fqn="sparse.a",
+                cache_load_factor=0.1,
+                dynamicemb_options=SimpleNamespace(
+                    external_storage=RocksDBStorageFactory(
+                        _backend_config(), "sparse.a", row_cache_bytes=2 * gib
+                    )
+                ),
+                dynamicemb_storage=SimpleNamespace(row_cache_bytes=2 * gib),
+                shards=[
+                    SimpleNamespace(
+                        rank=0, storage=SimpleNamespace(ddr=2 * gib + gib // 4)
+                    ),
+                    SimpleNamespace(
+                        rank=1, storage=SimpleNamespace(ddr=2 * gib + gib // 4)
+                    ),
+                ],
+            ),
+            SimpleNamespace(
+                fqn="sparse.b",
+                cache_load_factor=0.1,
+                dynamicemb_options=SimpleNamespace(
+                    external_storage=RocksDBStorageFactory(
+                        _backend_config(), "sparse.b", row_cache_bytes=3 * gib
+                    )
+                ),
+                dynamicemb_storage=SimpleNamespace(row_cache_bytes=3 * gib),
+                shards=[
+                    SimpleNamespace(
+                        rank=0, storage=SimpleNamespace(ddr=3 * gib + gib // 2)
+                    ),
+                    SimpleNamespace(
+                        rank=1, storage=SimpleNamespace(ddr=3 * gib + gib // 2)
+                    ),
+                ],
+            ),
+        ]
+        configured = rocksdb_util.configure_backend(
+            selected,
+            ddr_caps=(16 * gib, 16 * gib),
+            local_world_size=2,
+            config=config,
+        )
+        for option, expected_rc in zip(configured[1:], (2 * gib, 3 * gib)):
+            factory = option.dynamicemb_options.external_storage
+            self.assertEqual(factory.row_cache_bytes, expected_rc)
+            self.assertEqual(factory.backend_config.row_cache_admit_prob, 0.125)
+            # block_cache_bytes receives only metadata (0.75 GiB), never row_cache.
+            self.assertEqual(
+                factory.backend_config.block_cache_bytes, gib + 3 * gib // 4
+            )
+            # Import budget deducts plain (4 GiB) + row caches (10 GiB) ->
+            # 18 GiB / 2 - 0.25 GiB.
+            self.assertEqual(
+                factory.backend_config.import_budget_bytes, 9 * gib - gib // 4
+            )
+
+        bad = [
+            SimpleNamespace(
+                fqn="sparse.bad",
+                cache_load_factor=0.1,
+                dynamicemb_options=SimpleNamespace(
+                    external_storage=RocksDBStorageFactory(
+                        _backend_config(), "sparse.bad", row_cache_bytes=2 * gib
+                    )
+                ),
+                dynamicemb_storage=SimpleNamespace(row_cache_bytes=2 * gib),
+                shards=[SimpleNamespace(rank=0, storage=SimpleNamespace(ddr=gib))],
+            )
+        ]
+        with self.assertRaisesRegex(ValueError, "exceeds shard DDR estimate"):
+            rocksdb_util.configure_backend(
+                bad, ddr_caps=(16 * gib,), local_world_size=1, config=config
+            )
 
     @parameterized.expand(
         [
@@ -397,9 +509,41 @@ class SharedStorageTest(unittest.TestCase):
                 factory.backend_config.block_cache_bytes,
                 data_cache_gib * gib + 3 * gib // 2,
             )
+            expected_ratio = min(
+                0.9, max(0.5, (3 * gib // 2) / factory.backend_config.block_cache_bytes)
+            )
+            self.assertAlmostEqual(
+                factory.backend_config.block_cache_high_pri_pool_ratio,
+                expected_ratio,
+            )
             self.assertEqual(
                 factory.backend_config.import_budget_bytes, import_quarters * gib // 4
             )
+
+    @parameterized.expand(
+        [
+            ("zero_cache", 0, 0, 0.5),
+            ("data_heavy_floor", 8, 2, 0.5),
+            ("metadata_dominant", 8, 24, 0.75),
+            ("metadata_heavy_cap", 1, 20, 0.9),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_backend_config_auto_high_pri_pool_ratio(
+        self, _, data_gib, metadata_gib, expected_ratio
+    ):
+        gib = 1 << 30
+        config = train_pb2.RocksDBConfig(
+            root_dir="/tmp",
+            block_cache_data_bytes_per_rank=data_gib * gib,
+        )
+        backend = rocksdb_util.backend_config(
+            1,
+            import_budget_bytes=0,
+            metadata_bytes_per_rank=metadata_gib * gib,
+            config=config,
+        )
+        self.assertAlmostEqual(backend.block_cache_high_pri_pool_ratio, expected_ratio)
 
 
 if __name__ == "__main__":

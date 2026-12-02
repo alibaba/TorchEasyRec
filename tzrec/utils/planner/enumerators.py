@@ -10,6 +10,7 @@
 # limitations under the License.
 
 import copy
+import dataclasses
 import math
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -121,6 +122,7 @@ def _extract_constraints_for_param(
 
 
 _DYNAMICEMB_WORKING_SET_MULTIPLIER = 5
+_ROCKSDB_ROW_CACHE_RATIOS = tuple(np.geomspace(0.01, 0.75, num=7).tolist())
 
 
 def _dynamicemb_partial_ratios(low: float) -> List[float]:
@@ -138,6 +140,8 @@ def _emit_dynamicemb_variants(
     unique_id_factor: Optional[float],
     allow_rocksdb: bool = False,
     rocksdb_block_size: Optional[int] = None,
+    rocksdb_row_cache_strategies: Tuple[str, ...] = (),
+    rocksdb_block_align: bool = False,
 ) -> List[ShardingOption]:
     """Expand a DynamicEmb sharding option into caching and non-caching candidates.
 
@@ -164,7 +168,10 @@ def _emit_dynamicemb_variants(
     can also use CACHING_PS. An explicit partial ratio requests exactly that
     value budget. Only automatic search uses the ten-point geometric grid
     from the working-set floor to ``0.5``. A cache that cannot cover the
-    batch or already covers the whole shard needs no RocksDB candidate.
+    batch or already covers the whole shard needs no RocksDB candidate. When
+    the table's score strategy is in ``rocksdb_row_cache_strategies``, each
+    RocksDB GPU ratio is crossed with deduplicated host DDR row-cache budgets
+    starting from ``0``.
 
     The caller supplies base_option.dynamicemb_options. Each emitted option
     owns a deep copy of its table options and reports the allocated share as
@@ -175,6 +182,10 @@ def _emit_dynamicemb_variants(
         unique_id_factor: Deduplicated working-set estimate.
         allow_rocksdb: Whether to offer RocksDB candidates.
         rocksdb_block_size: Effective RocksDB SST data block size in bytes.
+        rocksdb_row_cache_strategies: Score strategy names eligible for
+            positive host DDR row-cache budgets.
+        rocksdb_block_align: Whether RocksDB pads SST data blocks to
+            ``rocksdb_block_size`` boundaries.
     """
     tensor = base_option.tensor
     template = copy.copy(base_option)
@@ -200,48 +211,63 @@ def _emit_dynamicemb_variants(
         builtin_floor = rocksdb_floor = max(required, 1) / rows
 
     params = base_option.cache_params
-    requests: List[Tuple[bool, float, Any]]
+    requests: List[Tuple[bool, float, Any, Optional[float]]]
     rocksdb_ratios: List[float] = []
     if params is None:
-        requests = [(False, 0.0, None)]
+        requests = [(False, 0.0, None, None)]
         requests.extend(
-            (False, r, None)
+            (False, r, None, None)
             for r in _dynamicemb_partial_ratios(min(builtin_floor, 0.1))
         )
         requests.extend(
-            (True, r, None) for r in _dynamicemb_partial_ratios(max(builtin_floor, 0.1))
+            (True, r, None, None)
+            for r in _dynamicemb_partial_ratios(max(builtin_floor, 0.1))
         )
-        requests.append((False, 1.0, None))
+        requests.append((False, 1.0, None, None))
         if allow_rocksdb and rocksdb_floor <= 0.5:
             rocksdb_ratios = sorted(
                 set(np.geomspace(rocksdb_floor, 0.5, num=10).tolist())
             )
     else:
         ratio = float(params.load_factor)
-        requests = [(False, ratio, None)]
+        requests = [(False, ratio, None, None)]
         if 0 < ratio < 1:
-            requests.append((True, ratio, None))
+            requests.append((True, ratio, None, None))
             rocksdb_ratios = [ratio]
 
+    strategy_name = getattr(options.score_strategy, "name", None)
     if (
         allow_rocksdb
         and rocksdb_ratios
-        and getattr(options.score_strategy, "name", None)
-        in ("STEP", "TIMESTAMP", "LFU", "NO_EVICTION")
+        and strategy_name in ("STEP", "TIMESTAMP", "LFU", "NO_EVICTION")
     ):
         from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
 
         factory = RocksDBStorageFactory(None, base_option.fqn)
-        requests.extend((True, ratio, factory) for ratio in rocksdb_ratios)
+        use_row_cache = strategy_name in rocksdb_row_cache_strategies
+        row_cache_ratios = (
+            (0.0, *_ROCKSDB_ROW_CACHE_RATIOS) if use_row_cache else (0.0,)
+        )
+        requests.extend(
+            (True, ratio, factory, rc_ratio)
+            for rc_ratio in row_cache_ratios
+            for ratio in rocksdb_ratios
+        )
 
     candidates = []
     seen = set()
-    for caching, requested, external_storage in requests:
+    seen_rocksdb: set[Tuple[float, int]] = set()
+    for caching, requested, external_storage, rc_ratio in requests:
         options.caching = caching
         options.external_storage = external_storage
         ratio = requested
         dynamicemb_storage = DynamicEmbTableStorage.from_options(
-            tensor, options, ratio=ratio, rocksdb_block_size=rocksdb_block_size
+            tensor,
+            options,
+            ratio=ratio,
+            rocksdb_block_size=rocksdb_block_size,
+            rocksdb_block_align=rocksdb_block_align,
+            row_cache_ratio=rc_ratio,
         )
         if ratio > 0 and dynamicemb_storage.local_hbm_for_values == 0:
             if options.caching:
@@ -261,7 +287,12 @@ def _emit_dynamicemb_variants(
             )
         if options.caching and dynamicemb_storage.resident_rows < required:
             continue
-        if params is None and external_storage is None:
+        if external_storage is not None:
+            rocksdb_key = (requested, dynamicemb_storage.row_cache_bytes)
+            if rocksdb_key in seen_rocksdb:
+                continue
+            seen_rocksdb.add(rocksdb_key)
+        elif params is None:
             endpoint = ratio if ratio in (0, 1) else None
             key = (
                 options.caching,
@@ -284,6 +315,11 @@ def _emit_dynamicemb_variants(
         else:
             allocated = ratio
         option = copy.deepcopy(template)
+        if external_storage is not None and dynamicemb_storage.row_cache_bytes > 0:
+            option.dynamicemb_options.external_storage = dataclasses.replace(
+                external_storage,
+                row_cache_bytes=dynamicemb_storage.row_cache_bytes,
+            )
         option.cache_params = CacheParams(
             load_factor=allocated, stats=params.stats if params else None
         )
@@ -311,6 +347,10 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
             ParameterConstraints.
         allow_rocksdb: Whether to enumerate eligible RocksDB candidates.
         rocksdb_block_size: Effective RocksDB SST data block size in bytes.
+        rocksdb_row_cache_strategies: Score strategy names eligible for
+            positive host DDR row-cache budgets.
+        rocksdb_block_align: Whether RocksDB pads SST data blocks to
+            ``rocksdb_block_size`` boundaries.
     """
 
     def __init__(
@@ -324,6 +364,8 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         global_constraints: Optional[ParameterConstraints] = None,
         allow_rocksdb: bool = False,
         rocksdb_block_size: Optional[int] = None,
+        rocksdb_row_cache_strategies: Tuple[str, ...] = (),
+        rocksdb_block_align: bool = False,
     ) -> None:
         if not estimator:
             estimator = [
@@ -337,6 +379,8 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         self._global_constraints = global_constraints
         self.allow_rocksdb = allow_rocksdb
         self._rocksdb_block_size = rocksdb_block_size
+        self._rocksdb_row_cache_strategies = rocksdb_row_cache_strategies
+        self._rocksdb_block_align = rocksdb_block_align
 
     def _get_constraints(
         self, child_path: str, name: str
@@ -505,6 +549,8 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
                                     unique_id_factor,
                                     self.allow_rocksdb,
                                     self._rocksdb_block_size,
+                                    self._rocksdb_row_cache_strategies,
+                                    self._rocksdb_block_align,
                                 )
                             )
                         else:
