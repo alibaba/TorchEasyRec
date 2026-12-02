@@ -207,6 +207,11 @@ message RocksDBConfig {
     // Data-block allowance in bytes for this rank's block cache. The planner
     // adds the estimated SST metadata capacity.
     optional uint64 block_cache_data_bytes_per_rank = 16 [default = 1073741824];
+    // Enable MILP-planned host DDR row caching for RocksDB-backed tables.
+    optional bool enable_row_cache = 17 [default = false];
+    // Probability of admitting a revisited cold key into a full row-cache
+    // bucket during training writeback. Must be in [0, 1].
+    optional double row_cache_admit_prob = 18 [default = 0.0625];
 }
 
 message TrainConfig {
