@@ -252,13 +252,6 @@ class BaseGenRecModel(BaseModel):
             return ForCausalLMLoss(**kwargs)
         return self.lm.loss_function(**kwargs)
 
-    def load_hf_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
-        """Load resized HF backbone weights into the active backend."""
-        if self._mcore is not None:
-            self._mcore.load_hf_state_dict(state)
-            return
-        self.lm.load_state_dict(state)
-
     def _forward_hf_shared_prefix(
         self,
         embeds: torch.Tensor,

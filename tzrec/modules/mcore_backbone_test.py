@@ -17,6 +17,7 @@ from unittest import mock
 
 import torch
 from parameterized import parameterized
+from safetensors.torch import save_file
 from torch import nn
 
 from tzrec.modules.mcore_backbone import MCoreBackbone, _build_hf_rotary_embedding
@@ -129,8 +130,14 @@ class MCoreBackboneGpuTest(unittest.TestCase):
             )
         )
 
+        export_dir = os.path.join(self.test_dir, "exported")
+        backbone.model.config.save_pretrained(export_dir)
+        save_file(
+            {k: v.contiguous() for k, v in exported.items()},
+            os.path.join(export_dir, "model.safetensors"),
+        )
         restored = MCoreBackbone(source, target_vocab_size=80)
-        restored.load_hf_state_dict(exported)
+        restored.bridge.load_hf_weights([restored.model], hf_path=export_dir)
         restored.model = restored.model.cuda().eval()
         backbone.model.eval()
         for key, param in backbone.model.named_parameters():

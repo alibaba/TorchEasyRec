@@ -203,9 +203,6 @@ def _create_model(
     """
     model_cls = _get_model_class(model_config)
 
-    model_kwargs = {}
-    if for_export and issubclass(model_cls, BaseGenRecModel):
-        model_kwargs["frontend_only"] = True
     model: BaseModel = model_cls(
         model_config,
         features,
@@ -213,7 +210,7 @@ def _create_model(
         sample_weights=sample_weights,
         sampler_type=sampler_type,
         compiled_prompt=compiled_prompt,
-        **model_kwargs,
+        frontend_only=for_export,
     )
 
     kernel = Kernel[KernelProto.Name(model_config.kernel)]
@@ -1483,7 +1480,6 @@ def export(
         if export_dtype is not None:
             backbone_config.dtype = export_dtype
         generation_config = getattr(lm, "generation_config", None)
-        is_mcore = model.model.is_mcore_backend
         del model.model.lm, lm
         export_model(
             ori_pipeline_config,
@@ -1502,7 +1498,7 @@ def export(
                 compiled_prompt,
                 backbone_config,
                 generation_config,
-                is_mcore=is_mcore,
+                is_mcore=model.model.is_mcore_backend,
             )
     else:
         export_model(

@@ -12,12 +12,9 @@
 """Megatron-Bridge backbone controller and HF weight bridge for GenRec."""
 
 import copy
-import os
-import tempfile
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import torch
-from safetensors.torch import save_file
 from torch import distributed as dist
 from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
 
@@ -222,14 +219,6 @@ class MCoreBackbone:
                     emb, new_num_tokens=target_vocab_size, mean_resizing=True
                 ).weight
                 dst.copy_(resized.to(device=dst.device, dtype=dst.dtype))
-
-    def load_hf_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
-        """Load an in-memory HF state dict into MCore via Megatron-Bridge."""
-        with tempfile.TemporaryDirectory(prefix="tzrec_hf_state_") as tmp_dir:
-            self.model.config.save_pretrained(tmp_dir)
-            contiguous = {k: v.detach().cpu().contiguous() for k, v in state.items()}
-            save_file(contiguous, os.path.join(tmp_dir, "model.safetensors"))
-            self.bridge.load_hf_weights([self.model], hf_path=tmp_dir)
 
     def export_hf_weights(self) -> Dict[str, torch.Tensor]:
         """Export current MCore parameters as a CPU HF state dict via Bridge."""

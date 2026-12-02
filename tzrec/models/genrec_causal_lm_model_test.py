@@ -11,6 +11,7 @@
 
 import copy
 import importlib.util
+import os
 import shutil
 import unittest
 from types import SimpleNamespace
@@ -721,7 +722,10 @@ class MCoreCausalLMTest(unittest.TestCase):
             rotary = type(mcore.lm.rotary_emb)
             hf.lm.model.rotary_emb = rotary(config)
             mcore.lm.rotary_emb = rotary(config)
-        mcore.load_hf_state_dict(hf.lm.state_dict())
+        hf_dir = os.path.join(self.test_dir, "hf_weights")
+        hf.lm.save_pretrained(hf_dir)
+        assert mcore._mcore is not None
+        mcore._mcore.bridge.load_hf_weights([mcore.lm], hf_path=hf_dir)
         hf, mcore = hf.cuda().eval(), mcore.cuda().eval()
         answers = [GENREC_ANSWER_CODES, _OTHERGENREC_ANSWER_CODES]
         if multi_target:
