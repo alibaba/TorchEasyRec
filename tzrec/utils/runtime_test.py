@@ -17,6 +17,7 @@ from unittest import mock
 import torch
 from parameterized import param, parameterized
 from torchrec.distributed.types import CacheParams, ParameterSharding, ShardingPlan
+from torchrec.modules.embedding_modules import EmbeddingCollection
 
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.utils.runtime import ShardedModelRuntime, _configure_prefetch
@@ -46,13 +47,18 @@ class ShardedModelRuntimeTest(unittest.TestCase):
         ssd = ParameterSharding("row_wise", "key_value")
         tables = {"cached": cached, "plain": plain, "ssd": ssd}
         plan = ShardingPlan({"ebc": tables})
-        _configure_prefetch(plan)
+        model = torch.nn.Module()
+        model.ebc = torch.nn.Module()
+        _configure_prefetch(plan, model)
         self.assertIsNone(cached.cache_params.prefetch_pipeline)
         del tables["ssd"]
-        _configure_prefetch(plan)
+        _configure_prefetch(plan, model)
         self.assertTrue(cached.cache_params.prefetch_pipeline)
         self.assertEqual(cached.cache_params.load_factor, 0.25)
         self.assertIsNone(plain.cache_params)
+        model.ebc = EmbeddingCollection(tables=[])
+        _configure_prefetch(plan, model)
+        self.assertTrue(plain.cache_params.prefetch_pipeline)
 
     def test_train_mode_keeps_retention_and_export_settings(self) -> None:
         config = _pipeline_config()

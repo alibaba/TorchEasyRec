@@ -24,6 +24,7 @@ from torchrec.distributed.model_parallel import (
     DistributedModelParallel as _DistributedModelParallel,
 )
 from torchrec.distributed.types import CacheParams, PipelineType, ShardingPlan
+from torchrec.modules.embedding_modules import EmbeddingCollection
 
 from tzrec.protos.feature_pb2 import ParameterConstraints
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
@@ -39,9 +40,10 @@ if TYPE_CHECKING:
 _BACKGROUND_IO_RATE_REFRESH_INTERVAL = 100
 
 
-def _configure_prefetch(plan: ShardingPlan) -> None:
+def _configure_prefetch(plan: ShardingPlan, model: nn.Module) -> None:
     """Enable cache protection on the selected tables before constructing DMP."""
     cached = []
+    ec_peers = []
     for path, tables in plan.plan.items():
         for name, table in tables.items():
             if table.compute_kernel in (
@@ -65,7 +67,30 @@ def _configure_prefetch(plan: ShardingPlan) -> None:
                 or (options is not None and options.caching)
             ):
                 cached.append(table)
-    for table in cached:
+        if isinstance(model.get_submodule(path), EmbeddingCollection):
+            # EC dispatches every kernel in a lookup when any group needs prefetch.
+            active_shardings = {
+                table.sharding_type
+                for table in tables.values()
+                if table.compute_kernel
+                in (
+                    EmbeddingComputeKernel.CUSTOMIZED_KERNEL.value,
+                    EmbeddingComputeKernel.FUSED_UVM_CACHING.value,
+                )
+            }
+            ec_peers.extend(
+                table
+                for table in tables.values()
+                if table.sharding_type in active_shardings
+                and table.compute_kernel
+                in (
+                    EmbeddingComputeKernel.FUSED.value,
+                    EmbeddingComputeKernel.FUSED_UVM.value,
+                )
+            )
+    if not cached:
+        return
+    for table in [*cached, *ec_peers]:
         table.cache_params = replace(
             table.cache_params or CacheParams(), prefetch_pipeline=True
         )
@@ -203,7 +228,7 @@ class ShardedModelRuntime:
         sharders = get_default_sharders()
         plan = planner.collective_plan(model, sharders, dist.GroupMember.WORLD)
         if pipeline_type == PipelineType.TRAIN_PREFETCH_SPARSE_DIST:
-            _configure_prefetch(plan)
+            _configure_prefetch(plan, model)
         if int(os.environ.get("RANK", 0)) == 0:
             logger.info(str(plan))
         if self._rocksdb is not None:

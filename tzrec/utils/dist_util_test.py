@@ -34,6 +34,10 @@ from tzrec.utils.rocksdb_util import RocksDBRuntime
 from tzrec.utils.runtime import ShardedModelRuntime
 from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
 
+if dynamicemb_util.has_dynamicemb:
+    # The wheel captures the default process group when this module is imported.
+    from dynamicemb.dump_load import get_dynamic_emb_module
+
 
 class _BagModel(nn.Module):
     def __init__(self, table, device):
@@ -133,7 +137,6 @@ class PrefetchPipelineTest(unittest.TestCase):
     )
     def test_prefetch_matches_sparse_dist(self, name, use_rocksdb):
         from dynamicemb import DynamicEmbOptimType
-        from dynamicemb.dump_load import get_dynamic_emb_module
         from dynamicemb.dynamicemb_config import EvictedItemMode
 
         device = self.device
