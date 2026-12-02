@@ -13,14 +13,17 @@
 
 import os
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Iterator, Literal, Optional
 
 import torch
 from torch import distributed as dist
 from torch import nn
+from torchrec.distributed.embedding_types import EmbeddingComputeKernel
 from torchrec.distributed.model_parallel import (
     DistributedModelParallel as _DistributedModelParallel,
 )
+from torchrec.distributed.types import CacheParams, PipelineType, ShardingPlan
 
 from tzrec.protos.feature_pb2 import ParameterConstraints
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
@@ -34,6 +37,38 @@ if TYPE_CHECKING:
 
 # Sample compaction debt without querying every database on every step.
 _BACKGROUND_IO_RATE_REFRESH_INTERVAL = 100
+
+
+def _configure_prefetch(plan: ShardingPlan) -> None:
+    """Enable cache protection on the selected tables before constructing DMP."""
+    cached = []
+    for path, tables in plan.plan.items():
+        for name, table in tables.items():
+            if table.compute_kernel in (
+                EmbeddingComputeKernel.KEY_VALUE.value,
+                EmbeddingComputeKernel.SSD_VIRTUAL_TABLE.value,
+                EmbeddingComputeKernel.DRAM_VIRTUAL_TABLE.value,
+                EmbeddingComputeKernel.DRAM_SSD_VIRTUAL_TABLE.value,
+            ):
+                # SSD scratch-pad repair consumes next-batch mappings in backward.
+                logger.warning(
+                    "Using the default training pipeline: %s.%s uses %s, which "
+                    "requires prefetch before the preceding backward",
+                    path,
+                    name,
+                    table.compute_kernel,
+                )
+                return
+            options = getattr(table, "dynamicemb_options", None)
+            if (
+                table.compute_kernel == EmbeddingComputeKernel.FUSED_UVM_CACHING.value
+                or (options is not None and options.caching)
+            ):
+                cached.append(table)
+    for table in cached:
+        table.cache_params = replace(
+            table.cache_params or CacheParams(), prefetch_pipeline=True
+        )
 
 
 class ShardedModelRuntime:
@@ -131,6 +166,7 @@ class ShardedModelRuntime:
         checkpoint_path: Optional[str],
         init_parameters: bool = True,
         init_data_parallel: bool = True,
+        pipeline_type: PipelineType = PipelineType.NONE,
     ) -> _DistributedModelParallel:
         """Collectively plan and shard one model, returning the DMP model.
 
@@ -145,6 +181,7 @@ class ShardedModelRuntime:
             batch_size: the dataloader's sampled batch size.
             checkpoint_path: the checkpoint whose saved plan should be
                 reused, or None to plan from scratch.
+            pipeline_type: Training schedule used for planning and cache construction.
             init_parameters: whether DMP initializes module parameters.
             init_data_parallel: whether DMP wraps the module in data
                 parallel.
@@ -161,9 +198,12 @@ class ShardedModelRuntime:
             global_constraints_cfg=self._global_constraints_cfg,
             model=model,
             rocksdb=self._rocksdb,
+            pipeline_type=pipeline_type,
         )
         sharders = get_default_sharders()
         plan = planner.collective_plan(model, sharders, dist.GroupMember.WORLD)
+        if pipeline_type == PipelineType.TRAIN_PREFETCH_SPARSE_DIST:
+            _configure_prefetch(plan)
         if int(os.environ.get("RANK", 0)) == 0:
             logger.info(str(plan))
         if self._rocksdb is not None:

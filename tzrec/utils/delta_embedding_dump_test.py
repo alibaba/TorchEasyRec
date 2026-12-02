@@ -1652,6 +1652,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         ]
         with mock.patch.object(dumper, "dump") as dump_mock:
             for step, level in expected:
+                self.assertEqual(dumper.may_dump(step), level != DumpDecision.NONE)
                 self.assertEqual(dumper.maybe_dump(step), level, f"step={step}")
                 if level != DumpDecision.NONE:
                     dump_mock.assert_called_with(step)
@@ -1738,6 +1739,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 side_effect=[159.0, 160.0, 162.0, 221.0, 222.0, 223.0],
             ),
         ):
+            self.assertTrue(dumper.may_dump(10))
             self.assertFalse(dumper.maybe_dump(10))
             self.assertTrue(dumper.maybe_dump(11))
             self.assertTrue(dumper.maybe_dump(12))

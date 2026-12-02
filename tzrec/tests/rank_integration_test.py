@@ -21,7 +21,7 @@ import torch
 from pyarrow import dataset as ds
 
 from tzrec.acc import aot_utils, trt_utils
-from tzrec.constant import Mode
+from tzrec.constant import TRAIN_EVAL_RESULT_FILENAME, Mode
 from tzrec.datasets.dataset import create_dataloader
 from tzrec.datasets.utils import calc_remaining_intervals
 from tzrec.main import _create_features
@@ -1446,6 +1446,39 @@ class RankIntegrationTest(unittest.TestCase):
                 os.path.join(self.test_dir, "pipeline.config"), self.test_dir
             )
         self.assertTrue(self.success)
+
+    @unittest.skipIf(
+        gpu_unavailable[0]
+        or not dynamicemb_util.has_dynamicemb
+        or not has_fbgemm_ftrl(),
+        "requires CUDA, DynamicEmb and FTRL",
+    )
+    @mark_ci_scope("gpu")
+    def test_prefetch_pipeline_across_epochs(self):
+        edits = {
+            "train_config.pipeline_type": "PREFETCH_SPARSE_DIST",
+            "train_config.save_checkpoints_epochs": 1,
+            "data_config.batch_size": 16,
+            "eval_config.num_steps": 1,
+        }
+        for i in (3, 4):
+            edits[f"feature_configs[{i}].id_feature.dynamicemb.cache_load_factor"] = 0.5
+        self.assertTrue(
+            utils.test_train_eval(
+                "tzrec/tests/configs/multi_tower_din_dynamicemb_ftrl_mock.config",
+                self.test_dir,
+                args_str=f"--edit_config_json '{json.dumps(edits)}'",
+                num_rows=512,
+                num_epochs=2,
+            )
+        )
+        with open(
+            os.path.join(self.test_dir, "train", TRAIN_EVAL_RESULT_FILENAME)
+        ) as f:
+            steps = [json.loads(line)["global_step"] for line in f]
+        self.assertEqual(len(steps), 2)
+        self.assertEqual(steps[1], 2 * steps[0] + 1)
+        self.success = True
 
     @unittest.skipIf(
         gpu_unavailable[0] or not trt_utils.has_tensorrt, "tensorrt not available."

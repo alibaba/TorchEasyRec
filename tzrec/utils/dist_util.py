@@ -11,6 +11,7 @@
 
 import copy
 import os
+from contextlib import contextmanager
 from datetime import timedelta
 from queue import Queue
 from typing import Callable, Dict, Iterator, List, Optional, Tuple, Type, Union, cast
@@ -21,6 +22,7 @@ from torch import nn
 from torch.autograd.profiler import record_function
 from torchrec.distributed.embedding_types import (
     KJTList,
+    ShardedEmbeddingModule,
 )
 from torchrec.distributed.embeddingbag import (
     ShardedEmbeddingBagCollection,
@@ -41,7 +43,15 @@ from torchrec.distributed.train_pipeline import TrainPipelineContext
 from torchrec.distributed.train_pipeline import (
     TrainPipelineSparseDist as _TrainPipelineSparseDist,
 )
-from torchrec.distributed.train_pipeline.pipeline_context import In, Out
+from torchrec.distributed.train_pipeline.pipeline_context import (
+    In,
+    Out,
+    PrefetchTrainPipelineContext,
+)
+from torchrec.distributed.train_pipeline.runtime_forwards import (
+    PrefetchPipelinedForward,
+)
+from torchrec.distributed.train_pipeline.utils import prefetch_embeddings
 from torchrec.distributed.types import (
     Awaitable,
     ModuleSharder,
@@ -343,6 +353,92 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         _pipeline_backward(losses, self._optimizer)
 
 
+class PrefetchTrainPipelineSparseDist(TrainPipelineSparseDist):
+    """Prefetch distributed inputs once the preceding training step allows lookup."""
+
+    # pyrefly: ignore [bad-override-mutable-attribute]
+    _pipelined_forward_type = PrefetchPipelinedForward
+
+    def __init__(
+        self,
+        model: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        device: torch.device,
+        check_all_workers_data_status: bool = False,
+    ) -> None:
+        super().__init__(
+            model,
+            optimizer,
+            device,
+            context_type=PrefetchTrainPipelineContext,
+            check_all_workers_data_status=check_all_workers_data_status,
+        )
+        self._prefetch_stream = torch.cuda.Stream(device=device)
+
+    @contextmanager
+    def pause_for_eval(self) -> Iterator[None]:
+        """Hand forward dispatch to eval and suspend backward-only UVM locks."""
+        from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
+            SplitTableBatchedEmbeddingBagsCodegen,
+        )
+
+        attached = self._model_attached
+        if attached:
+            self.detach()
+        caches = [
+            m
+            for collection in self._model.modules()
+            if isinstance(collection, ShardedEmbeddingModule)
+            for lookup in collection._lookups
+            for m in lookup.modules()
+            if isinstance(m, SplitTableBatchedEmbeddingBagsCodegen)
+            and m.lock_cache_line
+        ]
+        for cache in caches:
+            cache.lock_cache_line = False
+        try:
+            yield
+        finally:
+            for cache in caches:
+                cache.lock_cache_line = True
+        if attached:
+            self.attach(sparse_dist=False)
+
+    def prefetch_next(self) -> None:
+        """Submit the queue head on the prefetch stream after sparse maintenance."""
+        if not self.contexts:
+            return
+        context = cast(PrefetchTrainPipelineContext, self.contexts[0])
+        if not context.input_dist_tensors_requests:
+            return
+        forward_stream = torch.cuda.current_stream(self._device)
+        with record_function(f"## sharded_module_prefetch {context.index} ##"):
+            with torch.cuda.stream(self._prefetch_stream):
+                prefetch_embeddings(
+                    context,
+                    self._pipelined_modules,
+                    self._device,
+                    self._stream_context,
+                    self._data_dist_stream,
+                    forward_stream,
+                )
+
+    def _wait_for_batch(self) -> None:
+        """Finish deferred prefetch after restore, eval or a publication boundary."""
+        super()._wait_for_batch()
+        context = self.contexts[0]
+        forward_stream = torch.cuda.current_stream(self._device)
+        if context.input_dist_tensors_requests:
+            self._prefetch_stream.wait_stream(forward_stream)
+            self.prefetch_next()
+        forward_stream.wait_stream(self._prefetch_stream)
+
+    def _backward(self, losses: torch.Tensor) -> None:
+        """Order next-batch eviction after the current fused sparse update."""
+        super()._backward(losses)
+        self._prefetch_stream.wait_stream(torch.cuda.current_stream(self._device))
+
+
 class PredictPipelineSparseDist(_TrainPipelineSparseDist):
     """TorchEasyRec's PredictPipelineSparseDist, make predict do not hang."""
 
@@ -406,6 +502,19 @@ def create_train_pipeline(
         # use TrainPipelineBase when model do not have sparse parameters.
         # pyre-ignore [6]
         return TrainPipelineBase(model, optimizer, model.device)
+    elif (
+        optimizer is not None
+        and isinstance(model, _DistributedModelParallel)
+        and model.device.type == "cuda"
+        and any(
+            table.cache_params is not None and table.cache_params.prefetch_pipeline
+            for tables in model.plan.plan.values()
+            for table in tables.values()
+        )
+    ):
+        return PrefetchTrainPipelineSparseDist(
+            model, optimizer, model.device, check_all_workers_data_status
+        )
     else:
         return TrainPipelineSparseDist(
             model,

@@ -16,9 +16,10 @@ from unittest import mock
 
 import torch
 from parameterized import param, parameterized
+from torchrec.distributed.types import CacheParams, ParameterSharding, ShardingPlan
 
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
-from tzrec.utils.runtime import ShardedModelRuntime
+from tzrec.utils.runtime import ShardedModelRuntime, _configure_prefetch
 from tzrec.utils.test_util import parameterized_name_func
 
 
@@ -36,6 +37,22 @@ def _pipeline_config(
 
 class ShardedModelRuntimeTest(unittest.TestCase):
     """The runtime owns the job's manager and forwards the sharding setup."""
+
+    def test_prefetch_uses_one_schedule_for_mixed_tables(self) -> None:
+        cached = ParameterSharding(
+            "row_wise", "fused_uvm_caching", cache_params=CacheParams(load_factor=0.25)
+        )
+        plain = ParameterSharding("row_wise", "fused")
+        ssd = ParameterSharding("row_wise", "key_value")
+        tables = {"cached": cached, "plain": plain, "ssd": ssd}
+        plan = ShardingPlan({"ebc": tables})
+        _configure_prefetch(plan)
+        self.assertIsNone(cached.cache_params.prefetch_pipeline)
+        del tables["ssd"]
+        _configure_prefetch(plan)
+        self.assertTrue(cached.cache_params.prefetch_pipeline)
+        self.assertEqual(cached.cache_params.load_factor, 0.25)
+        self.assertIsNone(plain.cache_params)
 
     def test_train_mode_keeps_retention_and_export_settings(self) -> None:
         config = _pipeline_config()

@@ -45,6 +45,7 @@ from torchrec.distributed.types import (
     CacheParams,
     KeyValueParams,
     ModuleSharder,
+    PipelineType,
     ShardingType,
 )
 from torchrec.modules.embedding_configs import DataType
@@ -389,6 +390,7 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
             fqns to provided ParameterConstraints.
         global_constraints (Optional[ParameterConstraints]): all parameters provided
             ParameterConstraints.
+        pipeline_type: Training schedule used to estimate in-flight batch storage.
         allow_rocksdb: Whether to enumerate eligible RocksDB candidates.
         rocksdb_block_size: Effective RocksDB SST data block size in bytes.
         rocksdb_row_cache_strategies: Score strategy names eligible for
@@ -410,11 +412,16 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         rocksdb_block_size: Optional[int] = None,
         rocksdb_row_cache_strategies: Collection[str] = (),
         rocksdb_block_align: bool = False,
+        pipeline_type: PipelineType = PipelineType.NONE,
     ) -> None:
         if not estimator:
             estimator = [
                 EmbeddingPerfEstimator(topology=topology, constraints=constraints),
-                EmbeddingStorageEstimator(topology=topology, constraints=constraints),
+                EmbeddingStorageEstimator(
+                    topology=topology,
+                    constraints=constraints,
+                    pipeline_type=pipeline_type,
+                ),
             ]
         super().__init__(
             topology, batch_size, constraints, estimator, use_exact_enumerate_order

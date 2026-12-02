@@ -56,6 +56,7 @@ from tzrec.protos.train_pb2 import (
 )
 from tzrec.utils import checkpoint_util, predict_util
 from tzrec.utils.delta_embedding_dump import DumpDecision
+from tzrec.utils.dist_util import PrefetchTrainPipelineSparseDist
 from tzrec.utils.online_learning_util import OnlineLearningHandover
 from tzrec.utils.runtime import ShardedModelRuntime
 from tzrec.utils.test_util import make_test_dir, parameterized_name_func
@@ -1424,12 +1425,14 @@ class OnlineLearningHandoverTest(unittest.TestCase):
         train_dataloader = mock.Mock()
         train_dataloader.get_iterator.return_value = iter([object()] * 10)
         batch = SimpleNamespace(checkpoint_info=None, data_timestamp=17.0)
-        pipeline = mock.Mock(input_drained=False)
+        pipeline = mock.Mock(spec=PrefetchTrainPipelineSparseDist, input_drained=False)
         pipeline.progress.return_value = ({"loss": torch.tensor(1.0)}, {}, batch)
         ckpt_manager = mock.Mock()
         ckpt_manager.maybe_save.return_value = False
+        ckpt_manager.needs_worker_timestamps.return_value = False
         dumper = mock.Mock()
         dumper.maybe_dump.return_value = DumpDecision.NONE
+        dumper.may_dump.return_value = False
         dumper.final_dump.return_value = 2
         exporter = mock.Mock()
         exporter.enabled = True
@@ -1470,6 +1473,7 @@ class OnlineLearningHandoverTest(unittest.TestCase):
             [mock.call(0, 17.0), mock.call(2, 17.0)],
         )
         self.assertEqual(pipeline.progress.call_count, 3)
+        pipeline.prefetch_next.assert_called_once_with()
         self.assertEqual(exporter.poll_publish.call_count, 3)
         for call in ckpt_manager.maybe_save.call_args_list:
             self.assertNotIn("epoch", call.kwargs)

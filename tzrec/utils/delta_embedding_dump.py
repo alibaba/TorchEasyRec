@@ -1105,6 +1105,13 @@ class DeltaEmbeddingDumper:
         self._tracker.step()
         return decision
 
+    def may_dump(self, global_step: int) -> bool:
+        """Whether a step can publish, without clock reads or collectives."""
+        return (
+            self._paired_interval_secs is not None
+            or self._local_dump_decision(global_step) != DumpDecision.NONE
+        )
+
     def _dump_decision(self, global_step: int) -> DumpDecision:
         """Return the rank-uniform decision on what this step dumps.
 
