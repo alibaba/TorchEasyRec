@@ -191,6 +191,10 @@ def _emit_dynamicemb_variants(
             positive host DDR row-cache budgets.
         rocksdb_block_align: Whether RocksDB pads SST data blocks to
             ``rocksdb_block_size`` boundaries.
+
+    Raises:
+        RuntimeError: An explicit budget leaves no candidate because its GPU
+            cache cannot hold the working set.
     """
     from dynamicemb.score.strategy import has_no_eviction
 
@@ -222,12 +226,14 @@ def _emit_dynamicemb_variants(
     no_eviction = has_no_eviction(options.score_strategy)
     requests: List[Tuple[bool, float, Any, Optional[float]]]
     rocksdb_ratios: List[float] = []
+    cache_floor_rows = 0
+    cache_floor = 0.0
     if params is None:
-        cache_floor = 0.0
         if required > DYNAMICEMB_CACHE_BUCKET_CAPACITY:
-            cache_floor = (
-                _bucket_rounded_rows(required, DYNAMICEMB_CACHE_BUCKET_CAPACITY) / rows
+            cache_floor_rows = _bucket_rounded_rows(
+                required, DYNAMICEMB_CACHE_BUCKET_CAPACITY
             )
+            cache_floor = cache_floor_rows / rows
         requests = [(False, 0.0, None, None)]
         requests.extend(
             (False, r, None, None)
@@ -271,6 +277,7 @@ def _emit_dynamicemb_variants(
     candidates = []
     seen = set()
     seen_rocksdb: set[Tuple[float, int]] = set()
+    rejected_cache_rows = None
     for caching, requested, external_storage, rc_ratio in requests:
         if no_eviction and not caching and 0 < requested < 1:
             continue
@@ -285,8 +292,17 @@ def _emit_dynamicemb_variants(
             rocksdb_block_align=rocksdb_block_align,
             row_cache_ratio=rc_ratio,
         )
-        if ratio > 0 and dynamicemb_storage.local_hbm_for_values == 0:
+        if (
+            caching
+            and requested == cache_floor
+            and dynamicemb_storage.resident_rows
+            == cache_floor_rows - DYNAMICEMB_CACHE_BUCKET_CAPACITY
+        ):
+            # Byte-budget rounding can drop a bucket at the exact grid floor.
+            ratio = (cache_floor_rows + 1) / rows
+        elif ratio > 0 and dynamicemb_storage.local_hbm_for_values == 0:
             if options.caching:
+                rejected_cache_rows = 0
                 continue
             ratio = 0.0
         elif (
@@ -299,9 +315,15 @@ def _emit_dynamicemb_variants(
             ratio = 1.0
         if ratio != requested:
             dynamicemb_storage = DynamicEmbTableStorage.from_options(
-                tensor, options, ratio=ratio
+                tensor,
+                options,
+                ratio=ratio,
+                rocksdb_block_size=rocksdb_block_size,
+                rocksdb_block_align=rocksdb_block_align,
+                row_cache_ratio=rc_ratio,
             )
         if options.caching and dynamicemb_storage.resident_rows < required:
+            rejected_cache_rows = dynamicemb_storage.resident_rows
             continue
         if external_storage is not None:
             rocksdb_key = (requested, dynamicemb_storage.row_cache_bytes)
@@ -342,6 +364,12 @@ def _emit_dynamicemb_variants(
         option.dynamicemb_storage = dynamicemb_storage
         candidates.append(option)
 
+    if not candidates and params is not None and rejected_cache_rows is not None:
+        raise RuntimeError(
+            f"DynamicEmb table {base_option.fqn} with "
+            f"cache_load_factor={params.load_factor:g} provides {rejected_cache_rows} "
+            f"GPU cache rows for a working set of {required} rows."
+        )
     return candidates
 
 

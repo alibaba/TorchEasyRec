@@ -368,6 +368,21 @@ class DynamicEmbCapacityTest(unittest.TestCase):
         # Only the backing table stores the extra score word.
         self.assertEqual(compound.storage.hbm - m.storage.hbm, 4096 * 8)
 
+    def test_zero_budget_reserves_standalone_key_map(self):
+        from dynamicemb import DynamicEmbScoreStrategy, DynamicEmbTableOptions
+
+        rows = 8192
+        tensor = torch.empty(rows, 8, dtype=torch.float32, device="meta")
+        options = DynamicEmbTableOptions(
+            max_capacity=rows,
+            bucket_capacity=128,
+            caching=False,
+            score_strategy=DynamicEmbScoreStrategy.STEP,
+        )
+        estimate = DynamicEmbTableStorage.from_options(tensor, options, ratio=0)
+        # Standalone key map (205072 bytes) plus one HBM value bucket for HYBRID.
+        self.assertEqual(estimate.storage.hbm, 205_072 + 1024 * 8 * 4)
+
     def test_invalid_placements(self):
         from dynamicemb import DynamicEmbTableOptions
 
@@ -830,6 +845,7 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
     @parameterized.expand(
         [
             ("cache", "CACHING", (0.1,)),
+            ("cache_compound", "CACHING", (0.1,), "SGD", ("TIMESTAMP", "LFU")),
             ("cache_no_eviction", "CACHING", (0.25,), "SGD", "NO_EVICTION"),
             ("hybrid_near_full", "HYBRID", (0.9999,)),
             ("hybrid_wide_bucket", "HYBRID", (0.02,), "SGD", "STEP", 100003, 256),
@@ -849,6 +865,7 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
     def test_native_allocations(
         self, _, layout, ratios, optim="SGD", score="STEP", rows=100003, width=128
     ):
+        from dynamicemb import DynamicEmbScoreStrategy
         from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
         from dynamicemb.optimizer import DynamicEmbOptimType
         from dynamicemb.state.storage_layout import CachePolicy, StorageTier
@@ -866,12 +883,18 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
             state_dim = {"SGD": 0, "ROWWISE": 4, "FTRL": 2 * dim}[optim]
             table = EmbeddingBagConfig(num_embeddings=capacity, embedding_dim=dim)
             cfg = feature_pb2.DynamicEmbedding(
-                max_capacity=capacity, bucket_capacity=width, score_strategy=score
+                max_capacity=capacity,
+                bucket_capacity=width,
+                score_strategy=score[0] if isinstance(score, tuple) else score,
             )
             with mock.patch.dict(os.environ, {"WORLD_SIZE": "1"}):
                 opt = dynamicemb_util.build_dynamicemb_constraints(
                     cfg, table
                 ).dynamicemb_options
+            if isinstance(score, tuple):
+                opt.score_strategy = tuple(
+                    DynamicEmbScoreStrategy[name] for name in score
+                )
             opt.dim, opt.embedding_dtype, opt.index_type = (
                 dim,
                 torch.float32,

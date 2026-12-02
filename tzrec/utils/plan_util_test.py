@@ -368,6 +368,33 @@ class PlanUtilDynamicEmbE2ETest(unittest.TestCase):
                 (False, 4096, int(requested * 4096 * 32 * 4)),
             )
 
+    @parameterized.expand(
+        [("cache_too_small", 0.25, 2048), ("subbyte_budget", 2**-30, 0)],
+        name_func=parameterized_name_func,
+    )
+    def test_no_eviction_reports_insufficient_explicit_cache(self, _, ratio, resident):
+        model, constraints = _model_and_constraints(
+            {
+                "table_de": (
+                    8192,
+                    64,
+                    {"score_strategy": "NO_EVICTION", "cache_load_factor": ratio},
+                    24.0,
+                )
+            }
+        )
+        enumerator = EmbeddingEnumerator(
+            topology=Topology(world_size=1, compute_device="cuda"),
+            batch_size=128,
+            fqn_constraints=constraints,
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            rf"sparse\.ebc\.table_de with cache_load_factor=\S+ provides {resident} "
+            r"GPU cache rows for a working set of 3072 rows",
+        ):
+            enumerator.enumerate(model, plan_util.get_default_sharders())
+
     def test_large_table_under_tight_hbm(self):
         options, _ = self._enumerate(rows=40_000_000)
         budget = Topology(
@@ -917,6 +944,47 @@ class RocksDBPlannerTest(unittest.TestCase):
         for o in ps:
             self.assertGreaterEqual(o.dynamicemb_storage.resident_rows, required)
             self.assertLess(o.dynamicemb_storage.resident_rows, rows)
+
+    @parameterized.expand(
+        [
+            ("rounding_shortfall", 47_744, 56.0, 7169),
+            ("exact_half", 6144, 24.0, 3072),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_cache_floor_budget_survives_bucket_rounding(
+        self, _, rows, pooling, budget_rows
+    ):
+        model, constraints = _model_and_constraints({"a": (rows, 64, {}, pooling)})
+        enumerator = EmbeddingEnumerator(
+            topology=Topology(world_size=1, compute_device="cuda"),
+            batch_size=128,
+            fqn_constraints=constraints,
+            allow_rocksdb=True,
+        )
+        options = enumerator.enumerate(model, plan_util.get_default_sharders())
+        required = int(128 * pooling)
+        row_bytes = 64 * 4
+        for rocksdb in (False, True):
+            with self.subTest(rocksdb=rocksdb):
+                estimates = [
+                    o.dynamicemb_storage
+                    for o in options
+                    if o.dynamicemb_options.caching
+                    and rocksdb_util.is_rocksdb_options(o.dynamicemb_options) == rocksdb
+                ]
+                self.assertTrue(estimates)
+                self.assertEqual(estimates[0].resident_rows, required)
+                self.assertEqual(
+                    estimates[0].local_hbm_for_values, budget_rows * row_bytes
+                )
+                if rocksdb:
+                    ratios = np.geomspace(required / rows, 0.5, num=10)
+                    expected = {int(ratio * rows * row_bytes) for ratio in ratios[1:]}
+                    expected.add(budget_rows * row_bytes)
+                    self.assertEqual(
+                        [e.local_hbm_for_values for e in estimates], sorted(expected)
+                    )
 
     def test_shared_table_factor_takes_the_maximum(self):
         # Two features share table "a"; the working-set floor uses the
