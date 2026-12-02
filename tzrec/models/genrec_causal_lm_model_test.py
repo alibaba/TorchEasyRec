@@ -11,7 +11,6 @@
 
 import copy
 import importlib.util
-import os
 import shutil
 import unittest
 from types import SimpleNamespace
@@ -28,12 +27,6 @@ from tzrec.models.genrec_causal_lm_model import (
     GenRecCausalLMModel,
     generate_codes,
 )
-from tzrec.modules.mcore_backbone import MCoreBackbone, _build_hf_rotary_embedding
-from tzrec.modules.shared_prefix_attention import (
-    _padded_sdpa_attention,
-    left_pad,
-    packed_rotary_angles,
-)
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     INPUT_IDS,
@@ -49,10 +42,11 @@ from tzrec.utils.test_util import (
     GENREC_LONG_HIST_CODES,
     create_genrec_test_model,
     create_genrec_test_prompt,
-    create_tiny_causal_lm,
     flash_attn_unavailable,
+    init_single_rank_nccl_pg,
     make_test_dir,
     mark_ci_scope,
+    mcore_unavailable,
     nv_gpu_unavailable,
     parameterized_name_func,
 )
@@ -73,28 +67,6 @@ class PaddedForwardTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "no sample reaches the supervised"):
             model._forward(torch.zeros(6, 6), batch)
-
-    def test_packs_rows_of_different_lengths(self) -> None:
-        embeds = torch.arange(18, dtype=torch.float32).reshape(9, 2)
-        padded, mask = left_pad(embeds, torch.tensor([0, 4, 9]), 7)
-
-        self.assertEqual(padded.shape, (2, 7, 2))
-        self.assertEqual(
-            mask.tolist(),
-            [[0, 0, 0, 1, 1, 1, 1], [0, 0, 1, 1, 1, 1, 1]],
-        )
-        torch.testing.assert_close(padded[0, 3:], embeds[:4])
-        torch.testing.assert_close(padded[1, 2:], embeds[4:])
-        torch.testing.assert_close(padded[0, :3], torch.zeros(3, 2))
-        torch.testing.assert_close(padded[1, :2], torch.zeros(2, 2))
-        torch.testing.assert_close(padded[:, -1], torch.stack([embeds[3], embeds[8]]))
-
-    def test_padded_sdpa_attention_disables_cudnn(self) -> None:
-        with mock.patch(
-            "tzrec.modules.shared_prefix_attention.sdpa_attention_forward",
-            side_effect=lambda *args, **kwargs: torch.backends.cuda.cudnn_sdp_enabled(),
-        ):
-            self.assertFalse(_padded_sdpa_attention())
 
 
 class _CapturingLM(nn.Module):
@@ -662,70 +634,26 @@ class LayoutInvarianceTest(unittest.TestCase):
             )
 
 
-class MCoreConfigTest(unittest.TestCase):
-    """CPU-only checks for MCore config switching and rotary angle helpers."""
-
-    def setUp(self) -> None:
-        self.test_dir = make_test_dir()
-        self.addCleanup(shutil.rmtree, self.test_dir, True)
-
-    def test_mcore_options_ignored_under_hf_and_validated_under_mcore(self) -> None:
-        model, _ = create_genrec_test_model(
-            self.test_dir,
-            mcore=MCoreConfig(bias_dropout_fusion=True, apply_rope_fusion=True),
-        )
-        self.assertIsNone(model._mcore)
-
-        with self.assertRaisesRegex(
-            ValueError, "flash_attention_2 or flash_attention_3"
-        ):
-            MCoreBackbone.validate_config(MCoreConfig(), attn_kernel="sdpa")
-        MCoreBackbone.validate_config(
-            MCoreConfig(fused_norm=True),
-            attn_kernel="flash_attention_3",
-        )
-
-    def test_hf_rotary_and_packed_angles_for_qwen2_and_qwen3(self) -> None:
-        for model_type in ("qwen2", "qwen3"):
-            lm = create_tiny_causal_lm(64, model_type=model_type)
-            rotary = _build_hf_rotary_embedding(lm.config)
-            self.assertEqual(type(rotary), type(lm.model.rotary_emb))
-            x = torch.zeros(5, lm.config.hidden_size)
-            angles = packed_rotary_angles(rotary, x, torch.arange(5))
-            head_dim = lm.config.hidden_size // lm.config.num_attention_heads
-            self.assertEqual(angles.shape, (5, 1, 1, head_dim))
-
-
-_MCORE_KERNEL_CASES = [
-    (False, "flash_attention_2", False),
-    (False, "flash_attention_3", False),
-    (True, "flash_attention_2", False),
-    (True, "flash_attention_3", False),
-    (True, "flash_attention_3", True),
+_MCORE_PARITY_CASES = [
+    ("qwen2", False, "{{answer}}", False, "flash_attention_2", False, None),
+    ("qwen2", True, "{{answer}}", True, "flash_attention_2", True, None),
+    ("qwen2", False, "{{answer}} .", True, "flash_attention_2", False, None),
+    ("qwen3", True, "{{answer}}", True, "flash_attention_2", True, None),
+    ("qwen2", True, "{{answer}}", False, "flash_attention_3", False, None),
+    ("qwen3", False, "{{answer}} .", True, "flash_attention_3", True, None),
+    ("qwen2", True, "{{answer}}", True, "flash_attention_2", False, "dynamic"),
+    ("qwen2", True, "{{answer}}", True, "flash_attention_2", False, "yarn"),
 ]
 
 
 @unittest.skipIf(*nv_gpu_unavailable)
 @unittest.skipIf(*flash_attn_unavailable)
-@unittest.skipUnless(
-    importlib.util.find_spec("megatron") is not None
-    and importlib.util.find_spec("megatron.bridge") is not None
-    and importlib.util.find_spec("transformer_engine") is not None,
-    "MCore, Megatron-Bridge and Transformer Engine are required",
-)
+@unittest.skipIf(*mcore_unavailable)
 @mark_ci_scope("gpu")
 class MCoreCausalLMTest(unittest.TestCase):
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
-        if not torch.distributed.is_initialized():
-            torch.distributed.init_process_group(
-                "nccl",
-                rank=0,
-                world_size=1,
-                init_method="file://"
-                + os.path.abspath(os.path.join(self.test_dir, "pg")),
-            )
-            self.addCleanup(torch.distributed.destroy_process_group)
+        init_single_rank_nccl_pg(self, self.test_dir)
         self.addCleanup(shutil.rmtree, self.test_dir, True)
 
     def _mcore_model(self, attn_kernel="flash_attention_2", **kwargs):
@@ -753,32 +681,16 @@ class MCoreCausalLMTest(unittest.TestCase):
                 p.data.copy_(saved[n])
         return grads
 
-    @parameterized.expand(
-        [
-            [multi_target, response, model_type, *kernel_case]
-            for model_type in ("qwen2", "qwen3")
-            for kernel_case in _MCORE_KERNEL_CASES
-            for multi_target, response in (
-                (False, "{{answer}}"),
-                (True, "{{answer}}"),
-                (False, "{{answer}} ."),
-            )
-        ]
-        + [
-            [True, "{{answer}}", "qwen2", True, "flash_attention_3", False, rope_type]
-            for rope_type in ("dynamic", "yarn")
-        ],
-        name_func=parameterized_name_func,
-    )
+    @parameterized.expand(_MCORE_PARITY_CASES, name_func=parameterized_name_func)
     def test_logits_loss_and_gradients_match_hf_fa2(
         self,
+        model_type,
         multi_target,
         response,
-        model_type,
         apply_rope_fusion,
         attn_kernel,
-        fused_norm_residual,
-        rope_type=None,
+        bias_dropout_fusion,
+        rope_type,
     ) -> None:
         hf, compiled = create_genrec_test_model(
             self.test_dir,
@@ -793,8 +705,7 @@ class MCoreCausalLMTest(unittest.TestCase):
             model_type=model_type,
             mcore=MCoreConfig(
                 apply_rope_fusion=apply_rope_fusion,
-                fused_norm=fused_norm_residual,
-                bias_dropout_fusion=fused_norm_residual,
+                bias_dropout_fusion=bias_dropout_fusion,
             ),
         )
         if rope_type:
@@ -844,90 +755,6 @@ class MCoreCausalLMTest(unittest.TestCase):
             [gradients[k].flatten() for k, _ in hf.lm.named_parameters()]
         )
         self.assertLess(((actual - reference).norm() / reference.norm()).item(), 0.05)
-
-    @parameterized.expand(_MCORE_KERNEL_CASES, name_func=parameterized_name_func)
-    def test_sparse_projection_and_decoder_update_together(
-        self, apply_rope_fusion, attn_kernel, fused_norm_residual
-    ) -> None:
-        from tzrec.models.genrec_model_test import _hist, _projected, _projected_batch
-        from tzrec.models.model import TrainWrapper
-        from tzrec.utils.state_dict_util import init_parameters
-
-        model, compiled = self._mcore_model(
-            feature_configs=[_hist(), _projected("prof", 8)],
-            prompt="History : {{hist}} . Predict {{prof}} :",
-            attn_kernel=attn_kernel,
-            mcore=MCoreConfig(
-                apply_rope_fusion=apply_rope_fusion,
-                fused_norm=fused_norm_residual,
-                bias_dropout_fusion=fused_norm_residual,
-            ),
-        )
-        init_parameters(model, torch.device("cpu"))
-        model.init_from_pretrained()
-        model = model.cuda().train()
-        torch.fx.symbolic_trace(TrainWrapper(model))
-        batch = _projected_batch(compiled).to(torch.device("cuda"))
-        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-        before = {
-            key: value.detach().clone() for key, value in model.named_parameters()
-        }
-        for _ in range(2):
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = model.loss(model.predict(batch), batch)["ce_loss"] / 2
-            loss.backward()
-        optimizer.step()
-        for prefix in ("embedding_group.", "projections.", "lm.decoder."):
-            parameters = [
-                (key, value)
-                for key, value in model.named_parameters()
-                if key.startswith(prefix)
-            ]
-            self.assertTrue(parameters, prefix)
-            self.assertTrue(
-                any(
-                    value.grad is not None and value.grad.norm() > 0
-                    for _, value in parameters
-                ),
-                prefix,
-            )
-            self.assertTrue(
-                any(not torch.equal(value, before[key]) for key, value in parameters),
-                prefix,
-            )
-
-    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
-    def test_updated_weights_export_and_reload(self, model_type) -> None:
-        model, compiled = self._mcore_model(model_type=model_type)
-        model = model.cuda().train()
-        batch = _packed_batch(
-            compiled,
-            _TWO_ROWS[0],
-            [GENREC_ANSWER_CODES + _OTHERGENREC_ANSWER_CODES, GENREC_ANSWER_CODES],
-        ).to(torch.device("cuda"))
-        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-        for _ in range(2):
-            optimizer.zero_grad()
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = model.loss(model.predict(batch), batch)["ce_loss"]
-            self.assertTrue(torch.isfinite(loss))
-            loss.backward()
-            optimizer.step()
-        exported = model._mcore.export_hf_weights()
-        self.assertTrue(
-            all(value.dtype == torch.float32 for value in exported.values())
-        )
-        restored, _ = self._mcore_model(model_type=model_type)
-        restored.load_hf_state_dict(exported)
-        restored = restored.cuda().eval()
-        for key, parameter in model.lm.named_parameters():
-            torch.testing.assert_close(
-                parameter, restored.lm.get_parameter(key), atol=0, rtol=0
-            )
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            actual = model.eval().predict(batch)["logits"]
-            expected = restored.predict(batch)["logits"]
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

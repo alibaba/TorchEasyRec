@@ -1485,6 +1485,7 @@ def export(
         hf_assets = (
             backbone_config,
             getattr(model.model.lm, "generation_config", None),
+            model.model.is_mcore_backend,
         )
         del model.model.lm
         model = front_end

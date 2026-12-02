@@ -11,7 +11,6 @@
 
 import glob
 import hashlib
-import importlib.util
 import json
 import os
 import shutil
@@ -47,6 +46,7 @@ from tzrec.utils.test_util import (
     gpu_unavailable,
     make_test_dir,
     mark_ci_scope,
+    mcore_unavailable,
     nv_gpu_unavailable,
 )
 
@@ -181,14 +181,12 @@ class GenRecIntegrationTest(unittest.TestCase):
 
     @unittest.skipIf(*nv_gpu_unavailable)
     @unittest.skipIf(*flash_attn_unavailable)
-    @unittest.skipUnless(
-        importlib.util.find_spec("megatron") is not None
-        and importlib.util.find_spec("megatron.bridge") is not None
-        and importlib.util.find_spec("transformer_engine") is not None,
-        "MCore, Megatron-Bridge and Transformer Engine are required",
-    )
+    @unittest.skipIf(*mcore_unavailable)
     @mark_ci_scope("gpu")
+    @ci_resources(slots=2, split="case")
     def test_mcore_sparse_train_resume_export(self):
+        if torch.cuda.device_count() < 2:
+            self.skipTest("Requires 2 GPUs")
         from torch.distributed.checkpoint.state_dict_loader import (
             _load_state_dict_from_keys,
         )

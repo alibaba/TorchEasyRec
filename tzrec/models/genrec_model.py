@@ -186,6 +186,11 @@ class BaseGenRecModel(BaseModel):
             self._prompt.sid_space.target_vocab_size, mean_resizing=False
         )
 
+    @property
+    def is_mcore_backend(self) -> bool:
+        """Whether ``lm_backend`` is configured as ``MEGATRON_CORE``."""
+        return self._model_config.common.lm_backend == GenRecModelConfig.MEGATRON_CORE
+
     def init_backbone(
         self,
         hf_model_name_or_path: str,
@@ -200,8 +205,7 @@ class BaseGenRecModel(BaseModel):
             lm_parameter_dtype: dtype of the LM parameters.
             attn_kernel: attention implementation; MCore supports FA2 and FA3.
         """
-        common = self._model_config.common
-        if common.lm_backend != GenRecModelConfig.MEGATRON_CORE:
+        if not self.is_mcore_backend:
             self._init_hf_backbone(
                 hf_model_name_or_path, lm_parameter_dtype, attn_kernel
             )
@@ -213,7 +217,7 @@ class BaseGenRecModel(BaseModel):
             target_vocab_size=self._prompt.sid_space.target_vocab_size,
             param_dtype=_PARAM_DTYPE[lm_parameter_dtype],
             attn_kernel=attn_kernel,
-            mcore_cfg=common.mcore,
+            mcore_cfg=self._model_config.common.mcore,
         )
         self.lm = self._mcore.model
 

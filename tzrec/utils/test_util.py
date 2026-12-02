@@ -69,6 +69,25 @@ flash_attn_unavailable: Tuple[bool, str] = (
     importlib.util.find_spec("flash_attn") is None,
     "flash_attn wheel is not installed (required for GenRec packed attention)",
 )
+mcore_unavailable: Tuple[bool, str] = (
+    any(
+        importlib.util.find_spec(pkg) is None
+        for pkg in ("megatron", "megatron.bridge", "transformer_engine")
+    ),
+    "megatron-core, megatron-bridge and transformer_engine are required",
+)
+
+
+def init_single_rank_nccl_pg(test_case: Any, test_dir: str) -> None:
+    """Initialize a 1-rank NCCL process group for single-GPU tests if absent."""
+    if not torch.distributed.is_initialized():
+        torch.distributed.init_process_group(
+            "nccl",
+            rank=0,
+            world_size=1,
+            init_method="file://" + os.path.abspath(os.path.join(test_dir, "pg")),
+        )
+        test_case.addCleanup(torch.distributed.destroy_process_group)
 
 
 def get_compare_tolerance(

@@ -78,7 +78,12 @@ def _load_matched_dcp_state(
     return {tk: raw_state[ck] for tk, ck in key_map.items()}
 
 
-def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
+def dcp_to_hf(
+    ckpt_dir: str,
+    out_dir: str,
+    config: PretrainedConfig,
+    is_mcore: bool = False,
+) -> None:
     """Write the backbone of a checkpoint as a ``from_pretrained`` safetensors file.
 
     The backbone's keys are found by suffix, under whatever prefix the training
@@ -90,6 +95,7 @@ def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
         ckpt_dir: the checkpoint the weights come from.
         out_dir: where ``model.safetensors`` is written.
         config: the backbone config, read off the live model.
+        is_mcore: whether the checkpoint holds Megatron-Core backbone weights.
     """
     from torch.distributed.checkpoint.state_dict_loader import _storage_setup
     from transformers import AutoModelForCausalLM
@@ -108,9 +114,6 @@ def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
     reader = _storage_setup(None, model_ckpt_path, reader=True)
     metadata = reader.read_metadata().state_dict_metadata
     ckpt_keys: Set[str] = set(metadata)
-    is_mcore = any(
-        key.endswith("lm.embedding.word_embeddings.weight") for key in ckpt_keys
-    )
     if is_mcore:
         del empty, target_state
         from tzrec.modules.mcore_backbone import MCoreBackbone
@@ -169,6 +172,7 @@ def export_hf_assets(
     compiled_prompt: CompiledPrompt,
     backbone_config: PretrainedConfig,
     generation_config: Optional[GenerationConfig],
+    is_mcore: bool = False,
 ) -> None:
     """Write what an LLM engine reads beside the scripted front-end.
 
@@ -186,12 +190,13 @@ def export_hf_assets(
             SID space are what the engine decodes with.
         backbone_config: the backbone config, read off the live model.
         generation_config: the backbone's generation config, when it has one.
+        is_mcore: whether the checkpoint holds Megatron-Core backbone weights.
     """
     fs, local_dir = url_to_fs(export_dir)
     if fs is not None:
         local_dir = tempfile.mkdtemp()
     try:
-        dcp_to_hf(checkpoint_path, local_dir, backbone_config)
+        dcp_to_hf(checkpoint_path, local_dir, backbone_config, is_mcore=is_mcore)
         if generation_config is not None:
             generation_config.save_pretrained(local_dir)
         backbone = json.loads(backbone_config.to_json_string())

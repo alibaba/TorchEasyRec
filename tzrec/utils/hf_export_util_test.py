@@ -13,8 +13,6 @@ import json
 import os
 import shutil
 import unittest
-from contextlib import nullcontext
-from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -83,68 +81,33 @@ class HfExportUtilTest(unittest.TestCase):
     def test_mcore_dcp_to_hf_via_bridge(self) -> None:
         from transformers import AutoModelForCausalLM
 
-        lm = _tied_lm()
-        hf_state = lm.state_dict()
-        cfg = lm.config
-
-        class _StubMCoreLM(nn.Module):
-            def __init__(self, device="cpu", with_extra=False):
-                super().__init__()
-                self.embedding = nn.Module()
-                self.embedding.word_embeddings = nn.Embedding(
-                    cfg.vocab_size, cfg.hidden_size, device=device
-                )
-                self.output_layer = nn.Linear(
-                    cfg.hidden_size, cfg.vocab_size, bias=False, device=device
-                )
-                self._with_extra = with_extra
-
-            def state_dict(self, *args, **kwargs):
-                sd = super().state_dict(*args, **kwargs)
-                if self._with_extra:
-                    sd["decoder.layers.0._extra_state"] = None
-                return sd
-
-        saved = _StubMCoreLM()
-        with torch.no_grad():
-            saved.embedding.word_embeddings.weight.copy_(
-                hf_state["model.embed_tokens.weight"]
-            )
-            saved.output_layer.weight.copy_(hf_state["lm_head.weight"])
-        ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(saved)))
-
         from tzrec.modules.mcore_backbone import MCoreBackbone
 
-        def _export(models, **kwargs):
-            m = models[0]
-            out = dict(hf_state)
-            out["model.embed_tokens.weight"] = m.embedding.word_embeddings.weight
-            out["lm_head.weight"] = m.output_layer.weight
-            return iter(out.items())
+        lm = _tied_lm()
+        hf_state, cfg = lm.state_dict(), lm.config
+        saved = nn.Module()
+        saved.word_embeddings = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        with torch.no_grad():
+            saved.word_embeddings.weight.copy_(hf_state["model.embed_tokens.weight"])
+        ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(saved)))
 
-        def _fake_init(self_obj, **kwargs):
-            self.assertTrue(kwargs.get("for_export_meta"))
-            self_obj.model = _StubMCoreLM(device="meta", with_extra=True)
-            self_obj.bridge = SimpleNamespace(export_hf_weights=_export)
+        def _fake_export(hf_config, load_state):
+            self.assertIs(hf_config, cfg)
+            key = "word_embeddings.weight"
+            w = load_state({key: tuple(saved.word_embeddings.weight.shape)})[key]
+            return {**hf_state, "model.embed_tokens.weight": w, "lm_head.weight": w}
 
         out_dir = os.path.join(self.test_dir, "mcore_bridge_hf")
-        with (
-            mock.patch(
-                "tzrec.modules.mcore_backbone._export_parallel_context",
-                return_value=nullcontext(),
-            ),
-            mock.patch.object(MCoreBackbone, "__init__", _fake_init),
-        ):
-            dcp_to_hf(ckpt_dir, out_dir, cfg)
+        with mock.patch.object(MCoreBackbone, "export_hf_from_loader", _fake_export):
+            dcp_to_hf(ckpt_dir, out_dir, cfg, is_mcore=True)
 
-        st = load_file(os.path.join(out_dir, "model.safetensors"))
-        self.assertNotIn("lm_head.weight", st)
+        self.assertNotIn(
+            "lm_head.weight", load_file(os.path.join(out_dir, "model.safetensors"))
+        )
         cfg.save_pretrained(out_dir)
-        restored = AutoModelForCausalLM.from_pretrained(out_dir)
+        restored = AutoModelForCausalLM.from_pretrained(out_dir).state_dict()
         for key, expected in hf_state.items():
-            torch.testing.assert_close(
-                restored.state_dict()[key], expected, atol=0, rtol=0
-            )
+            torch.testing.assert_close(restored[key], expected, atol=0, rtol=0)
 
     def _save_ckpt(self, wrapped):
         ckpt_dir = os.path.join(self.test_dir, "model.ckpt-1")
