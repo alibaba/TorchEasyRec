@@ -39,6 +39,7 @@ from tzrec.utils.test_util import (
     ci_resources,
     create_genrec_test_prompt,
     make_test_dir,
+    parameterized_name_func,
 )
 
 
@@ -1425,17 +1426,8 @@ class PromptResponseValidationTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
-        self.feature = feature_pb2.FeatureConfig(
-            sequence_id_feature=feature_pb2.IdFeature(
-                feature_name="hist",
-                expression="user:hist",
-                value_dim=3,
-                sequence_length=4,
-            )
-        )
         self.compiled_prompt, self.features = create_genrec_test_prompt(
             self.test_dir,
-            feature_configs=[self.feature],
             response_type="TOKEN_IDS",
             response_max_length=4,
         )
@@ -1455,17 +1447,10 @@ class PromptResponseValidationTest(unittest.TestCase):
             compiled_prompt=compiled_prompt or self.compiled_prompt,
         )
         return dataset._build_batch(
-            OrderedDict(
-                [
-                    (
-                        "hist",
-                        pa.array(
-                            [[0, 5, 10]] * len(answers), type=pa.list_(pa.int64())
-                        ),
-                    ),
-                    ("answer", answers),
-                ]
-            )
+            {
+                "hist": pa.array([[0.0]] * len(answers), type=pa.list_(pa.float32())),
+                "answer": answers,
+            }
         )
 
     def test_a_valid_token_response_reaches_the_assembler(self) -> None:
@@ -1482,29 +1467,42 @@ class PromptResponseValidationTest(unittest.TestCase):
             [[1, 6, 11], [2]],
         )
 
-    def test_a_response_over_the_ceiling_is_rejected(self) -> None:
-        with self.assertRaisesRegex(ValueError, "response_max_length is 4"):
-            self._build_batch(pa.array([[1, 2, 3, 4, 5]], type=pa.list_(pa.int64())))
-
-    def test_non_content_tokens_are_rejected(self) -> None:
-        # content_vocab_size is 6 base words + 12 SID atoms
-        for value in (-1, 18):
-            with self.assertRaisesRegex(ValueError, "outside the content vocabulary"):
-                self._build_batch(pa.array([[value]], type=pa.list_(pa.int64())))
-
-    def test_a_scalar_label_is_rejected(self) -> None:
-        with self.assertRaisesRegex(ValueError, "list<int> label column"):
-            self._build_batch(pa.array([1], type=pa.int64()))
-
-    def test_a_float_label_is_rejected(self) -> None:
-        # these would round to content ids, so truncation must be refused
-        with self.assertRaisesRegex(ValueError, "float32 token ids"):
-            self._build_batch(pa.array([[1.0, 6.0]], type=pa.list_(pa.float64())))
+    @parameterized.expand(
+        [
+            [
+                "over_ceiling",
+                pa.array([[1, 2, 3, 4, 5]], type=pa.list_(pa.int64())),
+                "response_max_length is 4",
+            ],
+            [
+                "negative_id",
+                pa.array([[-1]], type=pa.list_(pa.int64())),
+                "outside the content vocabulary",
+            ],
+            # content_vocab_size is 6 base words + 12 SID atoms
+            [
+                "past_content_vocab",
+                pa.array([[18]], type=pa.list_(pa.int64())),
+                "outside the content vocabulary",
+            ],
+            ["scalar_label", pa.array([1], type=pa.int64()), "list<int> label column"],
+            # these would round to content ids, so truncation must be refused
+            [
+                "float_label",
+                pa.array([[1.0, 6.0]], type=pa.list_(pa.float64())),
+                "float32 token ids",
+            ],
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_invalid_token_response_is_rejected(
+        self, _name: str, answers: pa.Array, error: str
+    ) -> None:
+        with self.assertRaisesRegex(ValueError, error):
+            self._build_batch(answers)
 
     def test_a_sid_response_skips_token_validation(self) -> None:
-        compiled, _ = create_genrec_test_prompt(
-            self.test_dir, feature_configs=[self.feature]
-        )
+        compiled, _ = create_genrec_test_prompt(self.test_dir)
         # arbitrary ids are fine: the SID band is a compile-time contract
         batch = self._build_batch(
             pa.array([[99]], type=pa.list_(pa.int64())), compiled_prompt=compiled
