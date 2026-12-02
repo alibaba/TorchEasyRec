@@ -368,6 +368,33 @@ class PlanUtilDynamicEmbE2ETest(unittest.TestCase):
                 (False, 4096, int(requested * 4096 * 32 * 4)),
             )
 
+    @parameterized.expand(
+        [("cache_too_small", 0.25, 2048), ("subbyte_budget", 2**-30, 0)],
+        name_func=parameterized_name_func,
+    )
+    def test_no_eviction_reports_insufficient_explicit_cache(self, _, ratio, resident):
+        model, constraints = _model_and_constraints(
+            {
+                "table_de": (
+                    8192,
+                    64,
+                    {"score_strategy": "NO_EVICTION", "cache_load_factor": ratio},
+                    24.0,
+                )
+            }
+        )
+        enumerator = EmbeddingEnumerator(
+            topology=Topology(world_size=1, compute_device="cuda"),
+            batch_size=128,
+            fqn_constraints=constraints,
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            rf"sparse\.ebc\.table_de with cache_load_factor=\S+ provides {resident} "
+            r"GPU cache rows for a working set of 3072 rows",
+        ):
+            enumerator.enumerate(model, plan_util.get_default_sharders())
+
     def test_large_table_under_tight_hbm(self):
         options, _ = self._enumerate(rows=40_000_000)
         budget = Topology(
@@ -622,18 +649,18 @@ class RocksDBPlannerTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            param("rocksdb", input_lengths=[1.0], rows=1 << 24, first_grid_index=0),
+            param("rocksdb", input_lengths=[1.0], rows=1 << 24, floor=0.01),
             param(
                 "rocksdb_lookup_floor",
                 input_lengths=[5000.0],
                 rows=1 << 24,
-                first_grid_index=4,
+                floor=640_000 / (1 << 24),
             ),
-            param("rounded_cache", input_lengths=[1.0], rows=4096, first_grid_index=0),
+            param("rounded_cache", input_lengths=[1.0], rows=4096, floor=0.01),
         ],
         name_func=parameterized_name_func,
     )
-    def test_memory_table_layouts(self, _, input_lengths, rows, first_grid_index):
+    def test_memory_table_layouts(self, _, input_lengths, rows, floor):
         model, constraints = _model_and_constraints(
             {"a": (rows, 64, {}, input_lengths[0])}
         )
@@ -676,8 +703,7 @@ class RocksDBPlannerTest(unittest.TestCase):
         required = math.ceil(128 * input_lengths[0])
         self.assertTrue(ps)
         expected_budgets = [
-            int(r * rows * 64 * 4)
-            for r in np.geomspace(0.01, 0.5, num=10)[first_grid_index:]
+            int(r * rows * 64 * 4) for r in np.geomspace(floor, 0.5, num=10)
         ]
         self.assertEqual(
             [o.dynamicemb_storage.local_hbm_for_values for o in ps], expected_budgets
@@ -877,6 +903,9 @@ class RocksDBPlannerTest(unittest.TestCase):
             o for o in options if rocksdb_util.is_rocksdb_options(o.dynamicemb_options)
         ]
         floor = max(required, 1) / rows
+        cache_floor = (
+            (math.ceil(required / 1024) * 1024) / rows if required > 1024 else 0
+        )
         for caching in (False, True):
             partial = [
                 o
@@ -886,7 +915,7 @@ class RocksDBPlannerTest(unittest.TestCase):
                 and 0 < o.dynamicemb_storage.local_hbm_for_values < rows * 64 * 4
             ]
             self.assertTrue(partial)
-            builtin_floor = max(floor, 0.1) if caching else min(floor, 0.1)
+            builtin_floor = max(floor, cache_floor, 0.1) if caching else min(floor, 0.1)
             self.assertEqual(
                 partial[0].dynamicemb_storage.local_hbm_for_values,
                 int(builtin_floor * rows * 64 * 4),
@@ -897,7 +926,10 @@ class RocksDBPlannerTest(unittest.TestCase):
         # The grid maps to the requested byte budgets (SGD carries no
         # optimizer state, so one value row is dim * 4 bytes).
         expected = sorted(
-            {int(r * rows * 64 * 4) for r in np.geomspace(floor, 0.5, num=10)}
+            {
+                int(r * rows * 64 * 4)
+                for r in np.geomspace(max(floor, cache_floor), 0.5, num=10)
+            }
         )
         self.assertEqual(
             sorted(o.dynamicemb_storage.local_hbm_for_values for o in ps), expected
@@ -912,6 +944,47 @@ class RocksDBPlannerTest(unittest.TestCase):
         for o in ps:
             self.assertGreaterEqual(o.dynamicemb_storage.resident_rows, required)
             self.assertLess(o.dynamicemb_storage.resident_rows, rows)
+
+    @parameterized.expand(
+        [
+            ("rounding_shortfall", 47_744, 56.0, 7169),
+            ("exact_half", 6144, 24.0, 3072),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_cache_floor_budget_survives_bucket_rounding(
+        self, _, rows, pooling, budget_rows
+    ):
+        model, constraints = _model_and_constraints({"a": (rows, 64, {}, pooling)})
+        enumerator = EmbeddingEnumerator(
+            topology=Topology(world_size=1, compute_device="cuda"),
+            batch_size=128,
+            fqn_constraints=constraints,
+            allow_rocksdb=True,
+        )
+        options = enumerator.enumerate(model, plan_util.get_default_sharders())
+        required = int(128 * pooling)
+        row_bytes = 64 * 4
+        for rocksdb in (False, True):
+            with self.subTest(rocksdb=rocksdb):
+                estimates = [
+                    o.dynamicemb_storage
+                    for o in options
+                    if o.dynamicemb_options.caching
+                    and rocksdb_util.is_rocksdb_options(o.dynamicemb_options) == rocksdb
+                ]
+                self.assertTrue(estimates)
+                self.assertEqual(estimates[0].resident_rows, required)
+                self.assertEqual(
+                    estimates[0].local_hbm_for_values, budget_rows * row_bytes
+                )
+                if rocksdb:
+                    ratios = np.geomspace(required / rows, 0.5, num=10)
+                    expected = {int(ratio * rows * row_bytes) for ratio in ratios[1:]}
+                    expected.add(budget_rows * row_bytes)
+                    self.assertEqual(
+                        [e.local_hbm_for_values for e in estimates], sorted(expected)
+                    )
 
     def test_shared_table_factor_takes_the_maximum(self):
         # Two features share table "a"; the working-set floor uses the
@@ -1064,7 +1137,7 @@ class RocksDBPlannerTest(unittest.TestCase):
             batch_size=128,
             fqn_constraints=constraints,
             allow_rocksdb=True,
-            rocksdb_row_cache_strategies=("STEP", "TIMESTAMP", "LFU", "NO_EVICTION"),
+            rocksdb_row_cache_strategies=rocksdb_util.ROCKSDB_SUPPORTED_SCORE_STRATEGIES,
         )
         options = enumerator.enumerate(model, plan_util.get_default_sharders())
         by_gpu_ratio: dict[float, list[tuple[int, float]]] = {}
@@ -1161,16 +1234,14 @@ class RocksDBPlannerTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("train", "train", True, True),
-            ("eval", "eval", True, False),
-            ("predict_checkpoint", "predict_checkpoint", True, False),
-            ("export", "export", False, False),
+            ("train", "train", True),
+            ("eval", "eval", True),
+            ("predict_checkpoint", "predict_checkpoint", True),
+            ("export", "export", False),
         ],
         name_func=parameterized_name_func,
     )
-    def test_row_cache_mode_gating(
-        self, _, mode, expect_indexed_rc, expect_no_eviction_rc
-    ):
+    def test_row_cache_mode_gating(self, _, mode, expect_indexed_rc):
         tables = {
             "evict": (1 << 20, 64, {"score_strategy": "STEP"}),
             "keep": (1 << 20, 64, {"score_strategy": "NO_EVICTION"}),
@@ -1182,17 +1253,23 @@ class RocksDBPlannerTest(unittest.TestCase):
             tables, 4, 8, rocksdb_config=rocksdb_config, rocksdb_mode=mode
         )
         space = planner._enumerator.enumerate(model, plan_util.get_default_sharders())
-        has_rc = {
-            name: any(
-                o.dynamicemb_storage.row_cache_bytes > 0
+        rocksdb_opts = {
+            name: [
+                o
                 for o in space
                 if o.name == name
                 and rocksdb_util.is_rocksdb_options(o.dynamicemb_options)
-            )
+            ]
             for name in ("evict", "keep")
         }
-        self.assertEqual(has_rc["evict"], expect_indexed_rc)
-        self.assertEqual(has_rc["keep"], expect_no_eviction_rc)
+        self.assertTrue(rocksdb_opts["evict"])
+        self.assertEqual(
+            any(
+                o.dynamicemb_storage.row_cache_bytes > 0 for o in rocksdb_opts["evict"]
+            ),
+            expect_indexed_rc,
+        )
+        self.assertEqual(rocksdb_opts["keep"], [])
 
 
 if __name__ == "__main__":

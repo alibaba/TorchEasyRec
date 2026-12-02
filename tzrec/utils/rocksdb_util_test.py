@@ -224,6 +224,82 @@ class RocksDBRuntimeTest(unittest.TestCase):
             manager.restore(checkpoint_dir, model)
             load_embeddings.assert_called_once()
 
+    @mark_ci_scope("gpu")
+    @unittest.skipUnless(checkpoint_util.has_dynamicemb, "DynamicEmb is required.")
+    def test_attach_requires_nine_rocksdb_cache(self):
+        from dynamicemb.state.storage_layout import (
+            CachePolicy,
+            StorageLayout,
+            StorageTier,
+        )
+        from tzrec_ext.rocksdb.storage import RocksDBStorage, RocksDBStorageFactory
+
+        rt = rocksdb_util.RocksDBRuntime(
+            self.train_config.rocksdb_config, self.test_dir, "train"
+        )
+        self.addCleanup(rt.close)
+        opt = SimpleNamespace(
+            external_storage=RocksDBStorageFactory(_backend_config(), "m.t")
+        )
+        storage = mock.create_autospec(RocksDBStorage, instance=True)
+        storage.namespaces = ["m.t"]
+        storage.namespace_ids = [1]
+
+        bad_cases = [
+            (
+                SimpleNamespace(),
+                object(),
+                StorageLayout(StorageTier.HBM | StorageTier.EXTERNAL, CachePolicy.NINE),
+            ),
+            (
+                storage,
+                None,
+                StorageLayout(StorageTier.EXTERNAL, None),
+            ),
+            (
+                storage,
+                object(),
+                StorageLayout(
+                    StorageTier.HBM | StorageTier.DDR | StorageTier.EXTERNAL,
+                    CachePolicy.INCLUSIVE,
+                ),
+            ),
+        ]
+        for tables, cache, layout in bad_cases:
+            fake_mod = SimpleNamespace(
+                _dynamicemb_options=[opt],
+                table_names=["t"],
+                tables=tables,
+                cache=cache,
+                _storage_layout=layout,
+            )
+            with (
+                mock.patch(
+                    "dynamicemb.dump_load.get_dynamic_emb_module",
+                    return_value=[fake_mod],
+                ),
+                self.assertRaisesRegex(RuntimeError, "NINE GPU cache"),
+            ):
+                rt.attach(nn.Linear(1, 1))
+
+        good_cache = object()
+        good_mod = SimpleNamespace(
+            _dynamicemb_options=[opt],
+            table_names=["t"],
+            tables=storage,
+            cache=good_cache,
+            _storage_layout=StorageLayout(
+                StorageTier.HBM | StorageTier.EXTERNAL, CachePolicy.NINE
+            ),
+        )
+        with mock.patch(
+            "dynamicemb.dump_load.get_dynamic_emb_module",
+            return_value=[good_mod],
+        ):
+            rt.attach(nn.Linear(1, 1))
+        storage.bind_cache.assert_called_once_with(good_cache)
+        self.assertEqual(rt.groups, [good_mod])
+
 
 class SharedStorageTest(unittest.TestCase):
     """Shared resources reserved per rank for RocksDB planning."""
