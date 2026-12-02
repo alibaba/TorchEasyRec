@@ -62,7 +62,6 @@ def _plan(segments) -> PromptPlan:
         max_length=0,
         max_total_length=None,
         max_holes=0,
-        logits_suffix_len=None,
         static_prefix_len=0,
         projected_slots=tuple(s for s in segments if isinstance(s, SlotSeg)),
     )
