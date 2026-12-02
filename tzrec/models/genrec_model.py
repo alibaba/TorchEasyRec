@@ -82,7 +82,6 @@ def _fx_wrapped_genrec_loss(
             return nn.functional.cross_entropy(
                 logits.float(),
                 labels,
-                ignore_index=model._ignore_index,
                 reduction="mean",
             )
         return model.lm.loss_function(

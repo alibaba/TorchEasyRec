@@ -685,6 +685,8 @@ class TokenResponseTest(unittest.TestCase):
         model, compiled_prompt = self._model(
             model_type, attn_kernel, device, lm_parameter_dtype
         )
+        # an ignore index on a supervised token must not drop it; 1 is in the answers
+        model._ignore_index = 1
         hist_rows = [[0, 5, 10], [0, 5, 10], [0, 5, 10], [0, 5, 10, 3, 4, 9]]
         # an empty response, a single token, one SID, and two SIDs
         answer_rows = [[], [3], [1, 6, 11], [7, 12, 17, 8, 13, 14]]
