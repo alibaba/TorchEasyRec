@@ -38,17 +38,6 @@ def _build_layer_spec(base_spec_fn: Any, cfg: Any, attn_kernel: str) -> Any:
     return spec
 
 
-def _ensure_single_rank_mpu() -> None:
-    """Initialize global Megatron parallel state to TP=PP=1 if uninitialized."""
-    from megatron.core import parallel_state as mpu
-
-    if not mpu.model_parallel_is_initialized():
-        mpu.initialize_model_parallel(
-            tensor_model_parallel_size=1,
-            pipeline_model_parallel_size=1,
-        )
-
-
 def _meta_hf_model(hf_config: PretrainedConfig) -> Any:
     """Instantiate a zero-storage HF model skeleton on the ``meta`` device."""
     with torch.device("meta"):
@@ -143,15 +132,27 @@ class MCoreBackbone:
             },
         )
 
-        _ensure_single_rank_mpu()
+        self._ensure_single_rank_mpu()
         provider._pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         mcore_model: Any = provider.provide(pre_process=True, post_process=True)
         mcore_model.config = resolved_config
         if not for_export_meta:
             mcore_model.rotary_emb = _build_hf_rotary_embedding(resolved_config)
 
+        self._tie_word_embeddings: bool = bool(resolved_config.tie_word_embeddings)
         self.bridge: Any = bridge
         self.model: Any = mcore_model
+
+    @staticmethod
+    def _ensure_single_rank_mpu() -> None:
+        """Initialize global Megatron parallel state to TP=PP=1 if uninitialized."""
+        from megatron.core import parallel_state as mpu
+
+        if not mpu.model_parallel_is_initialized():
+            mpu.initialize_model_parallel(
+                tensor_model_parallel_size=1,
+                pipeline_model_parallel_size=1,
+            )
 
     def input_embeddings(self) -> torch.nn.Module:
         """Return MCore's token embedding lookup table."""
@@ -210,7 +211,7 @@ class MCoreBackbone:
         vocab_targets = [
             ("model.embed_tokens.weight", self.model.embedding.word_embeddings.weight)
         ]
-        if not getattr(self.model.config, "tie_word_embeddings", False):
+        if not self._tie_word_embeddings:
             vocab_targets.append(("lm_head.weight", self.model.output_layer.weight))
         with torch.no_grad():
             for hf_key, dst in vocab_targets:
