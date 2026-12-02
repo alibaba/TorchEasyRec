@@ -355,18 +355,33 @@ class DynamicEmbCapacityTest(unittest.TestCase):
         m = DynamicEmbTableStorage.from_options(tensor, opt, ratio=0.1)
         self.assertEqual((m.resident_rows, m.backing_rows), (1024, 4096))
         self.assertEqual(m.local_hbm_for_values, int(0.1 * 4096 * 32 * 4))
-        # HBM: 524288 value bytes including overflow, plus 172168 key-map bytes.
+        # HBM: 524288 value bytes including overflow, plus 188576 key-map bytes.
         self.assertEqual(
             (m.storage.hbm, m.storage.ddr, m.storage.ssd),
-            (696456, 524288, 0),
+            (712864, 524288, 0),
         )
         opt.score_strategy = (
             DynamicEmbScoreStrategy.TIMESTAMP,
             DynamicEmbScoreStrategy.LFU,
         )
         compound = DynamicEmbTableStorage.from_options(tensor, opt, ratio=0.1)
-        # one extra 8-byte score word on each of the 8192 key-map slots
-        self.assertEqual(compound.storage.hbm - m.storage.hbm, 8192 * 8)
+        # Only the backing table stores the extra score word.
+        self.assertEqual(compound.storage.hbm - m.storage.hbm, 4096 * 8)
+
+    def test_zero_budget_reserves_standalone_key_map(self):
+        from dynamicemb import DynamicEmbScoreStrategy, DynamicEmbTableOptions
+
+        rows = 8192
+        tensor = torch.empty(rows, 8, dtype=torch.float32, device="meta")
+        options = DynamicEmbTableOptions(
+            max_capacity=rows,
+            bucket_capacity=128,
+            caching=False,
+            score_strategy=DynamicEmbScoreStrategy.STEP,
+        )
+        estimate = DynamicEmbTableStorage.from_options(tensor, options, ratio=0)
+        # Standalone key map (205072 bytes) plus one HBM value bucket for HYBRID.
+        self.assertEqual(estimate.storage.hbm, 205_072 + 1024 * 8 * 4)
 
     def test_invalid_placements(self):
         from dynamicemb import DynamicEmbTableOptions
@@ -489,11 +504,9 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
         self, name, layout, strategy
     ):
         from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
-        from dynamicemb.key_value_table import (
+        from dynamicemb.state.key_index_ops import (
             _find_keys,
             _insert_key_values,
-            load_from_flat,
-            store_to_flat,
         )
         from fbgemm_gpu.split_embedding_configs import EmbOptimType
 
@@ -551,7 +564,7 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
             slots = cache.insert_and_evict(keys[:1], tids[:1])[0]
             if name == "overflow":
                 self.assertGreaterEqual(slots.item(), cap)
-            store_to_flat(cache._state, slots, tids[:1], a)
+            cache._state.buffers.store_from_padded(slots, tids[:1], a)
             states = [cache._state]
             if not is_rocksdb:
                 states.append(module.tables._state)
@@ -609,19 +622,21 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
             cached_slots = _find_keys(
                 module.cache._state, keys[:1], tids[:1], const_lookup=True
             )[7]
-            store_to_flat(module.cache._state, cached_slots, tids[:1], a * 3)
+            module.cache._state.buffers.store_from_padded(cached_slots, tids[:1], a * 3)
             expected_keys = keys[:1].cpu().tolist()
             expected_cached = torch.full((1, 8), 3, dtype=dtype).tolist()
+            original_load = module.cache._state.buffers.load_to_padded
 
             def delayed_load(*args, **kwargs):
-                block = load_from_flat(*args, **kwargs)
+                block = original_load(*args, **kwargs)
                 torch.cuda._sleep(20_000_000)
                 return block
 
             with (
                 mock.patch.object(module.tables, "find", side_effect=AssertionError),
-                mock.patch(
-                    "dynamicemb.key_value_table.load_from_flat",
+                mock.patch.object(
+                    module.cache._state.buffers,
+                    "load_to_padded",
                     side_effect=delayed_load,
                 ),
             ):
@@ -654,7 +669,6 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
     )
     def test_publish_reads_fused_tables_with_different_dimensions(self, backend):
         from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
-        from dynamicemb.key_value_table import store_to_flat
         from fbgemm_gpu.split_embedding_configs import EmbOptimType
 
         options = []
@@ -700,7 +714,9 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
             values = torch.full((2, 16), 10 * table_id + 1.0, device="cuda")
             module.tables.insert(keys, tids, values, torch.ones_like(keys))
             slots = module.cache.insert_and_evict(keys[:1], tids[:1])[0]
-            store_to_flat(module.cache._state, slots, tids[:1], values[:1] + 100)
+            module.cache._state.buffers.store_from_padded(
+                slots, tids[:1], values[:1] + 100
+            )
         query = torch.tensor([23, 11, 91], device="cuda")
         for table_id, dim in ((1, 16), (0, 8)):
             chunks, missing = dynamicemb_util.lookup_embeddings_for_publish(
@@ -786,19 +802,23 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
 
     @staticmethod
     def _allocated(module):
+        from dynamicemb.state.storage_layout import StorageTier
+
         storage = module._storage
-        layout = module._storage_layout.name
-        if layout == "CACHING":
+        layout = module._storage_layout
+        if layout.caching:
             hbm, host = module._cache._state, storage._state
-        elif layout == "HYBRID":
+        elif layout.tiers == StorageTier.HBM | StorageTier.DDR:
             hbm, host = storage._hbm, storage._host
-        elif layout == "HOST_ONLY":
+        elif layout.tiers == StorageTier.DDR:
             hbm, host = None, storage._state
         else:
-            assert layout == "HBM_ONLY"
+            assert layout.tiers == StorageTier.HBM
             hbm, host = storage._state, None
         values = [
-            sum(t.num_bytes() for t in state.tables) if state else 0
+            sum(state.buffers.num_bytes(t) for t in range(state.buffers.num_tables))
+            if state
+            else 0
             for state in (hbm, host)
         ]
         index = 0
@@ -813,6 +833,10 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
                         km._ref_counter,
                         km.overflow_table_storage_,
                         km.overflow_bucket_sizes,
+                        km.overflow_output_offsets_,
+                        km.rows_,
+                        km.row_counters_,
+                        km.row_limits_,
                     )
                     if t is not None
                 )
@@ -821,6 +845,7 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
     @parameterized.expand(
         [
             ("cache", "CACHING", (0.1,)),
+            ("cache_compound", "CACHING", (0.1,), "SGD", ("TIMESTAMP", "LFU")),
             ("cache_no_eviction", "CACHING", (0.25,), "SGD", "NO_EVICTION"),
             ("hybrid_near_full", "HYBRID", (0.9999,)),
             ("hybrid_wide_bucket", "HYBRID", (0.02,), "SGD", "STEP", 100003, 256),
@@ -840,8 +865,10 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
     def test_native_allocations(
         self, _, layout, ratios, optim="SGD", score="STEP", rows=100003, width=128
     ):
+        from dynamicemb import DynamicEmbScoreStrategy
         from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
         from dynamicemb.optimizer import DynamicEmbOptimType
+        from dynamicemb.state.storage_layout import CachePolicy, StorageTier
         from fbgemm_gpu.split_embedding_configs import EmbOptimType
 
         optimizer = {
@@ -856,12 +883,18 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
             state_dim = {"SGD": 0, "ROWWISE": 4, "FTRL": 2 * dim}[optim]
             table = EmbeddingBagConfig(num_embeddings=capacity, embedding_dim=dim)
             cfg = feature_pb2.DynamicEmbedding(
-                max_capacity=capacity, bucket_capacity=width, score_strategy=score
+                max_capacity=capacity,
+                bucket_capacity=width,
+                score_strategy=score[0] if isinstance(score, tuple) else score,
             )
             with mock.patch.dict(os.environ, {"WORLD_SIZE": "1"}):
                 opt = dynamicemb_util.build_dynamicemb_constraints(
                     cfg, table
                 ).dynamicemb_options
+            if isinstance(score, tuple):
+                opt.score_strategy = tuple(
+                    DynamicEmbScoreStrategy[name] for name in score
+                )
             opt.dim, opt.embedding_dtype, opt.index_type = (
                 dim,
                 torch.float32,
@@ -896,14 +929,28 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
             )
 
         module = build(options)
-        self.assertEqual(module._storage_layout.name, layout)
+        tiers = {
+            "CACHING": StorageTier.HBM | StorageTier.DDR,
+            "HYBRID": StorageTier.HBM | StorageTier.DDR,
+            "HBM_ONLY": StorageTier.HBM,
+            "HOST_ONLY": StorageTier.DDR,
+        }
+        self.assertEqual(module._storage_layout.tiers, tiers[layout])
+        self.assertEqual(
+            module._storage_layout.cache_policy,
+            CachePolicy.INCLUSIVE if layout == "CACHING" else None,
+        )
         actual = self._allocated(module)
         # values and key-map metadata both land on HBM, so compare the total
         # HBM allocation against the estimated table HBM cost, and the host
         # values against the estimated DDR cost
         actual_totals = (actual[0] + actual[2], actual[1])
         expected = tuple(map(sum, zip(*estimates)))
-        if layout in ("CACHING", "HYBRID") or score == "NO_EVICTION":
+        if (
+            layout == "CACHING"
+            or score == "NO_EVICTION"
+            or all(0 < ratio < 1 for ratio in ratios)
+        ):
             self.assertEqual(actual_totals, expected)
         else:
             for used, reserved in zip(actual_totals, expected):
@@ -981,9 +1028,8 @@ class RocksDBTableTest(unittest.TestCase):
         self.assertEqual(chunks[0][0].tolist(), [7])
         torch.testing.assert_close(chunks[0][1], before[0][1])
 
-    @parameterized.expand([("indexed", "STEP"), ("not_indexed", "NO_EVICTION")])
     @mock.patch.dict(os.environ, {"WORLD_SIZE": "2"})
-    def test_storage_estimate(self, _name, strategy):
+    def test_storage_estimate(self):
         from tzrec_ext.rocksdb import (
             BackendConfig,
             index_entry_bytes,
@@ -995,7 +1041,7 @@ class RocksDBTableTest(unittest.TestCase):
         rows, ratio = self.NUM_EMBEDDINGS // 2, 0.01
         tensor = torch.empty(self.NUM_EMBEDDINGS, self.EMBEDDING_DIM)
         options = _table_options(
-            self.NUM_EMBEDDINGS, self.EMBEDDING_DIM, score_strategy=strategy
+            self.NUM_EMBEDDINGS, self.EMBEDDING_DIM, score_strategy="STEP"
         )
         options.caching = True
         host_memory = DynamicEmbTableStorage.from_options(tensor, options, ratio=ratio)
@@ -1020,15 +1066,16 @@ class RocksDBTableTest(unittest.TestCase):
             dynamicemb_storage=memory,
         )
         row_bytes = logical_row_bytes(self.EMBEDDING_DIM, 0, 4)
-        indexed = strategy == "STEP"
-        index_bytes = index_entry_bytes() if indexed else 0
-        meta = metadata_cache_bytes(rows, row_bytes, indexed)
+        index_bytes = index_entry_bytes()
+        meta = metadata_cache_bytes(rows, row_bytes)
         writeback = memory.resident_rows * row_bytes
         live_bytes = math.ceil(
             rocksdb_util.SST_FACTOR * rows * (row_bytes + index_bytes)
         )
         self.assertEqual(memory.storage.ddr, meta)
         self.assertEqual(memory.storage.ssd, live_bytes + writeback)
+        self.assertEqual(memory.row_cache_bytes, 0)
+        self.assertEqual(memory.row_cache_ratio, 0.0)
         for storage in storages:
             # The GPU cache tier alone on HBM -- its values and key maps,
             # without the backing table's map, which stays in the database
@@ -1038,11 +1085,48 @@ class RocksDBTableTest(unittest.TestCase):
             self.assertEqual(storage.ddr, meta)
             self.assertEqual(storage.ssd, live_bytes + writeback)
 
+        from tzrec_ext.rocksdb import row_cache_capacity_bytes, value_record_bytes
+
+        val_bytes = value_record_bytes(self.EMBEDDING_DIM, 0, 4)
+        requested_rc = rows * val_bytes // 5
+        expected_rc = row_cache_capacity_bytes(requested_rc, val_bytes, True)
+        options.external_storage = RocksDBStorageFactory(
+            BackendConfig(0, 0, 0, 0), "", row_cache_bytes=requested_rc
+        )
+        with_rc = DynamicEmbTableStorage.from_options(tensor, options, ratio=ratio)
+        self.assertEqual(with_rc.row_cache_bytes, expected_rc)
+        self.assertAlmostEqual(
+            with_rc.row_cache_ratio, expected_rc / (rows * val_bytes)
+        )
+        self.assertEqual(with_rc.storage.ddr, meta + expected_rc)
+        self.assertEqual(with_rc.storage.hbm, memory.storage.hbm)
+        self.assertEqual(with_rc.storage.ssd, memory.storage.ssd)
+        options.external_storage = RocksDBStorageFactory(BackendConfig(0, 0, 0, 0), "")
+        by_ratio = DynamicEmbTableStorage.from_options(
+            tensor, options, ratio=ratio, row_cache_ratio=0.2
+        )
+        self.assertEqual(by_ratio, with_rc)
+        aligned = DynamicEmbTableStorage.from_options(
+            tensor,
+            options,
+            ratio=ratio,
+            rocksdb_block_size=1024,
+            rocksdb_block_align=True,
+        )
+        self.assertEqual(
+            aligned.storage.ddr,
+            metadata_cache_bytes(rows, row_bytes, block_size=1024, block_align=True),
+        )
+        self.assertNotEqual(
+            aligned.storage.ddr,
+            metadata_cache_bytes(rows, row_bytes, block_size=1024),
+        )
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required.")
     def test_fused_cache_matches_the_plan(self):
-        # Tables of different widths planned at different ratios still
-        # fuse, and every table keeps the cache capacity its own planned
-        # budget buys -- the planner's DynamicEmbTableStorage estimate.
+        # Tables of different widths planned at different ratios (and distinct
+        # host row-cache budgets) still fuse, and every table keeps the GPU
+        # and host cache capacities its own planned budget buys.
         from dynamicemb import (
             DynamicEmbPoolingMode,
             DynamicEmbScoreStrategy,
@@ -1052,6 +1136,11 @@ class RocksDBTableTest(unittest.TestCase):
         from dynamicemb.batched_dynamicemb_tables import (
             BatchedDynamicEmbeddingTablesV2,
         )
+        from dynamicemb.state.storage_layout import (
+            CachePolicy,
+            StorageLayout,
+            StorageTier,
+        )
         from tzrec_ext.rocksdb import BackendConfig, RocksDBSession
         from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
 
@@ -1059,8 +1148,11 @@ class RocksDBTableTest(unittest.TestCase):
         config = BackendConfig(32 << 20, 32 << 20, 1 << 20, 64 << 20, io_threads=2)
         session = RocksDBSession(config, os.path.join(test_dir, "db"))
         ratios, tables = [0.01, 0.04], [(300_000, 16), (700_000, 48)]
-        options, estimates = [], []
-        for i, ((rows, dim), ratio) in enumerate(zip(tables, ratios)):
+        rc_requests = [1 << 18, 1 << 19]
+        options, estimates, expected_hbm_bytes, expected_rc_bytes = [], [], 0, 0
+        for i, ((rows, dim), ratio, rc_req) in enumerate(
+            zip(tables, ratios, rc_requests)
+        ):
             option = DynamicEmbTableOptions(
                 dim=dim,
                 max_capacity=rows,
@@ -1069,7 +1161,9 @@ class RocksDBTableTest(unittest.TestCase):
                 device_id=0,
                 caching=True,
                 score_strategy=DynamicEmbScoreStrategy.STEP,
-                external_storage=RocksDBStorageFactory(config, f"m.t{i}", session),
+                external_storage=RocksDBStorageFactory(
+                    config, f"m.t{i}", session, row_cache_bytes=rc_req
+                ),
             )
             # An Adam table carries 2 x dim optimizer state per row.
             tensor = torch.empty(rows, dim)
@@ -1078,6 +1172,8 @@ class RocksDBTableTest(unittest.TestCase):
             option.local_hbm_for_values = memory.local_hbm_for_values
             options.append(option)
             estimates.append(memory.resident_rows)
+            expected_hbm_bytes += memory.storage.hbm
+            expected_rc_bytes += memory.row_cache_bytes
         self.assertEqual(options[0], options[1])
         module = BatchedDynamicEmbeddingTablesV2(
             table_options=options,
@@ -1088,9 +1184,38 @@ class RocksDBTableTest(unittest.TestCase):
         )
         try:
             self.assertEqual(
+                module._storage_layout,
+                StorageLayout(StorageTier.HBM | StorageTier.EXTERNAL, CachePolicy.NINE),
+            )
+            self.assertEqual(
                 list(module.cache._state.key_index_map.per_table_capacity_),
                 estimates,
             )
+            cache_state = module.cache._state
+            km = cache_state.key_index_map
+            actual_hbm_bytes = sum(
+                cache_state.buffers.num_bytes(t)
+                for t in range(cache_state.buffers.num_tables)
+            ) + sum(
+                t.nbytes
+                for t in (
+                    km.table_storage_,
+                    km.bucket_sizes,
+                    km._ref_counter,
+                    km.overflow_table_storage_,
+                    km.overflow_bucket_sizes,
+                    km.overflow_output_offsets_,
+                )
+                if t is not None
+            )
+            self.assertEqual(actual_hbm_bytes, expected_hbm_bytes)
+            # Touch both tables and flush so both lazy row caches allocate.
+            module.tables.bind_cache(module.cache)
+            indices = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
+            offsets = torch.tensor([0, 1, 2], dtype=torch.int64, device="cuda")
+            module(indices, offsets).sum().backward()
+            module.flush()
+            self.assertEqual(session.stats()["row_cache"]["bytes"], expected_rc_bytes)
         finally:
             session.close()
 

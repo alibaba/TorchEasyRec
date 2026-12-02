@@ -298,17 +298,18 @@ class BaseGenRecModelTest(unittest.TestCase):
 
     def test_multi_target_loss_gives_each_row_equal_weight(self) -> None:
         vocab_size = self.model.lm.config.vocab_size
-        logits = torch.zeros(3, 3, vocab_size, requires_grad=True)
+        logits = torch.zeros(9, vocab_size, requires_grad=True)
         predictions = {
             "logits": logits,
-            "labels": torch.ones(3, 3, dtype=torch.int64),
-            "target_weights": torch.tensor([0.5, 0.5, 1.0]),
+            "labels": torch.ones(9, dtype=torch.int64),
+            # a two-target row weighs half per token; a one-target row weighs one
+            "loss_weights": torch.tensor([0.5] * 6 + [1.0] * 3),
         }
         loss = self.model.loss(predictions, Batch())["ce_loss"]
         torch.testing.assert_close(loss, torch.tensor(float(vocab_size)).log())
         loss.backward()
-        torch.testing.assert_close(logits.grad[0], logits.grad[1])
-        torch.testing.assert_close(2 * logits.grad[0], logits.grad[2])
+        torch.testing.assert_close(logits.grad[0], logits.grad[5])
+        torch.testing.assert_close(2 * logits.grad[0], logits.grad[6])
 
     @parameterized.expand(
         [["sdpa"], ["flash_attention_2"]], name_func=parameterized_name_func
@@ -423,6 +424,16 @@ class GenRecFrontEndTest(unittest.TestCase):
             "beh.lengths": torch.tensor([2]),
         }
         self.wrapped = ScriptWrapper(GenRecFrontEnd(self.model))
+
+    def test_front_end_refuses_a_token_response(self) -> None:
+        """The served artifact has no token-response decode path."""
+        model, _ = create_genrec_test_model(
+            self.test_dir,
+            response_type="TOKEN_IDS",
+            response_max_length=8,
+        )
+        with self.assertRaisesRegex(ValueError, "no token-response serving"):
+            GenRecFrontEnd(model)
 
     def test_front_end_returns_the_walk_and_the_projected_slots(self) -> None:
         out = self.wrapped(self.data)

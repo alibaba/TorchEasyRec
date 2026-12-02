@@ -223,6 +223,8 @@ export HOST_MEMORY_RESERVE_PERCENT=0.15
 
 启用 `train_config.rocksdb_config` 的 RocksDB 后端后，自动使用 MILP。训练和 checkpoint 恢复的主机内存预算均按 `HOST_MEMORY_RESERVE_PERCENT` 留出余量。
 
+RocksDB 表目前score_strategy仅支持`STEP`、`TIMESTAMP` 和 `LFU`。
+
 ```bash
 export TZREC_PLANNER=milp
 export TZREC_MILP_TIME_LIMIT_SECONDS=60.0
@@ -255,6 +257,8 @@ rocksdb_config {
     score_cache_bucket_capacity: 4
     write_buffer_bytes_per_rank: 2147483648
     block_cache_data_bytes_per_rank: 4294967296
+    enable_row_cache: true
+    row_cache_admit_prob: 0.0625
 }
 ```
 
@@ -268,6 +272,8 @@ rocksdb_config {
 - `score_cache_bucket_capacity` 是每个 ScoreCache 桶的槽数，必须为正整数，默认 `4`。
 - `write_buffer_bytes_per_rank` 是每个 rank 内所有 DB 的 memtable 总预算，单位为字节，必须大于 `0`，默认 1 GiB。
 - `block_cache_data_bytes_per_rank` 是每个 rank 给数据块留的 block cache 额度，单位为字节，默认 1 GiB。
+- `enable_row_cache` 默认关闭。启用后，MILP 会在各 node 的剩余 DDR 预算内，为卸载到 RocksDB 的表联合规划主机写回行缓存（RowCache）额度，并在计算 checkpoint 恢复的 `import_budget_bytes` 时扣除已分配的 RowCache 内存。`eval` 和 `predict_checkpoint` 模式也会为开启淘汰策略的表启用 RowCache 以复用恢复期预热的热行；`export` 模式会自动关闭 RowCache。
+- `row_cache_admit_prob` 是训练写回时，复访冷 key 遇到满桶的概率准入率，取值范围 `[0, 1]`，默认 `0.0625`（1/16）。
 
 (embedding-sharding-constraints)=
 

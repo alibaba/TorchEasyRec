@@ -11,9 +11,9 @@
 
 """Decoder-only training with HF or MCore, and decode over an HF causal LM.
 
-This subclass asks the backbone's own forward for a suffix window of logits, so
-a full (batch, length, vocab) tensor is never materialized, and it decodes by
-prefilling once and stepping a self-attention cache.
+This subclass asks the backbone for the hidden states of exactly the supervised
+positions, so a full (batch, length, vocab) logits tensor is never materialized,
+and it decodes by prefilling once and stepping a self-attention cache.
 
 The MCore branch reuses packed FlashAttention and supervised positions.
 For HF, ``init_backbone`` checks the interfaces both paths need. A backbone whose
@@ -21,7 +21,7 @@ forward has no ``logits_to_keep``, or which returns a legacy tuple cache, is
 not supported; Qwen2.5/Qwen3 are what CI covers.
 """
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -38,7 +38,7 @@ from tzrec.prompt.assembler import (
     MAX_SEQLEN,
     RESPONSE_LENGTHS,
 )
-from tzrec.prompt.types import CompiledPrompt, SlotSeg
+from tzrec.prompt.types import CompiledPrompt, ResponseType
 from tzrec.protos.model_pb2 import ModelConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 
@@ -74,10 +74,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
         common = self._model_config.common
         self._generated_sids_key = common.generated_sids_key
         self._read_beam_config(common)
-        response = self._prompt.prompt_plan.response_segments
-        self._sid_only_response = len(response) == 1 and isinstance(
-            response[0], SlotSeg
-        )
+        self._response_type = self._prompt.prompt_plan.response_type
 
     def _read_beam_config(self, common: GenRecModelConfig) -> None:
         """Parse the decode knobs; the schedule must match the codebook.
@@ -89,6 +86,24 @@ class GenRecCausalLMModel(BaseGenRecModel):
         self._bands: List[Tuple[int, int]] = list(zip(space.band_lo, space.band_hi))
         self._capped_widths = resolve_beam_config(common, space.codebook)
 
+    def set_is_inference(self, is_inference: bool) -> None:
+        """Refuse inference for a token response, which has no decode path.
+
+        Args:
+            is_inference: whether the model is entering inference.
+
+        Raises:
+            ValueError: a TOKEN_IDS response is set to inference. Every export
+                and predict entry point flips this flag before wrapping, so
+                the refusal lands before any artifact is written.
+        """
+        if is_inference and self._response_type is not ResponseType.SID_CODES:
+            raise ValueError(
+                "token response inference is not implemented; a response_type "
+                "TOKEN_IDS model supports training and evaluation only."
+            )
+        super().set_is_inference(is_inference)
+
     def predict(self, batch: Batch) -> Dict[str, torch.Tensor]:
         """Run teacher-forced loss or inference decode over the assembled stream.
 
@@ -96,8 +111,8 @@ class GenRecCausalLMModel(BaseGenRecModel):
             batch: carries the packed prompt in ``additional_infos``.
 
         Returns:
-            The response-window logits and labels when training, the decoded
-            SIDs otherwise.
+            The aligned logits and labels when training, the decoded SIDs
+            otherwise.
         """
         # outside the leaf on both paths, so the pipeline can prefetch it
         embeds = self.build_input(batch)
@@ -105,27 +120,67 @@ class GenRecCausalLMModel(BaseGenRecModel):
             return {self._generated_sids_key: _fx_wrapped_generate(self, embeds, batch)}
         predictions = _fx_wrapped_forward(self, embeds, batch)
         keys = ("logits", "labels")
-        if self._sid_only_response:
-            keys += ("target_weights",)
+        if self._response_type is ResponseType.SID_CODES:
+            keys += ("loss_weights",)
         return {key: predictions[key] for key in keys}
 
-    def _multi_target_predictions(
+    def _sid_response_forward(
+        self, embeds: torch.Tensor, batch: Batch
+    ) -> Dict[str, torch.Tensor]:
+        """Score a SID response, single or multi-target per row.
+
+        A row whose response length is not a multiple of the codebook levels
+        holds no complete SID, so it is dropped here before either path runs.
+
+        Args:
+            embeds: packed embeddings of the whole assembled prompt.
+            batch: carries the row boundaries and response lengths.
+
+        Returns:
+            One score and label per supervised SID token, plus the token's loss
+            weight: the scalar one for a single target per row, else the row's
+            reciprocal target count.
+
+        Raises:
+            ValueError: no valid SID target remains in the batch.
+        """
+        num_levels = self._prompt.sid_space.num_levels
+        lengths = batch.additional_infos[RESPONSE_LENGTHS]
+        lengths = lengths.masked_fill(lengths % num_levels != 0, 0)
+        batch.additional_infos[RESPONSE_LENGTHS] = lengths
+        max_length = int(lengths.max())
+        if max_length == 0:
+            raise ValueError("No valid SID targets remain in this batch.")
+        if max_length > num_levels:
+            return self._multi_target_sid_forward(embeds, batch)
+        predictions = self._causal_response_forward(embeds, batch)
+        return {
+            "logits": predictions["logits"],
+            "labels": predictions["labels"],
+            "loss_weights": predictions["logits"].new_ones(()),
+        }
+
+    def _multi_target_sid_forward(
         self, embeds: torch.Tensor, batch: Batch
     ) -> Dict[str, torch.Tensor]:
         """Score independent SID branches over one prompt per row.
 
         FA2 keeps the batch packed; other kernels run left-padded SDPA whose
-        per-row mask hides each target from its siblings.
+        per-row mask hides each target from its siblings. Every target token
+        carries its row's reciprocal target count, so rows weigh equally
+        however many targets they hold.
 
         Args:
             embeds: packed embeddings, retaining one prefix per row.
             batch: existing assembler row boundaries and response lengths.
 
         Returns:
-            Per-target logits and labels, and each target's row weight.
+            One score and label per supervised SID token, and the token's loss
+            weight.
         """
         infos = batch.additional_infos
-        layout = self._build_multi_target_layout(
+        num_levels = self._prompt.sid_space.num_levels
+        layout = self._build_multi_target_sid_layout(
             infos[CU_SEQLENS],
             infos[RESPONSE_LENGTHS],
             embeds.shape[0],
@@ -134,11 +189,11 @@ class GenRecCausalLMModel(BaseGenRecModel):
             "logits": self.forward_shared_prefix_logits(
                 embeds, infos[CU_SEQLENS], layout
             ),
-            "labels": infos[INPUT_IDS][layout.label_indices],
-            "target_weights": layout.target_weights,
+            "labels": infos[INPUT_IDS][layout.label_indices.flatten()],
+            "loss_weights": layout.target_weights.repeat_interleave(num_levels),
         }
 
-    def _build_multi_target_layout(
+    def _build_multi_target_sid_layout(
         self,
         cu_seqlens: torch.Tensor,
         response_lengths: torch.Tensor,
@@ -247,41 +302,78 @@ class GenRecCausalLMModel(BaseGenRecModel):
             token_targets=token_targets,
         )
 
-    def _forward(
+    def _causal_response_forward(
         self, embeds: torch.Tensor, batch: Batch
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Run the LM over the assembled embeddings and cut the response window.
+    ) -> Dict[str, torch.Tensor]:
+        """Score a response tail as one autoregressive token sequence.
 
-        Body and head are called separately so logits cover the supervised
-        window only: a full (batch, length, vocab) upcast does not fit.
+        This serves both a token response and a single-target SID response:
+        every label is supervised by the packed position before it, so the LM
+        head runs on exactly those positions and logits never grow to
+        ``(batch, max_response, vocab)``.
 
         Args:
-            embeds: the assembled prompt embeddings, packed.
-            batch: carries the row boundaries and the collator's width.
+            embeds: packed embeddings of the whole assembled prompt.
+            batch: carries the row boundaries, response lengths and labels.
 
         Returns:
-            Logits and labels over the same window, so the shift ``loss``
-            applies lands on the pairs the window was sized for.
+            ``(total_response, vocab)`` logits and ``(total_response,)`` labels.
+
+        Raises:
+            ValueError: no row in the batch carries a response token.
         """
         infos = batch.additional_infos
         cu_seqlens = infos[CU_SEQLENS]
-        suffix = cast(int, self._prompt.prompt_plan.logits_suffix_len)
-        suffix_offsets = torch.arange(-suffix, 0, device=embeds.device)
-        # (rows, suffix): the window each row is supervised over, the same
-        # absolute positions whichever layout the kernel is given
-        keep = cu_seqlens[1:, None] + suffix_offsets
-        labels = infos[INPUT_IDS][keep].masked_fill(
-            suffix_offsets[None, :] < -infos[RESPONSE_LENGTHS][:, None],
-            self._ignore_index,
+        response_lengths = infos[RESPONSE_LENGTHS]
+        # one host read sizes the varlen call and the index math below
+        max_seqlen, total_response = torch.stack(
+            (infos[MAX_SEQLEN], response_lengths.sum())
+        ).tolist()
+        if total_response == 0:
+            raise ValueError("No response tokens remain in this batch.")
+        # each label is the response token at its packed index and each score
+        # is the packed position before it, which the assembler guarantees
+        # exists for every row whose response length survived
+        resp_starts = cu_seqlens[1:] - response_lengths
+        cum_response = response_lengths.cumsum(0) - response_lengths
+        row_ids = torch.repeat_interleave(
+            torch.arange(response_lengths.numel(), device=embeds.device),
+            response_lengths,
+            output_size=total_response,
         )
+        within = (
+            torch.arange(total_response, device=embeds.device) - cum_response[row_ids]
+        )
+        label_indices = resp_starts[row_ids] + within
+        score_indices = label_indices - 1
+
         if self.uses_varlen_attention:
-            logits = self._varlen_logits(embeds, batch, keep)
+            logits = self._varlen_logits(
+                embeds, batch, score_indices, max_seqlen=max_seqlen
+            )
         else:
-            logits = self._padded_logits(embeds, batch, suffix)
-        return logits, labels
+            padded, mask = shared_prefix_attention.left_pad(
+                embeds, cu_seqlens, max_seqlen
+            )
+            position_ids = (mask.cumsum(-1) - 1).clamp(min=0)
+            hidden = self.lm.base_model(
+                inputs_embeds=padded,
+                attention_mask=mask,
+                position_ids=position_ids,
+                use_cache=False,
+            ).last_hidden_state[mask.bool()]
+            logits = self.lm.get_output_embeddings()(hidden[score_indices])
+        return {
+            "logits": logits,
+            "labels": infos[INPUT_IDS][label_indices],
+        }
 
     def _varlen_logits(
-        self, embeds: torch.Tensor, batch: Batch, keep: torch.Tensor
+        self,
+        embeds: torch.Tensor,
+        batch: Batch,
+        keep: torch.Tensor,
+        max_seqlen: Optional[int] = None,
     ) -> torch.Tensor:
         """Score every row in one varlen call, with no padding at all.
 
@@ -292,10 +384,12 @@ class GenRecCausalLMModel(BaseGenRecModel):
         Args:
             embeds: the assembled prompt embeddings, packed.
             batch: carries the row boundaries and the collator's width.
-            keep: ``(rows, suffix)`` absolute positions of the response window.
+            keep: absolute packed positions to score, one per supervised
+                token.
+            max_seqlen: the widest row, when the caller already read it.
 
         Returns:
-            ``(rows, suffix, vocab)`` logits over the response window.
+            ``(pairs, vocab)`` logits at those positions.
         """
         infos = batch.additional_infos
         cu_seqlens = infos[CU_SEQLENS]
@@ -307,46 +401,10 @@ class GenRecCausalLMModel(BaseGenRecModel):
         ).unsqueeze(0)
         # varlen flash-attention wants int32 boundaries
         flash_cu_seqlens = cu_seqlens.to(torch.int32)
-        max_seqlen = int(infos[MAX_SEQLEN])
+        max_seqlen = int(infos[MAX_SEQLEN]) if max_seqlen is None else max_seqlen
         return self.forward_packed_logits(
             embeds, position_ids, flash_cu_seqlens, max_seqlen, keep
         )
-
-    def _padded_logits(
-        self, embeds: torch.Tensor, batch: Batch, suffix: int
-    ) -> torch.Tensor:
-        """Score left-padded rows, which every kernel can serve.
-
-        Args:
-            embeds: the assembled prompt embeddings, packed.
-            batch: carries the row boundaries and the collator's width.
-            suffix: width of the supervised window.
-
-        Returns:
-            ``(rows, suffix, vocab)`` logits over the response window.
-        """
-        infos = batch.additional_infos
-        padded, mask = shared_prefix_attention.left_pad(
-            embeds, infos[CU_SEQLENS], int(infos[MAX_SEQLEN])
-        )
-        if padded.shape[1] < suffix:
-            raise ValueError(
-                f"{type(self).__name__}: no sample reaches the supervised "
-                f"window -- the padded width is {padded.shape[1]}, the window "
-                f"is {suffix}, and logits_to_keep would silently return the "
-                f"narrower one."
-            )
-        # left padding offsets every row, so spell the positions out rather
-        # than letting HF assign arange(max_seqlen) over the padding too
-        position_ids = (mask.cumsum(-1) - 1).clamp(min=0)
-        outputs = self.lm(
-            inputs_embeds=padded,
-            attention_mask=mask,
-            position_ids=position_ids,
-            use_cache=False,
-            logits_to_keep=suffix,
-        )
-        return outputs.logits
 
     def _generate(self, embeds: torch.Tensor, batch: Batch) -> torch.Tensor:
         """Beam-search the SID answer.
@@ -437,43 +495,30 @@ def generate_codes(
 def _fx_wrapped_forward(
     model: "GenRecCausalLMModel", embeds: torch.Tensor, batch: Batch
 ) -> Dict[str, torch.Tensor]:
-    """Hide the packed forward and its per-batch routing from FX.
+    """Hide the response forward and its routing from FX.
 
     ``TrainPipelineSparseDist`` symbolically traces the model whenever a
-    sharded module exists, and the LM call reads ``max_seqlen`` as a host int.
-    MCore scores packed SID targets directly. HF also uses this layout for
-    batches containing multiple targets per row.
+    sharded module exists, and the forward reads ``max_seqlen`` as a host int.
+    The response type fixes the route, not the batch: a token response scores
+    its packed tail, a SID response masks incomplete targets and then picks the
+    single- or multi-target path.
 
     Args:
-        model: the model whose response window to compute.
+        model: the model whose response to score.
         embeds: the assembled prompt embeddings, packed.
         batch: the batch being scored.
 
     Returns:
-        Logits and labels, plus per-target row weights for a SID-only
+        Aligned logits and labels, plus per-token loss weights for a SID
         response.
 
     Raises:
-        ValueError: no valid SID targets remain after masking incomplete responses.
+        ValueError: a token response carries no supervised token, or no valid
+            SID target remains after masking incomplete responses.
     """
-    if not model._sid_only_response:
-        logits, labels = model._forward(embeds, batch)
-        return {"logits": logits, "labels": labels}
-    num_levels = model._prompt.sid_space.num_levels
-    lengths = batch.additional_infos[RESPONSE_LENGTHS]
-    lengths = lengths.masked_fill(lengths % num_levels != 0, 0)
-    batch.additional_infos[RESPONSE_LENGTHS] = lengths
-    max_length = int(lengths.max())
-    if max_length == 0:
-        raise ValueError("No valid SID targets remain in this batch.")
-    if model.prefers_shared_prefix_layout or max_length > num_levels:
-        return model._multi_target_predictions(embeds, batch)
-    logits, labels = model._forward(embeds, batch)
-    return {
-        "logits": logits,
-        "labels": labels,
-        "target_weights": (lengths > 0).float(),
-    }
+    if model._response_type is ResponseType.TOKEN_IDS:
+        return model._causal_response_forward(embeds, batch)
+    return model._sid_response_forward(embeds, batch)
 
 
 @torch.fx.wrap

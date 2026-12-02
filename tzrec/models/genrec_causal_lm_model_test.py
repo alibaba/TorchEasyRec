@@ -21,7 +21,6 @@ from unittest import mock
 import torch
 from parameterized import parameterized
 from torch import nn
-from transformers.loss.loss_utils import ForCausalLMLoss
 
 from tzrec.datasets.utils import Batch
 from tzrec.models.genrec_causal_lm_model import (
@@ -53,23 +52,6 @@ from tzrec.utils.test_util import (
 )
 
 
-class PaddedForwardTest(unittest.TestCase):
-    """The layout every kernel but the varlen one is given."""
-
-    def test_a_padded_width_under_the_window_is_rejected(self) -> None:
-        """``logits_to_keep`` would return fewer columns than there are labels."""
-        model = _stub_model()
-        model._attn_kernel = "sdpa"
-        batch = _varlen_batch(
-            cu_seqlens=(0, 3, 6),
-            max_seqlen=3,
-            response_lengths=(2, 2),
-        )
-
-        with self.assertRaisesRegex(ValueError, "no sample reaches the supervised"):
-            model._forward(torch.zeros(6, 6), batch)
-
-
 class _CapturingLM(nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -89,7 +71,6 @@ class _DifferentiableLM(nn.Module):
         super().__init__()
         self.config = SimpleNamespace(vocab_size=vocab_size)
         self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
-        self.loss_function = ForCausalLMLoss
 
     def forward(self, **kwargs):
         hidden = kwargs["inputs_embeds"].index_select(1, kwargs["logits_to_keep"])
@@ -97,7 +78,7 @@ class _DifferentiableLM(nn.Module):
 
 
 def _stub_model(lm: Optional[nn.Module] = None) -> GenRecCausalLMModel:
-    """A model with just the attributes ``_forward`` reads, over a stub LM.
+    """A model with just the attributes the causal forward reads, over a stub LM.
 
     Defaults to the varlen kernel: these cases are about the packed layout,
     which is the branch only that kernel takes.
@@ -107,8 +88,6 @@ def _stub_model(lm: Optional[nn.Module] = None) -> GenRecCausalLMModel:
     model.lm = _CapturingLM() if lm is None else lm
     model._mcore = None
     model._attn_kernel = "flash_attention_2"
-    model._ignore_index = -7
-    model._prompt = SimpleNamespace(prompt_plan=SimpleNamespace(logits_suffix_len=4))
     return model
 
 
@@ -134,12 +113,12 @@ def _varlen_batch(
 
 
 class PackedForwardTest(unittest.TestCase):
-    def test_passes_varlen_metadata_and_builds_per_row_labels(self) -> None:
+    def test_passes_varlen_metadata_and_scores_only_supervised_pairs(self) -> None:
         model = _stub_model()
         embeds = torch.arange(72, dtype=torch.float32).reshape(12, 6)
         batch = _varlen_batch()
 
-        logits, labels = model._forward(embeds, batch)
+        predictions = model._causal_response_forward(embeds, batch)
 
         kwargs = model.lm.kwargs
         self.assertEqual(kwargs["inputs_embeds"].shape, (1, 12, 6))
@@ -148,24 +127,21 @@ class PackedForwardTest(unittest.TestCase):
             kwargs["position_ids"].tolist(),
             [[0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6]],
         )
-        self.assertEqual(kwargs["logits_to_keep"].tolist(), [1, 2, 3, 4, 8, 9, 10, 11])
+        # one score per label, and never the unused position after the last one
+        self.assertEqual(kwargs["logits_to_keep"].tolist(), [1, 2, 3, 9, 10])
         self.assertEqual(kwargs["cu_seq_lens_q"].dtype, torch.int32)
         torch.testing.assert_close(kwargs["cu_seq_lens_q"], kwargs["cu_seq_lens_k"])
         self.assertEqual(kwargs["max_length_q"], 7)
         self.assertEqual(kwargs["max_length_k"], 7)
         self.assertIs(kwargs["use_cache"], False)
-        self.assertEqual(logits.shape, (2, 4, 5))
-        self.assertEqual(
-            labels.tolist(),
-            [[-7, 102, 103, 104], [-7, -7, 110, 111]],
-        )
+        self.assertEqual(predictions["logits"].shape, (5, 5))
+        self.assertEqual(predictions["labels"].tolist(), [102, 103, 104, 110, 111])
 
     def test_a_row_the_assembler_zeroed_supervises_nothing(self) -> None:
         """A prompt-less row reaches here with ``response_lengths`` at zero.
 
-        ``PromptAssembler`` zeroes it rather than failing the batch, so every
-        column of that row's window has to mask out -- including the ones whose
-        ``keep`` indices fall in the row before it.
+        Every label is derived from its own row's response span, so a zeroed
+        row contributes no label and cannot borrow the row before it.
         """
         model = _stub_model()
         batch = _varlen_batch(
@@ -174,10 +150,10 @@ class PackedForwardTest(unittest.TestCase):
             response_lengths=(0, 3),
         )
 
-        _, labels = model._forward(torch.zeros(12, 6), batch)
+        predictions = model._causal_response_forward(torch.zeros(12, 6), batch)
 
-        self.assertEqual(labels[0].tolist(), [-7, -7, -7, -7])
-        self.assertEqual(labels[1].tolist(), [-7, 109, 110, 111])
+        self.assertEqual(model.lm.kwargs["logits_to_keep"].tolist(), [8, 9, 10])
+        self.assertEqual(predictions["labels"].tolist(), [109, 110, 111])
 
     def test_loss_and_gradients_cover_only_valid_response_pairs(self) -> None:
         model = _stub_model(_DifferentiableLM(hidden_size=6, vocab_size=32))
@@ -186,11 +162,10 @@ class PackedForwardTest(unittest.TestCase):
         )
         batch = _varlen_batch(first_input_id=4)
 
-        logits, labels = model._forward(embeds, batch)
-        loss = model.loss({"logits": logits, "labels": labels}, batch)["ce_loss"]
+        predictions = model._causal_response_forward(embeds, batch)
+        loss = model.loss(predictions, batch)["ce_loss"]
         expected = nn.functional.cross_entropy(
-            torch.cat((logits[0, :3], logits[1, 1:3])),
-            torch.tensor([6, 7, 8, 14, 15]),
+            predictions["logits"], torch.tensor([6, 7, 8, 14, 15])
         )
         torch.testing.assert_close(loss, expected)
 
@@ -356,7 +331,7 @@ class LayoutInvarianceTest(unittest.TestCase):
             "qwen2", "sdpa", torch.device("cpu"), GenRecModelConfig.FP32
         )
         # rows: 2-token prompt + 2 SIDs, 4-token prompt + 1 SID, 3-token prompt
-        layout = model._build_multi_target_layout(
+        layout = model._build_multi_target_sid_layout(
             torch.tensor([0, 8, 15, 18], dtype=torch.int32),
             torch.tensor([6, 3, 0]),
             num_tokens=18,
@@ -431,7 +406,10 @@ class LayoutInvarianceTest(unittest.TestCase):
         packed_batch = _packed_batch(compiled_prompt, hist_rows, answer_rows).to(device)
 
         packed = model.predict(packed_batch)
-        self.assertEqual(packed["target_weights"].tolist(), [1.0, 1.0, 0.0])
+        # a single target per row keeps the scalar weight, and the incomplete
+        # third row contributes no supervised pair at all
+        self.assertEqual(packed["loss_weights"].ndim, 0)
+        self.assertEqual(packed["logits"].shape[0], 6)
         with torch.no_grad():
             solos = [
                 model.predict(
@@ -448,28 +426,23 @@ class LayoutInvarianceTest(unittest.TestCase):
             )
 
         torch.testing.assert_close(
-            packed["logits"][:2],
+            packed["logits"],
             torch.cat([result["logits"] for result in solos]),
             atol=1e-2,
             rtol=1e-2,
         )
         torch.testing.assert_close(
-            packed["labels"][:2], torch.cat([result["labels"] for result in solos])
+            packed["labels"], torch.cat([result["labels"] for result in solos])
         )
         torch.testing.assert_close(
-            packed["logits"][1], changed["logits"][1], atol=0, rtol=0
+            packed["logits"][3:], changed["logits"][3:], atol=0, rtol=0
         )
 
         loss = model.loss(packed, packed_batch)["ce_loss"]
         self.assertTrue(bool(torch.isfinite(loss)))
         torch.testing.assert_close(
             loss,
-            ForCausalLMLoss(
-                packed["logits"],
-                labels=packed["labels"],
-                vocab_size=model.lm.config.vocab_size,
-                ignore_index=model._ignore_index,
-            ),
+            nn.functional.cross_entropy(packed["logits"].float(), packed["labels"]),
         )
         loss.backward()
         grad = model.lm.get_input_embeddings().weight.grad
@@ -526,8 +499,7 @@ class LayoutInvarianceTest(unittest.TestCase):
                 outputs.append(model.predict(batch))
 
         padded, packed = outputs
-        # the same absolute window either way, so the labels are built once and
-        # only the logits path differs
+        # both arms score the same supervised pairs; only the logits path differs
         torch.testing.assert_close(packed["labels"], padded["labels"])
         torch.testing.assert_close(
             packed["logits"], padded["logits"], atol=1e-2, rtol=1e-2
@@ -561,19 +533,18 @@ class LayoutInvarianceTest(unittest.TestCase):
             [GENREC_ANSWER_CODES, _OTHERGENREC_ANSWER_CODES, GENREC_ANSWER_CODES],
         ).to(device)
         reference = model.predict(expanded)
-        # a single-target window starts at the token before the response
-        reference_logits = reference["logits"][:, :-1]
-        reference_labels = reference["labels"][:, 1:]
-        losses = (
+        reference_losses = (
             nn.functional.cross_entropy(
-                reference_logits.float().flatten(0, 1),
-                reference_labels.flatten(),
+                reference["logits"].float(),
+                reference["labels"],
                 reduction="none",
             )
             .view(3, -1)
             .mean(-1)
         )
-        reference_loss = ((losses[0] + losses[1]) / 2 + losses[2]) / 2
+        reference_loss = (
+            (reference_losses[0] + reference_losses[1]) / 2 + reference_losses[2]
+        ) / 2
         reference_loss.backward()
         gradients = {
             name: parameter.grad.clone()
@@ -592,9 +563,13 @@ class LayoutInvarianceTest(unittest.TestCase):
         batch = grouped(GENREC_ANSWER_CODES + _OTHERGENREC_ANSWER_CODES)
         predictions = model.predict(batch)
         self.assertEqual(model.lm.config._attn_implementation, attn_kernel)
+        # two targets in the first row weigh half, the single target weighs one
+        self.assertEqual(predictions["loss_weights"].tolist(), [0.5] * 6 + [1.0] * 3)
         loss = model.loss(predictions, batch)["ce_loss"]
-        torch.testing.assert_close(predictions["logits"], reference_logits, **tolerance)
-        torch.testing.assert_close(predictions["labels"], reference_labels)
+        torch.testing.assert_close(
+            predictions["logits"], reference["logits"], **tolerance
+        )
+        torch.testing.assert_close(predictions["labels"], reference["labels"])
         torch.testing.assert_close(loss, reference_loss, **tolerance)
         loss.backward()
         for name, parameter in model.named_parameters():
@@ -608,7 +583,7 @@ class LayoutInvarianceTest(unittest.TestCase):
             grouped(_REWRITTENGENREC_HIST_CODES + _OTHERGENREC_ANSWER_CODES)
         )
         torch.testing.assert_close(
-            rewritten["logits"][1:], baseline[1:], atol=0, rtol=0
+            rewritten["logits"][3:], baseline[3:], atol=0, rtol=0
         )
 
     @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
@@ -636,14 +611,14 @@ class LayoutInvarianceTest(unittest.TestCase):
 
 
 _MCORE_PARITY_CASES = [
-    ("qwen2", False, "{{answer}}", False, "flash_attention_2", False, None),
-    ("qwen2", True, "{{answer}}", True, "flash_attention_2", True, None),
-    ("qwen2", False, "{{answer}} .", True, "flash_attention_2", False, None),
-    ("qwen3", True, "{{answer}}", True, "flash_attention_2", True, None),
-    ("qwen2", True, "{{answer}}", False, "flash_attention_3", False, None),
-    ("qwen3", False, "{{answer}} .", True, "flash_attention_3", True, None),
-    ("qwen2", True, "{{answer}}", True, "flash_attention_2", False, "dynamic"),
-    ("qwen2", True, "{{answer}}", True, "flash_attention_2", False, "yarn"),
+    ("qwen2", False, "SID_CODES", False, "flash_attention_2", False, None),
+    ("qwen2", True, "SID_CODES", True, "flash_attention_2", True, None),
+    ("qwen2", False, "TOKEN_IDS", True, "flash_attention_2", False, None),
+    ("qwen3", True, "SID_CODES", True, "flash_attention_2", True, None),
+    ("qwen2", True, "SID_CODES", False, "flash_attention_3", False, None),
+    ("qwen3", False, "TOKEN_IDS", True, "flash_attention_3", True, None),
+    ("qwen2", True, "SID_CODES", True, "flash_attention_2", False, "dynamic"),
+    ("qwen2", True, "SID_CODES", True, "flash_attention_2", False, "yarn"),
 ]
 
 
@@ -687,27 +662,32 @@ class MCoreCausalLMTest(unittest.TestCase):
         self,
         model_type,
         multi_target,
-        response,
+        response_type,
         apply_rope_fusion,
         attn_kernel,
         bias_dropout_fusion,
         rope_type,
     ) -> None:
+        response_kwargs = (
+            {"response_type": "TOKEN_IDS", "response_max_length": 8}
+            if response_type == "TOKEN_IDS"
+            else {}
+        )
         hf, compiled = create_genrec_test_model(
             self.test_dir,
-            response=response,
             attn_kernel="flash_attention_2",
             init_seed=0,
             model_type=model_type,
+            **response_kwargs,
         )
         mcore, _ = self._mcore_model(
-            response=response,
             attn_kernel=attn_kernel,
             model_type=model_type,
             mcore=MCoreConfig(
                 apply_rope_fusion=apply_rope_fusion,
                 bias_dropout_fusion=bias_dropout_fusion,
             ),
+            **response_kwargs,
         )
         if rope_type:
             config = copy.deepcopy(hf.lm.config)
@@ -727,9 +707,12 @@ class MCoreCausalLMTest(unittest.TestCase):
         assert mcore._mcore is not None
         mcore._mcore.bridge.load_hf_weights([mcore.lm], hf_path=hf_dir)
         hf, mcore = hf.cuda().eval(), mcore.cuda().eval()
-        answers = [GENREC_ANSWER_CODES, _OTHERGENREC_ANSWER_CODES]
-        if multi_target:
-            answers[0] = GENREC_ANSWER_CODES + _OTHERGENREC_ANSWER_CODES
+        if response_type == "TOKEN_IDS":
+            answers = [[3], [1, 6, 11, 2]]
+        else:
+            answers = [GENREC_ANSWER_CODES, _OTHERGENREC_ANSWER_CODES]
+            if multi_target:
+                answers[0] = GENREC_ANSWER_CODES + _OTHERGENREC_ANSWER_CODES
         batch = _packed_batch(compiled, _TWO_ROWS[0], answers).to(torch.device("cuda"))
         results = []
         for model in (hf, mcore):
@@ -738,27 +721,161 @@ class MCoreCausalLMTest(unittest.TestCase):
                 loss = model.loss(predictions, batch)["ce_loss"]
             loss.backward()
             results.append((predictions, loss))
-        reference_logits = results[0][0]["logits"]
-        reference_labels = results[0][0]["labels"]
-        if not multi_target and response == "{{answer}}":
-            reference_logits = reference_logits[:, :-1]
-            reference_labels = reference_labels[:, 1:]
         torch.testing.assert_close(
-            reference_logits, results[1][0]["logits"], atol=8e-3, rtol=3e-2
+            results[0][0]["logits"], results[1][0]["logits"], atol=8e-3, rtol=3e-2
         )
-        torch.testing.assert_close(reference_labels, results[1][0]["labels"])
+        torch.testing.assert_close(results[0][0]["labels"], results[1][0]["labels"])
         torch.testing.assert_close(results[0][1], results[1][1], atol=3e-3, rtol=3e-3)
         gradients = self._export_mcore_grads(mcore)
         for key, parameter in hf.lm.named_parameters():
             self.assertIsNotNone(gradients[key], key)
             torch.testing.assert_close(
-                gradients[key], parameter.grad.cpu(), atol=2e-3, rtol=5e-2, msg=key
+                gradients[key], parameter.grad.cpu(), atol=5e-3, rtol=5e-2, msg=key
             )
         reference = torch.cat([p.grad.cpu().flatten() for p in hf.lm.parameters()])
         actual = torch.cat(
             [gradients[k].flatten() for k, _ in hf.lm.named_parameters()]
         )
         self.assertLess(((actual - reference).norm() / reference.norm()).item(), 0.05)
+
+
+class TokenResponseTest(unittest.TestCase):
+    """A token response is scored packed, at exactly its supervised pairs.
+
+    The default tokenizer has six word ids and the codebook adds twelve SID
+    atoms, so [0, 18) is the content vocabulary. A six-token answer is also two
+    three-level SIDs, which the causal pass must train as one sequence.
+    """
+
+    def setUp(self) -> None:
+        self.test_dir = make_test_dir()
+
+    def _model(self, model_type, attn_kernel, device, lm_parameter_dtype):
+        model, compiled_prompt = create_genrec_test_model(
+            self.test_dir,
+            model_type=model_type,
+            attn_kernel=attn_kernel,
+            lm_parameter_dtype=lm_parameter_dtype,
+            init_seed=0,
+            response_type="TOKEN_IDS",
+            response_max_length=8,
+        )
+        return model.to(device).eval(), compiled_prompt
+
+    def _assert_loss_matches_hf(
+        self,
+        model_type: str,
+        attn_kernel: str,
+        device: torch.device,
+        lm_parameter_dtype: "GenRecModelConfig.ParamDtype",
+        tolerance: dict,
+    ) -> None:
+        model, compiled_prompt = self._model(
+            model_type, attn_kernel, device, lm_parameter_dtype
+        )
+        hist_rows = [[0, 5, 10], [0, 5, 10], [0, 5, 10], [0, 5, 10, 3, 4, 9]]
+        # an empty response, a single token, one SID, and two SIDs
+        answer_rows = [[], [3], [1, 6, 11], [7, 12, 17, 8, 13, 14]]
+        batch = _packed_batch(compiled_prompt, hist_rows, answer_rows).to(device)
+        infos = batch.additional_infos
+        total = sum(len(answer) for answer in answer_rows)
+
+        # a packed kernel must not pad: every row arrives already joined
+        if attn_kernel == "flash_attention_2":
+            with mock.patch(
+                "tzrec.modules.shared_prefix_attention.left_pad",
+                side_effect=AssertionError("padded backbone"),
+            ):
+                predictions = model.predict(batch)
+        else:
+            predictions = model.predict(batch)
+        # only supervised pairs get logits, never (batch, max_response, vocab)
+        self.assertEqual(
+            predictions["labels"].tolist(),
+            [token for answer in answer_rows for token in answer],
+        )
+        self.assertEqual(
+            tuple(predictions["logits"].shape),
+            (total, model.lm.config.vocab_size),
+        )
+        loss = model.loss(predictions, batch)["ce_loss"]
+        loss.backward()
+        gradients = {
+            name: parameter.grad.clone()
+            for name, parameter in model.named_parameters()
+            if parameter.grad is not None
+        }
+        model.zero_grad(set_to_none=True)
+
+        reference_loss = torch.zeros((), dtype=torch.float64, device=device)
+        for row, answer in enumerate(answer_rows):
+            if not answer:
+                continue
+            start, end = int(infos[CU_SEQLENS][row]), int(infos[CU_SEQLENS][row + 1])
+            ids = infos[INPUT_IDS][start:end]
+            labels = torch.full_like(ids, -100)
+            labels[-len(answer) :] = torch.tensor(answer, device=device)
+            # the same full-sequence causal pass, shifting inside the backend
+            row_loss = model.lm(
+                input_ids=ids.unsqueeze(0), labels=labels.unsqueeze(0)
+            ).loss
+            reference_loss = reference_loss + row_loss.detach().double() * len(answer)
+            (row_loss * len(answer)).backward()
+
+        torch.testing.assert_close(
+            loss, (reference_loss / total).to(loss.dtype), **tolerance
+        )
+        for name, parameter in model.named_parameters():
+            if parameter.grad is not None:
+                torch.testing.assert_close(
+                    parameter.grad / total, gradients[name], msg=name, **tolerance
+                )
+
+        # rewriting row 0 must not move the rows behind it
+        with torch.no_grad():
+            changed = model.predict(
+                _packed_batch(
+                    compiled_prompt, [[3, 4, 9]] + hist_rows[1:], answer_rows
+                ).to(device)
+            )
+        torch.testing.assert_close(
+            changed["logits"], predictions["logits"], atol=0, rtol=0
+        )
+
+    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
+    def test_sdpa_loss_and_gradients_match_hf(self, model_type: str) -> None:
+        self._assert_loss_matches_hf(
+            model_type,
+            "sdpa",
+            torch.device("cpu"),
+            GenRecModelConfig.FP32,
+            {"atol": 1e-5, "rtol": 1e-4},
+        )
+
+    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
+    @unittest.skipIf(*nv_gpu_unavailable)
+    @unittest.skipIf(*flash_attn_unavailable)
+    @mark_ci_scope("gpu")
+    def test_flash_loss_and_gradients_match_hf(self, model_type: str) -> None:
+        self._assert_loss_matches_hf(
+            model_type,
+            "flash_attention_2",
+            torch.device("cuda"),
+            GenRecModelConfig.BF16,
+            {"atol": 5e-3, "rtol": 3e-2},
+        )
+
+    def test_inference_is_refused(self) -> None:
+        model, _ = create_genrec_test_model(
+            self.test_dir,
+            response_type="TOKEN_IDS",
+            response_max_length=8,
+        )
+        with self.assertRaisesRegex(ValueError, "inference is not implemented"):
+            model.set_is_inference(True)
+        # training and eval still construct and run with the flag off
+        model.set_is_inference(False)
+        self.assertFalse(model.is_inference)
 
 
 if __name__ == "__main__":

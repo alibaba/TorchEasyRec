@@ -472,6 +472,8 @@ def create_genrec_test_prompt(
     prompt: str = "History : {{hist}} . Predict :",
     response: str = "{{answer}}",
     slots: Sequence[PromptSlot] = (),
+    response_type: Optional[str] = None,
+    response_max_length: int = 0,
 ) -> Tuple[CompiledPrompt, List["BaseFeature"]]:
     """Compile a prompt over a tiny tokenizer, without building a backbone.
 
@@ -486,6 +488,9 @@ def create_genrec_test_prompt(
         prompt (str): the prompt template.
         response (str): the response template.
         slots (Sequence[PromptSlot]): explicit slot declarations.
+        response_type (str, optional): "SID_CODES" or "TOKEN_IDS"; the
+            config default when None.
+        response_max_length (int): ceiling of a TOKEN_IDS response.
 
     Returns:
         Tuple[CompiledPrompt, List["BaseFeature"]]: the compiled prompt and the
@@ -511,6 +516,10 @@ def create_genrec_test_prompt(
     )
     prompt_config.sid_space.codebook.extend([4, 4, 4])
     prompt_config.slots.extend(slots)
+    if response_type is not None:
+        prompt_config.response_type = response_type
+    if response_max_length:
+        prompt_config.response_max_length = response_max_length
     return compile_prompt(prompt_config, features, ["answer"]), features
 
 
@@ -527,6 +536,8 @@ def create_genrec_test_model(
     init_seed: Optional[int] = None,
     lm_backend: "GenRecModelConfig.LMBackend" = GenRecModelConfig.HUGGING_FACE,
     mcore: Optional[MCoreConfig] = None,
+    response_type: Optional[str] = None,
+    response_max_length: int = 0,
 ) -> Tuple[BaseModel, CompiledPrompt]:
     """Build a GenRecCausalLMModel over a tiny backbone and a compiled prompt.
 
@@ -549,6 +560,9 @@ def create_genrec_test_model(
             caller needs two builds to agree.
         lm_backend (int): causal LM compute backend.
         mcore: optional MCore backend configuration.
+        response_type (str, optional): "SID_CODES" or "TOKEN_IDS"; the
+            config default when None.
+        response_max_length (int): ceiling of a TOKEN_IDS response.
 
     Returns:
         Tuple[BaseModel, CompiledPrompt]: the model and the prompt it was built on.
@@ -559,7 +573,13 @@ def create_genrec_test_model(
     backbone = os.path.join(test_dir, "backbone")
     create_tiny_causal_lm(64, model_type=model_type).save_pretrained(backbone)
     compiled_prompt, features = create_genrec_test_prompt(
-        test_dir, feature_configs, prompt, response, slots
+        test_dir,
+        feature_configs,
+        prompt,
+        response,
+        slots,
+        response_type=response_type,
+        response_max_length=response_max_length,
     )
 
     model_config = ModelConfig()

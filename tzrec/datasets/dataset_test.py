@@ -33,8 +33,14 @@ from tzrec.datasets.utils import (
     NEG_DATA_GROUP,
 )
 from tzrec.features.feature import BaseFeature, create_features
+from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
-from tzrec.utils.test_util import ci_resources
+from tzrec.utils.test_util import (
+    ci_resources,
+    create_genrec_test_prompt,
+    make_test_dir,
+    parameterized_name_func,
+)
 
 
 class _TestReader(BaseReader):
@@ -1413,6 +1419,95 @@ class DatasetTest(unittest.TestCase):
         iterator = iter(dataloader)
         batch = next(iterator)
         self.assertEqual(batch.sparse_features[BASE_DATA_GROUP].lengths().size(), (6,))
+
+
+class PromptResponseValidationTest(unittest.TestCase):
+    """Token responses are bounded by the collator, before the assembler."""
+
+    def setUp(self) -> None:
+        self.test_dir = make_test_dir()
+        self.compiled_prompt, self.features = create_genrec_test_prompt(
+            self.test_dir,
+            response_type="TOKEN_IDS",
+            response_max_length=4,
+        )
+
+    def _build_batch(self, answers: pa.Array, compiled_prompt=None):
+        dataset = _TestDataset(
+            data_config=data_pb2.DataConfig(
+                batch_size=len(answers),
+                dataset_type=data_pb2.DatasetType.OdpsDataset,
+                fg_mode=data_pb2.FgMode.FG_NONE,
+                label_fields=["answer"],
+            ),
+            features=self.features,
+            input_path="",
+            input_fields=[],
+            mode=Mode.TRAIN,
+            compiled_prompt=compiled_prompt or self.compiled_prompt,
+        )
+        return dataset._build_batch(
+            {
+                "hist": pa.array([[0.0]] * len(answers), type=pa.list_(pa.float32())),
+                "answer": answers,
+            }
+        )
+
+    def test_a_valid_token_response_reaches_the_assembler(self) -> None:
+        batch = self._build_batch(
+            pa.array([[1, 6, 11], [2]], type=pa.list_(pa.int64()))
+        )
+        # base word ids and SID atoms are both content
+        self.assertEqual(batch.additional_infos[RESPONSE_LENGTHS].tolist(), [3, 1])
+        # token ids pass through without the SID base-vocab shift
+        ids = batch.additional_infos[INPUT_IDS].tolist()
+        ends = batch.additional_infos[CU_SEQLENS].tolist()[1:]
+        self.assertEqual(
+            [ids[end - n : end] for end, n in zip(ends, [3, 1])],
+            [[1, 6, 11], [2]],
+        )
+
+    @parameterized.expand(
+        [
+            [
+                "over_ceiling",
+                pa.array([[1, 2, 3, 4, 5]], type=pa.list_(pa.int64())),
+                "response_max_length is 4",
+            ],
+            [
+                "negative_id",
+                pa.array([[-1]], type=pa.list_(pa.int64())),
+                "outside the content vocabulary",
+            ],
+            # content_vocab_size is 6 base words + 12 SID atoms
+            [
+                "past_content_vocab",
+                pa.array([[18]], type=pa.list_(pa.int64())),
+                "outside the content vocabulary",
+            ],
+            ["scalar_label", pa.array([1], type=pa.int64()), "list<int> label column"],
+            # these would round to content ids, so truncation must be refused
+            [
+                "float_label",
+                pa.array([[1.0, 6.0]], type=pa.list_(pa.float64())),
+                "float32 token ids",
+            ],
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_invalid_token_response_is_rejected(
+        self, _name: str, answers: pa.Array, error: str
+    ) -> None:
+        with self.assertRaisesRegex(ValueError, error):
+            self._build_batch(answers)
+
+    def test_a_sid_response_skips_token_validation(self) -> None:
+        compiled, _ = create_genrec_test_prompt(self.test_dir)
+        # arbitrary ids are fine: the SID band is a compile-time contract
+        batch = self._build_batch(
+            pa.array([[99]], type=pa.list_(pa.int64())), compiled_prompt=compiled
+        )
+        self.assertEqual(batch.additional_infos[RESPONSE_LENGTHS].tolist(), [1])
 
 
 if __name__ == "__main__":
