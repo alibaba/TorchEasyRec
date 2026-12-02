@@ -1072,6 +1072,10 @@ class RocksDBTableTest(unittest.TestCase):
             aligned.storage.ddr,
             metadata_cache_bytes(rows, row_bytes, block_size=1024, block_align=True),
         )
+        self.assertNotEqual(
+            aligned.storage.ddr,
+            metadata_cache_bytes(rows, row_bytes, block_size=1024),
+        )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required.")
     def test_fused_cache_matches_the_plan(self):
