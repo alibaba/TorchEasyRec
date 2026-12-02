@@ -194,11 +194,13 @@ def create_planner(
 
     rocksdb_mode = getattr(rocksdb, "mode", "train") if rocksdb is not None else "train"
     rocksdb_row_cache_strategies: Tuple[str, ...] = ()
-    if allow_rocksdb and cfg is not None and cfg.enable_row_cache:
-        if rocksdb_mode in ("eval", "predict_checkpoint"):
-            rocksdb_row_cache_strategies = ("STEP", "TIMESTAMP", "LFU")
-        elif rocksdb_mode != "export":
-            rocksdb_row_cache_strategies = ("STEP", "TIMESTAMP", "LFU", "NO_EVICTION")
+    if (
+        allow_rocksdb
+        and cfg is not None
+        and cfg.enable_row_cache
+        and rocksdb_mode != "export"
+    ):
+        rocksdb_row_cache_strategies = ("STEP", "TIMESTAMP", "LFU")
 
     enumerator = EmbeddingEnumerator(
         topology=topology,

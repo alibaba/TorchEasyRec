@@ -95,7 +95,16 @@ class EmbeddingEnumeratorTest(unittest.TestCase):
 class DynamicEmbEnumeratorTest(unittest.TestCase):
     """Test candidate generation and scoring with meta tensors."""
 
-    def _options(self, factor=None, ratio=None, *, rows=4096, pooling=1):
+    def _options(
+        self,
+        factor=None,
+        ratio=None,
+        *,
+        rows=4096,
+        pooling=1,
+        score_strategy="STEP",
+        allow_rocksdb=False,
+    ):
         from dynamicemb import DynamicEmbScoreStrategy, DynamicEmbTableOptions
         from torchrec.distributed.planner.types import Shard, ShardingOption
 
@@ -111,12 +120,17 @@ class DynamicEmbEnumeratorTest(unittest.TestCase):
             shards=[Shard(size=[rows, 1], offset=[0, 0])],
             cache_params=None if ratio is None else CacheParams(load_factor=ratio),
         )
+        strategy = (
+            tuple(DynamicEmbScoreStrategy[name] for name in score_strategy)
+            if isinstance(score_strategy, tuple)
+            else DynamicEmbScoreStrategy[score_strategy]
+        )
         base.dynamicemb_options = DynamicEmbTableOptions(
             max_capacity=rows,
             bucket_capacity=16,
-            score_strategy=DynamicEmbScoreStrategy.STEP,
+            score_strategy=strategy,
         )
-        return _emit_dynamicemb_variants(base, factor)
+        return _emit_dynamicemb_variants(base, factor, allow_rocksdb=allow_rocksdb)
 
     @parameterized.expand(
         [
@@ -124,7 +138,7 @@ class DynamicEmbEnumeratorTest(unittest.TestCase):
             ("measured_zero", 0, 1 / 4096, 0.1, 3),
             ("below_one_percent", 0.001, 1 / 4096, 0.1, 3),
             ("small_working_set", 0.1, 64 / 4096, 0.1, 3),
-            ("above_default", 1.92, 0.1, 1229 / 4096, 2),
+            ("above_default", 1.92, 0.1, 0.5, 2),
             ("half", 3.2, 0.1, 0.5, 2),
             ("above_half", 4.8, 0.1, 0.75, 1),
             ("full", 6.4, 0.1, None, 0),
@@ -203,7 +217,7 @@ class DynamicEmbEnumeratorTest(unittest.TestCase):
     def test_physical_dedup_keeps_first_budget(self):
         pinned = [
             next(o for o in self._options(ratio=ratio) if o.dynamicemb_options.caching)
-            for ratio in (0.6, 0.7)
+            for ratio in (0.8, 0.9)
         ]
         first, second = [o.dynamicemb_storage for o in pinned]
         for candidate in (first, second):
@@ -221,8 +235,8 @@ class DynamicEmbEnumeratorTest(unittest.TestCase):
             ],
             [
                 (0.25, int(0.1 * 16384)),
-                (0.5, int(0.1 * 5**0.75 * 16384)),
-                (0.75, int(0.6 * 16384)),
+                (0.5, int(0.5 * 16384)),
+                (0.75, int(0.8 * 16384)),
             ],
         )
         self.assertEqual(caches[-1].dynamicemb_storage, first)
@@ -256,6 +270,29 @@ class DynamicEmbEnumeratorTest(unittest.TestCase):
         for factor in (float("nan"), -1):
             with self.assertRaisesRegex(ValueError, "unique_id_factor"):
                 self._options(factor)
+
+    def test_no_eviction_uses_built_in_cache_or_single_tier(self):
+        opts = self._options(score_strategy="NO_EVICTION", allow_rocksdb=True)
+        self.assertEqual(
+            [o.cache_load_factor for o in opts if not o.dynamicemb_options.caching],
+            [0, 1],
+        )
+        self.assertTrue(
+            all(o.dynamicemb_options.external_storage is None for o in opts)
+        )
+        pinned = self._options(ratio=0.25, score_strategy="NO_EVICTION")
+        self.assertEqual(len(pinned), 1)
+        self.assertTrue(pinned[0].dynamicemb_options.caching)
+
+    def test_compound_strategy_excludes_rocksdb(self):
+        opts = self._options(
+            score_strategy=("TIMESTAMP", "LFU"),
+            allow_rocksdb=True,
+        )
+        self.assertTrue(opts)
+        self.assertTrue(
+            all(o.dynamicemb_options.external_storage is None for o in opts)
+        )
 
     @parameterized.expand(
         [

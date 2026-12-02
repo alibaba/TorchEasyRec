@@ -53,7 +53,11 @@ from torchrec.modules.embedding_modules import (
     EmbeddingCollection,
 )
 
-from tzrec.utils.dynamicemb_util import DynamicEmbTableStorage
+from tzrec.utils.dynamicemb_util import (
+    DYNAMICEMB_CACHE_BUCKET_CAPACITY,
+    DynamicEmbTableStorage,
+    _bucket_rounded_rows,
+)
 from tzrec.utils.logging_util import logger
 from tzrec.utils.planner.shard_estimators import EmbeddingStorageEstimator
 
@@ -164,14 +168,15 @@ def _emit_dynamicemb_variants(
     only the resident and backing rows. The planner uses the candidates'
     resource and performance costs to select a plan.
 
-    With RocksDB planning, a table with a supported single score strategy
-    can also use CACHING_PS. An explicit partial ratio requests exactly that
-    value budget. Only automatic search uses the ten-point geometric grid
-    from the working-set floor to ``0.5``. A cache that cannot cover the
-    batch or already covers the whole shard needs no RocksDB candidate. When
-    the table's score strategy is in ``rocksdb_row_cache_strategies``, each
-    RocksDB GPU ratio is crossed with deduplicated host DDR row-cache budgets
-    starting from ``0``.
+    With RocksDB planning, a table with a supported single eviction strategy
+    (``STEP``, ``TIMESTAMP``, or ``LFU``) can also use a NINE GPU cache over
+    RocksDB. ``NO_EVICTION`` excludes HYBRID and RocksDB candidates. An explicit
+    partial ratio requests exactly that value budget. Only automatic search uses
+    the ten-point geometric grid from the working-set floor to ``0.5``. A cache
+    that cannot cover the batch or already covers the whole shard needs no
+    RocksDB candidate. When the table's score strategy is in
+    ``rocksdb_row_cache_strategies``, each RocksDB GPU ratio is crossed with
+    deduplicated host DDR row-cache budgets starting from ``0``.
 
     The caller supplies base_option.dynamicemb_options. Each emitted option
     owns a deep copy of its table options and reports the allocated share as
@@ -211,9 +216,15 @@ def _emit_dynamicemb_variants(
         builtin_floor = rocksdb_floor = max(required, 1) / rows
 
     params = base_option.cache_params
+    strategy_name = getattr(options.score_strategy, "name", None)
     requests: List[Tuple[bool, float, Any, Optional[float]]]
     rocksdb_ratios: List[float] = []
     if params is None:
+        cache_floor = 0.0
+        if required > DYNAMICEMB_CACHE_BUCKET_CAPACITY:
+            cache_floor = (
+                _bucket_rounded_rows(required, DYNAMICEMB_CACHE_BUCKET_CAPACITY) / rows
+            )
         requests = [(False, 0.0, None, None)]
         requests.extend(
             (False, r, None, None)
@@ -221,9 +232,10 @@ def _emit_dynamicemb_variants(
         )
         requests.extend(
             (True, r, None, None)
-            for r in _dynamicemb_partial_ratios(max(builtin_floor, 0.1))
+            for r in _dynamicemb_partial_ratios(max(builtin_floor, cache_floor, 0.1))
         )
         requests.append((False, 1.0, None, None))
+        rocksdb_floor = max(rocksdb_floor, cache_floor)
         if allow_rocksdb and rocksdb_floor <= 0.5:
             rocksdb_ratios = sorted(
                 set(np.geomspace(rocksdb_floor, 0.5, num=10).tolist())
@@ -235,11 +247,10 @@ def _emit_dynamicemb_variants(
             requests.append((True, ratio, None, None))
             rocksdb_ratios = [ratio]
 
-    strategy_name = getattr(options.score_strategy, "name", None)
     if (
         allow_rocksdb
         and rocksdb_ratios
-        and strategy_name in ("STEP", "TIMESTAMP", "LFU", "NO_EVICTION")
+        and strategy_name in ("STEP", "TIMESTAMP", "LFU")
     ):
         from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
 
@@ -258,6 +269,8 @@ def _emit_dynamicemb_variants(
     seen = set()
     seen_rocksdb: set[Tuple[float, int]] = set()
     for caching, requested, external_storage, rc_ratio in requests:
+        if strategy_name == "NO_EVICTION" and not caching and 0 < requested < 1:
+            continue
         options.caching = caching
         options.external_storage = external_storage
         ratio = requested
