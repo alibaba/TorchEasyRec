@@ -182,7 +182,7 @@ class DynamicEmbTableStorage(NamedTuple):
         width = options.bucket_capacity
         strategy = options.score_strategy
         score_words = score_policy_num_scores(get_score_policy(strategy).policy)
-        no_eviction = strategy == DynamicEmbScoreStrategy.NO_EVICTION
+        no_eviction = has_no_eviction(strategy)
         full_bytes = shard_rows * row_bytes
         budget = (
             full_bytes
@@ -633,6 +633,7 @@ try:
         DynamicEmbParameterSharding,
     )
     from dynamicemb.score.spec import get_score_policy, score_policy_num_scores
+    from dynamicemb.score.strategy import has_no_eviction
     from dynamicemb.shard import (
         DynamicEmbeddingBagCollectionSharder,
         DynamicEmbeddingCollectionSharder,

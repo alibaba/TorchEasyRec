@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from torchrec.distributed.planner.types import ShardingOption
     from tzrec_ext.rocksdb import BackendConfig, IOPhase
 
+ROCKSDB_SUPPORTED_SCORE_STRATEGIES = frozenset(("STEP", "TIMESTAMP", "LFU"))
+
 # Pinned staging budget for one storage chunk.
 STAGING_BUFFER_BYTES = 256 << 20
 

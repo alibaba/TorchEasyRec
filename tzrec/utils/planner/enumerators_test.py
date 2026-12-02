@@ -284,6 +284,22 @@ class DynamicEmbEnumeratorTest(unittest.TestCase):
         self.assertEqual(len(pinned), 1)
         self.assertTrue(pinned[0].dynamicemb_options.caching)
 
+    @parameterized.expand(
+        [
+            ("NO_EVICTION", "CUSTOMIZED"),
+            ("PRECISE_CUSTOMIZED", "NO_EVICTION"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_compound_no_eviction_matches_single_strategy(self, first, second):
+        def placements(strategy):
+            return [
+                (opt.dynamicemb_options.caching, opt.dynamicemb_storage)
+                for opt in self._options(score_strategy=strategy, allow_rocksdb=True)
+            ]
+
+        self.assertEqual(placements((first, second)), placements("NO_EVICTION"))
+
     def test_compound_strategy_excludes_rocksdb(self):
         opts = self._options(
             score_strategy=("TIMESTAMP", "LFU"),

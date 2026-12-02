@@ -12,7 +12,7 @@
 import copy
 import dataclasses
 import math
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Collection, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 from torch import nn
@@ -60,6 +60,7 @@ from tzrec.utils.dynamicemb_util import (
 )
 from tzrec.utils.logging_util import logger
 from tzrec.utils.planner.shard_estimators import EmbeddingStorageEstimator
+from tzrec.utils.rocksdb_util import ROCKSDB_SUPPORTED_SCORE_STRATEGIES
 
 
 def _extract_constraints_for_param(
@@ -144,7 +145,7 @@ def _emit_dynamicemb_variants(
     unique_id_factor: Optional[float],
     allow_rocksdb: bool = False,
     rocksdb_block_size: Optional[int] = None,
-    rocksdb_row_cache_strategies: Tuple[str, ...] = (),
+    rocksdb_row_cache_strategies: Collection[str] = (),
     rocksdb_block_align: bool = False,
 ) -> List[ShardingOption]:
     """Expand a DynamicEmb sharding option into caching and non-caching candidates.
@@ -168,8 +169,7 @@ def _emit_dynamicemb_variants(
     only the resident and backing rows. The planner uses the candidates'
     resource and performance costs to select a plan.
 
-    With RocksDB planning, a table with a supported single eviction strategy
-    (``STEP``, ``TIMESTAMP``, or ``LFU``) can also use a NINE GPU cache over
+    A supported single eviction strategy also permits a NINE GPU cache over
     RocksDB. ``NO_EVICTION`` excludes HYBRID and RocksDB candidates. An explicit
     partial ratio requests exactly that value budget. Only automatic search uses
     the ten-point geometric grid from the working-set floor to ``0.5``. A cache
@@ -192,6 +192,8 @@ def _emit_dynamicemb_variants(
         rocksdb_block_align: Whether RocksDB pads SST data blocks to
             ``rocksdb_block_size`` boundaries.
     """
+    from dynamicemb.score.strategy import has_no_eviction
+
     tensor = base_option.tensor
     template = copy.copy(base_option)
     template.dynamicemb_options = copy.copy(base_option.dynamicemb_options)
@@ -217,6 +219,7 @@ def _emit_dynamicemb_variants(
 
     params = base_option.cache_params
     strategy_name = getattr(options.score_strategy, "name", None)
+    no_eviction = has_no_eviction(options.score_strategy)
     requests: List[Tuple[bool, float, Any, Optional[float]]]
     rocksdb_ratios: List[float] = []
     if params is None:
@@ -250,7 +253,7 @@ def _emit_dynamicemb_variants(
     if (
         allow_rocksdb
         and rocksdb_ratios
-        and strategy_name in ("STEP", "TIMESTAMP", "LFU")
+        and strategy_name in ROCKSDB_SUPPORTED_SCORE_STRATEGIES
     ):
         from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
 
@@ -269,7 +272,7 @@ def _emit_dynamicemb_variants(
     seen = set()
     seen_rocksdb: set[Tuple[float, int]] = set()
     for caching, requested, external_storage, rc_ratio in requests:
-        if strategy_name == "NO_EVICTION" and not caching and 0 < requested < 1:
+        if no_eviction and not caching and 0 < requested < 1:
             continue
         options.caching = caching
         options.external_storage = external_storage
@@ -377,7 +380,7 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         global_constraints: Optional[ParameterConstraints] = None,
         allow_rocksdb: bool = False,
         rocksdb_block_size: Optional[int] = None,
-        rocksdb_row_cache_strategies: Tuple[str, ...] = (),
+        rocksdb_row_cache_strategies: Collection[str] = (),
         rocksdb_block_align: bool = False,
     ) -> None:
         if not estimator:

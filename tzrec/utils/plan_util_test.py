@@ -1069,7 +1069,7 @@ class RocksDBPlannerTest(unittest.TestCase):
             batch_size=128,
             fqn_constraints=constraints,
             allow_rocksdb=True,
-            rocksdb_row_cache_strategies=("STEP", "TIMESTAMP", "LFU"),
+            rocksdb_row_cache_strategies=rocksdb_util.ROCKSDB_SUPPORTED_SCORE_STRATEGIES,
         )
         options = enumerator.enumerate(model, plan_util.get_default_sharders())
         by_gpu_ratio: dict[float, list[tuple[int, float]]] = {}
