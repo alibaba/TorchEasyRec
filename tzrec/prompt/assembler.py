@@ -143,7 +143,7 @@ def validate_response_tokens(
                     f"response [{name}] carries token ids in [{lo}, {hi}], "
                     f"outside the content vocabulary [0, {content_vocab_size}); "
                     f"a token response may name base words or SID atoms, not "
-                    f"padding or the projected-position sentinel."
+                    f"vocab padding rows or the projected-position sentinel."
                 )
 
 

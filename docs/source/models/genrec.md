@@ -155,6 +155,8 @@ model_config {
 
 同一份 Prompt 对应多个目标物品时，可以在一行样本中保存全部目标 SID，无需复制样本。多目标训练要求 `response` 只包含一个目标 SID 占位符，例如 `response: "{{answer}}"`，占位符前后不要添加其他文字或槽位。
 
+`response_type: "SID_CODES"` 时 `response` 必须且只能是一个 `{{name}}` 占位符，前后带静态文本或其它槽位会在编译期报错；需要静态文本或混合内容时使用 `"TOKEN_IDS"`。
+
 `answer` 按目标依次展平各层编码，长度须为码本层数的整数倍。例如三层 8192 码本下的两个目标：
 
 ```text
@@ -167,7 +169,9 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 #### Token 序列监督
 
-`response_type: "TOKEN_IDS"` 将 `response` 声明为任意长度的 LM token id 序列，可用于自然语言 token；每个 response token 由它前一个位置的 token 预测，同一 response 内的 token 互相可见。
+`response_type: "TOKEN_IDS"` 将 `response` 声明为变长的 LM token id 序列，可混合自然语言 token、SID token 与静态文本；每个 response token 由它前一个位置的 token 预测，同一 response 内的 token 互相可见。
+
+标签列传入每条样本的实际变长序列，不要额外补 pad token；若模板含静态文本，静态文本也会参与监督并计入 `max_length`。
 
 `response_max_length` 须大于 `0`，超过该值、或出现非法 token id 时报错。每个 token 的损失等权平均。
 
@@ -177,7 +181,7 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 通过 `sequence_length` 设置历史序列长度，SID 特征的 `value_dim` 须与码本层数一致。
 
-`max_length` 在配置校验时按单个目标 SID 计算目标长度，不会在运行时检查或自动截断多目标样本。使用多目标时，需按“Prompt 长度 + 目标数 × 码本层数”预估实际输入长度和显存用量。
+`max_length` 在配置校验时计算目标长度：`"SID_CODES"` 下按单个目标 SID 的码本层数计算；`"TOKEN_IDS"` 下按 `response_max_length` 加上 response 模板中的静态 token 数计算。它不会在运行时检查或自动截断多目标样本。使用多目标时，需按“Prompt 长度 + 目标数 × 码本层数”预估实际输入长度和显存用量。
 
 ### genrec_causal_lm_model
 

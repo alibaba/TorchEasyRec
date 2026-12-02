@@ -413,10 +413,20 @@ class CompilePromptTest(unittest.TestCase):
         self.assertIs(seg.width.kind, WidthKind.STATIC)
         self.assertEqual(seg.width.num_positions, 3)
         self.assertIs(compiled.prompt_plan.response_type, ResponseType.SID_CODES)
-        # +1 because HF shifts logits: the window opens one column before the
-        # first supervised label
-        self.assertEqual(compiled.prompt_plan.logits_suffix_len, 4)
         self.assertEqual(seg.id_shift, compiled.sid_space.base_vocab_size)
+
+    @parameterized.expand(
+        [
+            ["static_text", "Answer: {{answer}}"],
+            ["two_occurrences", "{{answer}} {{answer}}"],
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_sid_response_must_be_one_slot(self, _name: str, response: str) -> None:
+        cfg = self._config(prompt="History : {{hist}}", response=response)
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        with self.assertRaisesRegex(ValueError, "exactly one label-slot"):
+            self._compile(cfg, [_feature(_HIST)])
 
     def test_token_response_is_bounded_by_its_declared_ceiling(self) -> None:
         cfg = self._config(prompt="History : {{prof}}")
@@ -433,7 +443,17 @@ class CompilePromptTest(unittest.TestCase):
         self.assertEqual(seg.width.num_positions, 256)
         # token ids are LM ids already; only offset SID codes are shifted
         self.assertEqual(seg.id_shift, 0)
-        self.assertEqual(compiled.prompt_plan.logits_suffix_len, 257)
+
+    def test_token_response_allows_static_text(self) -> None:
+        cfg = self._config(prompt="History : {{hist}}", response="Answer: {{answer}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.response_type = "TOKEN_IDS"
+        cfg.response_max_length = 8
+        compiled = self._compile(cfg, [_feature(_HIST)])
+        # a token response supervises the whole tail, static text included
+        self.assertTrue(
+            any(isinstance(s, Static) for s in compiled.prompt_plan.response_segments)
+        )
 
     @parameterized.expand(
         [
@@ -519,7 +539,7 @@ class CompilePromptTest(unittest.TestCase):
         self.assertEqual(space.token_format, "C{i}")
 
     def test_missing_response_is_rejected(self) -> None:
-        # no response collapses the window to one ignored position: nan loss
+        # no response leaves the batch without a supervised token
         cfg = self._config(prompt="History : {{hist}}", response="")
         cfg.sid_space.codebook.extend([4, 4, 4])
         cfg.ClearField("response")

@@ -168,7 +168,6 @@ class PromptPlan:
             proven maximum exceeds it. Rows are not measured at runtime.
         max_total_length: proven ceiling when every slot is bounded, else None.
         max_holes: per-row projected-position ceiling, not a runtime shape.
-        logits_suffix_len: upper bound on the supervised logits window.
         static_prefix_len: leading positions that are request-invariant.
         projected_slots: PROJECTED occurrences in emission order, which is also
             ascending hole position; nothing may reorder them by slot id or by
@@ -182,7 +181,6 @@ class PromptPlan:
     max_length: int
     max_total_length: Optional[int]
     max_holes: int
-    logits_suffix_len: Optional[int]
     static_prefix_len: int
     projected_slots: Tuple[SlotSeg, ...]
     response_type: ResponseType = ResponseType.SID_CODES
