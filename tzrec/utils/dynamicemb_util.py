@@ -101,6 +101,7 @@ class DynamicEmbTableStorage(NamedTuple):
         *,
         ratio: float,
         rocksdb_block_size: Optional[int] = None,
+        rocksdb_block_align: bool = False,
         row_cache_ratio: Optional[float] = None,
     ) -> "DynamicEmbTableStorage":
         """Estimate the value budget and HBM, DDR and SSD costs for one shard.
@@ -159,6 +160,8 @@ class DynamicEmbTableStorage(NamedTuple):
             options: Candidate table options.
             ratio: Fraction of the value budget requested for HBM.
             rocksdb_block_size: Effective RocksDB SST data block size in bytes.
+            rocksdb_block_align: Whether RocksDB pads SST data blocks to
+                ``rocksdb_block_size`` boundaries.
             row_cache_ratio: Optional fraction of compact value bytes requested
                 for RocksDB host row cache; when ``None``, falls back to
                 ``options.external_storage.row_cache_bytes``.
@@ -239,15 +242,15 @@ class DynamicEmbTableStorage(NamedTuple):
                 dim, optimizer_state_dim, tensor.element_size()
             )
             index_bytes = index_entry_bytes() if not no_eviction else 0
+            metadata_kwargs: Dict[str, Any] = {}
+            if rocksdb_block_size is not None:
+                metadata_kwargs["block_size"] = rocksdb_block_size
+            if rocksdb_block_align:
+                metadata_kwargs["block_align"] = True
             metadata_ddr = metadata_cache_bytes(
                 shard_rows,
                 db_row_bytes,
-                not no_eviction,
-                **(
-                    {"block_size": rocksdb_block_size}
-                    if rocksdb_block_size is not None
-                    else {}
-                ),
+                **metadata_kwargs,
             )
             full_val_bytes = shard_rows * val_record_bytes
             if row_cache_ratio is not None:

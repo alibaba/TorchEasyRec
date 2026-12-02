@@ -114,9 +114,13 @@ def backend_config(
     }
     num_db_shards = overrides.get("num_db_shards", 1)
     overrides.setdefault("io_threads", max(4, cpus, num_db_shards))
+    block_cache_bytes = config.block_cache_data_bytes_per_rank + metadata_bytes_per_rank
+    if block_cache_bytes > 0:
+        overrides["block_cache_high_pri_pool_ratio"] = min(
+            0.9, max(0.5, metadata_bytes_per_rank / block_cache_bytes)
+        )
     return BackendConfig(
-        block_cache_bytes=config.block_cache_data_bytes_per_rank
-        + metadata_bytes_per_rank,
+        block_cache_bytes=block_cache_bytes,
         write_buffer_bytes=config.write_buffer_bytes_per_rank,
         staging_buffer_bytes=STAGING_BUFFER_BYTES,
         import_budget_bytes=import_budget_bytes,

@@ -141,6 +141,7 @@ def _emit_dynamicemb_variants(
     allow_rocksdb: bool = False,
     rocksdb_block_size: Optional[int] = None,
     rocksdb_row_cache_strategies: Tuple[str, ...] = (),
+    rocksdb_block_align: bool = False,
 ) -> List[ShardingOption]:
     """Expand a DynamicEmb sharding option into caching and non-caching candidates.
 
@@ -183,6 +184,8 @@ def _emit_dynamicemb_variants(
         rocksdb_block_size: Effective RocksDB SST data block size in bytes.
         rocksdb_row_cache_strategies: Score strategy names eligible for
             positive host DDR row-cache budgets.
+        rocksdb_block_align: Whether RocksDB pads SST data blocks to
+            ``rocksdb_block_size`` boundaries.
     """
     tensor = base_option.tensor
     template = copy.copy(base_option)
@@ -263,6 +266,7 @@ def _emit_dynamicemb_variants(
             options,
             ratio=ratio,
             rocksdb_block_size=rocksdb_block_size,
+            rocksdb_block_align=rocksdb_block_align,
             row_cache_ratio=rc_ratio,
         )
         if ratio > 0 and dynamicemb_storage.local_hbm_for_values == 0:
@@ -345,6 +349,8 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         rocksdb_block_size: Effective RocksDB SST data block size in bytes.
         rocksdb_row_cache_strategies: Score strategy names eligible for
             positive host DDR row-cache budgets.
+        rocksdb_block_align: Whether RocksDB pads SST data blocks to
+            ``rocksdb_block_size`` boundaries.
     """
 
     def __init__(
@@ -359,6 +365,7 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         allow_rocksdb: bool = False,
         rocksdb_block_size: Optional[int] = None,
         rocksdb_row_cache_strategies: Tuple[str, ...] = (),
+        rocksdb_block_align: bool = False,
     ) -> None:
         if not estimator:
             estimator = [
@@ -373,6 +380,7 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         self.allow_rocksdb = allow_rocksdb
         self._rocksdb_block_size = rocksdb_block_size
         self._rocksdb_row_cache_strategies = rocksdb_row_cache_strategies
+        self._rocksdb_block_align = rocksdb_block_align
 
     def _get_constraints(
         self, child_path: str, name: str
@@ -542,6 +550,7 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
                                     self.allow_rocksdb,
                                     self._rocksdb_block_size,
                                     self._rocksdb_row_cache_strategies,
+                                    self._rocksdb_block_align,
                                 )
                             )
                         else:

@@ -1022,7 +1022,7 @@ class RocksDBTableTest(unittest.TestCase):
         row_bytes = logical_row_bytes(self.EMBEDDING_DIM, 0, 4)
         indexed = strategy == "STEP"
         index_bytes = index_entry_bytes() if indexed else 0
-        meta = metadata_cache_bytes(rows, row_bytes, indexed)
+        meta = metadata_cache_bytes(rows, row_bytes)
         writeback = memory.resident_rows * row_bytes
         live_bytes = math.ceil(
             rocksdb_util.SST_FACTOR * rows * (row_bytes + index_bytes)
@@ -1061,6 +1061,17 @@ class RocksDBTableTest(unittest.TestCase):
             tensor, options, ratio=ratio, row_cache_ratio=0.2
         )
         self.assertEqual(by_ratio, with_rc)
+        aligned = DynamicEmbTableStorage.from_options(
+            tensor,
+            options,
+            ratio=ratio,
+            rocksdb_block_size=1024,
+            rocksdb_block_align=True,
+        )
+        self.assertEqual(
+            aligned.storage.ddr,
+            metadata_cache_bytes(rows, row_bytes, block_size=1024, block_align=True),
+        )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required.")
     def test_fused_cache_matches_the_plan(self):

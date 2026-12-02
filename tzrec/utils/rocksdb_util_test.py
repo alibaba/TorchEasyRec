@@ -509,9 +509,41 @@ class SharedStorageTest(unittest.TestCase):
                 factory.backend_config.block_cache_bytes,
                 data_cache_gib * gib + 3 * gib // 2,
             )
+            expected_ratio = min(
+                0.9, max(0.5, (3 * gib // 2) / factory.backend_config.block_cache_bytes)
+            )
+            self.assertAlmostEqual(
+                factory.backend_config.block_cache_high_pri_pool_ratio,
+                expected_ratio,
+            )
             self.assertEqual(
                 factory.backend_config.import_budget_bytes, import_quarters * gib // 4
             )
+
+    @parameterized.expand(
+        [
+            ("zero_cache", 0, 0, 0.5),
+            ("data_heavy_floor", 8, 2, 0.5),
+            ("metadata_dominant", 8, 24, 0.75),
+            ("metadata_heavy_cap", 1, 20, 0.9),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_backend_config_auto_high_pri_pool_ratio(
+        self, _, data_gib, metadata_gib, expected_ratio
+    ):
+        gib = 1 << 30
+        config = train_pb2.RocksDBConfig(
+            root_dir="/tmp",
+            block_cache_data_bytes_per_rank=data_gib * gib,
+        )
+        backend = rocksdb_util.backend_config(
+            1,
+            import_budget_bytes=0,
+            metadata_bytes_per_rank=metadata_gib * gib,
+            config=config,
+        )
+        self.assertAlmostEqual(backend.block_cache_high_pri_pool_ratio, expected_ratio)
 
 
 if __name__ == "__main__":
