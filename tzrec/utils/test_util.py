@@ -29,7 +29,7 @@ from tzrec.models.model import BaseModel, ScriptWrapper
 from tzrec.prompt.types import CompiledPrompt
 from tzrec.protos import feature_pb2
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
-from tzrec.protos.prompt_pb2 import PromptConfig, PromptSlot
+from tzrec.protos.prompt_pb2 import PromptSlot
 from tzrec.utils.export_util import split_model
 
 if TYPE_CHECKING:
@@ -470,6 +470,7 @@ def create_genrec_test_prompt(
     """
     from tzrec.features.feature import FgMode, create_features
     from tzrec.prompt.compile import compile_prompt
+    from tzrec.protos.prompt_pb2 import PromptConfig
 
     if feature_configs is None:
         feature_configs = [

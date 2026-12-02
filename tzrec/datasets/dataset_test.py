@@ -1425,7 +1425,7 @@ class PromptResponseValidationTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
-        feature = feature_pb2.FeatureConfig(
+        self.feature = feature_pb2.FeatureConfig(
             sequence_id_feature=feature_pb2.IdFeature(
                 feature_name="hist",
                 expression="user:hist",
@@ -1435,12 +1435,12 @@ class PromptResponseValidationTest(unittest.TestCase):
         )
         self.compiled_prompt, self.features = create_genrec_test_prompt(
             self.test_dir,
-            feature_configs=[feature],
+            feature_configs=[self.feature],
             response_type="TOKEN_IDS",
             response_max_length=4,
         )
 
-    def _build_batch(self, answers: pa.Array):
+    def _build_batch(self, answers: pa.Array, compiled_prompt=None):
         dataset = _TestDataset(
             data_config=data_pb2.DataConfig(
                 batch_size=len(answers),
@@ -1452,7 +1452,7 @@ class PromptResponseValidationTest(unittest.TestCase):
             input_path="",
             input_fields=[],
             mode=Mode.TRAIN,
-            compiled_prompt=self.compiled_prompt,
+            compiled_prompt=compiled_prompt or self.compiled_prompt,
         )
         return dataset._build_batch(
             OrderedDict(
@@ -1500,6 +1500,16 @@ class PromptResponseValidationTest(unittest.TestCase):
         # these would round to content ids, so truncation must be refused
         with self.assertRaisesRegex(ValueError, "float32 token ids"):
             self._build_batch(pa.array([[1.0, 6.0]], type=pa.list_(pa.float64())))
+
+    def test_a_sid_response_skips_token_validation(self) -> None:
+        compiled, _ = create_genrec_test_prompt(
+            self.test_dir, feature_configs=[self.feature]
+        )
+        # arbitrary ids are fine: the SID band is a compile-time contract
+        batch = self._build_batch(
+            pa.array([[99]], type=pa.list_(pa.int64())), compiled_prompt=compiled
+        )
+        self.assertEqual(batch.additional_infos[RESPONSE_LENGTHS].tolist(), [1])
 
 
 if __name__ == "__main__":

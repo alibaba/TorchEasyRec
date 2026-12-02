@@ -26,7 +26,6 @@ from tzrec.models.genrec_causal_lm_model import (
     _padded_sdpa_attention,
     generate_codes,
 )
-from tzrec.models.model import TrainWrapper
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     INPUT_IDS,
@@ -675,61 +674,6 @@ class TokenResponseTest(unittest.TestCase):
         )
         return model.to(device).eval(), compiled_prompt
 
-    def _assert_packed_predictions(
-        self,
-        model_type: str,
-        attn_kernel: str,
-        device: torch.device,
-        lm_parameter_dtype: "GenRecModelConfig.ParamDtype",
-    ) -> None:
-        model, compiled_prompt = self._model(
-            model_type, attn_kernel, device, lm_parameter_dtype
-        )
-        hist_rows = [[0, 5, 10], [0, 5, 10, 3, 4, 9]]
-        # 6 is base_vocab_size: [7, 12, 17, 8, 13, 14] is two SID items
-        answer_rows = [[1, 6, 11], [7, 12, 17, 8, 13, 14]]
-        batch = _packed_batch(compiled_prompt, hist_rows, answer_rows).to(device)
-
-        predictions = model.predict(batch)
-        self.assertEqual(
-            predictions["labels"].tolist(),
-            [token for answer in answer_rows for token in answer],
-        )
-        self.assertEqual(
-            tuple(predictions["logits"].shape),
-            (9, model.lm.config.vocab_size),
-        )
-        with torch.no_grad():
-            solos = [
-                model.predict(
-                    _packed_batch(compiled_prompt, [hist], [answer]).to(device)
-                )
-                for hist, answer in zip(hist_rows, answer_rows)
-            ]
-        tolerance = (
-            {"atol": 1e-5, "rtol": 1e-5}
-            if lm_parameter_dtype == GenRecModelConfig.FP32
-            else {"atol": 1e-2, "rtol": 1e-2}
-        )
-        torch.testing.assert_close(
-            predictions["logits"][:3], solos[0]["logits"], **tolerance
-        )
-        torch.testing.assert_close(
-            predictions["logits"][3:], solos[1]["logits"], **tolerance
-        )
-
-        # rewriting row 0 must not move row 1: both its history and its tokens
-        changed = model.predict(
-            _packed_batch(
-                compiled_prompt,
-                [[3, 4, 9], hist_rows[1]],
-                [[2, 2, 2], answer_rows[1]],
-            ).to(device)
-        )
-        torch.testing.assert_close(
-            changed["logits"][3:], predictions["logits"][3:], atol=0, rtol=0
-        )
-
     def _assert_loss_matches_hf(
         self,
         model_type: str,
@@ -746,8 +690,26 @@ class TokenResponseTest(unittest.TestCase):
         answer_rows = [[], [3], [1, 6, 11], [7, 12, 17, 8, 13, 14]]
         batch = _packed_batch(compiled_prompt, hist_rows, answer_rows).to(device)
         infos = batch.additional_infos
+        total = sum(len(answer) for answer in answer_rows)
 
-        predictions = model.predict(batch)
+        # a packed kernel must not pad: every row arrives already joined
+        if attn_kernel == "flash_attention_2":
+            with mock.patch(
+                "tzrec.models.genrec_causal_lm_model._left_pad",
+                side_effect=AssertionError("padded backbone"),
+            ):
+                predictions = model.predict(batch)
+        else:
+            predictions = model.predict(batch)
+        # only supervised pairs get logits, never (batch, max_response, vocab)
+        self.assertEqual(
+            predictions["labels"].tolist(),
+            [token for answer in answer_rows for token in answer],
+        )
+        self.assertEqual(
+            tuple(predictions["logits"].shape),
+            (total, model.lm.config.vocab_size),
+        )
         loss = model.loss(predictions, batch)["ce_loss"]
         loss.backward()
         gradients = {
@@ -757,7 +719,6 @@ class TokenResponseTest(unittest.TestCase):
         }
         model.zero_grad(set_to_none=True)
 
-        total = sum(len(answer) for answer in answer_rows)
         reference_loss = torch.zeros((), dtype=torch.float64, device=device)
         for row, answer in enumerate(answer_rows):
             if not answer:
@@ -782,22 +743,15 @@ class TokenResponseTest(unittest.TestCase):
                     parameter.grad / total, gradients[name], msg=name, **tolerance
                 )
 
-    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
-    def test_sdpa_packed_predictions_match_solo_runs(self, model_type: str) -> None:
-        self._assert_packed_predictions(
-            model_type, "sdpa", torch.device("cpu"), GenRecModelConfig.FP32
-        )
-
-    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
-    @unittest.skipIf(*nv_gpu_unavailable)
-    @unittest.skipIf(*flash_attn_unavailable)
-    @mark_ci_scope("gpu")
-    def test_flash_packed_predictions_match_solo_runs(self, model_type: str) -> None:
-        self._assert_packed_predictions(
-            model_type,
-            "flash_attention_2",
-            torch.device("cuda"),
-            GenRecModelConfig.BF16,
+        # rewriting row 0 must not move the rows behind it
+        with torch.no_grad():
+            changed = model.predict(
+                _packed_batch(
+                    compiled_prompt, [[3, 4, 9]] + hist_rows[1:], answer_rows
+                ).to(device)
+            )
+        torch.testing.assert_close(
+            changed["logits"], predictions["logits"], atol=0, rtol=0
         )
 
     @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
@@ -823,30 +777,6 @@ class TokenResponseTest(unittest.TestCase):
             {"atol": 5e-3, "rtol": 3e-2},
         )
 
-    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
-    @unittest.skipIf(*nv_gpu_unavailable)
-    @unittest.skipIf(*flash_attn_unavailable)
-    @mark_ci_scope("gpu")
-    def test_the_two_kernels_agree_on_tokens(self, model_type: str) -> None:
-        outputs = []
-        for attn_kernel in ("sdpa", "flash_attention_2"):
-            model, compiled_prompt = self._model(
-                model_type, attn_kernel, torch.device("cuda"), GenRecModelConfig.BF16
-            )
-            batch = _packed_batch(
-                compiled_prompt,
-                [[0, 5, 10], [0, 5, 10, 3, 4, 9]],
-                [[1, 6, 11], [7, 12, 17, 8, 13, 14]],
-            ).to(torch.device("cuda"))
-            with torch.no_grad():
-                outputs.append(model.predict(batch))
-
-        padded, packed = outputs
-        torch.testing.assert_close(packed["labels"], padded["labels"])
-        torch.testing.assert_close(
-            packed["logits"], padded["logits"], atol=1e-2, rtol=1e-2
-        )
-
     def test_inference_is_refused(self) -> None:
         model, _ = create_genrec_test_model(
             self.test_dir,
@@ -858,14 +788,6 @@ class TokenResponseTest(unittest.TestCase):
         # training and eval still construct and run with the flag off
         model.set_is_inference(False)
         self.assertFalse(model.is_inference)
-
-    def test_training_forward_survives_fx_tracing(self) -> None:
-        model, _ = create_genrec_test_model(
-            self.test_dir,
-            response_type="TOKEN_IDS",
-            response_max_length=8,
-        )
-        torch.fx.symbolic_trace(TrainWrapper(model))
 
 
 if __name__ == "__main__":

@@ -435,25 +435,22 @@ class CompilePromptTest(unittest.TestCase):
         self.assertEqual(seg.id_shift, 0)
         self.assertEqual(compiled.prompt_plan.logits_suffix_len, 257)
 
-    def test_token_response_requires_a_ceiling(self) -> None:
+    @parameterized.expand(
+        [
+            ["token_without_ceiling", "TOKEN_IDS", 0, "response_max_length > 0"],
+            ["sid_with_token_ceiling", "SID_CODES", 8, "only meaningful"],
+            ["unknown_type", "SID", 0, "must be SID_CODES or TOKEN_IDS"],
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_invalid_response_config_is_rejected(
+        self, _name: str, response_type: str, response_max_length: int, error: str
+    ) -> None:
         cfg = self._config(prompt="History : {{prof}}")
         cfg.sid_space.codebook.extend([4, 4, 4])
-        cfg.response_type = "TOKEN_IDS"
-        with self.assertRaisesRegex(ValueError, "response_max_length > 0"):
-            self._compile(cfg, [_feature(_PROF)])
-
-    def test_sid_response_rejects_a_token_ceiling(self) -> None:
-        cfg = self._config(prompt="History : {{prof}}")
-        cfg.sid_space.codebook.extend([4, 4, 4])
-        cfg.response_max_length = 8
-        with self.assertRaisesRegex(ValueError, "only meaningful"):
-            self._compile(cfg, [_feature(_PROF)])
-
-    def test_unknown_response_type_is_rejected(self) -> None:
-        cfg = self._config(prompt="History : {{prof}}")
-        cfg.sid_space.codebook.extend([4, 4, 4])
-        cfg.response_type = "SID"
-        with self.assertRaisesRegex(ValueError, "must be SID_CODES or TOKEN_IDS"):
+        cfg.response_type = response_type
+        cfg.response_max_length = response_max_length
+        with self.assertRaisesRegex(ValueError, error):
             self._compile(cfg, [_feature(_PROF)])
 
     def test_token_response_counts_against_max_length(self) -> None:
