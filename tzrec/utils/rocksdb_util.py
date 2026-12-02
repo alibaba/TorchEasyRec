@@ -70,7 +70,9 @@ def backend_config(
     """Build the common backend configuration for planning.
 
     Threads follow the CPUs one rank may use. Block-cache and import budgets
-    depend on whether the planner has selected the tables.
+    depend on whether the planner has selected the tables. When the shared
+    block cache is non-empty, its high-priority pool ratio is sized to the
+    planned metadata share and clamped to ``[0.5, 0.9]``.
 
     Args:
         local_world_size: Number of ranks sharing the host's CPUs.
@@ -114,9 +116,14 @@ def backend_config(
     }
     num_db_shards = overrides.get("num_db_shards", 1)
     overrides.setdefault("io_threads", max(4, cpus, num_db_shards))
+    block_cache_bytes = config.block_cache_data_bytes_per_rank + metadata_bytes_per_rank
+    if block_cache_bytes > 0:
+        # Floor at RocksDB's 0.5 default; cap at 0.9 to keep >=10% for data blocks.
+        overrides["block_cache_high_pri_pool_ratio"] = min(
+            0.9, max(0.5, metadata_bytes_per_rank / block_cache_bytes)
+        )
     return BackendConfig(
-        block_cache_bytes=config.block_cache_data_bytes_per_rank
-        + metadata_bytes_per_rank,
+        block_cache_bytes=block_cache_bytes,
         write_buffer_bytes=config.write_buffer_bytes_per_rank,
         staging_buffer_bytes=STAGING_BUFFER_BYTES,
         import_budget_bytes=import_budget_bytes,

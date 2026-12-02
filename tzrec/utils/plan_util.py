@@ -211,6 +211,7 @@ def create_planner(
             if cfg is not None and cfg.HasField("sst_block_size_bytes")
             else None
         ),
+        rocksdb_block_align=cfg.block_align if cfg is not None else False,
         rocksdb_row_cache_strategies=rocksdb_row_cache_strategies,
     )
     callbacks = None

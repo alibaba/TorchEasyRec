@@ -744,10 +744,17 @@ class RocksDBPlannerTest(unittest.TestCase):
         self.assertTrue(offloaded, "the faster mixed plan must win")
 
     @parameterized.expand(
-        [("default_blocks", None), ("small_blocks", 2048)],
+        [
+            ("default_blocks", None, False, None),
+            ("small_blocks", 2048, False, None),
+            ("block_align_only", None, True, None),
+            ("aligned_small_blocks", 1024, True, 64 << 20),
+        ],
         name_func=parameterized_name_func,
     )
-    def test_offload_when_memory_is_short(self, _, block_size):
+    def test_offload_when_memory_is_short(
+        self, _, block_size, block_align, data_cache_bytes
+    ):
         from tzrec_ext.rocksdb import logical_row_bytes, metadata_cache_bytes
         from tzrec_ext.rocksdb.resources import BLOCK_SIZE
 
@@ -755,6 +762,10 @@ class RocksDBPlannerTest(unittest.TestCase):
         rocksdb_config = train_pb2.RocksDBConfig(root_dir="unused")
         if block_size is not None:
             rocksdb_config.sst_block_size_bytes = block_size
+        if block_align:
+            rocksdb_config.block_align = True
+        if data_cache_bytes is not None:
+            rocksdb_config.block_cache_data_bytes_per_rank = data_cache_bytes
         _, offloaded, planner = self._plan_with_ssd_room(
             tables, 4, 4.75, rocksdb_config=rocksdb_config
         )
@@ -764,19 +775,25 @@ class RocksDBPlannerTest(unittest.TestCase):
         self.assertEqual(len(configs), 1)
         (config,) = configs
         self.assertEqual(config.sst_block_size_bytes, block_size or BLOCK_SIZE)
+        self.assertEqual(config.block_align, block_align)
+        expected_meta = sum(
+            metadata_cache_bytes(
+                o.max_capacity,
+                logical_row_bytes(o.dim, 0, 4),
+                block_size=config.sst_block_size_bytes,
+                block_align=block_align,
+            )
+            for o in offloaded.values()
+        )
         self.assertEqual(
             config.block_cache_bytes,
-            rocksdb_config.block_cache_data_bytes_per_rank
-            + sum(
-                metadata_cache_bytes(
-                    o.max_capacity,
-                    logical_row_bytes(o.dim, 0, 4),
-                    indexed=True,
-                    block_size=config.sst_block_size_bytes,
-                )
-                for o in offloaded.values()
-            ),
+            rocksdb_config.block_cache_data_bytes_per_rank + expected_meta,
         )
+        expected_ratio = min(0.9, max(0.5, expected_meta / config.block_cache_bytes))
+        self.assertAlmostEqual(config.block_cache_high_pri_pool_ratio, expected_ratio)
+        if data_cache_bytes is not None:
+            self.assertGreater(config.block_cache_high_pri_pool_ratio, 0.5)
+            self.assertLess(config.block_cache_high_pri_pool_ratio, 0.9)
         self.assertGreater(config.import_budget_bytes, 0)
         for name, o in offloaded.items():
             factory = o.external_storage
@@ -791,7 +808,7 @@ class RocksDBPlannerTest(unittest.TestCase):
             self.assertIn(o.local_hbm_for_values, budgets)
         self.assertEqual(
             planner._topology.devices[0].storage.ddr,
-            int(4.75 * GIB) - rocksdb_util.shared_storage(1).ddr,
+            int(4.75 * GIB) - rocksdb_util.shared_storage(1, rocksdb_config).ddr,
         )
 
     def test_rocksdb_preserves_explicit_cache_budget(self):
@@ -1109,7 +1126,6 @@ class RocksDBPlannerTest(unittest.TestCase):
             metadata_cache_bytes(
                 o.max_capacity,
                 logical_row_bytes(o.dim, 0, 4),
-                indexed=True,
                 block_size=backend.sst_block_size_bytes,
             )
             for o in offloaded.values()
