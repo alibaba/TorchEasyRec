@@ -165,6 +165,7 @@ def _make_arrow_batch(
     sks: List[int],
     embeddings: np.ndarray,
     scores: Optional[List[Optional[int]]] = None,
+    score_field: str = "score",
 ) -> pa.RecordBatch:
     n, dim = embeddings.shape
     val_type = pa.uint8() if embeddings.dtype == np.uint8 else pa.float32()
@@ -180,7 +181,7 @@ def _make_arrow_batch(
     names = ["embedding_name", "key_id", "embedding"]
     if scores is not None:
         arrays.append(pa.array(scores, type=pa.int64()))
-        names.append("score")
+        names.append(score_field)
     return pa.RecordBatch.from_arrays(arrays, names=names)
 
 
@@ -398,7 +399,7 @@ def _run_distributed_worker(
     )
     with (
         mock.patch.object(
-            fsview_dump_util, "_open_feature_view", return_value=(view, True)
+            fsview_dump_util, "_open_feature_view", return_value=(view, "score")
         ),
         mock.patch(
             "tzrec.utils.fsview_dump_util.time.time_ns", return_value=5_000_000_000
@@ -480,7 +481,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
 
         with (
             mock.patch.object(
-                fsview_dump_util, "_open_feature_view", return_value=(view, True)
+                fsview_dump_util, "_open_feature_view", return_value=(view, "score")
             ),
             mock.patch(
                 "tzrec.utils.fsview_dump_util.time.time_ns",
@@ -686,7 +687,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
         )
         with (
             mock.patch.object(
-                fsview_dump_util, "_open_feature_view", return_value=(view, True)
+                fsview_dump_util, "_open_feature_view", return_value=(view, "score")
             ),
             mock.patch(
                 "tzrec.utils.fsview_dump_util.time.time_ns", return_value=2_000_000_000
@@ -751,7 +752,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
 
         view.iterate_features = _seq_iterate  # type: ignore[method-assign]
         with mock.patch.object(
-            fsview_dump_util, "_open_feature_view", return_value=(view, False)
+            fsview_dump_util, "_open_feature_view", return_value=(view, None)
         ):
             p1 = dump_fsview(config_path, model_dir, keep_versions=2)
             p2 = dump_fsview(config_path, model_dir, keep_versions=2)
@@ -866,7 +867,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
         view = _FakeDynamicEmbeddingView(shards, server_now_ms=100_000)
         with (
             mock.patch.object(
-                fsview_dump_util, "_open_feature_view", return_value=(view, False)
+                fsview_dump_util, "_open_feature_view", return_value=(view, None)
             ),
             mock.patch(
                 "tzrec.utils.fsview_dump_util.time.time_ns",
@@ -942,7 +943,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
         )
         with (
             mock.patch.object(
-                fsview_dump_util, "_open_feature_view", return_value=(view, False)
+                fsview_dump_util, "_open_feature_view", return_value=(view, None)
             ),
             mock.patch(
                 "tzrec.utils.fsview_dump_util.time.time_ns", return_value=5_000_000_000
@@ -1062,7 +1063,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
                 side_effect=_fake_url_to_fs,
             ),
             mock.patch.object(
-                fsview_dump_util, "_open_feature_view", return_value=(view, True)
+                fsview_dump_util, "_open_feature_view", return_value=(view, "score")
             ),
         ):
             payload = dump_fsview(
@@ -1102,7 +1103,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
                 side_effect=_fake_url_to_fs,
             ),
             mock.patch.object(
-                fsview_dump_util, "_open_feature_view", return_value=(view2, True)
+                fsview_dump_util, "_open_feature_view", return_value=(view2, "score")
             ),
         ):
             payload2 = dump_fsview(
@@ -1345,7 +1346,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
             server_now_ms=888_000,
         )
         with mock.patch.object(
-            fsview_dump_util, "_open_feature_view", return_value=(view, True)
+            fsview_dump_util, "_open_feature_view", return_value=(view, "score")
         ):
             payload = dump_fsview(config_path, model_dir)
 
@@ -1495,7 +1496,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
                 side_effect=_fake_url_to_fs,
             ),
             mock.patch.object(
-                fsview_dump_util, "_open_feature_view", return_value=(view, False)
+                fsview_dump_util, "_open_feature_view", return_value=(view, None)
             ),
         ):
             payload = dump_fsview(
@@ -1553,7 +1554,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
             server_now_ms=10_000,
         )
         with mock.patch.object(
-            fsview_dump_util, "_open_feature_view", return_value=(good_view, True)
+            fsview_dump_util, "_open_feature_view", return_value=(good_view, "score")
         ):
             first = dump_fsview(config_path, model_dir)
         assert first is not None
@@ -1579,7 +1580,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
         )
         with (
             mock.patch.object(
-                fsview_dump_util, "_open_feature_view", return_value=(bad_view, True)
+                fsview_dump_util, "_open_feature_view", return_value=(bad_view, "score")
             ),
             self.assertRaisesRegex(ValueError, "NaN or Inf"),
         ):
@@ -1700,7 +1701,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
         with (
             mock.patch.object(fsview_dump_util, "_BYTES_PER_MIB", 256),
             mock.patch.object(
-                fsview_dump_util, "_open_feature_view", return_value=(view, True)
+                fsview_dump_util, "_open_feature_view", return_value=(view, "score")
             ),
         ):
             payload = dump_fsview(config_path, model_dir, read_chunk_size_mb=1)
@@ -1837,7 +1838,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
                     mock.patch.object(
                         fsview_dump_util,
                         "_open_feature_view",
-                        return_value=(view, False),
+                        return_value=(view, None),
                     ),
                     self.assertRaisesRegex(ValueError, err_regex),
                 ):
@@ -1894,7 +1895,7 @@ class FsviewDumpUtilTest(unittest.TestCase):
         with (
             mock.patch.object(dynamicemb_util, "has_dynamicemb", False),
             mock.patch.object(
-                fsview_dump_util, "_open_feature_view", return_value=(view, True)
+                fsview_dump_util, "_open_feature_view", return_value=(view, "score")
             ),
         ):
             payload = dump_fsview(config_path, model_dir)
@@ -1905,6 +1906,82 @@ class FsviewDumpUtilTest(unittest.TestCase):
         merged = _collect_dynamic_entries(vdir)[dyn_a_fqn]
         self.assertEqual(merged["keys"].tolist(), [7])
         self.assertEqual(merged["scores"].tolist(), [70])
+
+    def test_resolve_score_field(self) -> None:
+        self.assertIsNone(fsview_dump_util._resolve_score_field({}, "test_fv"))
+        self.assertIsNone(
+            fsview_dump_util._resolve_score_field({"other": "STRING"}, "test_fv")
+        )
+        self.assertEqual(
+            fsview_dump_util._resolve_score_field({"score": "INT64"}, "test_fv"),
+            "score",
+        )
+        self.assertEqual(
+            fsview_dump_util._resolve_score_field({"scores": "INT64"}, "test_fv"),
+            "scores",
+        )
+        with self.assertRaisesRegex(RuntimeError, r"'score'.*'INT64'"):
+            fsview_dump_util._resolve_score_field({"score": "FLOAT"}, "test_fv")
+        with self.assertRaisesRegex(RuntimeError, r"'scores'.*'INT64'"):
+            fsview_dump_util._resolve_score_field({"scores": "STRING"}, "test_fv")
+        with self.assertRaisesRegex(RuntimeError, "multiple score fields"):
+            fsview_dump_util._resolve_score_field(
+                {"score": "INT64", "scores": "INT64"}, "test_fv"
+            )
+
+    def test_dump_with_scores_alias_field(self) -> None:
+        model_dir = os.path.join(self.test_dir, "model_scores_alias")
+        config_path = os.path.join(self.test_dir, "pipeline.config")
+        _create_fp32_baseline(model_dir)
+        _write_pipeline_config(config_path)
+
+        view = _FakeDynamicEmbeddingView(
+            {
+                0: [
+                    _make_arrow_batch(
+                        ["ebc.embedding_bags.dyn_a", "ebc.embedding_bags.dyn_a"],
+                        [2, 9],
+                        np.array(
+                            [[22.0, 22.0, 22.0, 22.0], [99.0, 99.0, 99.0, 99.0]],
+                            dtype=np.float32,
+                        ),
+                        scores=[220, 990],
+                        score_field="scores",
+                    )
+                ]
+            },
+            additional_fields={"scores": "INT64"},
+            server_now_ms=234_000,
+        )
+        resolved = fsview_dump_util._resolve_score_field(
+            view.additional_fields, "test_fv"
+        )
+        self.assertEqual(resolved, "scores")
+
+        with mock.patch.object(
+            fsview_dump_util, "_open_feature_view", return_value=(view, resolved)
+        ):
+            payload = dump_fsview(config_path, model_dir)
+
+        assert payload is not None
+        self.assertTrue(payload["has_score"])
+        self.assertEqual(
+            view.calls[0]["output_fields"],
+            ["embedding_name", "key_id", "embedding", "scores"],
+        )
+
+        vdir = os.path.join(
+            model_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, payload["version"]
+        )
+        with open(os.path.join(vdir, META_JSON)) as f:
+            self.assertTrue(json.load(f)["has_score"])
+
+        merged = _collect_dynamic_entries(vdir)["ebc.embedding_bags.dyn_a"]
+        by_key = {int(k): int(s) for k, s in zip(merged["keys"], merged["scores"])}
+        self.assertEqual(
+            by_key,
+            {1: 10, 2: 220, 3: 30, 4: 40, 5: 50, 9: 990},
+        )
 
 
 if __name__ == "__main__":

@@ -55,6 +55,7 @@ CURRENT_JSON = "current.json"
 META_JSON = "fsview_dump_meta.json"
 READY_FILE = "READY"
 FEATURE_STORE_SCORE_FIELD = "score"
+FEATURE_STORE_SCORE_FIELDS = ("score", "scores")
 
 _DEFAULT_READ_TIMEOUT_SECS = 600
 _DEFAULT_READ_CHUNK_SIZE_MB = 64
@@ -780,11 +781,36 @@ def _close_view_session(view: Any) -> None:
             session.close()
 
 
+def _resolve_score_field(
+    additional_fields: Mapping[str, Any],
+    feature_view_name: str,
+) -> Optional[str]:
+    """Resolve the optional INT64 score column name from FeatureView metadata."""
+    matched = [
+        field for field in FEATURE_STORE_SCORE_FIELDS if field in additional_fields
+    ]
+    if not matched:
+        return None
+    if len(matched) > 1:
+        raise RuntimeError(
+            f"FeatureView {feature_view_name!r} defines multiple score fields "
+            f"{matched!r}; expected at most one of {FEATURE_STORE_SCORE_FIELDS!r}"
+        )
+    score_field = matched[0]
+    actual_type = additional_fields[score_field]
+    if actual_type != "INT64":
+        raise RuntimeError(
+            f"FeatureView {feature_view_name!r} field "
+            f"{score_field!r} has type {actual_type!r}, expected 'INT64'"
+        )
+    return score_field
+
+
 def _open_feature_view(
     settings: FeatureStoreUploadSettings,
     expected_field_type: str,
     read_timeout_secs: int,
-) -> Tuple[Any, bool]:
+) -> Tuple[Any, Optional[str]]:
     """Open the configured DynamicEmbeddingFeatureView and inspect its schema."""
     try:
         from feature_store_py import FeatureStoreClient
@@ -833,17 +859,11 @@ def _open_feature_view(
         )
 
     additional_fields = getattr(view, "additional_fields", None) or {}
-    has_score = FEATURE_STORE_SCORE_FIELD in additional_fields
-    if has_score and additional_fields[FEATURE_STORE_SCORE_FIELD] != "INT64":
-        actual_type = additional_fields[FEATURE_STORE_SCORE_FIELD]
-        raise RuntimeError(
-            f"FeatureView {settings.feature_view_name!r} field "
-            f"{FEATURE_STORE_SCORE_FIELD!r} has type {actual_type!r}, expected 'INT64'"
-        )
+    score_field = _resolve_score_field(additional_fields, settings.feature_view_name)
     cloned = _clone_view_for_worker(view, read_timeout_secs)
     if cloned is not view:
         _close_view_session(view)
-    return cloned, has_score
+    return cloned, score_field
 
 
 class _WorkerViewPool:
@@ -1076,7 +1096,7 @@ def _spill_batch_to_shard_dir(
     pk_field: str,
     sk_field: str,
     embedding_field: str,
-    has_score: bool,
+    score_field: Optional[str],
     table_specs: Mapping[str, _TableSpec],
     expected_value_dtype: np.dtype,
     open_files: Dict[Tuple[int, str], Any],
@@ -1093,8 +1113,8 @@ def _spill_batch_to_shard_dir(
         batch.column(embedding_field), expected_value_dtype
     )
     score_arr = (
-        _decode_score_array(batch.column(FEATURE_STORE_SCORE_FIELD))
-        if has_score
+        _decode_score_array(batch.column(score_field))
+        if score_field is not None
         else None
     )
 
@@ -1331,7 +1351,7 @@ def _pull_and_compact_shard(
     version: str,
     end_ts: int,
     output_fields: List[str],
-    has_score: bool,
+    score_field: Optional[str],
     table_specs: Mapping[str, _TableSpec],
     expected_value_dtype: np.dtype,
     tmp_root: str,
@@ -1343,6 +1363,7 @@ def _pull_and_compact_shard(
     os.makedirs(shard_dir, exist_ok=True)
     worker_view = view_pool.get()
     open_files: Dict[Tuple[int, str], Any] = {}
+    has_score = score_field is not None
     try:
         with worker_view.iterate_features(
             ts=0,
@@ -1358,7 +1379,7 @@ def _pull_and_compact_shard(
                     pk_field=worker_view.pk_field,
                     sk_field=worker_view.sk_field,
                     embedding_field=worker_view.embedding_field,
-                    has_score=has_score,
+                    score_field=score_field,
                     table_specs=table_specs,
                     expected_value_dtype=expected_value_dtype,
                     open_files=open_files,
@@ -2157,7 +2178,7 @@ def dump_fsview(
                 spec for spec in table_specs.values() if not spec.is_dynamic
             ]
 
-            view, has_score = _open_feature_view(
+            view, score_field = _open_feature_view(
                 fs_settings, expected_field_type, read_timeout_secs
             )
             base_fields = [view.pk_field, view.sk_field, view.embedding_field]
@@ -2192,22 +2213,25 @@ def dump_fsview(
                         end_ts,
                         shard_count,
                         dump_version,
-                        has_score,
+                        score_field,
                     ]
                 else:
-                    broadcast_state = [0, 0, "", False]
+                    broadcast_state = [0, 0, "", None]
 
                 if world_size > 1:
                     dist.broadcast_object_list(broadcast_state, src=0)
                 end_ts = int(broadcast_state[0])
                 shard_count = int(broadcast_state[1])
                 dump_version = str(broadcast_state[2])
-                has_score = bool(broadcast_state[3])
+                score_field = (
+                    str(broadcast_state[3]) if broadcast_state[3] is not None else None
+                )
+                has_score = score_field is not None
                 version_dir = os.path.join(versions_root, dump_version)
 
                 output_fields = list(base_fields)
-                if has_score:
-                    output_fields.append(FEATURE_STORE_SCORE_FIELD)
+                if score_field is not None:
+                    output_fields.append(score_field)
 
                 num_output_parts = (
                     max(len(base_dynamic_files), shard_count, 1) if dynamic_specs else 0
@@ -2225,7 +2249,7 @@ def dump_fsview(
                     logger.info(
                         "Starting sparse_fs_dump: project=%s view=%s fs_version=%s "
                         "dump_version=%s end_ts=%s shards=%s output_parts=%s "
-                        "has_score=%s has_baseline=%s",
+                        "has_score=%s score_field=%s has_baseline=%s",
                         fs_settings.project_name,
                         fs_settings.feature_view_name,
                         fs_settings.version,
@@ -2234,6 +2258,7 @@ def dump_fsview(
                         shard_count,
                         num_output_parts,
                         has_score,
+                        score_field,
                         has_baseline,
                     )
 
@@ -2270,7 +2295,7 @@ def dump_fsview(
                                     fs_settings.version,
                                     end_ts,
                                     output_fields,
-                                    has_score,
+                                    score_field,
                                     table_specs,
                                     expected_value_dtype,
                                     tmp_root,
