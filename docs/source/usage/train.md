@@ -223,7 +223,7 @@ export HOST_MEMORY_RESERVE_PERCENT=0.15
 
 启用 `train_config.rocksdb_config` 的 RocksDB 后端后，自动使用 MILP。训练和 checkpoint 恢复的主机内存预算均按 `HOST_MEMORY_RESERVE_PERCENT` 留出余量。
 
-DynamicEmb 0.2.0 的 RocksDB 表支持 `STEP`、`TIMESTAMP` 和 `LFU`。使用 `NO_EVICTION` 的表由规划器放在 GPU、主机内存或带 GPU 缓存的主机内存中。
+RocksDB 表目前score_strategy仅支持`STEP`、`TIMESTAMP` 和 `LFU`。
 
 ```bash
 export TZREC_PLANNER=milp
