@@ -723,15 +723,10 @@ class MainTest(unittest.TestCase):
         loader = mock.Mock()
         loader.get_iterator.side_effect = lambda: iter(range(next(pass_sizes)))
         batch = SimpleNamespace(checkpoint_info=None, data_timestamp=-1.0)
-        warming_up = ckpt_path is not None and not ignore_optimizer
 
         def progress(iterator):
-            nonlocal warming_up
             next(iterator)
-            if warming_up:
-                warming_up = False
-            else:
-                used_lrs.append(optimizer.param_groups[0]["lr"])
+            used_lrs.append(optimizer.param_groups[0]["lr"])
             optimizer.step()
             return {"loss": parameter.detach().sum()}, {}, batch
 
@@ -1438,10 +1433,8 @@ class OnlineLearningHandoverTest(unittest.TestCase):
         pipeline.progress.return_value = ({"loss": torch.tensor(1.0)}, {}, batch)
         ckpt_manager = mock.Mock()
         ckpt_manager.maybe_save.return_value = False
-        ckpt_manager.needs_worker_timestamps.return_value = False
         dumper = mock.Mock()
         dumper.maybe_dump.return_value = DumpDecision.NONE
-        dumper.may_dump.return_value = False
         dumper.final_dump.return_value = 2
         exporter = mock.Mock()
         exporter.enabled = True
@@ -1482,7 +1475,7 @@ class OnlineLearningHandoverTest(unittest.TestCase):
             [mock.call(0, 17.0), mock.call(2, 17.0)],
         )
         self.assertEqual(pipeline.progress.call_count, 3)
-        pipeline.prefetch_next.assert_called_once_with()
+        pipeline.finish.assert_called()
         self.assertEqual(exporter.poll_publish.call_count, 3)
         for call in ckpt_manager.maybe_save.call_args_list:
             self.assertNotIn("epoch", call.kwargs)

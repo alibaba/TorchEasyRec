@@ -32,6 +32,7 @@ from tzrec.utils.checkpoint_util import CheckpointManager
 from tzrec.utils.dist_util import DistributedModelParallel
 from tzrec.utils.logging_util import logger
 from tzrec.utils.plan_util import create_planner, get_default_sharders
+from tzrec.utils.rocksdb_util import is_rocksdb_options
 
 if TYPE_CHECKING:
     from tzrec.utils.rocksdb_util import RocksDBRuntime
@@ -46,51 +47,35 @@ def _configure_prefetch(plan: ShardingPlan, model: nn.Module) -> None:
     ec_peers = []
     for path, tables in plan.plan.items():
         for name, table in tables.items():
-            if table.compute_kernel in (
+            options = getattr(table, "dynamicemb_options", None)
+            kernel = "RocksDB" if is_rocksdb_options(options) else table.compute_kernel
+            if kernel in (
+                "RocksDB",
                 EmbeddingComputeKernel.KEY_VALUE.value,
                 EmbeddingComputeKernel.SSD_VIRTUAL_TABLE.value,
                 EmbeddingComputeKernel.DRAM_VIRTUAL_TABLE.value,
                 EmbeddingComputeKernel.DRAM_SSD_VIRTUAL_TABLE.value,
             ):
-                # SSD scratch-pad repair consumes next-batch mappings in backward.
                 logger.warning(
-                    "Using the default training pipeline: %s.%s uses %s, which "
-                    "requires prefetch before the preceding backward",
+                    "Using the default training pipeline for %s.%s (%s)",
                     path,
                     name,
-                    table.compute_kernel,
+                    kernel,
                 )
                 return
-            options = getattr(table, "dynamicemb_options", None)
             if (
                 table.compute_kernel == EmbeddingComputeKernel.FUSED_UVM_CACHING.value
                 or (options is not None and options.caching)
             ):
                 cached.append(table)
-        if isinstance(model.get_submodule(path), EmbeddingCollection):
-            # EC dispatches every kernel in a lookup when any group needs prefetch.
-            active_shardings = {
-                table.sharding_type
-                for table in tables.values()
-                if table.compute_kernel
-                in (
-                    EmbeddingComputeKernel.CUSTOMIZED_KERNEL.value,
-                    EmbeddingComputeKernel.FUSED_UVM_CACHING.value,
-                )
-            }
-            ec_peers.extend(
-                table
-                for table in tables.values()
-                if table.sharding_type in active_shardings
-                and table.compute_kernel
-                in (
-                    EmbeddingComputeKernel.FUSED.value,
-                    EmbeddingComputeKernel.FUSED_UVM.value,
-                )
-            )
+            elif table.compute_kernel in ("fused", "fused_uvm") and isinstance(
+                model.get_submodule(path), EmbeddingCollection
+            ):
+                # TorchRec's sequence lookup dispatches prefetch to its fused peers.
+                ec_peers.append(table)
     if not cached:
         return
-    for table in [*cached, *ec_peers]:
+    for table in (*cached, *ec_peers):
         table.cache_params = replace(
             table.cache_params or CacheParams(), prefetch_pipeline=True
         )

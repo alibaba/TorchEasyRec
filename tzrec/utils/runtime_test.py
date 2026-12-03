@@ -60,6 +60,26 @@ class ShardedModelRuntimeTest(unittest.TestCase):
         _configure_prefetch(plan, model)
         self.assertTrue(plain.cache_params.prefetch_pipeline)
 
+    def test_rocksdb_disables_prefetch_for_all_tables(self):
+        from types import SimpleNamespace
+
+        try:
+            from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
+        except ModuleNotFoundError:
+            self.skipTest("requires tzrec-ext RocksDB")
+        cached = ParameterSharding("row_wise", "fused_uvm_caching")
+        rocks = ParameterSharding("row_wise", "customized_kernel")
+        rocks.dynamicemb_options = SimpleNamespace(
+            caching=True, external_storage=RocksDBStorageFactory(None, "rocks")
+        )
+        model = torch.nn.Module()
+        model.ebc = torch.nn.Module()
+        _configure_prefetch(
+            ShardingPlan({"ebc": {"cached": cached, "rocks": rocks}}), model
+        )
+        self.assertIsNone(cached.cache_params)
+        self.assertIsNone(rocks.cache_params)
+
     def test_train_mode_keeps_retention_and_export_settings(self) -> None:
         config = _pipeline_config()
         config.train_config.keep_checkpoint_max = 3

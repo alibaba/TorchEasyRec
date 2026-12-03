@@ -61,9 +61,9 @@ KafkaTrain[rank-0] step=1200 cumulative_offset_deltas={'topic:1': 600}
 
 训练配置是指配置文件中的train_config，详细参考[配置参考手册](../reference.md)
 
-`train_config.pipeline_type` 默认为 `"DEFAULT"`。CUDA 训练可设为 `"PREFETCH_SPARSE_DIST"`，为带 GPU 缓存的 DynamicEmb 表（含 RocksDB NINE）或静态 `fused_uvm_caching` 表预取下一批 embedding。分片计划含 FBGEMM `key_value` 或虚拟表时，训练会回退到默认流水线并记录原因。
+`train_config.pipeline_type` 默认为 `"DEFAULT"`。CUDA 训练可设为 `"PREFETCH_SPARSE_DIST"`，在当前批次反向传播前，为带 GPU 缓存的 DynamicEmb 表或静态 `fused_uvm_caching` 表预取下一批 embedding。分片计划含 RocksDB 动态表、FBGEMM `key_value` 或虚拟表时，所有 rank 回退到默认流水线。
 
-预取在 RocksDB 容量维护后开始。遇到 checkpoint、增量发布或在线交接检查时，预取延至下一步。
+预取可能提前准入新 ID、更新分数和准入计数，或触发淘汰。Checkpoint 和增量发布可以反映这些变化。数据位点和已训练步数只随完成反向传播的批次推进。
 
 - sparse_optimizer: 稀疏参数（Embedding）的优化器和LR策略设置
 
@@ -153,7 +153,7 @@ grad_scaler {
 }
 ```
 
-- gradient_accumulation_steps: **梯度累计**，累计gradient_accumulation_steps步梯度更新参数，适用于batch_size小的情况，默认为0，不开启
+- gradient_accumulation_steps: **梯度累计**，累计gradient_accumulation_steps步梯度更新参数，适用于batch_size小的情况，默认为0，不开启。累积窗口中途保存的 checkpoint 会记录尚未应用的梯度和 AMP 缩放状态；旧 checkpoint 缺少这些状态时，续训从新的累积窗口开始。
 
 - grad_clipping: **稠密梯度裁剪**，用于防止稠密参数梯度爆炸，默认不开启
 

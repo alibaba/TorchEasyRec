@@ -55,6 +55,7 @@ from tzrec.acc.utils import is_input_tile_emb
 from tzrec.constant import TRAIN_EVAL_RESULT_FILENAME
 from tzrec.optim.ema import DenseEMA
 from tzrec.optim.lr_scheduler import BaseLR
+from tzrec.optim.optimizer import TZRecOptimizer
 from tzrec.protos import export_pb2
 from tzrec.utils import env_util
 from tzrec.utils.dynamicemb_util import has_dynamicemb
@@ -1095,7 +1096,11 @@ def restore_model(
         elif os.path.exists(optim_ckpt_path):
             if is_local_rank_zero:
                 logger.info(f"Restoring optimizer state from {optim_ckpt_path}...")
-            state_dict = optimizer.state_dict()
+            state_dict = (
+                optimizer.state_dict_for_load(optim_ckpt_path, ckpt_param_map_path)
+                if isinstance(optimizer, TZRecOptimizer)
+                else optimizer.state_dict()
+            )
             load(
                 state_dict,
                 checkpoint_id=optim_ckpt_path,

@@ -9,6 +9,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import shutil
 import unittest
 
 import torch
@@ -21,10 +23,11 @@ from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
     SplitTableBatchedEmbeddingBagsCodegen,
 )
 from parameterized import param, parameterized
+from torch.distributed.checkpoint import load, save
 from torchrec.optim import KeyedOptimizerWrapper
 
 from tzrec.optim.optimizer import TZRecOptimizer, set_sparse_init_accumulator_value
-from tzrec.utils.test_util import parameterized_name_func
+from tzrec.utils.test_util import make_test_dir, parameterized_name_func
 
 
 class TZRecOptimizerTest(unittest.TestCase):
@@ -62,6 +65,48 @@ class TZRecOptimizerTest(unittest.TestCase):
         torch.testing.assert_close(param_1, torch.tensor([0.9980, 1.9960]))
         optimizer.zero_grad()
         torch.testing.assert_close(param_1.grad, None)
+
+    @parameterized.expand(
+        [("first", 1), ("later", 3), ("boundary", 4)], name_func=parameterized_name_func
+    )
+    def test_resume_accumulation(self, name, stop):
+        def build(weight):
+            param = torch.nn.Parameter(weight.clone())
+            inner = KeyedOptimizerWrapper(
+                {"weight": param}, lambda ps: torch.optim.AdamW(ps, lr=0.02)
+            )
+            scaler = torch.amp.GradScaler("cpu", init_scale=4.0, growth_interval=1)
+            return (
+                param,
+                TZRecOptimizer(
+                    inner,
+                    scaler,
+                    gradient_accumulation_steps=2,
+                    dense_optimizers=(inner,),
+                ),
+                scaler,
+            )
+
+        def train(param, optimizer, scaler, start, end):
+            for i in range(start, end):
+                optimizer.zero_grad()
+                scaler.scale((param * (i + 1)).sum() / 2).backward()
+                optimizer.step()
+
+        root = make_test_dir()
+        self.addCleanup(shutil.rmtree, root)
+        path = os.path.join(root, "optimizer")
+        param, optimizer, scaler = build(torch.ones(1))
+        train(param, optimizer, scaler, 0, stop)
+        save(optimizer.state_dict(), checkpoint_id=path, no_dist=True)
+        resumed, opt, new_scaler = build(param.detach())
+        state = opt.state_dict_for_load(path)
+        load(state, checkpoint_id=path, no_dist=True)
+        opt.load_state_dict(state)
+        train(param, optimizer, scaler, stop, 6)
+        train(resumed, opt, new_scaler, stop, 6)
+        torch.testing.assert_close(resumed, param, rtol=0, atol=0)
+        self.assertEqual(new_scaler.state_dict(), scaler.state_dict())
 
 
 class SparseInitAccumulatorValueTest(unittest.TestCase):

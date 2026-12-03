@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
-from typing import Any, Callable, Iterable, Optional, Union
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Union
 
 import torch
 from fbgemm_gpu import split_table_batched_embeddings_ops_training
@@ -20,10 +20,12 @@ from fbgemm_gpu.split_table_batched_embeddings_ops_common import (
 )
 from torch import nn
 from torch.amp import GradScaler
+from torch.distributed.checkpoint import FileSystemReader
+from torch.distributed.checkpoint.state_dict import _init_optim_state
 from torch.optim.optimizer import Optimizer
 from torchrec import optim as trec_optim
 from torchrec.distributed.utils import _OPTIMIZER_CLASS_TO_EMB_OPT_TYPE
-from torchrec.optim import KeyedOptimizer, OptimizerWrapper
+from torchrec.optim import KeyedOptimizer, KeyedOptimizerWrapper, OptimizerWrapper
 
 
 class TZRecOptimizer(OptimizerWrapper):
@@ -35,6 +37,7 @@ class TZRecOptimizer(OptimizerWrapper):
         optimizer (KeyedOptimizer): optimizer to wrap.
         grad_scaler (Optional[GradScaler]): gradient scaler.
         gradient_accumulation_steps (int): gradient accumulate steps.
+        dense_optimizers: Optimizers whose lazy state must be allocated for DCP loads.
     """
 
     def __init__(
@@ -42,9 +45,11 @@ class TZRecOptimizer(OptimizerWrapper):
         optimizer: KeyedOptimizer,
         grad_scaler: Optional[GradScaler] = None,
         gradient_accumulation_steps: int = 0,
+        dense_optimizers: Iterable[KeyedOptimizerWrapper] = (),
     ) -> None:
         super().__init__(optimizer)
         self._step = 0
+        self._dense_optimizers = tuple(dense_optimizers)
         self._grad_scaler = grad_scaler
         self._gradient_accumulation_steps = gradient_accumulation_steps
 
@@ -69,6 +74,89 @@ class TZRecOptimizer(OptimizerWrapper):
                 self._grad_scaler.update()
             else:
                 self._optimizer.step(closure=closure)
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Include unfinished gradient accumulation and its AMP scale in checkpoints."""
+        state = super().state_dict()
+        if self._grad_scaler is not None:
+            state["grad_scaler"] = self._grad_scaler.state_dict()
+        if self._gradient_accumulation_steps > 1:
+            position = self._step % self._gradient_accumulation_steps
+            state["accumulation"] = {
+                "position": position,
+                "steps": self._gradient_accumulation_steps,
+                "grads": {
+                    name: param.grad
+                    for name, param in self.params.items()
+                    if position and param.grad is not None
+                },
+            }
+        return state
+
+    def state_dict_for_load(
+        self,
+        checkpoint_dir: str,
+        param_map_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Allocate DCP destinations without consuming a training batch."""
+        metadata = FileSystemReader(checkpoint_dir).read_metadata()
+        saved = {
+            path[1]
+            for path in metadata.planner_data.values()
+            if len(path) > 1 and path[0] == "state"
+        }
+        for optimizer in self._dense_optimizers:
+            if optimizer.state or not (
+                param_map_path or saved.intersection(optimizer.params)
+            ):
+                continue
+            _init_optim_state(optimizer)
+            if not param_map_path:
+                # A checkpoint can precede the first optimizer update.
+                for name, param in optimizer.params.items():
+                    if name not in saved:
+                        optimizer._optimizer.state.pop(param, None)
+        state = super().state_dict()
+        keys = metadata.state_dict_metadata
+        if "grad_scaler.scale" in keys:
+            state["grad_scaler"] = (
+                self._grad_scaler.state_dict()
+                if self._grad_scaler is not None and self._grad_scaler.is_enabled()
+                else {"scale": 1.0}
+            )
+        if "accumulation.position" in keys:
+            state["accumulation"] = {
+                "position": 0,
+                "steps": 0,
+                "grads": {
+                    name: torch.empty_like(param)
+                    for name, param in self.params.items()
+                    if f"accumulation.grads.{name}" in keys
+                },
+            }
+        return state
+
+    def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
+        """Resume at the next microbatch with the saved partial gradient sum."""
+        accumulation = state_dict.get("accumulation", {})
+        position = accumulation.get("position", 0)
+        scaler_state = state_dict.get("grad_scaler")
+        uses_scaler = self._grad_scaler is not None and self._grad_scaler.is_enabled()
+        if position and (
+            accumulation["steps"] != self._gradient_accumulation_steps
+            or bool(scaler_state) != uses_scaler
+        ):
+            raise ValueError(
+                "Cannot change accumulation or AMP mode with pending gradients."
+            )
+        super().load_state_dict(state_dict)
+        self._step = position
+        if self._grad_scaler is not None and scaler_state:
+            self._grad_scaler.load_state_dict(scaler_state)
+        if self._gradient_accumulation_steps > 1:
+            self._optimizer.zero_grad(set_to_none=True)
+            for name, grad in accumulation.get("grads", {}).items():
+                self.params[name].grad = grad
 
 
 def has_fbgemm_ftrl() -> bool:
