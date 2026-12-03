@@ -29,17 +29,12 @@ SERVING_ARCH = "GenRecForCausalLM"
 SERVING_MODEL_TYPE = "genrec"
 
 
-def dcp_to_hf(
-    ckpt_dir: str,
-    out_dir: str,
-    config: PretrainedConfig,
-) -> None:
-    """Write the backbone of a checkpoint as a ``from_pretrained`` safetensors file.
+def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
+    """Write the LM backbone of a DCP checkpoint as ``model.safetensors``.
 
-    The backbone's keys are found by suffix, under whatever prefix the training
-    wrapper gave them. Keys that do not map 1:1 onto ``config`` raise rather
-    than write a partial model. No config is written: the caller composes the
-    one ``config.json`` the export carries.
+    Delegates key/shape validation and MCore->HF conversion to ``LMCheckpoint``.
+    No config is written: the caller composes the one ``config.json`` the export
+    carries.
 
     Args:
         ckpt_dir: the checkpoint the weights come from.

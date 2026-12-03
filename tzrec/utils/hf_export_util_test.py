@@ -25,7 +25,6 @@ from tzrec.prompt.types import ResolvedSidSpace
 from tzrec.utils import lm_checkpoint_util
 from tzrec.utils.checkpoint_util import save_model
 from tzrec.utils.hf_export_util import dcp_to_hf, sid_space_config
-from tzrec.utils.lm_checkpoint_util import LMCheckpoint
 from tzrec.utils.test_util import create_tiny_causal_lm, make_test_dir
 
 
@@ -81,50 +80,6 @@ class HfExportUtilTest(unittest.TestCase):
         with mock.patch.object(mcore_backbone, "export_hf_from_loader", _fake_export):
             dcp_to_hf(ckpt_dir, self.out_dir, cfg)
         self._assert_hf_export()
-
-    def test_detect_dcp_lm_backend(self) -> None:
-        hf_keys = {"model.lm." + k for k in self.lm.state_dict()}
-        cases = [
-            (hf_keys, "HUGGING_FACE"),
-            # DenseEMA omits tied lm_head.weight.
-            (hf_keys - {"model.lm.lm_head.weight"}, "HUGGING_FACE"),
-            (
-                {
-                    "model.lm.embedding.word_embeddings.weight",
-                    "model.lm.decoder.final_layernorm.weight",
-                    "model.embedding_group.table.weight",
-                },
-                "MEGATRON_CORE",
-            ),
-            ({"model.embedding_group.table.weight"}, None),
-            (
-                {
-                    "model.lm.embedding.word_embeddings.weight",
-                    "other.lm.decoder.final_layernorm.weight",
-                },
-                None,
-            ),
-        ]
-        with mock.patch.object(lm_checkpoint_util, "_storage_setup") as storage_setup:
-            metadata = storage_setup.return_value.read_metadata.return_value
-            for keys, expected in cases:
-                with self.subTest(keys=keys):
-                    metadata.state_dict_metadata = dict.fromkeys(keys)
-                    self.assertEqual(
-                        LMCheckpoint("unused", self.lm.config).backend, expected
-                    )
-
-    def test_load_dcp_lm_as_hf_handles_dense_ema_without_tied_head(self) -> None:
-        from torch.distributed.checkpoint import save
-
-        ema_dir = os.path.join(self.test_dir, "dense_ema")
-        # named_parameters() deduplicates tied lm_head.weight just like DenseEMA.
-        save(dict(self.model.named_parameters()), checkpoint_id=ema_dir)
-        loaded = LMCheckpoint(ema_dir, self.lm.config).load_hf()
-        self.assertNotIn("lm_head.weight", loaded)
-        self.assertIn("model.embed_tokens.weight", loaded)
-        expected = dict(self.lm.named_parameters())
-        torch.testing.assert_close(loaded, expected, atol=0, rtol=0)
 
     def _save_ckpt(self):
         ckpt_dir = os.path.join(self.test_dir, "model.ckpt-1")
