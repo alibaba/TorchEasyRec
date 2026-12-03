@@ -1,7 +1,12 @@
 syntax = "proto2";
 package tzrec.protos;
 
-import "tzrec/protos/module.proto";
+message MCoreConfig {
+    // Use MCore's fused rotary position embedding.
+    optional bool apply_rope_fusion = 1 [default = false];
+    // Fuse the MCore bias/dropout/residual operation.
+    optional bool bias_dropout_fusion = 2 [default = false];
+}
 
 message GenRecModelConfig {
     // Nested so it does not collide with another model's dtype enum: proto2

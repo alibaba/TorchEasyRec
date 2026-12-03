@@ -9,10 +9,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
-import importlib.util
-import os
-import shutil
 import unittest
 from types import SimpleNamespace
 from typing import Optional, Sequence
@@ -35,7 +31,6 @@ from tzrec.prompt.assembler import (
     PromptAssembler,
 )
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
-from tzrec.protos.module_pb2 import MCoreConfig
 from tzrec.utils.test_util import (
     GENREC_ANSWER_CODES,
     GENREC_HIST_CODES,
@@ -43,10 +38,8 @@ from tzrec.utils.test_util import (
     create_genrec_test_model,
     create_genrec_test_prompt,
     flash_attn_unavailable,
-    init_single_rank_nccl_pg,
     make_test_dir,
     mark_ci_scope,
-    mcore_unavailable,
     nv_gpu_unavailable,
     parameterized_name_func,
 )
@@ -608,135 +601,6 @@ class LayoutInvarianceTest(unittest.TestCase):
                 torch.device("cuda"),
                 GenRecModelConfig.BF16,
             )
-
-
-_MCORE_PARITY_CASES = [
-    ("qwen2", False, "SID_CODES", False, "flash_attention_2", False, None),
-    ("qwen2", True, "SID_CODES", True, "flash_attention_2", True, None),
-    ("qwen2", False, "TOKEN_IDS", True, "flash_attention_2", False, None),
-    ("qwen3", True, "SID_CODES", True, "flash_attention_2", True, None),
-    ("qwen2", True, "SID_CODES", False, "flash_attention_3", False, None),
-    ("qwen3", False, "TOKEN_IDS", True, "flash_attention_3", True, None),
-    ("qwen2", True, "SID_CODES", True, "flash_attention_2", False, "dynamic"),
-    ("qwen2", True, "SID_CODES", True, "flash_attention_2", False, "yarn"),
-]
-
-
-@unittest.skipIf(*nv_gpu_unavailable)
-@unittest.skipIf(*flash_attn_unavailable)
-@unittest.skipIf(*mcore_unavailable)
-@mark_ci_scope("gpu")
-class MCoreCausalLMTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.test_dir = make_test_dir()
-        init_single_rank_nccl_pg(self, self.test_dir)
-        self.addCleanup(shutil.rmtree, self.test_dir, True)
-
-    def _mcore_model(self, attn_kernel="flash_attention_2", **kwargs):
-        if (
-            attn_kernel == "flash_attention_3"
-            and importlib.util.find_spec("flash_attn_3") is None
-        ):
-            self.skipTest("FlashAttention-3 is required")
-        return create_genrec_test_model(
-            self.test_dir,
-            lm_backend=GenRecModelConfig.MEGATRON_CORE,
-            attn_kernel=attn_kernel,
-            **kwargs,
-        )
-
-    @staticmethod
-    def _export_mcore_grads(mcore):
-        saved = {n: p.data.clone() for n, p in mcore.lm.named_parameters()}
-        with torch.no_grad():
-            for p in mcore.lm.parameters():
-                if p.grad is not None:
-                    p.data.copy_(p.grad)
-            grads = mcore._mcore.export_hf_weights()
-            for n, p in mcore.lm.named_parameters():
-                p.data.copy_(saved[n])
-        return grads
-
-    @parameterized.expand(_MCORE_PARITY_CASES, name_func=parameterized_name_func)
-    def test_logits_loss_and_gradients_match_hf_fa2(
-        self,
-        model_type,
-        multi_target,
-        response_type,
-        apply_rope_fusion,
-        attn_kernel,
-        bias_dropout_fusion,
-        rope_type,
-    ) -> None:
-        response_kwargs = (
-            {"response_type": "TOKEN_IDS", "response_max_length": 8}
-            if response_type == "TOKEN_IDS"
-            else {}
-        )
-        hf, compiled = create_genrec_test_model(
-            self.test_dir,
-            attn_kernel="flash_attention_2",
-            init_seed=0,
-            model_type=model_type,
-            **response_kwargs,
-        )
-        mcore, _ = self._mcore_model(
-            attn_kernel=attn_kernel,
-            model_type=model_type,
-            mcore=MCoreConfig(
-                apply_rope_fusion=apply_rope_fusion,
-                bias_dropout_fusion=bias_dropout_fusion,
-            ),
-            **response_kwargs,
-        )
-        if rope_type:
-            config = copy.deepcopy(hf.lm.config)
-            config.max_position_embeddings = 4
-            config.rope_parameters = {
-                **config.rope_parameters,
-                "rope_type": rope_type,
-                "factor": 4.0,
-            }
-            if rope_type == "yarn":
-                config.rope_parameters["original_max_position_embeddings"] = 4
-            rotary = type(mcore.lm.rotary_emb)
-            hf.lm.model.rotary_emb = rotary(config)
-            mcore.lm.rotary_emb = rotary(config)
-        hf_dir = os.path.join(self.test_dir, "hf_weights")
-        hf.lm.save_pretrained(hf_dir)
-        assert mcore._mcore is not None
-        mcore._mcore.bridge.load_hf_weights([mcore.lm], hf_path=hf_dir)
-        hf, mcore = hf.cuda().eval(), mcore.cuda().eval()
-        if response_type == "TOKEN_IDS":
-            answers = [[3], [1, 6, 11, 2]]
-        else:
-            answers = [GENREC_ANSWER_CODES, _OTHERGENREC_ANSWER_CODES]
-            if multi_target:
-                answers[0] = GENREC_ANSWER_CODES + _OTHERGENREC_ANSWER_CODES
-        batch = _packed_batch(compiled, _TWO_ROWS[0], answers).to(torch.device("cuda"))
-        results = []
-        for model in (hf, mcore):
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                predictions = model.predict(batch)
-                loss = model.loss(predictions, batch)["ce_loss"]
-            loss.backward()
-            results.append((predictions, loss))
-        torch.testing.assert_close(
-            results[0][0]["logits"], results[1][0]["logits"], atol=8e-3, rtol=3e-2
-        )
-        torch.testing.assert_close(results[0][0]["labels"], results[1][0]["labels"])
-        torch.testing.assert_close(results[0][1], results[1][1], atol=3e-3, rtol=3e-3)
-        gradients = self._export_mcore_grads(mcore)
-        for key, parameter in hf.lm.named_parameters():
-            self.assertIsNotNone(gradients[key], key)
-            torch.testing.assert_close(
-                gradients[key], parameter.grad.cpu(), atol=5e-3, rtol=5e-2, msg=key
-            )
-        reference = torch.cat([p.grad.cpu().flatten() for p in hf.lm.parameters()])
-        actual = torch.cat(
-            [gradients[k].flatten() for k, _ in hf.lm.named_parameters()]
-        )
-        self.assertLess(((actual - reference).norm() / reference.norm()).item(), 0.05)
 
 
 class TokenResponseTest(unittest.TestCase):

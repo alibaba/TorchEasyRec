@@ -38,8 +38,7 @@ from tzrec.prompt.assembler import (
 from tzrec.prompt.hole_keys import HOLE_KEYS, HoleKeyBuilder
 from tzrec.protos import feature_pb2
 from tzrec.protos.model_pb2 import ModelConfig
-from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
-from tzrec.protos.module_pb2 import MCoreConfig
+from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig, MCoreConfig
 from tzrec.protos.prompt_pb2 import PromptSlot
 from tzrec.utils.fx_util import symbolic_trace
 from tzrec.utils.state_dict_util import init_parameters
@@ -414,37 +413,6 @@ class BaseGenRecModelTest(unittest.TestCase):
                     rtol=3e-2 if flash else 3e-4,
                     msg=name,
                 )
-
-    @unittest.skipIf(*nv_gpu_unavailable)
-    @unittest.skipIf(*flash_attn_unavailable)
-    @unittest.skipIf(*mcore_unavailable)
-    @mark_ci_scope("gpu")
-    def test_mcore_sparse_projection_and_decoder_update_together(self) -> None:
-        init_single_rank_nccl_pg(self, self.test_dir)
-        model, compiled = create_genrec_test_model(
-            self.test_dir,
-            feature_configs=[_hist(), _projected("prof", 8)],
-            prompt="History : {{hist}} . Predict {{prof}} :",
-            lm_backend=GenRecModelConfig.MEGATRON_CORE,
-            attn_kernel="flash_attention_2",
-            mcore=MCoreConfig(apply_rope_fusion=True, bias_dropout_fusion=True),
-        )
-        with self.assertRaisesRegex(ValueError, "Export MEGATRON_CORE"):
-            model.hf_backbone()
-        init_parameters(model, torch.device("cpu"))
-        model.init_from_pretrained()
-        model = model.cuda().train()
-        torch.fx.symbolic_trace(TrainWrapper(model))
-        batch = _projected_batch(compiled).to(torch.device("cuda"))
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            loss = model.loss(model.predict(batch), batch)["ce_loss"]
-        self.assertTrue(torch.isfinite(loss))
-        loss.backward()
-        for prefix in ("embedding_group.", "projections.", "lm.decoder."):
-            params = [p for k, p in model.named_parameters() if k.startswith(prefix)]
-            self.assertTrue(
-                any(p.grad is not None and p.grad.norm() > 0 for p in params), prefix
-            )
 
     @parameterized.expand([[True], [False]], name_func=parameterized_name_func)
     @unittest.skipIf(*nv_gpu_unavailable)

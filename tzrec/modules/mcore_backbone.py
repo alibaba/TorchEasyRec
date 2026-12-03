@@ -26,7 +26,7 @@ from tzrec.modules.shared_prefix_attention import (
     SharedPrefixLayout,
     packed_rotary_angles,
 )
-from tzrec.protos.module_pb2 import MCoreConfig
+from tzrec.protos.models.genrec_model_pb2 import MCoreConfig
 
 
 def _build_layer_spec(base_spec_fn: Any, cfg: Any, attn_kernel: str) -> Any:

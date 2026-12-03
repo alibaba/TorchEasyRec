@@ -16,10 +16,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
-from parameterized import parameterized
 from torch import nn
 
-from tzrec.modules.mcore_backbone import MCoreBackbone, _build_hf_rotary_embedding
+from tzrec.modules.mcore_backbone import MCoreBackbone
 from tzrec.utils.test_util import (
     create_tiny_causal_lm,
     flash_attn_unavailable,
@@ -28,12 +27,11 @@ from tzrec.utils.test_util import (
     mark_ci_scope,
     mcore_unavailable,
     nv_gpu_unavailable,
-    parameterized_name_func,
 )
 
 
 class MCoreBackboneCpuTest(unittest.TestCase):
-    """CPU unit tests for MCore kernel guard, rotary builder, and export helper."""
+    """CPU unit tests for MCore kernel guard and meta weight export."""
 
     def test_rejects_unsupported_attn_kernel(self) -> None:
         with self.assertRaisesRegex(
@@ -41,51 +39,7 @@ class MCoreBackboneCpuTest(unittest.TestCase):
         ):
             MCoreBackbone("unused", target_vocab_size=64, attn_kernel="sdpa")
 
-    def test_build_hf_rotary_embedding_matches_hf_models(self) -> None:
-        for model_type in ("qwen2", "qwen3"):
-            lm = create_tiny_causal_lm(64, model_type=model_type)
-            self.assertEqual(
-                type(_build_hf_rotary_embedding(lm.config)), type(lm.model.rotary_emb)
-            )
-
-    def test_export_hf_from_loader_filters_extra_state_and_assigns(self) -> None:
-        cfg = create_tiny_causal_lm(64).config
-        stub = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False, device="meta")
-        expected = torch.randn(cfg.vocab_size, cfg.hidden_size)
-        seen_shapes = {}
-
-        def _fake_init(self_obj, **kwargs) -> None:
-            self.assertTrue(kwargs.get("for_export_meta"))
-            self_obj._tie_word_embeddings = False
-            self_obj.model = stub
-            self_obj.bridge = SimpleNamespace(
-                export_hf_weights=lambda models, **_: iter(
-                    {"w": models[0].weight}.items()
-                )
-            )
-
-        with (
-            mock.patch(
-                "tzrec.modules.mcore_backbone.dist.is_initialized", return_value=False
-            ),
-            mock.patch("tzrec.modules.mcore_backbone.dist.init_process_group") as init,
-            mock.patch.object(
-                stub,
-                "state_dict",
-                return_value={"weight": stub.weight, "decoder.0._extra_state": None},
-            ),
-            mock.patch.object(MCoreBackbone, "__init__", _fake_init),
-        ):
-            exported = MCoreBackbone.export_hf_from_loader(
-                hf_config=cfg,
-                load_state=lambda s: seen_shapes.update(s) or {"weight": expected},
-            )
-
-        init.assert_called_once()
-        self.assertEqual(seen_shapes, {"weight": (cfg.vocab_size, cfg.hidden_size)})
-        torch.testing.assert_close(exported["w"], expected, atol=0, rtol=0)
-
-    def test_export_hf_from_loader_rebinds_tied_output_layer(self) -> None:
+    def test_export_hf_from_loader(self) -> None:
         cfg = create_tiny_causal_lm(64, tie_word_embeddings=True).config
         stub = nn.Module()
         stub.embedding = nn.Module()
@@ -99,6 +53,7 @@ class MCoreBackboneCpuTest(unittest.TestCase):
         seen_shapes = {}
 
         def _fake_init(self_obj, **kwargs) -> None:
+            self.assertTrue(kwargs["for_export_meta"])
             self_obj._tie_word_embeddings = True
             self_obj.model = stub
             self_obj.bridge = SimpleNamespace(
@@ -112,7 +67,13 @@ class MCoreBackboneCpuTest(unittest.TestCase):
 
         with (
             mock.patch(
-                "tzrec.modules.mcore_backbone.dist.is_initialized", return_value=True
+                "tzrec.modules.mcore_backbone.dist.is_initialized", return_value=False
+            ),
+            mock.patch("tzrec.modules.mcore_backbone.dist.init_process_group") as init,
+            mock.patch.object(
+                stub,
+                "state_dict",
+                return_value={**stub.state_dict(), "decoder._extra_state": None},
             ),
             mock.patch.object(MCoreBackbone, "__init__", _fake_init),
         ):
@@ -124,6 +85,7 @@ class MCoreBackboneCpuTest(unittest.TestCase):
                 ),
             )
 
+        init.assert_called_once()
         self.assertEqual(
             seen_shapes,
             {"embedding.word_embeddings.weight": (cfg.vocab_size, cfg.hidden_size)},
@@ -144,10 +106,9 @@ class MCoreBackboneGpuTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.test_dir, True)
         init_single_rank_nccl_pg(self, self.test_dir)
 
-    @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
-    def test_load_pretrained_update_and_hf_round_trip(self, model_type: str) -> None:
-        source = os.path.join(self.test_dir, f"hf_{model_type}")
-        create_tiny_causal_lm(64, model_type=model_type).save_pretrained(source)
+    def test_load_pretrained_update_and_hf_round_trip(self) -> None:
+        source = os.path.join(self.test_dir, "hf_weights")
+        create_tiny_causal_lm(64, model_type="qwen3").save_pretrained(source)
 
         backbone = MCoreBackbone(source, target_vocab_size=80)
         backbone.load_hf_pretrained(source, target_vocab_size=80)

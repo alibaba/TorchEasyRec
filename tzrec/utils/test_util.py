@@ -29,8 +29,7 @@ from tzrec.acc.aot_utils import export_model_aot, load_model_aot
 from tzrec.models.model import BaseModel, ScriptWrapper
 from tzrec.prompt.types import CompiledPrompt
 from tzrec.protos import feature_pb2
-from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
-from tzrec.protos.module_pb2 import MCoreConfig
+from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig, MCoreConfig
 from tzrec.protos.prompt_pb2 import PromptSlot
 from tzrec.utils.export_util import split_model
 
