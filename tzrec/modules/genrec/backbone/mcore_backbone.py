@@ -330,10 +330,6 @@ class MCoreBackboneOps(BackboneOps):
         attn_kernel: str,
         mcore_cfg: Optional[MCoreConfig] = None,
     ) -> None:
-        if attn_kernel not in _MCORE_ATTN_KERNELS:
-            raise ValueError(
-                "MEGATRON_CORE requires flash_attention_2 or flash_attention_3."
-            )
         self._param_dtype = param_dtype
         self._attn_kernel = attn_kernel
         self._mcore_cfg = mcore_cfg

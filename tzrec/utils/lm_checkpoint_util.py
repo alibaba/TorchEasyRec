@@ -58,6 +58,29 @@ def _load_keys(path: str, keys: Set[str]) -> Dict[str, torch.Tensor]:
     return state
 
 
+def _match_keys(
+    metadata: Dict[str, Any], target_keys: Iterable[str]
+) -> Optional[Dict[str, str]]:
+    """Match backbone keys uniquely under one DCP prefix."""
+    key_map = {}
+    for key in target_keys:
+        matches = [k for k in metadata if k == key or k.endswith("." + key)]
+        if len(matches) != 1:
+            return None
+        key_map[key] = matches[0]
+    if len({ck[: -len(key)] for key, ck in key_map.items()}) != 1:
+        return None
+    return key_map
+
+
+def is_mcore_checkpoint(ckpt_dir: str) -> bool:
+    """Return True when ``<ckpt_dir>/model`` carries Megatron-Core LM anchors."""
+    model_ckpt = os.path.join(ckpt_dir, "model")
+    if not os.path.exists(model_ckpt):
+        return False
+    return _match_keys(_read_metadata(model_ckpt), _MCORE_KEY_ANCHORS) is not None
+
+
 class LMCheckpoint:
     """Reuse DCP metadata and an HF weight schema within one restore or export."""
 
@@ -82,15 +105,7 @@ class LMCheckpoint:
 
     def _match_keys(self, target_keys: Iterable[str]) -> Optional[Dict[str, str]]:
         """Match backbone keys uniquely under one DCP prefix."""
-        key_map = {}
-        for key in target_keys:
-            matches = [k for k in self.metadata if k == key or k.endswith("." + key)]
-            if len(matches) != 1:
-                return None
-            key_map[key] = matches[0]
-        if len({ck[: -len(key)] for key, ck in key_map.items()}) != 1:
-            return None
-        return key_map
+        return _match_keys(self.metadata, target_keys)
 
     def _load_state(
         self, target_shapes: Dict[str, Tuple[int, ...]]

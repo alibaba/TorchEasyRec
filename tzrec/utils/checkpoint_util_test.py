@@ -43,7 +43,6 @@ from tzrec.optim.lr_scheduler import (
     ExponentialDecayLR,
     LinearDecayLR,
 )
-from tzrec.optim.optimizer import TZRecOptimizer
 from tzrec.protos.export_pb2 import ExportConfig
 from tzrec.utils import checkpoint_util, filesystem_util, misc_util
 from tzrec.utils.test_util import make_test_dir
@@ -254,42 +253,6 @@ def _remap_restore_worker(test_dir, rank, world_size, port, remap_file_path):
 
 
 class CheckpointUtilTest(unittest.TestCase):
-    def test_reset_lm_optimizer_state_preserves_other_parameters(self):
-        params = {
-            name: nn.Parameter(torch.ones(2)) for name in ("lm", "projection", "sparse")
-        }
-        dense = KeyedOptimizerWrapper(
-            {k: params[k] for k in ("lm", "projection")}, torch.optim.Adam
-        )
-        sparse = KeyedOptimizerWrapper(
-            {"sparse": params["sparse"]}, torch.optim.Adagrad
-        )
-        optimizer = TZRecOptimizer(
-            CombinedOptimizer([CombinedOptimizer([dense]), sparse])
-        )
-        for parameter in params.values():
-            parameter.grad = torch.ones_like(parameter)
-        optimizer.step()
-        before = {
-            name: opt.state[p]["step"].clone()
-            for name, opt, p in (
-                ("projection", dense, params["projection"]),
-                ("sparse", sparse, params["sparse"]),
-            )
-        }
-
-        checkpoint_util._reset_lm_optimizer_state(optimizer, {params["lm"]})
-        self.assertNotIn(params["lm"], dense.state)
-        torch.testing.assert_close(
-            dense.state[params["projection"]]["step"], before["projection"]
-        )
-        torch.testing.assert_close(
-            sparse.state[params["sparse"]]["step"], before["sparse"]
-        )
-        optimizer.step()
-        self.assertEqual(dense.state[params["lm"]]["step"].item(), 1)
-        self.assertEqual(dense.state[params["projection"]]["step"].item(), 2)
-
     def setUp(self):
         self.test_dir = make_test_dir()
 

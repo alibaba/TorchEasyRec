@@ -18,7 +18,9 @@ from unittest import mock
 import torch
 from torch import nn
 from torch.distributed.checkpoint import save
+from torchrec.optim.keyed import CombinedOptimizer, KeyedOptimizerWrapper
 
+from tzrec.optim.optimizer import TZRecOptimizer
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils import lm_checkpoint_util
 from tzrec.utils.lm_checkpoint_util import CrossBackendLMRestore, LMCheckpoint
@@ -111,6 +113,59 @@ class LMCheckpointUtilTest(unittest.TestCase):
             )
             self.assertIsNotNone(plan)
             lm_ckpt_cls.assert_called_once_with("model_dir", self.lm.config)
+
+    def test_reset_lm_optimizer_state_preserves_other_parameters(self) -> None:
+        params = {
+            name: nn.Parameter(torch.ones(2)) for name in ("lm", "projection", "sparse")
+        }
+        dense = KeyedOptimizerWrapper(
+            {k: params[k] for k in ("lm", "projection")}, torch.optim.Adam
+        )
+        sparse = KeyedOptimizerWrapper(
+            {"sparse": params["sparse"]}, torch.optim.Adagrad
+        )
+        optimizer = TZRecOptimizer(
+            CombinedOptimizer([CombinedOptimizer([dense]), sparse])
+        )
+        for parameter in params.values():
+            parameter.grad = torch.ones_like(parameter)
+        optimizer.step()
+        before = {
+            name: opt.state[p]["step"].clone()
+            for name, opt, p in (
+                ("projection", dense, params["projection"]),
+                ("sparse", sparse, params["sparse"]),
+            )
+        }
+
+        lm_checkpoint_util._reset_lm_optimizer_state(optimizer, {params["lm"]})
+        self.assertNotIn(params["lm"], dense.state)
+        torch.testing.assert_close(
+            dense.state[params["projection"]]["step"], before["projection"]
+        )
+        torch.testing.assert_close(
+            sparse.state[params["sparse"]]["step"], before["sparse"]
+        )
+        optimizer.step()
+        self.assertEqual(dense.state[params["lm"]]["step"].item(), 1)
+        self.assertEqual(dense.state[params["projection"]]["step"].item(), 2)
+
+    def test_is_mcore_checkpoint(self) -> None:
+        self.assertFalse(
+            lm_checkpoint_util.is_mcore_checkpoint(
+                os.path.join(self.test_dir, "missing")
+            )
+        )
+        model_dir = os.path.join(self.test_dir, "model")
+        os.makedirs(model_dir, exist_ok=True)
+        with mock.patch.object(lm_checkpoint_util, "_read_metadata") as read_meta:
+            read_meta.return_value = {
+                "model.lm.embedding.word_embeddings.weight": None,
+                "model.lm.decoder.final_layernorm.weight": None,
+            }
+            self.assertTrue(lm_checkpoint_util.is_mcore_checkpoint(self.test_dir))
+            read_meta.return_value = {"model.lm.model.embed_tokens.weight": None}
+            self.assertFalse(lm_checkpoint_util.is_mcore_checkpoint(self.test_dir))
 
 
 if __name__ == "__main__":

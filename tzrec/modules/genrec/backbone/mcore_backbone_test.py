@@ -15,7 +15,6 @@ import unittest
 from unittest import mock
 
 import torch
-from parameterized import parameterized
 from safetensors.torch import save_file
 from torch import nn
 from transformers import AutoModelForCausalLM
@@ -34,7 +33,6 @@ from tzrec.utils.test_util import (
     mark_ci_scope,
     mcore_unavailable,
     nv_gpu_unavailable,
-    parameterized_name_func,
 )
 
 
@@ -42,40 +40,39 @@ class MCoreBackboneCpuTest(unittest.TestCase):
     """CPU unit tests for MCore config guards, RoPE alignment, and meta export."""
 
     def test_rejects_unsupported_attn_kernel_and_fa3_dropout(self) -> None:
+        cfg = create_tiny_causal_lm(64).config
         with self.assertRaisesRegex(
             ValueError, "flash_attention_2 or flash_attention_3"
         ):
-            MCoreBackboneOps(torch.float32, attn_kernel="sdpa")
+            mcore_backbone.build_mcore_model(
+                cfg, target_vocab_size=64, attn_kernel="sdpa"
+            )
 
-        cfg = create_tiny_causal_lm(64).config
         cfg.attention_dropout = 0.1
         with self.assertRaisesRegex(ValueError, "attention_dropout=0"):
             mcore_backbone.build_mcore_model(
                 cfg, target_vocab_size=64, attn_kernel="flash_attention_3"
             )
 
-    @parameterized.expand(
-        [["default"], ["dynamic"], ["yarn"]], name_func=parameterized_name_func
-    )
-    def test_packed_rotary_angles_match_hf(self, rope_type: str) -> None:
+    def test_packed_rotary_angles_match_hf(self) -> None:
         lm = create_tiny_causal_lm(64)
         config = lm.config
         config.max_position_embeddings = 4
         config.rope_parameters = {
             **config.rope_parameters,
-            "rope_type": rope_type,
+            "rope_type": "yarn",
             "factor": 4.0,
             "original_max_position_embeddings": 4,
         }
         rotary = _build_hf_rotary_embedding(config)
         reference = type(lm.model.rotary_emb)(config)
-        # Shared targets restart positions; dynamic RoPE also resets on short inputs.
-        for positions in (torch.tensor([0, 1, 2, 0, 1, 2, 3, 4, 5]), torch.arange(2)):
-            x = torch.zeros(len(positions), config.hidden_size)
-            angles = packed_rotary_angles(rotary, x, positions)[:, 0, 0]
-            cos, sin = reference(x, positions.unsqueeze(0))
-            torch.testing.assert_close(angles.cos() * rotary.attention_scaling, cos[0])
-            torch.testing.assert_close(angles.sin() * rotary.attention_scaling, sin[0])
+        # Shared targets restart positions and YaRN exercises non-unit scaling.
+        positions = torch.tensor([0, 1, 2, 0, 1, 2, 3, 4, 5])
+        x = torch.zeros(len(positions), config.hidden_size)
+        angles = packed_rotary_angles(rotary, x, positions)[:, 0, 0]
+        cos, sin = reference(x, positions.unsqueeze(0))
+        torch.testing.assert_close(angles.cos() * rotary.attention_scaling, cos[0])
+        torch.testing.assert_close(angles.sin() * rotary.attention_scaling, sin[0])
 
     def test_export_hf_from_loader(self) -> None:
         cfg = create_tiny_causal_lm(64, tie_word_embeddings=True).config

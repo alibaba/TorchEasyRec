@@ -32,7 +32,6 @@ from tzrec.modules.embedding import EmbeddingGroup
 from tzrec.modules.genrec.backbone import create_backbone_ops
 from tzrec.modules.genrec.backbone.base_backbone import BackboneOps
 from tzrec.modules.prompt_projection import PromptProjection
-from tzrec.modules.utils import BaseModule
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     HOLE_POSITIONS,
@@ -112,11 +111,37 @@ class BaseGenRecModel(BaseModel):
 
     def init_input(self) -> None:
         """Build the projected-slot embedding groups and projection modules."""
-        self.embedding_group, self.projections, self._slot_projections = (
-            build_prompt_inputs(
-                self._features, self._prompt, int(self.hf_config.hidden_size)
-            )
+        self.embedding_group = EmbeddingGroup(
+            self._features, list(self._prompt.projection_plan.feature_groups)
         )
+        self.init_projections()
+
+    def init_projections(self) -> None:
+        """Build one projection module per projection_name in the prompt."""
+        prompt_plan = self._prompt.prompt_plan
+        projection_plan = self._prompt.projection_plan
+        hidden_size = int(self.hf_config.hidden_size)
+
+        modules_by_id: Dict[str, PromptProjection] = {}
+        in_dims: Dict[str, int] = {}
+        aligned_modules: List[PromptProjection] = []
+        for seg in prompt_plan.projected_slots:
+            module_id = projection_plan.slot_to_module[seg.slot_id]
+            in_dim = self.embedding_group.group_total_dim(seg.name + seg.output_key)
+            if module_id not in modules_by_id:
+                modules_by_id[module_id] = PromptProjection(
+                    projection_plan.projections[module_id], in_dim, hidden_size
+                )
+                in_dims[module_id] = in_dim
+            elif in_dims[module_id] != in_dim:
+                raise ValueError(
+                    f"prompt slots sharing projection_name [{module_id}] have "
+                    f"different group dims ({in_dims[module_id]} vs "
+                    f"{in_dim}); they cannot share a module."
+                )
+            aligned_modules.append(modules_by_id[module_id])
+        self.projections = nn.ModuleDict(modules_by_id)
+        self._slot_projections = aligned_modules
 
     @property
     def is_mcore_backend(self) -> bool:
@@ -222,39 +247,6 @@ class BaseGenRecModel(BaseModel):
         )
 
 
-def build_prompt_inputs(
-    features: List[BaseFeature],
-    compiled_prompt: CompiledPrompt,
-    hidden_size: int,
-) -> Tuple[EmbeddingGroup, nn.ModuleDict, List[PromptProjection]]:
-    """Build projected-slot ``EmbeddingGroup`` and ``PromptProjection`` modules."""
-    embedding_group = EmbeddingGroup(
-        features, list(compiled_prompt.projection_plan.feature_groups)
-    )
-    prompt_plan = compiled_prompt.prompt_plan
-    projection_plan = compiled_prompt.projection_plan
-
-    modules_by_id: Dict[str, PromptProjection] = {}
-    in_dims: Dict[str, int] = {}
-    aligned_modules: List[PromptProjection] = []
-    for seg in prompt_plan.projected_slots:
-        module_id = projection_plan.slot_to_module[seg.slot_id]
-        in_dim = embedding_group.group_total_dim(seg.name + seg.output_key)
-        if module_id not in modules_by_id:
-            modules_by_id[module_id] = PromptProjection(
-                projection_plan.projections[module_id], in_dim, hidden_size
-            )
-            in_dims[module_id] = in_dim
-        elif in_dims[module_id] != in_dim:
-            raise ValueError(
-                f"prompt slots sharing projection_name [{module_id}] have "
-                f"different group dims ({in_dims[module_id]} vs "
-                f"{in_dim}); they cannot share a module."
-            )
-        aligned_modules.append(modules_by_id[module_id])
-    return embedding_group, nn.ModuleDict(modules_by_id), aligned_modules
-
-
 def project_slots(
     embedding_group: EmbeddingGroup,
     prompt_plan: PromptPlan,
@@ -283,7 +275,7 @@ def project_slots(
     return parts[0] if len(parts) == 1 else torch.cat(parts)
 
 
-class GenRecFrontEnd(BaseModule):
+class GenRecFrontEnd(nn.Module):
     """The served half of a genrec model, exported like any tzrec model.
 
     It shares the model's embedding group and projections, so under the
@@ -302,49 +294,8 @@ class GenRecFrontEnd(BaseModule):
     """
 
     def __init__(self, model: BaseGenRecModel) -> None:
-        self._init_front_end(
-            model.embedding_group,
-            model.projections,
-            list(model._slot_projections),
-            model._prompt,
-            list(model.features),
-            int(model.hf_config.hidden_size),
-        )
-
-    @classmethod
-    def from_config(
-        cls,
-        features: List[BaseFeature],
-        compiled_prompt: CompiledPrompt,
-        hidden_size: int,
-    ) -> "GenRecFrontEnd":
-        """Build the export front-end directly without instantiating an LM."""
-        embedding_group, projections, slot_projections = build_prompt_inputs(
-            features, compiled_prompt, hidden_size
-        )
-        front_end = cls.__new__(cls)
-        front_end._init_front_end(
-            embedding_group,
-            projections,
-            slot_projections,
-            compiled_prompt,
-            list(features),
-            hidden_size,
-        )
-        front_end.set_is_inference(True)
-        return front_end
-
-    def _init_front_end(
-        self,
-        embedding_group: EmbeddingGroup,
-        projections: nn.ModuleDict,
-        slot_projections: List[PromptProjection],
-        compiled_prompt: CompiledPrompt,
-        features: List[BaseFeature],
-        hidden_size: int,
-    ) -> None:
         super().__init__()
-        if compiled_prompt.prompt_plan.response_type is not ResponseType.SID_CODES:
+        if model._prompt.prompt_plan.response_type is not ResponseType.SID_CODES:
             raise ValueError(
                 "the genrec front-end is exported for SID decoding; a "
                 "response_type TOKEN_IDS model has no token-response serving "
@@ -362,12 +313,12 @@ class GenRecFrontEnd(BaseModule):
                 "USE_DISTRIBUTED_EMBEDDING=1 for AOT, or unset ENABLE_AOT / "
                 "ENABLE_TRT / USE_RTP."
             )
-        self.embedding_group = embedding_group
-        self.projections = projections
-        self._slot_projections = slot_projections
-        self._prompt = compiled_prompt
-        self._features = features
-        self._hidden_size = hidden_size
+        self.embedding_group = model.embedding_group
+        self.projections = model.projections
+        self._slot_projections = list(model._slot_projections)
+        self._prompt = model._prompt
+        self._features = list(model.features)
+        self._hidden_size = int(model.hf_config.hidden_size)
 
     @property
     def features(self) -> List[BaseFeature]:

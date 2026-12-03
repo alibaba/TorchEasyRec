@@ -14,7 +14,6 @@ import importlib.util
 import os
 import sys
 import tempfile
-from contextlib import nullcontext
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -597,13 +596,14 @@ def create_genrec_test_model(
         lm_config.common.lm_parameter_dtype = lm_parameter_dtype
     if attn_kernel is not None:
         lm_config.common.attn_kernel = attn_kernel
-    with torch.random.fork_rng(devices=[]) if init_seed is not None else nullcontext():
-        if init_seed is not None:
-            torch.manual_seed(init_seed)
+    if init_seed is None:
         model = _create_model(
-            model_config,
-            features,
-            ["answer"],
-            compiled_prompt=compiled_prompt,
+            model_config, features, ["answer"], compiled_prompt=compiled_prompt
         )
+    else:
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(init_seed)
+            model = _create_model(
+                model_config, features, ["answer"], compiled_prompt=compiled_prompt
+            )
     return model, compiled_prompt

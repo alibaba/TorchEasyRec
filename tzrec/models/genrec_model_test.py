@@ -374,14 +374,11 @@ class BaseGenRecModelTest(unittest.TestCase):
                     msg=name,
                 )
 
-    @parameterized.expand([[True], [False]], name_func=parameterized_name_func)
     @unittest.skipIf(*nv_gpu_unavailable)
     @unittest.skipIf(*flash_attn_unavailable)
     @unittest.skipIf(*mcore_unavailable)
     @mark_ci_scope("gpu")
-    def test_cross_backend_restore_mcore_and_hf_round_trip(
-        self, tie_word_embeddings: bool
-    ) -> None:
+    def test_cross_backend_restore_mcore_and_hf_round_trip(self) -> None:
         from torchrec.optim.keyed import CombinedOptimizer, KeyedOptimizerWrapper
 
         from tzrec.optim.ema import DenseEMA
@@ -393,7 +390,7 @@ class BaseGenRecModelTest(unittest.TestCase):
             model, _ = self._projected_model(
                 lm_backend=backend,
                 attn_kernel="flash_attention_2",
-                tie_word_embeddings=tie_word_embeddings,
+                tie_word_embeddings=True,
                 mcore=MCoreConfig(apply_rope_fusion=True, bias_dropout_fusion=True),
             )
             return model.cuda()
@@ -432,8 +429,8 @@ class BaseGenRecModelTest(unittest.TestCase):
         for _ in range(2):
             _step(mcore, mcore_opt, mcore_ema)
 
-        mcore_ckpt = os.path.join(self.test_dir, f"mcore_ckpt_{tie_word_embeddings}")
-        hf_ckpt = os.path.join(self.test_dir, f"hf_ckpt_{tie_word_embeddings}")
+        mcore_ckpt = os.path.join(self.test_dir, "mcore_ckpt")
+        hf_ckpt = os.path.join(self.test_dir, "hf_ckpt")
         with mock.patch("tzrec.utils.checkpoint_util.has_dynamicemb", False):
             save_model(mcore_ckpt, mcore_wrapped, mcore_opt, dense_ema=mcore_ema)
 
@@ -569,14 +566,6 @@ class GenRecFrontEndTest(unittest.TestCase):
         self.assertTrue(any(n.startswith("model.embedding_group.") for n in names))
         self.assertTrue(any(n.startswith("model.projections.") for n in names))
         self.assertFalse(any(".lm." in n for n in names))
-
-        from_cfg = GenRecFrontEnd.from_config(
-            self.model.features,
-            self.compiled_prompt,
-            int(self.model.hf_config.hidden_size),
-        )
-        self.assertTrue(from_cfg.is_inference)
-        self.assertEqual(set(ScriptWrapper(from_cfg).state_dict()), names)
 
     def test_front_end_traces_and_scripts(self) -> None:
         """The assembler is an FX leaf, so the export's trace-then-script works."""

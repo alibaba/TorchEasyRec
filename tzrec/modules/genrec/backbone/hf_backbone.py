@@ -21,7 +21,6 @@ from transformers import (
     AttentionInterface,
     AutoConfig,
     AutoModelForCausalLM,
-    GenerationConfig,
     PretrainedConfig,
 )
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
@@ -88,16 +87,6 @@ def hf_meta_skeleton(config: PretrainedConfig) -> Any:
     """Instantiate a zero-storage HF causal LM skeleton on ``meta``."""
     with torch.device("meta"):
         return AutoModelForCausalLM.from_config(config)
-
-
-def load_hf_export_meta(
-    path: str, target_vocab_size: int, param_dtype: torch.dtype
-) -> Tuple[PretrainedConfig, GenerationConfig]:
-    """Load resized HF config and generation defaults without allocating weights."""
-    config = AutoConfig.from_pretrained(path)
-    config.vocab_size = target_vocab_size
-    config.dtype = param_dtype
-    return config, GenerationConfig.from_model_config(config)
 
 
 class HFBackboneOps(BackboneOps):

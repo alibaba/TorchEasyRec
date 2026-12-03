@@ -9,8 +9,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-import shutil
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -22,14 +20,12 @@ from tzrec.modules.genrec.backbone.hf_backbone import (
     HFPaddedBackboneOps,
     HFVarlenBackboneOps,
     _padded_sdpa_attention,
-    load_hf_export_meta,
 )
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
-from tzrec.utils.test_util import create_tiny_causal_lm, make_test_dir
 
 
 class HFBackboneOpsTest(unittest.TestCase):
-    """CPU unit tests for HF BackboneOps selection, guards, and export metadata."""
+    """CPU unit tests for HF BackboneOps selection and guards."""
 
     def test_factory_selects_varlen_or_padded_and_rejects_fa3(self) -> None:
         self.assertIsInstance(
@@ -58,16 +54,6 @@ class HFBackboneOpsTest(unittest.TestCase):
                 ops.shared_prefix_logits(
                     lm, torch.zeros(1, 4), torch.tensor([0, 1]), mock.Mock()
                 )
-
-    def test_load_hf_export_meta_sets_vocab_and_dtype(self) -> None:
-        test_dir = make_test_dir()
-        self.addCleanup(shutil.rmtree, test_dir, True)
-        backbone = os.path.join(test_dir, "backbone")
-        create_tiny_causal_lm(64).save_pretrained(backbone)
-        cfg, gen_cfg = load_hf_export_meta(backbone, 96, torch.bfloat16)
-        self.assertEqual(cfg.vocab_size, 96)
-        self.assertEqual(cfg.dtype, torch.bfloat16)
-        self.assertIsNotNone(gen_cfg)
 
 
 if __name__ == "__main__":

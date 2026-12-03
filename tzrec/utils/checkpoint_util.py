@@ -1076,21 +1076,24 @@ def restore_model(
         state_dict = model.state_dict()
         if lm_restore is not None:
             state_dict = lm_restore.exclude(state_dict)
-        if state_dict:
-            planner = PartialLoadPlanner(
-                ckpt_param_map_path=ckpt_param_map_path,
-                skip_output_segments_tensor=needs_mch_redistribution,
+        planner = PartialLoadPlanner(
+            ckpt_param_map_path=ckpt_param_map_path,
+            skip_output_segments_tensor=needs_mch_redistribution,
+        )
+        load(
+            state_dict,
+            checkpoint_id=model_ckpt_path,
+            planner=planner,
+        )
+        if error_on_missing_keys and planner.skipped_keys:
+            raise RuntimeError(
+                f"checkpoint[{model_ckpt_path}] is missing "
+                f"{len(planner.skipped_keys)} model states: "
+                + ", ".join(sorted(planner.skipped_keys))
             )
-            load(state_dict, checkpoint_id=model_ckpt_path, planner=planner)
-            if error_on_missing_keys and planner.skipped_keys:
-                raise RuntimeError(
-                    f"checkpoint[{model_ckpt_path}] is missing "
-                    f"{len(planner.skipped_keys)} model states: "
-                    + ", ".join(sorted(planner.skipped_keys))
-                )
-            if needs_mch_redistribution:
-                _redistribute_mch_state(model)
-            model.load_state_dict(state_dict, strict=lm_restore is None)
+        if needs_mch_redistribution:
+            _redistribute_mch_state(model)
+        model.load_state_dict(state_dict, strict=lm_restore is None)
         if lm_restore is not None:
             lm_restore.load_lm()
     else:
@@ -1156,16 +1159,15 @@ def restore_model(
             if lm_restore is not None:
                 # LM EMA weights were already loaded directly from dense_ema/.
                 state_dict = lm_restore.exclude(state_dict)
-            if state_dict:
-                planner = PartialLoadPlanner(
-                    ckpt_param_map_path=ckpt_param_map_path,
-                    warn_on_missing_keys=False,
-                )
-                load(
-                    state_dict,
-                    checkpoint_id=dense_ema_ckpt_path,
-                    planner=planner,
-                )
+            planner = PartialLoadPlanner(
+                ckpt_param_map_path=ckpt_param_map_path,
+                warn_on_missing_keys=False,
+            )
+            load(
+                state_dict,
+                checkpoint_id=dense_ema_ckpt_path,
+                planner=planner,
+            )
         elif is_local_rank_zero:
             logger.warning(
                 f"Dense EMA checkpoint [{dense_ema_ckpt_path}] not found; "
