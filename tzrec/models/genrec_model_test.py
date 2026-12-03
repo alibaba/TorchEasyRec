@@ -47,8 +47,6 @@ from tzrec.utils.test_util import (
     GENREC_HIST_CODES,
     GENREC_LONG_HIST_CODES,
     create_genrec_test_model,
-    create_genrec_test_prompt,
-    create_tiny_causal_lm,
     flash_attn_unavailable,
     init_single_rank_nccl_pg,
     make_test_dir,
@@ -120,16 +118,9 @@ class BaseGenRecModelTest(unittest.TestCase):
             _create_model(model_config, [], ["answer"], compiled_prompt=None)
 
     def test_is_export_builds_meta_hf_skeleton_under_mcore_config(self) -> None:
-        model_config = ModelConfig()
-        lm_config = model_config.genrec_causal_lm_model
-        lm_config.hf_model_name_or_path = os.path.join(self.test_dir, "backbone")
-        lm_config.common.beam_widths.extend([2, 2, 2])
-        lm_config.common.lm_backend = GenRecModelConfig.MEGATRON_CORE
-        model = _create_model(
-            model_config,
-            [],
-            ["answer"],
-            compiled_prompt=self.compiled_prompt,
+        model, _ = create_genrec_test_model(
+            self.test_dir,
+            lm_backend=GenRecModelConfig.MEGATRON_CORE,
             is_export=True,
         )
         self.assertFalse(model.is_mcore_backend)
@@ -138,39 +129,27 @@ class BaseGenRecModelTest(unittest.TestCase):
     def test_is_inference_builds_hf_backbone_with_attn_fallback_under_mcore_config(
         self,
     ) -> None:
-        model_config = ModelConfig()
-        lm_config = model_config.genrec_causal_lm_model
-        lm_config.hf_model_name_or_path = os.path.join(self.test_dir, "backbone")
-        lm_config.common.beam_widths.extend([2, 2, 2])
-        lm_config.common.lm_backend = GenRecModelConfig.MEGATRON_CORE
-        lm_config.common.attn_kernel = "flash_attention_3"
-
         with mock.patch("importlib.util.find_spec", return_value=None):
-            model = _create_model(
-                model_config,
-                [],
-                ["answer"],
-                compiled_prompt=self.compiled_prompt,
+            model, _ = create_genrec_test_model(
+                self.test_dir,
+                lm_backend=GenRecModelConfig.MEGATRON_CORE,
+                attn_kernel="flash_attention_3",
                 is_inference=True,
             )
         self.assertFalse(model.is_mcore_backend)
         self.assertIs(model.hf_backbone(), model.lm)
         self.assertEqual(model.lm.config._attn_implementation, "sdpa")
 
-        stand_in = AutoModelForCausalLM.from_pretrained(
-            os.path.join(self.test_dir, "backbone")
-        )
         with (
             mock.patch("importlib.util.find_spec", return_value=object()),
             mock.patch.object(
-                AutoModelForCausalLM, "from_config", return_value=stand_in
+                AutoModelForCausalLM, "from_config", return_value=self.model.lm
             ) as from_config,
         ):
-            _create_model(
-                model_config,
-                [],
-                ["answer"],
-                compiled_prompt=self.compiled_prompt,
+            create_genrec_test_model(
+                self.test_dir,
+                lm_backend=GenRecModelConfig.MEGATRON_CORE,
+                attn_kernel="flash_attention_3",
                 is_inference=True,
             )
         self.assertEqual(
@@ -426,31 +405,15 @@ class BaseGenRecModelTest(unittest.TestCase):
         from tzrec.utils.checkpoint_util import restore_model, save_model
 
         init_single_rank_nccl_pg(self, self.test_dir)
-        backbone = os.path.join(self.test_dir, f"backbone_tied_{tie_word_embeddings}")
-        create_tiny_causal_lm(
-            64, tie_word_embeddings=tie_word_embeddings
-        ).save_pretrained(backbone)
-        compiled, features = create_genrec_test_prompt(
-            self.test_dir,
-            feature_configs=[_hist(), _projected("prof", 8)],
-            prompt="History : {{hist}} . Predict {{prof}} :",
-        )
-        batch = _projected_batch(compiled).to(torch.device("cuda"))
 
         def _build(backend):
-            cfg = ModelConfig()
-            lm = cfg.genrec_causal_lm_model
-            lm.hf_model_name_or_path = backbone
-            lm.common.lm_backend = backend
-            lm.common.attn_kernel = "flash_attention_2"
-            lm.common.beam_widths.extend([2, 2, 2])
-            if backend == GenRecModelConfig.MEGATRON_CORE:
-                lm.common.mcore.CopyFrom(
-                    MCoreConfig(apply_rope_fusion=True, bias_dropout_fusion=True)
-                )
-            m = _create_model(cfg, features, ["answer"], compiled_prompt=compiled)
-            init_parameters(m, torch.device("cpu"))
-            return m.cuda()
+            model, _ = self._projected_model(
+                lm_backend=backend,
+                attn_kernel="flash_attention_2",
+                tie_word_embeddings=tie_word_embeddings,
+                mcore=MCoreConfig(apply_rope_fusion=True, bias_dropout_fusion=True),
+            )
+            return model.cuda()
 
         def _opt_ema(wrapped):
             params = dict(wrapped.named_parameters())
@@ -479,6 +442,7 @@ class BaseGenRecModelTest(unittest.TestCase):
             ema.update()
 
         mcore = _build(GenRecModelConfig.MEGATRON_CORE)
+        batch = _projected_batch(mcore._prompt).to(torch.device("cuda"))
         mcore.init_from_pretrained()
         mcore_wrapped = TrainWrapper(mcore)
         mcore_opt, mcore_ema = _opt_ema(mcore_wrapped)
@@ -527,10 +491,12 @@ class BaseGenRecModelTest(unittest.TestCase):
             save_model(hf_ckpt, hf_wrapped)
             mcore2 = _build(GenRecModelConfig.MEGATRON_CORE)
             restore_model(hf_ckpt, TrainWrapper(mcore2))
-            for name, p in mcore.named_parameters():
-                torch.testing.assert_close(
-                    mcore2.get_parameter(name), p, atol=1e-6, rtol=1e-6, msg=name
-                )
+            torch.testing.assert_close(
+                dict(mcore2.named_parameters()),
+                dict(mcore.named_parameters()),
+                atol=1e-6,
+                rtol=1e-6,
+            )
             torch.testing.assert_close(
                 _loss(mcore2), _loss(mcore), atol=1e-5, rtol=1e-5
             )

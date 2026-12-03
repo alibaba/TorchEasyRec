@@ -54,13 +54,15 @@ class MCoreBackboneCpuTest(unittest.TestCase):
             cfg.hidden_size, cfg.vocab_size, bias=False, device="meta"
         )
         expected = torch.randn(cfg.vocab_size, cfg.hidden_size)
-        seen_shapes = {}
+        load_state = mock.Mock(
+            return_value={"embedding.word_embeddings.weight": expected}
+        )
 
         with (
-            mock.patch(
-                "tzrec.modules.mcore_backbone.dist.is_initialized", return_value=False
+            mock.patch.object(
+                mcore_backbone.dist, "is_initialized", return_value=False
             ),
-            mock.patch("tzrec.modules.mcore_backbone.dist.init_process_group") as init,
+            mock.patch.object(mcore_backbone.dist, "init_process_group") as init,
             mock.patch.object(
                 stub,
                 "state_dict",
@@ -80,16 +82,12 @@ class MCoreBackboneCpuTest(unittest.TestCase):
         ):
             exported = mcore_backbone.export_hf_from_loader(
                 hf_config=cfg,
-                load_state=lambda s: (
-                    seen_shapes.update(s)
-                    or {"embedding.word_embeddings.weight": expected}
-                ),
+                load_state=load_state,
             )
 
         init.assert_called_once()
         self.assertTrue(build.call_args.kwargs["for_export_meta"])
-        self.assertEqual(
-            seen_shapes,
+        load_state.assert_called_once_with(
             {"embedding.word_embeddings.weight": (cfg.vocab_size, cfg.hidden_size)},
         )
         self.assertIs(exported["head"], exported["embed"])

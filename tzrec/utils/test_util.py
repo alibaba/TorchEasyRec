@@ -14,6 +14,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+from contextlib import nullcontext
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -538,6 +539,9 @@ def create_genrec_test_model(
     mcore: Optional[MCoreConfig] = None,
     response_type: Optional[str] = None,
     response_max_length: int = 0,
+    tie_word_embeddings: bool = False,
+    is_export: bool = False,
+    is_inference: bool = False,
 ) -> Tuple[BaseModel, CompiledPrompt]:
     """Build a GenRecCausalLMModel over a tiny backbone and a compiled prompt.
 
@@ -563,6 +567,9 @@ def create_genrec_test_model(
         response_type (str, optional): "SID_CODES" or "TOKEN_IDS"; the
             config default when None.
         response_max_length (int): ceiling of a TOKEN_IDS response.
+        tie_word_embeddings (bool): share the backbone input and output weights.
+        is_export (bool): build the export metadata and front end.
+        is_inference (bool): build the inference backbone.
 
     Returns:
         Tuple[BaseModel, CompiledPrompt]: the model and the prompt it was built on.
@@ -571,7 +578,9 @@ def create_genrec_test_model(
     from tzrec.protos.model_pb2 import ModelConfig
 
     backbone = os.path.join(test_dir, "backbone")
-    create_tiny_causal_lm(64, model_type=model_type).save_pretrained(backbone)
+    create_tiny_causal_lm(
+        64, model_type=model_type, tie_word_embeddings=tie_word_embeddings
+    ).save_pretrained(backbone)
     compiled_prompt, features = create_genrec_test_prompt(
         test_dir,
         feature_configs,
@@ -593,14 +602,15 @@ def create_genrec_test_model(
         lm_config.common.lm_parameter_dtype = lm_parameter_dtype
     if attn_kernel is not None:
         lm_config.common.attn_kernel = attn_kernel
-    if init_seed is None:
-        model = _create_model(
-            model_config, features, ["answer"], compiled_prompt=compiled_prompt
-        )
-    else:
-        with torch.random.fork_rng(devices=[]):
+    with torch.random.fork_rng(devices=[]) if init_seed is not None else nullcontext():
+        if init_seed is not None:
             torch.manual_seed(init_seed)
-            model = _create_model(
-                model_config, features, ["answer"], compiled_prompt=compiled_prompt
-            )
+        model = _create_model(
+            model_config,
+            features,
+            ["answer"],
+            compiled_prompt=compiled_prompt,
+            is_export=is_export,
+            is_inference=is_inference,
+        )
     return model, compiled_prompt
