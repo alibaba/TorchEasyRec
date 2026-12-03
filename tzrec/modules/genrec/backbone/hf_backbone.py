@@ -221,11 +221,9 @@ class HFVarlenBackboneOps(HFBackboneOps):
         self,
         lm: nn.Module,
         embeds: torch.Tensor,
-        cu_seqlens: torch.Tensor,
         layout: SharedPrefixLayout,
     ) -> torch.Tensor:
         """Run packed FA2 shared-prefix forward and score target positions."""
-        del cu_seqlens
         if getattr(lm.config, "use_sliding_window", False) or getattr(
             lm.config, "attn_logit_softcapping", None
         ):
@@ -270,12 +268,11 @@ class HFPaddedBackboneOps(HFBackboneOps):
         self,
         lm: nn.Module,
         embeds: torch.Tensor,
-        cu_seqlens: torch.Tensor,
         layout: SharedPrefixLayout,
     ) -> torch.Tensor:
         """Run left-padded 4D-masked HF forward and score target positions."""
         inputs_embeds, padding_mask = shared_prefix_attention.left_pad(
-            embeds, cu_seqlens, layout.max_seqlen
+            embeds, layout.row_cu_seqlens, layout.max_seqlen
         )
         token_mask = padding_mask.bool()
         position_ids = torch.zeros_like(padding_mask)

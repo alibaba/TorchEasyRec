@@ -187,9 +187,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
             num_levels,
         )
         return {
-            "logits": self._backbone.shared_prefix_logits(
-                self.lm, embeds, infos[CU_SEQLENS], layout
-            ),
+            "logits": self._backbone.shared_prefix_logits(self.lm, embeds, layout),
             "labels": infos[INPUT_IDS][layout.label_indices.flatten()],
             "loss_weights": layout.target_weights.repeat_interleave(num_levels),
         }
@@ -259,7 +257,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
         """
         infos = batch.additional_infos
         return generate_codes(
-            self.hf_backbone(),
+            self._backbone.hf_backbone(self.lm),
             embeds,
             infos[CU_SEQLENS],
             int(infos[MAX_SEQLEN]),

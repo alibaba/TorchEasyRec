@@ -59,6 +59,7 @@ from tzrec.protos import export_pb2
 from tzrec.utils import env_util
 from tzrec.utils.dynamicemb_util import has_dynamicemb
 from tzrec.utils.logging_util import logger
+from tzrec.utils.state_dict_util import strip_dmp_prefix as _strip_dmp_prefix
 
 if TYPE_CHECKING:
     from tzrec.utils.rocksdb_util import RocksDBRuntime
@@ -819,18 +820,6 @@ def _needs_mch_redistribution(model_ckpt_path: str, cur_world_size: int) -> bool
         logger.warning(f"Failed to detect saved world size from {model_ckpt_path}: {e}")
         return False
     return saved_world_size != cur_world_size and saved_world_size % cur_world_size != 0
-
-
-def _strip_dmp_prefix(name: str) -> str:
-    """Strip TorchRec DMP wrapper prefix from a module name."""
-    for prefix in (
-        "_dmp_wrapped_module.module.",
-        "_dmp_wrapped_module.",
-        "module.",
-    ):
-        if name.startswith(prefix):
-            name = name[len(prefix) :]
-    return name
 
 
 def _find_mch_modules(

@@ -65,7 +65,6 @@ class BackboneOps(abc.ABC):
         self,
         lm: nn.Module,
         embeds: torch.Tensor,
-        cu_seqlens: torch.Tensor,
         layout: SharedPrefixLayout,
     ) -> torch.Tensor:
         """Run shared-prefix multi-target forward and score target positions."""

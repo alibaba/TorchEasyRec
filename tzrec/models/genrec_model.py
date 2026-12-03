@@ -41,7 +41,6 @@ from tzrec.prompt.assembler import (
 from tzrec.prompt.hole_keys import HOLE_KEYS
 from tzrec.prompt.types import CompiledPrompt, PromptPlan, ResponseType
 from tzrec.protos.model_pb2 import FeatureGroupConfig, ModelConfig
-from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils import env_util
 
 SLOT_EMBEDS = "slot_embeds"
@@ -144,11 +143,6 @@ class BaseGenRecModel(BaseModel):
         self._slot_projections = aligned_modules
 
     @property
-    def is_mcore_backend(self) -> bool:
-        """Whether the active backbone uses MCore."""
-        return self._backbone.backend == GenRecModelConfig.MEGATRON_CORE
-
-    @property
     def hf_config(self) -> PretrainedConfig:
         """Return the HF configuration used for weight conversion and export."""
         return self._backbone.hf_config(self.lm)
@@ -157,14 +151,6 @@ class BaseGenRecModel(BaseModel):
     def cross_backend_restore_target(self) -> Tuple[BackboneOps, nn.Module]:
         """Expose ``(backbone_ops, lm)`` for duck-typed cross-backend restore."""
         return self._backbone, self.lm
-
-    def input_embeddings(self) -> nn.Module:
-        """Return the backbone's token embedding lookup."""
-        return self._backbone.input_embeddings(self.lm)
-
-    def hf_backbone(self) -> nn.Module:
-        """The HF module decode, export, and checkpointing reach for."""
-        return self._backbone.hf_backbone(self.lm)
 
     def build_input(self, batch: Batch) -> torch.Tensor:
         """Build packed LM input embeddings and fill projected positions.
@@ -176,7 +162,7 @@ class BaseGenRecModel(BaseModel):
             ``(total_tokens, hidden_size)``.
         """
         ids = batch.additional_infos[INPUT_IDS]
-        embeds = self.input_embeddings()(ids)
+        embeds = self._backbone.input_embeddings(self.lm)(ids)
         if not self._prompt.prompt_plan.projected_slots:
             return embeds
         projected = project_slots(

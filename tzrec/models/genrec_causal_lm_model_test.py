@@ -328,6 +328,7 @@ class LayoutInvarianceTest(unittest.TestCase):
             num_tokens=18,
             num_levels=3,
         )
+        self.assertEqual(layout.row_cu_seqlens.tolist(), [0, 8, 15, 18])
         self.assertEqual(
             layout.position_ids.tolist(),
             [0, 1, 2, 3, 4, 2, 3, 4] + [0, 1, 2, 3, 4, 5, 6] + [0, 1, 2],

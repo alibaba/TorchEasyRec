@@ -221,66 +221,6 @@ def build_mcore_model(
     return mcore_model
 
 
-def _resize_vocab_embeddings(
-    hf_config: PretrainedConfig,
-    hf_weight: torch.Tensor,
-    target_vocab_size: int,
-) -> torch.Tensor:
-    """Mean-resize an HF embedding table using transformers' embedding resizer."""
-    skeleton = hf_meta_skeleton(hf_config)
-    emb = torch.nn.Embedding.from_pretrained(hf_weight)
-    return skeleton._get_resized_embeddings(
-        emb, new_num_tokens=target_vocab_size, mean_resizing=True
-    ).weight
-
-
-def load_hf_pretrained(model: torch.nn.Module, source: str) -> None:
-    """Stream HF pretrained weights into MCore with SID vocab resizing."""
-    from megatron.bridge import AutoBridge
-    from megatron.bridge.models.hf_pretrained import PreTrainedCausalLM
-
-    bridge = AutoBridge.from_hf_config(model.hf_config)
-    target_vocab_size = int(model.hf_config.vocab_size)
-
-    if int(AutoConfig.from_pretrained(source).vocab_size) == target_vocab_size:
-        bridge.load_hf_weights([model], hf_path=source)
-        return
-
-    bridge.load_hf_weights(
-        [model],
-        hf_path=source,
-        allowed_mismatched_params=[
-            "embedding.word_embeddings.weight",
-            "output_layer.weight",
-        ],
-    )
-    hf_state = PreTrainedCausalLM.from_pretrained(source).state
-    vocab_targets = [
-        ("model.embed_tokens.weight", model.embedding.word_embeddings.weight)
-    ]
-    if not model.hf_config.tie_word_embeddings:
-        vocab_targets.append(("lm_head.weight", model.output_layer.weight))
-    with torch.no_grad():
-        for hf_key, dst in vocab_targets:
-            resized = _resize_vocab_embeddings(
-                model.hf_config, hf_state[hf_key], target_vocab_size
-            )
-            dst.copy_(resized.to(device=dst.device, dtype=dst.dtype))
-
-
-def load_hf_state_dict(model: torch.nn.Module, state: Dict[str, torch.Tensor]) -> None:
-    """Load an in-memory CPU HF state dict into MCore via Megatron-Bridge.
-
-    Megatron-Bridge reads HF weights from a directory path, so this stages one
-    temporary safetensors file on rank 0 (costing ~1x model size in ``/tmp``).
-    """
-    with tempfile.TemporaryDirectory(prefix="tzrec_hf_state_") as tmp_dir:
-        model.hf_config.save_pretrained(tmp_dir)
-        contiguous = {k: v.detach().cpu().contiguous() for k, v in state.items()}
-        save_file(contiguous, os.path.join(tmp_dir, "model.safetensors"))
-        load_hf_pretrained(model, tmp_dir)
-
-
 def export_hf_weights(model: torch.nn.Module) -> Dict[str, torch.Tensor]:
     """Export current MCore parameters as a CPU HF state dict via Bridge."""
     from megatron.bridge import AutoBridge
@@ -405,11 +345,9 @@ class MCoreBackboneOps(BackboneOps):
         self,
         lm: nn.Module,
         embeds: torch.Tensor,
-        cu_seqlens: torch.Tensor,
         layout: SharedPrefixLayout,
     ) -> torch.Tensor:
         """Run packed MCore shared-prefix forward and score target positions."""
-        del cu_seqlens
         return self._forward_packed(
             lm,
             embeds,
@@ -423,11 +361,51 @@ class MCoreBackboneOps(BackboneOps):
 
     def load_pretrained(self, lm: nn.Module, source: str) -> None:
         """Stream pretrained HF weights into ``lm`` with resized SID embeddings."""
+        from megatron.bridge import AutoBridge
+        from megatron.bridge.models.hf_pretrained import PreTrainedCausalLM
+
         logger.info(
             f"streaming pretrained weights from [{source}] into MCore backbone."
         )
-        load_hf_pretrained(lm, source)
+        bridge = AutoBridge.from_hf_config(lm.hf_config)
+        target_vocab_size = int(lm.hf_config.vocab_size)
+
+        if int(AutoConfig.from_pretrained(source).vocab_size) == target_vocab_size:
+            bridge.load_hf_weights([lm], hf_path=source)
+            return
+
+        bridge.load_hf_weights(
+            [lm],
+            hf_path=source,
+            allowed_mismatched_params=[
+                "embedding.word_embeddings.weight",
+                "output_layer.weight",
+            ],
+        )
+        hf_state = PreTrainedCausalLM.from_pretrained(source).state
+        vocab_targets = [
+            ("model.embed_tokens.weight", lm.embedding.word_embeddings.weight)
+        ]
+        if not lm.hf_config.tie_word_embeddings:
+            vocab_targets.append(("lm_head.weight", lm.output_layer.weight))
+        skeleton = hf_meta_skeleton(lm.hf_config)
+        with torch.no_grad():
+            for hf_key, dst in vocab_targets:
+                resized = skeleton._get_resized_embeddings(
+                    nn.Embedding.from_pretrained(hf_state[hf_key]),
+                    new_num_tokens=target_vocab_size,
+                    mean_resizing=True,
+                ).weight
+                dst.copy_(resized.to(device=dst.device, dtype=dst.dtype))
 
     def load_hf_state(self, lm: nn.Module, state: Dict[str, torch.Tensor]) -> None:
-        """Load an in-memory CPU HF state dict into ``lm`` via Megatron-Bridge."""
-        load_hf_state_dict(lm, state)
+        """Load an in-memory CPU HF state dict into ``lm`` via Megatron-Bridge.
+
+        Megatron-Bridge reads HF weights from a directory path, so this stages one
+        temporary safetensors file on rank 0 (costing ~1x model size in ``/tmp``).
+        """
+        with tempfile.TemporaryDirectory(prefix="tzrec_hf_state_") as tmp_dir:
+            lm.hf_config.save_pretrained(tmp_dir)
+            contiguous = {k: v.detach().cpu().contiguous() for k, v in state.items()}
+            save_file(contiguous, os.path.join(tmp_dir, "model.safetensors"))
+            self.load_pretrained(lm, tmp_dir)

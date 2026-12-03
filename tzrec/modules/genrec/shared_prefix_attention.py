@@ -27,6 +27,7 @@ class SharedPrefixLayout:
     segment also holds its prefix queries, so only later targets copy keys.
 
     Args:
+        row_cu_seqlens: original packed row boundaries before target splitting.
         position_ids: packed positions, restarting after the prefix per target.
         cu_seqlens_q: int32 query boundaries of the segments.
         cu_seqlens_k: int32 key boundaries of the same segments.
@@ -38,6 +39,7 @@ class SharedPrefixLayout:
         token_targets: target index of every packed token, -1 in a prefix.
     """
 
+    row_cu_seqlens: torch.Tensor
     position_ids: torch.Tensor
     cu_seqlens_q: torch.Tensor
     cu_seqlens_k: torch.Tensor
@@ -137,6 +139,7 @@ def build_shared_prefix_layout(
     score_indices[:, 0] = cu_seqlens[target_rows] + prefix_lengths[target_rows] - 1
 
     return SharedPrefixLayout(
+        row_cu_seqlens=cu_seqlens,
         position_ids=position_ids,
         cu_seqlens_q=cu_seqlens_q.to(torch.int32),
         cu_seqlens_k=cu_seqlens_k.to(torch.int32),

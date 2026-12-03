@@ -51,9 +51,7 @@ class HFBackboneOpsTest(unittest.TestCase):
         for attr, val in (("use_sliding_window", True), ("attn_logit_softcapping", 30)):
             lm = SimpleNamespace(config=SimpleNamespace(**{attr: val}))
             with self.assertRaisesRegex(ValueError, "sliding-window"):
-                ops.shared_prefix_logits(
-                    lm, torch.zeros(1, 4), torch.tensor([0, 1]), mock.Mock()
-                )
+                ops.shared_prefix_logits(lm, torch.zeros(1, 4), mock.Mock())
 
 
 if __name__ == "__main__":

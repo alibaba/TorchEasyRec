@@ -26,19 +26,12 @@ from torchrec.optim.keyed import CombinedOptimizer, OptimizerWrapper
 from transformers import PretrainedConfig
 
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
+from tzrec.utils.state_dict_util import strip_dmp_prefix
 
 _MCORE_KEY_ANCHORS: Tuple[str, ...] = (
     "embedding.word_embeddings.weight",
     "decoder.final_layernorm.weight",
 )
-
-
-def _strip_dmp_prefix(name: str) -> str:
-    """Strip TorchRec DMP / DDP wrapper prefixes from a module name."""
-    for prefix in ("_dmp_wrapped_module.module.", "_dmp_wrapped_module.", "module."):
-        if name.startswith(prefix):
-            name = name[len(prefix) :]
-    return name
 
 
 def _read_metadata(path: str) -> Dict[str, Any]:
@@ -98,20 +91,16 @@ class LMCheckpoint:
             else set()
         )
         self.backend: Optional["GenRecModelConfig.LMBackend"] = None
-        if self._match_keys(set(self.hf_shapes) - self.tied_keys) is not None:
+        if _match_keys(self.metadata, set(self.hf_shapes) - self.tied_keys) is not None:
             self.backend = GenRecModelConfig.HUGGING_FACE
-        elif self._match_keys(_MCORE_KEY_ANCHORS) is not None:
+        elif _match_keys(self.metadata, _MCORE_KEY_ANCHORS) is not None:
             self.backend = GenRecModelConfig.MEGATRON_CORE
-
-    def _match_keys(self, target_keys: Iterable[str]) -> Optional[Dict[str, str]]:
-        """Match backbone keys uniquely under one DCP prefix."""
-        return _match_keys(self.metadata, target_keys)
 
     def _load_state(
         self, target_shapes: Dict[str, Tuple[int, ...]]
     ) -> Dict[str, torch.Tensor]:
         """Validate and load only backbone tensors, leaving sparse tables unread."""
-        key_map = self._match_keys(target_shapes)
+        key_map = _match_keys(self.metadata, target_shapes)
         if key_map is None:
             raise RuntimeError(
                 f"Checkpoint [{self.path}] cannot map {len(target_shapes)} backbone "
@@ -143,7 +132,7 @@ class LMCheckpoint:
         shapes = {
             k: v
             for k, v in self.hf_shapes.items()
-            if k not in self.tied_keys or self._match_keys((k,)) is not None
+            if k not in self.tied_keys or _match_keys(self.metadata, (k,)) is not None
         }
         return self._load_state(shapes)
 
@@ -157,7 +146,7 @@ def _find_restore_target(
         if target is not None:
             ops, lm = target
             lm_name = f"{name}.lm" if name else "lm"
-            return ops, lm, (f"{lm_name}.", f"{_strip_dmp_prefix(lm_name)}.")
+            return ops, lm, (f"{lm_name}.", f"{strip_dmp_prefix(lm_name)}.")
     return None
 
 
