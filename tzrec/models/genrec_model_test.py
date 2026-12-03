@@ -16,8 +16,12 @@ from unittest import mock
 
 import torch
 import torch.fx
+import torch.nn.functional as F
 from parameterized import parameterized
+from torch import nn
 from torchrec import KeyedJaggedTensor
+from torchrec.optim.clipping import GradientClipping, GradientClippingOptimizer
+from torchrec.optim.keyed import KeyedOptimizerWrapper
 from transformers import AutoModelForCausalLM
 
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
@@ -26,9 +30,12 @@ from tzrec.models.genrec_model import (
     _PARAM_DTYPE,
     SLOT_EMBEDS,
     GenRecFrontEnd,
+    _SplitVocabEmbedding,
+    _SplitVocabLinear,
     project_slots,
 )
 from tzrec.models.model import BaseModel, ScriptWrapper, TrainWrapper
+from tzrec.optim.ema import DenseEMA, EMAOptimizer
 from tzrec.prompt.assembler import (
     HOLE_POSITIONS,
     HOLE_SLOT_COUNTS,
@@ -394,7 +401,7 @@ class GenRecFrontEndTest(unittest.TestCase):
             response_type="TOKEN_IDS",
             response_max_length=8,
         )
-        with self.assertRaisesRegex(ValueError, "no token-response serving"):
+        with self.assertRaisesRegex(ValueError, "token response export"):
             GenRecFrontEnd(model)
 
     def test_front_end_returns_the_walk_and_the_projected_slots(self) -> None:
@@ -462,12 +469,16 @@ class GenRecFrontEndTest(unittest.TestCase):
 
 
 class NewTokensOnlyTest(unittest.TestCase):
-    """NEW_TOKENS_ONLY freezes the backbone and protects the old vocabulary."""
+    """NEW_TOKENS_ONLY splits the vocabulary into frozen and trainable rows."""
 
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
 
-    def _token_model(self, tie_word_embeddings: bool = False):
+    def _token_model(
+        self,
+        tie_word_embeddings: bool = False,
+        lm_train_mode: int = GenRecModelConfig.NEW_TOKENS_ONLY,
+    ):
         return create_genrec_test_model(
             self.test_dir,
             feature_configs=[
@@ -490,62 +501,211 @@ class NewTokensOnlyTest(unittest.TestCase):
             response_type="TOKEN_IDS",
             response_max_length=8,
             tie_word_embeddings=tie_word_embeddings,
-            lm_train_mode=GenRecModelConfig.NEW_TOKENS_ONLY,
+            lm_train_mode=lm_train_mode,
         )
 
     @parameterized.expand([[False], [True]], name_func=parameterized_name_func)
-    def test_freezes_the_backbone_and_protects_one_row_set(
+    def test_only_new_rows_are_trainable(self, tie_word_embeddings: bool) -> None:
+        model, compiled = self._token_model(tie_word_embeddings)
+        input_emb = model.lm.get_input_embeddings()
+        output_head = model.lm.get_output_embeddings()
+        base_vocab_size = compiled.sid_space.base_vocab_size
+
+        self.assertIsInstance(input_emb, _SplitVocabEmbedding)
+        self.assertIsInstance(output_head, _SplitVocabLinear)
+        self.assertEqual(input_emb.base_weight.shape[0], base_vocab_size)
+        self.assertFalse(input_emb.base_weight.requires_grad)
+        self.assertTrue(input_emb.new_weight.requires_grad)
+        if tie_word_embeddings:
+            self.assertIs(output_head._tied[0], input_emb)
+            self.assertFalse(hasattr(output_head, "base_weight"))
+        else:
+            self.assertFalse(output_head.base_weight.requires_grad)
+            self.assertTrue(output_head.new_weight.requires_grad)
+
+        trainable = {
+            id(param) for param in model.lm.parameters() if param.requires_grad
+        }
+        expected = {id(input_emb.new_weight)}
+        if not tie_word_embeddings:
+            expected.add(id(output_head.new_weight))
+        self.assertEqual(trainable, expected)
+        for name, param in model.lm.named_parameters():
+            if id(param) not in expected:
+                self.assertFalse(param.requires_grad, name)
+
+    def test_full_mode_does_not_split(self) -> None:
+        model, _ = self._token_model(lm_train_mode=GenRecModelConfig.FULL)
+
+        self.assertIsInstance(model.lm.get_input_embeddings(), nn.Embedding)
+        self.assertTrue(all(param.requires_grad for param in model.lm.parameters()))
+
+    def test_init_from_pretrained_loads_a_tied_backbone(self) -> None:
+        model, compiled = self._token_model(tie_word_embeddings=True)
+        model.init_from_pretrained()
+        reference = AutoModelForCausalLM.from_pretrained(
+            os.path.join(self.test_dir, "backbone")
+        )
+        reference.resize_token_embeddings(
+            compiled.sid_space.target_vocab_size, mean_resizing=True
+        )
+
+        input_emb = model.lm.get_input_embeddings()
+        torch.testing.assert_close(
+            torch.cat((input_emb.base_weight, input_emb.new_weight)),
+            reference.get_input_embeddings().weight,
+        )
+
+    def test_new_tokens_forward_survives_fx_tracing(self) -> None:
+        model, _ = self._token_model(tie_word_embeddings=True)
+
+        torch.fx.symbolic_trace(TrainWrapper(model))
+
+    def test_tied_rows_stay_shared_after_a_dtype_move(self) -> None:
+        model, _ = self._token_model(tie_word_embeddings=True)
+        input_emb = model.lm.get_input_embeddings()
+        output_head = model.lm.get_output_embeddings()
+
+        # DMP moves each submodule's own parameters; the unregistered tuple
+        # must keep resolving to the same storage
+        for module in model.lm.modules():
+            module.to(dtype=torch.float16)
+
+        self.assertIs(output_head._tied[0], input_emb)
+        self.assertIs(output_head._weights()[0], input_emb.base_weight)
+        self.assertIs(output_head._weights()[1], input_emb.new_weight)
+        self.assertIs(input_emb.base_weight.dtype, torch.float16)
+
+    def test_split_embedding_matches_an_embedding(self) -> None:
+        torch.manual_seed(0)
+        embedding = nn.Embedding(10, 4, padding_idx=7)
+        split = _SplitVocabEmbedding(embedding, 6)
+        ids = torch.tensor([[0, 2, 5, 6, 9, 7], [7, 6, 0, 9, 5, 2]])
+
+        torch.testing.assert_close(split(ids), embedding(ids))
+        split(ids).sum().backward()
+        embedding(ids).sum().backward()
+
+        torch.testing.assert_close(split.new_weight.grad, embedding.weight.grad[6:])
+        self.assertIsNone(split.base_weight.grad)
+
+    def test_split_linear_matches_a_linear(self) -> None:
+        torch.manual_seed(0)
+        linear = nn.Linear(4, 10, bias=True)
+        split = _SplitVocabLinear(linear, 6)
+        x = torch.randn(3, 4)
+
+        torch.testing.assert_close(split(x), linear(x))
+        split(x).sum().backward()
+        linear(x).sum().backward()
+
+        torch.testing.assert_close(split.new_weight.grad, linear.weight.grad[6:])
+        torch.testing.assert_close(split.new_bias.grad, linear.bias.grad[6:])
+        self.assertIsNone(split.base_weight.grad)
+        self.assertIsNone(split.base_bias.grad)
+
+    def test_tied_linear_reads_the_split_embedding(self) -> None:
+        torch.manual_seed(0)
+        split_emb = _SplitVocabEmbedding(nn.Embedding(10, 4), 6)
+        split_head = _SplitVocabLinear(
+            nn.Linear(4, 10, bias=False), 6, tied_embedding=split_emb
+        )
+        x = torch.randn(3, 4)
+
+        expected = torch.cat(
+            (
+                F.linear(x, split_emb.base_weight),
+                F.linear(x, split_emb.new_weight),
+            ),
+            dim=-1,
+        )
+        torch.testing.assert_close(split_head(x), expected)
+        self.assertIs(split_head._weights()[0], split_emb.base_weight)
+
+    @parameterized.expand([[False], [True]], name_func=parameterized_name_func)
+    def test_state_dict_keeps_the_standard_layout(
         self, tie_word_embeddings: bool
     ) -> None:
-        model, compiled = self._token_model(tie_word_embeddings)
-        input_weight = model.lm.get_input_embeddings().weight
-        output_weight = model.lm.get_output_embeddings().weight
-
-        model.configure_trainable_parameters()
-
-        for name, param in model.lm.named_parameters():
-            expected = param is input_weight or param is output_weight
-            self.assertEqual(param.requires_grad, expected, name)
-        rows = model.frozen_vocab_rows()
-        # tied input and output embeddings are one parameter, protected once
-        self.assertEqual(len(rows), 1 if tie_word_embeddings else 2)
-        self.assertEqual(
-            {id(weight) for weight, _ in rows},
-            {
-                id(weight)
-                for weight in (input_weight, output_weight)
-                if weight.requires_grad
-            },
+        split_model, _ = self._token_model(tie_word_embeddings)
+        full_model, _ = self._token_model(
+            tie_word_embeddings, lm_train_mode=GenRecModelConfig.FULL
         )
-        for _, num_rows in rows:
-            self.assertEqual(num_rows, compiled.sid_space.base_vocab_size)
+        split_state = split_model.lm.state_dict()
+        full_state = full_model.lm.state_dict()
 
-    def test_full_mode_leaves_every_parameter_trainable(self) -> None:
-        model, _ = create_genrec_test_model(self.test_dir)
+        self.assertEqual(set(split_state), set(full_state))
+        for key, tensor in full_state.items():
+            self.assertEqual(tuple(split_state[key].shape), tuple(tensor.shape), key)
 
-        model.configure_trainable_parameters()
+        full_model.lm.load_state_dict(split_state)
+        for key, tensor in split_state.items():
+            torch.testing.assert_close(full_model.lm.state_dict()[key], tensor, msg=key)
+        split_model.lm.load_state_dict(full_model.lm.state_dict())
+        for key, tensor in split_state.items():
+            torch.testing.assert_close(
+                split_model.lm.state_dict()[key], tensor, msg=key
+            )
 
-        self.assertTrue(all(param.requires_grad for param in model.lm.parameters()))
-        self.assertEqual(model.frozen_vocab_rows(), [])
+        embed_key = next(
+            key for key in split_state if key.endswith("embed_tokens.weight")
+        )
+        missing = dict(split_state)
+        del missing[embed_key]
+        with self.assertRaisesRegex(RuntimeError, "Missing key"):
+            split_model.lm.load_state_dict(missing)
+        broken = dict(split_state)
+        broken[embed_key] = torch.zeros(3, 3)
+        with self.assertRaisesRegex(RuntimeError, "size mismatch"):
+            split_model.lm.load_state_dict(broken)
 
-    def test_only_the_vocabulary_weights_receive_gradients(self) -> None:
+    def test_one_step_keeps_the_frozen_rows(self) -> None:
         model, compiled = self._token_model()
-        model.configure_trainable_parameters()
         base_vocab_size = compiled.sid_space.base_vocab_size
-        input_weight = model.lm.get_input_embeddings().weight
-        output_weight = model.lm.get_output_embeddings().weight
         batch = _token_batch(compiled)
 
         loss = model.loss(model.predict(batch), batch)["ce_loss"]
         loss.backward()
 
         for name, param in model.lm.named_parameters():
-            if param is input_weight or param is output_weight:
-                continue
-            self.assertIsNone(param.grad, name)
-        # the prompt still touches old rows, which the optimizer must drop
-        self.assertGreater(float(input_weight.grad[:base_vocab_size].abs().sum()), 0)
-        self.assertGreater(float(input_weight.grad[base_vocab_size:].abs().sum()), 0)
+            if name.endswith("new_weight"):
+                self.assertIsNotNone(param.grad, name)
+            else:
+                self.assertIsNone(param.grad, name)
+
+        trainable = {
+            name: param
+            for name, param in model.named_parameters()
+            if param.requires_grad
+        }
+        before = {key: tensor.clone() for key, tensor in model.lm.state_dict().items()}
+        optimizer = KeyedOptimizerWrapper(
+            trainable,
+            lambda params: torch.optim.AdamW(params, lr=0.1, weight_decay=0.5),
+        )
+        clipped = GradientClippingOptimizer(
+            optimizer,
+            clipping=GradientClipping.NORM,
+            max_gradient=1.0,
+            norm_type=2.0,
+        )
+        ema = DenseEMA(trainable, decay=0.8)
+        EMAOptimizer(clipped, ema).step()
+
+        after = model.lm.state_dict()
+        vocab_keys = [
+            key
+            for key in before
+            if key.endswith(("embed_tokens.weight", "lm_head.weight"))
+        ]
+        self.assertGreaterEqual(len(vocab_keys), 1)
+        for key in vocab_keys:
+            original = before[key]
+            torch.testing.assert_close(
+                after[key][:base_vocab_size], original[:base_vocab_size]
+            )
+            self.assertFalse(
+                torch.allclose(after[key][base_vocab_size:], original[base_vocab_size:])
+            )
 
 
 class PreTokenizedInputTest(unittest.TestCase):
@@ -586,7 +746,7 @@ class PreTokenizedInputTest(unittest.TestCase):
 
     def test_front_end_export_is_refused(self) -> None:
         model, _ = self._model()
-        with self.assertRaisesRegex(ValueError, "has no serving path"):
+        with self.assertRaisesRegex(ValueError, "pre-tokenized prompt export"):
             GenRecFrontEnd(model)
 
 

@@ -445,6 +445,8 @@ class CompilePromptTest(unittest.TestCase):
         self.assertIs(compiled.prompt_plan.response_type, ResponseType.TOKEN_IDS)
         self.assertIs(seg.width.kind, WidthKind.BOUNDED)
         self.assertEqual(seg.width.num_positions, 256)
+        # the response carries final LM token ids, like a TOKEN_IDS body slot
+        self.assertTrue(seg.is_token_ids)
         # token ids are LM ids already; only offset SID codes are shifted
         self.assertEqual(seg.id_shift, 0)
 
@@ -640,8 +642,37 @@ class CompilePromptTest(unittest.TestCase):
         slot = cfg.slots.add(name="title")
         slot.feature_names.append("title")
         slot.input_type = "TOKEN_IDS"
-        with self.assertRaisesRegex(ValueError, "must be a sequence_id_feature"):
+        with self.assertRaisesRegex(ValueError, "tokenize_feature"):
             self._compile(cfg, [_feature(_tokenize(self.tok_path))])
+
+    def test_explicit_sid_codes_on_a_projected_slot_is_rejected(self) -> None:
+        cfg = self._config(prompt="History : {{prof}} . Predict :")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        slot = cfg.slots.add(name="prof")
+        slot.feature_names.append("prof")
+        slot.input_type = "SID_CODES"
+        with self.assertRaisesRegex(ValueError, "only meaningful on an INLINE slot"):
+            self._compile(cfg, [_feature(_PROF)])
+
+    def test_explicit_sid_codes_on_a_tokenize_slot_is_rejected(self) -> None:
+        cfg = self._config(prompt="History : {{title}} . Predict :")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        slot = cfg.slots.add(name="title")
+        slot.feature_names.append("title")
+        slot.input_type = "SID_CODES"
+        with self.assertRaisesRegex(ValueError, "tokenize_feature"):
+            self._compile(cfg, [_feature(_tokenize(self.tok_path))])
+
+    def test_explicit_input_type_on_a_response_slot_is_rejected(self) -> None:
+        cfg = self._config(prompt="History : {{hist}}", response="{{answer}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        slot = cfg.slots.add(name="answer")
+        slot.feature_names.append("answer")
+        slot.input_type = "SID_CODES"
+        with self.assertRaisesRegex(
+            ValueError, "governed by prompt_config.response_type"
+        ):
+            self._compile(cfg, [_feature(_HIST)])
 
     def test_token_ids_is_rejected_on_a_response_slot(self) -> None:
         cfg = self._config(prompt="History : {{hist}}", response="{{answer}}")
