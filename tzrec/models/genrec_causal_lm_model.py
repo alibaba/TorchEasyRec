@@ -28,10 +28,10 @@ import torch
 from tzrec.datasets.utils import Batch
 from tzrec.features.feature import BaseFeature
 from tzrec.models.genrec_model import BaseGenRecModel
-from tzrec.modules import shared_prefix_attention
 from tzrec.modules.beam_cache import create_beam_cache
 from tzrec.modules.dynamic_beam import capped_beam_widths, dynamic_beam_search
-from tzrec.modules.shared_prefix_attention import SharedPrefixLayout
+from tzrec.modules.genrec import shared_prefix_attention
+from tzrec.modules.genrec.shared_prefix_attention import build_shared_prefix_layout
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     INPUT_IDS,
@@ -180,127 +180,19 @@ class GenRecCausalLMModel(BaseGenRecModel):
         """
         infos = batch.additional_infos
         num_levels = self._prompt.sid_space.num_levels
-        layout = self._build_multi_target_sid_layout(
+        layout = build_shared_prefix_layout(
             infos[CU_SEQLENS],
             infos[RESPONSE_LENGTHS],
             embeds.shape[0],
+            num_levels,
         )
         return {
-            "logits": self.forward_shared_prefix_logits(
-                embeds, infos[CU_SEQLENS], layout
+            "logits": self._backbone.shared_prefix_logits(
+                self.lm, embeds, infos[CU_SEQLENS], layout
             ),
             "labels": infos[INPUT_IDS][layout.label_indices.flatten()],
             "loss_weights": layout.target_weights.repeat_interleave(num_levels),
         }
-
-    def _build_multi_target_sid_layout(
-        self,
-        cu_seqlens: torch.Tensor,
-        response_lengths: torch.Tensor,
-        num_tokens: int,
-    ) -> SharedPrefixLayout:
-        """Split each packed row into its shared prefix and independent SID targets.
-
-        Args:
-            cu_seqlens: packed row boundaries from the assembler.
-            response_lengths: supervised SID token count of each row.
-            num_tokens: packed token count, equal to ``cu_seqlens[-1]``.
-
-        Returns:
-            Positions, attention segments and scoring indices over packed tokens.
-        """
-        num_levels = self._prompt.sid_space.num_levels
-        device = cu_seqlens.device
-        cu_seqlens = cu_seqlens.to(torch.int64)
-        row_lengths = torch.diff(cu_seqlens)
-        prefix_lengths = row_lengths - response_lengths
-        target_counts = response_lengths // num_levels
-        # the first target shares its row's prefix segment
-        segment_counts = target_counts.clamp(min=1)
-        # one host read sizes every repeat below
-        num_targets, num_segments, num_keys, max_seqlen = torch.stack(
-            (
-                target_counts.sum(),
-                segment_counts.sum(),
-                (prefix_lengths * segment_counts + response_lengths).sum(),
-                row_lengths.max(),
-            )
-        ).tolist()
-        row_ids = torch.arange(row_lengths.numel(), device=device)
-
-        segment_ids = torch.arange(num_segments, device=device)
-        segment_rows = torch.repeat_interleave(
-            row_ids, segment_counts, output_size=num_segments
-        )
-        # i for a row's i-th target; segment 0 also holds the prefix
-        segment_ranks = (
-            segment_ids - (segment_counts.cumsum(0) - segment_counts)[segment_rows]
-        )
-        segment_prefix_lengths = prefix_lengths[segment_rows]
-        key_lengths = segment_prefix_lengths + num_levels * (
-            target_counts[segment_rows] > 0
-        )
-        query_lengths = torch.where(segment_ranks > 0, num_levels, key_lengths)
-        cu_seqlens_q = torch.nn.functional.pad(query_lengths.cumsum(0), (1, 0))
-        cu_seqlens_k = torch.nn.functional.pad(key_lengths.cumsum(0), (1, 0))
-
-        token_segments = torch.repeat_interleave(
-            segment_ids, query_lengths, output_size=num_tokens
-        )
-        # a query's position counts the keys before it in its segment
-        position_ids = (
-            torch.arange(num_tokens, device=device)
-            - (cu_seqlens_q[:-1] + query_lengths - key_lengths)[token_segments]
-        )
-        segment_targets = (target_counts.cumsum(0) - target_counts)[
-            segment_rows
-        ] + segment_ranks
-        token_targets = torch.where(
-            position_ids < segment_prefix_lengths[token_segments],
-            -1,
-            segment_targets[token_segments],
-        )
-
-        key_segments = torch.repeat_interleave(
-            segment_ids, key_lengths, output_size=num_keys
-        )
-        key_offsets = torch.arange(num_keys, device=device) - cu_seqlens_k[key_segments]
-        key_rows = segment_rows[key_segments]
-        # past the prefix, a target's own keys skip the row's earlier targets
-        kv_indices = (
-            cu_seqlens[key_rows]
-            + key_offsets
-            + (key_offsets >= prefix_lengths[key_rows])
-            * segment_ranks[key_segments]
-            * num_levels
-        )
-
-        target_rows = torch.repeat_interleave(
-            row_ids, target_counts, output_size=num_targets
-        )
-        # rows without targets still own a prefix segment
-        target_segments = (
-            torch.arange(num_targets, device=device)
-            + (target_counts == 0).cumsum(0)[target_rows]
-        )
-        # a target's tokens close its segment
-        label_indices = cu_seqlens_q[target_segments + 1, None] - torch.arange(
-            num_levels, 0, -1, device=device
-        )
-        score_indices = label_indices - 1
-        score_indices[:, 0] = cu_seqlens[target_rows] + prefix_lengths[target_rows] - 1
-
-        return SharedPrefixLayout(
-            position_ids=position_ids,
-            cu_seqlens_q=cu_seqlens_q.to(torch.int32),
-            cu_seqlens_k=cu_seqlens_k.to(torch.int32),
-            kv_indices=kv_indices,
-            max_seqlen=max_seqlen,
-            label_indices=label_indices,
-            score_indices=score_indices,
-            target_weights=target_counts[target_rows].float().reciprocal(),
-            token_targets=token_targets,
-        )
 
     def _causal_response_forward(
         self, embeds: torch.Tensor, batch: Batch
@@ -347,63 +239,13 @@ class GenRecCausalLMModel(BaseGenRecModel):
         label_indices = resp_starts[row_ids] + within
         score_indices = label_indices - 1
 
-        if self.uses_varlen_attention:
-            logits = self._varlen_logits(
-                embeds, batch, score_indices, max_seqlen=max_seqlen
-            )
-        else:
-            padded, mask = shared_prefix_attention.left_pad(
-                embeds, cu_seqlens, max_seqlen
-            )
-            position_ids = (mask.cumsum(-1) - 1).clamp(min=0)
-            hidden = self.lm.base_model(
-                inputs_embeds=padded,
-                attention_mask=mask,
-                position_ids=position_ids,
-                use_cache=False,
-            ).last_hidden_state[mask.bool()]
-            logits = self.lm.get_output_embeddings()(hidden[score_indices])
+        logits = self._backbone.causal_logits(
+            self.lm, embeds, cu_seqlens, max_seqlen, score_indices
+        )
         return {
             "logits": logits,
             "labels": infos[INPUT_IDS][label_indices],
         }
-
-    def _varlen_logits(
-        self,
-        embeds: torch.Tensor,
-        batch: Batch,
-        keep: torch.Tensor,
-        max_seqlen: int,
-    ) -> torch.Tensor:
-        """Score every row in one varlen call, with no padding at all.
-
-        Only the flash varlen kernel reads ``cu_seq_lens``; every other kernel
-        would rebuild the row boundaries as a dense ``(1, 1, T, T)`` mask and
-        pay ``(sum L)^2`` instead of ``sum L^2``.
-
-        Args:
-            embeds: the assembled prompt embeddings, packed.
-            batch: carries the row boundaries and the collator's width.
-            keep: absolute packed positions to score, one per supervised
-                token.
-            max_seqlen: the widest row, already read by the caller.
-
-        Returns:
-            ``(pairs, vocab)`` logits at those positions.
-        """
-        infos = batch.additional_infos
-        cu_seqlens = infos[CU_SEQLENS]
-        row_starts = torch.repeat_interleave(
-            cu_seqlens[:-1], torch.diff(cu_seqlens), output_size=embeds.shape[0]
-        )
-        position_ids = (
-            torch.arange(embeds.shape[0], device=embeds.device) - row_starts
-        ).unsqueeze(0)
-        # varlen flash-attention wants int32 boundaries
-        flash_cu_seqlens = cu_seqlens.to(torch.int32)
-        return self.forward_packed_logits(
-            embeds, position_ids, flash_cu_seqlens, max_seqlen, keep
-        )
 
     def _generate(self, embeds: torch.Tensor, batch: Batch) -> torch.Tensor:
         """Beam-search the SID answer.

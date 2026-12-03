@@ -11,21 +11,15 @@
 
 import importlib.util
 import unittest
-from unittest import mock
 
 import torch
 from parameterized import parameterized
 
-from tzrec.modules.mcore_backbone import _build_hf_rotary_embedding
-from tzrec.modules.shared_prefix_attention import (
-    MCoreSharedPrefixFlashAttention,
-    _padded_sdpa_attention,
+from tzrec.modules.genrec.shared_prefix_attention import (
     left_pad,
-    packed_rotary_angles,
     shared_prefix_flash_attention,
 )
 from tzrec.utils.test_util import (
-    create_tiny_causal_lm,
     mark_ci_scope,
     nv_gpu_unavailable,
     parameterized_name_func,
@@ -33,7 +27,7 @@ from tzrec.utils.test_util import (
 
 
 class SharedPrefixAttentionTest(unittest.TestCase):
-    """Unit tests for padding, RoPE alignment, and shared-prefix attention."""
+    """Unit tests for left padding and shared-prefix varlen FlashAttention."""
 
     def test_left_pad_packs_rows_of_different_lengths(self) -> None:
         embeds = torch.arange(18, dtype=torch.float32).reshape(9, 2)
@@ -50,49 +44,13 @@ class SharedPrefixAttentionTest(unittest.TestCase):
         torch.testing.assert_close(padded[1, :2], torch.zeros(2, 2))
         torch.testing.assert_close(padded[:, -1], torch.stack([embeds[3], embeds[8]]))
 
-    def test_padded_sdpa_attention_disables_cudnn(self) -> None:
-        with mock.patch(
-            "tzrec.modules.shared_prefix_attention.sdpa_attention_forward",
-            side_effect=lambda *args, **kwargs: torch.backends.cuda.cudnn_sdp_enabled(),
-        ):
-            self.assertFalse(_padded_sdpa_attention())
-
-    @parameterized.expand(
-        [["default"], ["dynamic"], ["yarn"]], name_func=parameterized_name_func
-    )
-    def test_packed_rotary_angles_match_hf(self, rope_type) -> None:
-        lm = create_tiny_causal_lm(64)
-        config = lm.config
-        config.max_position_embeddings = 4
-        config.rope_parameters = {
-            **config.rope_parameters,
-            "rope_type": rope_type,
-            "factor": 4.0,
-            "original_max_position_embeddings": 4,
-        }
-        rotary = _build_hf_rotary_embedding(config)
-        reference = type(lm.model.rotary_emb)(config)
-        # Shared targets restart positions; dynamic RoPE also resets on short inputs.
-        for positions in (torch.tensor([0, 1, 2, 0, 1, 2, 3, 4, 5]), torch.arange(2)):
-            x = torch.zeros(len(positions), config.hidden_size)
-            angles = packed_rotary_angles(rotary, x, positions)[:, 0, 0]
-            cos, sin = reference(x, positions.unsqueeze(0))
-            torch.testing.assert_close(angles.cos() * rotary.attention_scaling, cos[0])
-            torch.testing.assert_close(angles.sin() * rotary.attention_scaling, sin[0])
-
-    def test_fa3_rejects_nonzero_dropout(self) -> None:
-        with self.assertRaisesRegex(ValueError, "attention_dropout=0"):
-            MCoreSharedPrefixFlashAttention(
-                mock.Mock(attention_dropout=0.1), attn_kernel="flash_attention_3"
-            )
-
     @parameterized.expand(
         [["flash_attention_2"], ["flash_attention_3"]],
         name_func=parameterized_name_func,
     )
     @unittest.skipIf(*nv_gpu_unavailable)
     @mark_ci_scope("gpu")
-    def test_shared_prefix_attention_isolates_targets(self, attn_kernel) -> None:
+    def test_shared_prefix_attention_isolates_targets(self, attn_kernel: str) -> None:
         package = "flash_attn_3" if attn_kernel == "flash_attention_3" else "flash_attn"
         if importlib.util.find_spec(package) is None:
             self.skipTest(f"{package} is required")

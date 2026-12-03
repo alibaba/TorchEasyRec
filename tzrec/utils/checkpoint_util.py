@@ -1044,7 +1044,7 @@ def _restore_genrec_lm_cross_backend(
     genrec_model: Any, checkpoint: "LMCheckpoint"
 ) -> None:
     """Restore a GenRec LM across HF <-> MCore backends via Megatron-Bridge."""
-    from tzrec.modules import mcore_backbone
+    from tzrec.modules.genrec.backbone import mcore as mcore_backbone
 
     # Collective TP=PP=1 MPU init before rank-0 conversion prevents DDP deadlock.
     if dist.is_initialized():

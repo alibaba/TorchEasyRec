@@ -23,12 +23,12 @@ from transformers import AutoModelForCausalLM
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
 from tzrec.main import _create_model
 from tzrec.models.genrec_model import (
-    _PARAM_DTYPE,
     SLOT_EMBEDS,
     GenRecFrontEnd,
     project_slots,
 )
 from tzrec.models.model import BaseModel, ScriptWrapper, TrainWrapper
+from tzrec.modules.genrec.backbone.base import PARAM_DTYPE as _PARAM_DTYPE
 from tzrec.prompt.assembler import (
     HOLE_POSITIONS,
     HOLE_SLOT_COUNTS,

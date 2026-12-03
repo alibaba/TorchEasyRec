@@ -23,6 +23,7 @@ from tzrec.models.genrec_causal_lm_model import (
     GenRecCausalLMModel,
     generate_codes,
 )
+from tzrec.modules.genrec.backbone.hf import HFVarlenBackboneOps
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     INPUT_IDS,
@@ -79,8 +80,7 @@ def _stub_model(lm: Optional[nn.Module] = None) -> GenRecCausalLMModel:
     model = GenRecCausalLMModel.__new__(GenRecCausalLMModel)
     nn.Module.__init__(model)
     model.lm = _CapturingLM() if lm is None else lm
-    model._lm_backend = GenRecModelConfig.HUGGING_FACE
-    model._attn_kernel = "flash_attention_2"
+    model._backbone = HFVarlenBackboneOps(torch.float32)
     return model
 
 
@@ -592,7 +592,7 @@ class LayoutInvarianceTest(unittest.TestCase):
     def test_flash_targets_match_independent_rows(self, model_type: str) -> None:
         # the varlen kernel keeps every batch packed, so nothing may pad
         with mock.patch(
-            "tzrec.modules.shared_prefix_attention.left_pad",
+            "tzrec.modules.genrec.shared_prefix_attention.left_pad",
             side_effect=AssertionError("padded backbone"),
         ):
             self._assert_targets_match_independent_rows(
@@ -647,7 +647,7 @@ class TokenResponseTest(unittest.TestCase):
         # a packed kernel must not pad: every row arrives already joined
         if attn_kernel == "flash_attention_2":
             with mock.patch(
-                "tzrec.modules.shared_prefix_attention.left_pad",
+                "tzrec.modules.genrec.shared_prefix_attention.left_pad",
                 side_effect=AssertionError("padded backbone"),
             ):
                 predictions = model.predict(batch)

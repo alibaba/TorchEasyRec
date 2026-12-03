@@ -15,11 +15,17 @@ import unittest
 from unittest import mock
 
 import torch
+from parameterized import parameterized
 from safetensors.torch import save_file
 from torch import nn
 from transformers import AutoModelForCausalLM
 
-from tzrec.modules import mcore_backbone
+from tzrec.modules.genrec.backbone import mcore as mcore_backbone
+from tzrec.modules.genrec.backbone.mcore import (
+    MCoreBackboneOps,
+    _build_hf_rotary_embedding,
+    packed_rotary_angles,
+)
 from tzrec.utils.test_util import (
     create_tiny_causal_lm,
     flash_attn_unavailable,
@@ -28,19 +34,48 @@ from tzrec.utils.test_util import (
     mark_ci_scope,
     mcore_unavailable,
     nv_gpu_unavailable,
+    parameterized_name_func,
 )
 
 
 class MCoreBackboneCpuTest(unittest.TestCase):
-    """CPU unit tests for MCore kernel guard and meta weight export."""
+    """CPU unit tests for MCore config guards, RoPE alignment, and meta export."""
 
-    def test_rejects_unsupported_attn_kernel(self) -> None:
+    def test_rejects_unsupported_attn_kernel_and_fa3_dropout(self) -> None:
         with self.assertRaisesRegex(
             ValueError, "flash_attention_2 or flash_attention_3"
         ):
+            MCoreBackboneOps(torch.float32, attn_kernel="sdpa")
+
+        cfg = create_tiny_causal_lm(64).config
+        cfg.attention_dropout = 0.1
+        with self.assertRaisesRegex(ValueError, "attention_dropout=0"):
             mcore_backbone.build_mcore_model(
-                "unused", target_vocab_size=64, attn_kernel="sdpa"
+                cfg, target_vocab_size=64, attn_kernel="flash_attention_3"
             )
+
+    @parameterized.expand(
+        [["default"], ["dynamic"], ["yarn"]], name_func=parameterized_name_func
+    )
+    def test_packed_rotary_angles_match_hf(self, rope_type: str) -> None:
+        lm = create_tiny_causal_lm(64)
+        config = lm.config
+        config.max_position_embeddings = 4
+        config.rope_parameters = {
+            **config.rope_parameters,
+            "rope_type": rope_type,
+            "factor": 4.0,
+            "original_max_position_embeddings": 4,
+        }
+        rotary = _build_hf_rotary_embedding(config)
+        reference = type(lm.model.rotary_emb)(config)
+        # Shared targets restart positions; dynamic RoPE also resets on short inputs.
+        for positions in (torch.tensor([0, 1, 2, 0, 1, 2, 3, 4, 5]), torch.arange(2)):
+            x = torch.zeros(len(positions), config.hidden_size)
+            angles = packed_rotary_angles(rotary, x, positions)[:, 0, 0]
+            cos, sin = reference(x, positions.unsqueeze(0))
+            torch.testing.assert_close(angles.cos() * rotary.attention_scaling, cos[0])
+            torch.testing.assert_close(angles.sin() * rotary.attention_scaling, sin[0])
 
     def test_export_hf_from_loader(self) -> None:
         cfg = create_tiny_causal_lm(64, tie_word_embeddings=True).config
@@ -112,22 +147,21 @@ class MCoreBackboneGpuTest(unittest.TestCase):
         source = os.path.join(self.test_dir, "hf_weights")
         create_tiny_causal_lm(64, model_type="qwen3").save_pretrained(source)
 
-        backbone = mcore_backbone.build_mcore_model(source, target_vocab_size=80)
+        ops = MCoreBackboneOps(torch.float32, attn_kernel="flash_attention_2")
+        backbone = ops.build(source, target_vocab_size=80)
         self.assertIsInstance(backbone.config, TransformerConfig)
-        self.assertEqual(backbone.hf_config.vocab_size, 80)
-        mcore_backbone.load_hf_pretrained(backbone, source)
+        self.assertEqual(ops.hf_config(backbone).vocab_size, 80)
+        ops.load_pretrained(backbone, source)
         backbone = backbone.cuda().train()
 
         device = torch.device("cuda")
         ids = torch.tensor([1, 5, 70, 2, 7, 12, 71, 79], device=device)
-        pos = torch.tensor([0, 1, 2, 0, 1, 2, 3, 4], device=device)
         cu = torch.tensor([0, 3, 8], dtype=torch.int32, device=device)
-
         keep = torch.arange(ids.numel(), device=device)
 
         def _forward(model: nn.Module) -> torch.Tensor:
-            return mcore_backbone.forward_mcore_logits(
-                model, model.embedding.word_embeddings(ids), pos, cu, 5, keep
+            return ops.causal_logits(
+                model, ops.input_embeddings(model)(ids), cu, 5, keep
             )
 
         opt = torch.optim.Adam(backbone.parameters(), lr=1e-3)
@@ -146,7 +180,7 @@ class MCoreBackboneGpuTest(unittest.TestCase):
         )
 
         export_dir = os.path.join(self.test_dir, "hf_export")
-        backbone.hf_config.save_pretrained(export_dir)
+        ops.hf_config(backbone).save_pretrained(export_dir)
         save_file(
             {k: v.contiguous() for k, v in exported.items()},
             os.path.join(export_dir, "model.safetensors"),
@@ -162,8 +196,8 @@ class MCoreBackboneGpuTest(unittest.TestCase):
         self.assertFalse(loading_info["unexpected_keys"])
         torch.testing.assert_close(hf_model.state_dict(), exported, atol=0, rtol=0)
 
-        restored = mcore_backbone.build_mcore_model(source, target_vocab_size=80)
-        mcore_backbone.load_hf_state_dict(restored, exported)
+        restored = ops.build(source, target_vocab_size=80)
+        ops.load_hf_state(restored, exported)
         restored = restored.cuda().eval()
         backbone.eval()
         for key, param in backbone.named_parameters():
