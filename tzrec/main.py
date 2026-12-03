@@ -10,6 +10,7 @@
 # limitations under the License.
 
 import copy
+import importlib.util
 import itertools
 import json
 import os
@@ -54,7 +55,7 @@ from tzrec.features.feature import (
     BaseFeature,
     create_features,
 )
-from tzrec.models.genrec_model import BaseGenRecModel, GenRecFrontEnd
+from tzrec.models.genrec_model import GenRecFrontEnd
 from tzrec.models.match_model import (
     MatchModel,
     MatchTower,
@@ -178,6 +179,27 @@ def _get_model_class(model_config: ModelConfig) -> Type[BaseModel]:
     return BaseModel.create_class(model_cls_name)
 
 
+def _serving_model_config(model_config: ModelConfig) -> ModelConfig:
+    """Normalize GenRec config so inference decoding always uses an HF backbone."""
+    if model_config.WhichOneof("model") != "genrec_causal_lm_model":
+        return model_config
+    from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
+
+    cfg = copy.deepcopy(model_config)
+    common = cfg.genrec_causal_lm_model.common
+    common.lm_backend = GenRecModelConfig.HUGGING_FACE
+    if common.attn_kernel == "flash_attention_3":
+        common.attn_kernel = (
+            "flash_attention_2"
+            if importlib.util.find_spec("flash_attn") is not None
+            else "sdpa"
+        )
+        logger.warning(
+            f"flash_attention_3 is MCore-only; decoding with {common.attn_kernel}."
+        )
+    return cfg
+
+
 def _create_model(
     model_config: ModelConfig,
     features: List[BaseFeature],
@@ -185,8 +207,6 @@ def _create_model(
     sample_weights: Optional[List[str]] = None,
     sampler_type: Optional[str] = None,
     compiled_prompt: Optional[CompiledPrompt] = None,
-    is_export: bool = False,
-    is_inference: bool = False,
 ) -> BaseModel:
     """Build model.
 
@@ -197,8 +217,6 @@ def _create_model(
         sample_weights (list): list of sample weight names.
         sampler_type (str): negative sampler type
         compiled_prompt (CompiledPrompt, optional): forwarded to prompt-native models.
-        is_export (bool): build only the served front-end for GenRec export.
-        is_inference (bool): build an inference-ready backbone (HF for GenRec).
 
     Return:
         model: a EasyRec Model.
@@ -212,8 +230,6 @@ def _create_model(
         sample_weights=sample_weights,
         sampler_type=sampler_type,
         compiled_prompt=compiled_prompt,
-        is_export=is_export,
-        is_inference=is_inference,
     )
 
     kernel = Kernel[KernelProto.Name(model_config.kernel)]
@@ -1365,6 +1381,67 @@ def export(
         input_tile=os.environ.get("INPUT_TILE"),
     )
     is_match_cfg = pipeline_config.model_config.WhichOneof("model") == "match_model"
+    is_genrec_cfg = (
+        pipeline_config.model_config.WhichOneof("model") == "genrec_causal_lm_model"
+    )
+    if is_genrec_cfg:
+        # tzrec serves the prompt front-end; the LM rides beside it as
+        # HuggingFace weights for the engine that decodes.
+        if config_util.use_dense_ema(
+            pipeline_config.export_config, pipeline_config.train_config
+        ):
+            raise ValueError(
+                "HF export: dcp_to_hf reads <checkpoint>/model, so it cannot "
+                "serve Dense EMA parameters. Set export_config.use_dense_ema to "
+                "false to export the raw weights."
+            )
+        if not checkpoint_path:
+            raise ValueError("HF export: no checkpoint found to convert.")
+        if compiled_prompt is None:
+            raise ValueError("GenRec export requires a compiled prompt.")
+        from tzrec.modules.genrec.backbone.base import PARAM_DTYPE
+        from tzrec.modules.genrec.backbone.hf import load_hf_export_meta
+
+        lm_cfg = pipeline_config.model_config.genrec_causal_lm_model
+        backbone_config, generation_config = load_hf_export_meta(
+            lm_cfg.hf_model_name_or_path,
+            compiled_prompt.sid_space.target_vocab_size,
+            PARAM_DTYPE[lm_cfg.common.lm_parameter_dtype],
+        )
+        export_dtype = acc_utils.mixed_precision_to_dtype(
+            pipeline_config.export_config.mixed_precision
+        )
+        if export_dtype is not None:
+            backbone_config.dtype = export_dtype
+        with acc_utils.export_env_scope(
+            use_distributed_embedding=use_dist_emb,
+            input_tile=model_input_tile,
+        ):
+            front_end = ScriptWrapper(
+                GenRecFrontEnd.from_config(
+                    features, compiled_prompt, int(backbone_config.hidden_size)
+                )
+            )
+        export_model(
+            ori_pipeline_config,
+            front_end,
+            checkpoint_path,
+            export_dir,
+            assets=assets,
+            additional_export_config=additional_export_config,
+            use_distributed_embedding=use_dist_emb,
+            input_tile=model_input_tile,
+        )
+        if is_rank_zero:
+            export_hf_assets(
+                checkpoint_path,
+                export_dir,
+                compiled_prompt,
+                backbone_config,
+                generation_config,
+            )
+        return
+
     # Build unexported MatchModel untiled; each wrapped tower resolves its own tile.
     create_input_tile = "0" if is_match_cfg else model_input_tile
 
@@ -1378,7 +1455,6 @@ def export(
             list(data_config.label_fields),
             sampler_type=None,
             compiled_prompt=compiled_prompt,
-            is_export=True,
         )
         InferWrapper = ScriptWrapper
         # Flip to inference *before* wrapping so view-dependent state
@@ -1452,56 +1528,6 @@ def export(
             use_distributed_embedding=use_dist_emb,
             input_tile=model_input_tile,
         )
-    elif isinstance(model.model, BaseGenRecModel):
-        # tzrec serves the prompt front-end; the LM rides beside it as
-        # HuggingFace weights for the engine that decodes
-        if config_util.use_dense_ema(
-            pipeline_config.export_config, pipeline_config.train_config
-        ):
-            raise ValueError(
-                "HF export: dcp_to_hf reads <checkpoint>/model, so it cannot "
-                "serve Dense EMA parameters. Set export_config.use_dense_ema to "
-                "false to export the raw weights."
-            )
-        if not checkpoint_path:
-            raise ValueError("HF export: no checkpoint found to convert.")
-        with acc_utils.export_env_scope(
-            use_distributed_embedding=use_dist_emb,
-            input_tile=model_input_tile,
-        ):
-            front_end = InferWrapper(GenRecFrontEnd(model.model))
-        # the front-end carries no backbone: the engine serves the LM from the
-        # HuggingFace weights, so the copy built here is dead weight on every
-        # rank once its config is read
-        lm = model.model.lm
-        backbone_config = model.model.hf_config
-        # the engine runs the LM at the export precision, not in the parameter
-        # dtype training kept its weights in
-        export_dtype = acc_utils.mixed_precision_to_dtype(
-            pipeline_config.export_config.mixed_precision
-        )
-        if export_dtype is not None:
-            backbone_config.dtype = export_dtype
-        generation_config = getattr(lm, "generation_config", None)
-        del model.model.lm, lm
-        export_model(
-            ori_pipeline_config,
-            front_end,
-            checkpoint_path,
-            export_dir,
-            assets=assets,
-            additional_export_config=additional_export_config,
-            use_distributed_embedding=use_dist_emb,
-            input_tile=model_input_tile,
-        )
-        if is_rank_zero:
-            export_hf_assets(
-                checkpoint_path,
-                export_dir,
-                compiled_prompt,
-                backbone_config,
-                generation_config,
-            )
     else:
         export_model(
             ori_pipeline_config,
@@ -2006,11 +2032,10 @@ def predict_checkpoint(
 
     # Build model
     model = _create_model(
-        pipeline_config.model_config,
+        _serving_model_config(pipeline_config.model_config),
         features,
         [],
         compiled_prompt=compiled_prompt,
-        is_inference=True,
     )
     model.set_is_inference(True)
     model = PredictWrapper(

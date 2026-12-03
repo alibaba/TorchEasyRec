@@ -17,7 +17,6 @@ the response; a family subclass owns its forward and decode path.
 slots, exported like any tzrec model beside the LM's HuggingFace weights.
 """
 
-import importlib.util
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -31,7 +30,7 @@ from tzrec.features.feature import BaseFeature
 from tzrec.models.model import BaseModel
 from tzrec.modules.embedding import EmbeddingGroup
 from tzrec.modules.genrec.backbone import create_backbone_ops
-from tzrec.modules.genrec.backbone.base import PARAM_DTYPE, BackboneOps
+from tzrec.modules.genrec.backbone.base import BackboneOps
 from tzrec.modules.prompt_projection import PromptProjection
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
@@ -83,8 +82,6 @@ class BaseGenRecModel(BaseModel):
         labels: data_config label fields.
         sample_weights: optional sample weight fields.
         compiled_prompt: the compiled prompt; required.
-        is_export: build only front-end weights and meta HF export metadata.
-        is_inference: build an HF backbone directly for SID decoding.
     """
 
     def __init__(
@@ -94,8 +91,6 @@ class BaseGenRecModel(BaseModel):
         labels: List[str],
         sample_weights: Optional[List[str]] = None,
         compiled_prompt: Optional[CompiledPrompt] = None,
-        is_export: bool = False,
-        is_inference: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(model_config, features, labels, sample_weights, **kwargs)
@@ -108,47 +103,19 @@ class BaseGenRecModel(BaseModel):
         self._prompt = compiled_prompt
         cfg = self._model_config
 
-        self.lm: nn.Module
-        self._backbone: BackboneOps
-        backbone_path = cfg.hf_model_name_or_path
-        target_vocab_size = self._prompt.sid_space.target_vocab_size
-        if is_export:
-            from tzrec.modules.genrec.backbone.hf import HFPaddedBackboneOps
-
-            self._backbone = HFPaddedBackboneOps(
-                PARAM_DTYPE[cfg.common.lm_parameter_dtype], "eager"
-            )
-            with torch.device("meta"):
-                self.lm = self._backbone.build(backbone_path, target_vocab_size)
-        elif is_inference:
-            common = GenRecModelConfig()
-            common.CopyFrom(cfg.common)
-            common.lm_backend = GenRecModelConfig.HUGGING_FACE
-            common.attn_kernel = self._resolve_hf_inference_attn_kernel(
-                common.attn_kernel
-            )
-            self._backbone = create_backbone_ops(common)
-            self.lm = self._backbone.build(backbone_path, target_vocab_size)
-        else:
-            self._backbone = create_backbone_ops(cfg.common)
-            self.lm = self._backbone.build(backbone_path, target_vocab_size)
+        self._backbone: BackboneOps = create_backbone_ops(cfg.common)
+        self.lm: nn.Module = self._backbone.build(
+            cfg.hf_model_name_or_path, self._prompt.sid_space.target_vocab_size
+        )
         self.init_input()
-
-    @staticmethod
-    def _resolve_hf_inference_attn_kernel(attn_kernel: str) -> str:
-        """Map MCore-only FA3 to an HF-supported kernel for inference decoding."""
-        if attn_kernel != "flash_attention_3":
-            return attn_kernel
-        if importlib.util.find_spec("flash_attn") is not None:
-            return "flash_attention_2"
-        return "sdpa"
 
     def init_input(self) -> None:
         """Build the projected-slot embedding groups and projection modules."""
-        self.embedding_group = EmbeddingGroup(
-            self._features, list(self._prompt.projection_plan.feature_groups)
+        self.embedding_group, self.projections, self._slot_projections = (
+            build_prompt_inputs(
+                self._features, self._prompt, int(self.hf_config.hidden_size)
+            )
         )
-        self.init_projections()
 
     @property
     def is_mcore_backend(self) -> bool:
@@ -168,37 +135,6 @@ class BaseGenRecModel(BaseModel):
     def input_embeddings(self) -> nn.Module:
         """Return the backbone's token embedding lookup."""
         return self._backbone.input_embeddings(self.lm)
-
-    def init_projections(self) -> None:
-        """One module per resolved id, aligned with ``prompt_plan.projected_slots``.
-
-        Slots sharing a ``projection_name`` share a module by reference, so
-        they must agree on ``group_total_dim``.
-        """
-        prompt_plan = self._prompt.prompt_plan
-        projection_plan = self._prompt.projection_plan
-        hidden_size = int(self.hf_config.hidden_size)
-
-        modules_by_id: Dict[str, PromptProjection] = {}
-        in_dims: Dict[str, int] = {}
-        aligned_modules: List[PromptProjection] = []
-        for seg in prompt_plan.projected_slots:
-            module_id = projection_plan.slot_to_module[seg.slot_id]
-            in_dim = self.embedding_group.group_total_dim(seg.name + seg.output_key)
-            if module_id not in modules_by_id:
-                modules_by_id[module_id] = PromptProjection(
-                    projection_plan.projections[module_id], in_dim, hidden_size
-                )
-                in_dims[module_id] = in_dim
-            elif in_dims[module_id] != in_dim:
-                raise ValueError(
-                    f"prompt slots sharing projection_name [{module_id}] have "
-                    f"different group dims ({in_dims[module_id]} vs "
-                    f"{in_dim}); they cannot share a module."
-                )
-            aligned_modules.append(modules_by_id[module_id])
-        self.projections = nn.ModuleDict(modules_by_id)
-        self._slot_projections = aligned_modules
 
     def hf_backbone(self) -> nn.Module:
         """The HF module decode, export, and checkpointing reach for."""
@@ -285,6 +221,39 @@ class BaseGenRecModel(BaseModel):
         )
 
 
+def build_prompt_inputs(
+    features: List[BaseFeature],
+    compiled_prompt: CompiledPrompt,
+    hidden_size: int,
+) -> Tuple[EmbeddingGroup, nn.ModuleDict, List[PromptProjection]]:
+    """Build projected-slot ``EmbeddingGroup`` and ``PromptProjection`` modules."""
+    embedding_group = EmbeddingGroup(
+        features, list(compiled_prompt.projection_plan.feature_groups)
+    )
+    prompt_plan = compiled_prompt.prompt_plan
+    projection_plan = compiled_prompt.projection_plan
+
+    modules_by_id: Dict[str, PromptProjection] = {}
+    in_dims: Dict[str, int] = {}
+    aligned_modules: List[PromptProjection] = []
+    for seg in prompt_plan.projected_slots:
+        module_id = projection_plan.slot_to_module[seg.slot_id]
+        in_dim = embedding_group.group_total_dim(seg.name + seg.output_key)
+        if module_id not in modules_by_id:
+            modules_by_id[module_id] = PromptProjection(
+                projection_plan.projections[module_id], in_dim, hidden_size
+            )
+            in_dims[module_id] = in_dim
+        elif in_dims[module_id] != in_dim:
+            raise ValueError(
+                f"prompt slots sharing projection_name [{module_id}] have "
+                f"different group dims ({in_dims[module_id]} vs "
+                f"{in_dim}); they cannot share a module."
+            )
+        aligned_modules.append(modules_by_id[module_id])
+    return embedding_group, nn.ModuleDict(modules_by_id), aligned_modules
+
+
 def project_slots(
     embedding_group: EmbeddingGroup,
     prompt_plan: PromptPlan,
@@ -332,8 +301,49 @@ class GenRecFrontEnd(nn.Module):
     """
 
     def __init__(self, model: BaseGenRecModel) -> None:
+        self._init_front_end(
+            model.embedding_group,
+            model.projections,
+            list(model._slot_projections),
+            model._prompt,
+            list(model.features),
+            int(model.hf_config.hidden_size),
+        )
+
+    @classmethod
+    def from_config(
+        cls,
+        features: List[BaseFeature],
+        compiled_prompt: CompiledPrompt,
+        hidden_size: int,
+    ) -> "GenRecFrontEnd":
+        """Build the export front-end directly without instantiating an LM."""
+        embedding_group, projections, slot_projections = build_prompt_inputs(
+            features, compiled_prompt, hidden_size
+        )
+        embedding_group.set_is_inference(True)
+        front_end = cls.__new__(cls)
+        front_end._init_front_end(
+            embedding_group,
+            projections,
+            slot_projections,
+            compiled_prompt,
+            list(features),
+            hidden_size,
+        )
+        return front_end
+
+    def _init_front_end(
+        self,
+        embedding_group: EmbeddingGroup,
+        projections: nn.ModuleDict,
+        slot_projections: List[PromptProjection],
+        compiled_prompt: CompiledPrompt,
+        features: List[BaseFeature],
+        hidden_size: int,
+    ) -> None:
         super().__init__()
-        if model._prompt.prompt_plan.response_type is not ResponseType.SID_CODES:
+        if compiled_prompt.prompt_plan.response_type is not ResponseType.SID_CODES:
             raise ValueError(
                 "the genrec front-end is exported for SID decoding; a "
                 "response_type TOKEN_IDS model has no token-response serving "
@@ -351,12 +361,12 @@ class GenRecFrontEnd(nn.Module):
                 "USE_DISTRIBUTED_EMBEDDING=1 for AOT, or unset ENABLE_AOT / "
                 "ENABLE_TRT / USE_RTP."
             )
-        self.embedding_group = model.embedding_group
-        self.projections = model.projections
-        self._slot_projections = list(model._slot_projections)
-        self._prompt = model._prompt
-        self._features = list(model.features)
-        self._hidden_size = int(model.lm.config.hidden_size)
+        self.embedding_group = embedding_group
+        self.projections = projections
+        self._slot_projections = slot_projections
+        self._prompt = compiled_prompt
+        self._features = features
+        self._hidden_size = hidden_size
 
     @property
     def features(self) -> List[BaseFeature]:

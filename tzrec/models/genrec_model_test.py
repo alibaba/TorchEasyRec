@@ -21,7 +21,7 @@ from torchrec import KeyedJaggedTensor
 from transformers import AutoModelForCausalLM
 
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
-from tzrec.main import _create_model
+from tzrec.main import _create_model, _serving_model_config
 from tzrec.models.genrec_model import (
     SLOT_EMBEDS,
     GenRecFrontEnd,
@@ -117,43 +117,26 @@ class BaseGenRecModelTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs a compiled prompt"):
             _create_model(model_config, [], ["answer"], compiled_prompt=None)
 
-    def test_is_export_builds_meta_hf_skeleton_under_mcore_config(self) -> None:
-        model, _ = create_genrec_test_model(
-            self.test_dir,
-            lm_backend=GenRecModelConfig.MEGATRON_CORE,
-            is_export=True,
-        )
-        self.assertFalse(model.is_mcore_backend)
-        self.assertEqual(next(model.lm.parameters()).device.type, "meta")
+    def test_serving_model_config_normalizes_mcore_and_fa3_to_hf(self) -> None:
+        model_config = ModelConfig()
+        common = model_config.genrec_causal_lm_model.common
+        common.lm_backend = GenRecModelConfig.MEGATRON_CORE
+        common.attn_kernel = "flash_attention_3"
 
-    def test_is_inference_builds_hf_backbone_with_attn_fallback_under_mcore_config(
-        self,
-    ) -> None:
         with mock.patch("importlib.util.find_spec", return_value=None):
-            model, _ = create_genrec_test_model(
-                self.test_dir,
-                lm_backend=GenRecModelConfig.MEGATRON_CORE,
-                attn_kernel="flash_attention_3",
-                is_inference=True,
-            )
-        self.assertFalse(model.is_mcore_backend)
-        self.assertIs(model.hf_backbone(), model.lm)
-        self.assertEqual(model.lm.config._attn_implementation, "sdpa")
-
-        with (
-            mock.patch("importlib.util.find_spec", return_value=object()),
-            mock.patch.object(
-                AutoModelForCausalLM, "from_config", return_value=self.model.lm
-            ) as from_config,
-        ):
-            create_genrec_test_model(
-                self.test_dir,
-                lm_backend=GenRecModelConfig.MEGATRON_CORE,
-                attn_kernel="flash_attention_3",
-                is_inference=True,
-            )
+            sdpa_cfg = _serving_model_config(model_config)
         self.assertEqual(
-            from_config.call_args.kwargs["attn_implementation"], "flash_attention_2"
+            sdpa_cfg.genrec_causal_lm_model.common.lm_backend,
+            GenRecModelConfig.HUGGING_FACE,
+        )
+        self.assertEqual(sdpa_cfg.genrec_causal_lm_model.common.attn_kernel, "sdpa")
+        # Original config stays untouched.
+        self.assertEqual(common.lm_backend, GenRecModelConfig.MEGATRON_CORE)
+
+        with mock.patch("importlib.util.find_spec", return_value=object()):
+            fa2_cfg = _serving_model_config(model_config)
+        self.assertEqual(
+            fa2_cfg.genrec_causal_lm_model.common.attn_kernel, "flash_attention_2"
         )
 
     @parameterized.expand(
@@ -404,7 +387,7 @@ class BaseGenRecModelTest(unittest.TestCase):
         from tzrec.optim.ema import DenseEMA
         from tzrec.utils.checkpoint_util import restore_model, save_model
 
-        init_single_rank_nccl_pg(self, self.test_dir)
+        init_single_rank_nccl_pg(self)
 
         def _build(backend):
             model, _ = self._projected_model(
@@ -586,6 +569,14 @@ class GenRecFrontEndTest(unittest.TestCase):
         self.assertTrue(any(n.startswith("model.embedding_group.") for n in names))
         self.assertTrue(any(n.startswith("model.projections.") for n in names))
         self.assertFalse(any(".lm." in n for n in names))
+
+        from_cfg = GenRecFrontEnd.from_config(
+            self.model.features,
+            self.compiled_prompt,
+            int(self.model.hf_config.hidden_size),
+        )
+        self.assertTrue(from_cfg.embedding_group._is_inference)
+        self.assertEqual(set(ScriptWrapper(from_cfg).state_dict()), names)
 
     def test_front_end_traces_and_scripts(self) -> None:
         """The assembler is an FX leaf, so the export's trace-then-script works."""

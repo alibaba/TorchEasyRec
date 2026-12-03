@@ -79,9 +79,8 @@ mcore_unavailable: Tuple[bool, str] = (
 )
 
 
-def init_single_rank_nccl_pg(test_case: Any, test_dir: Optional[str] = None) -> None:
+def init_single_rank_nccl_pg(test_case: Any) -> None:
     """Initialize a 1-rank NCCL process group for single-GPU tests if absent."""
-    del test_dir
     if not torch.distributed.is_initialized():
         torch.distributed.init_process_group(
             "nccl",
@@ -540,8 +539,6 @@ def create_genrec_test_model(
     response_type: Optional[str] = None,
     response_max_length: int = 0,
     tie_word_embeddings: bool = False,
-    is_export: bool = False,
-    is_inference: bool = False,
 ) -> Tuple[BaseModel, CompiledPrompt]:
     """Build a GenRecCausalLMModel over a tiny backbone and a compiled prompt.
 
@@ -568,8 +565,6 @@ def create_genrec_test_model(
             config default when None.
         response_max_length (int): ceiling of a TOKEN_IDS response.
         tie_word_embeddings (bool): share the backbone input and output weights.
-        is_export (bool): build the export metadata and front end.
-        is_inference (bool): build the inference backbone.
 
     Returns:
         Tuple[BaseModel, CompiledPrompt]: the model and the prompt it was built on.
@@ -610,7 +605,5 @@ def create_genrec_test_model(
             features,
             ["answer"],
             compiled_prompt=compiled_prompt,
-            is_export=is_export,
-            is_inference=is_inference,
         )
     return model, compiled_prompt

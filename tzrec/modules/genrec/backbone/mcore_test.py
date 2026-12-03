@@ -139,7 +139,7 @@ class MCoreBackboneGpuTest(unittest.TestCase):
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, self.test_dir, True)
-        init_single_rank_nccl_pg(self, self.test_dir)
+        init_single_rank_nccl_pg(self)
 
     def test_load_pretrained_update_and_hf_round_trip(self) -> None:
         from megatron.core.transformer.transformer_config import TransformerConfig
