@@ -227,7 +227,7 @@ model_config {
 
 `common.lm_train_mode` 控制 LM 参数的更新范围：`FULL`（默认）更新全部参数；`NEW_TOKENS_ONLY` 冻结 LM 骨干与原始词表行 `[0, base_vocab_size)`，仅更新新增 token 行 `[base_vocab_size, target_vocab_size)`。投影层与稀疏 embedding 不受影响，仍正常训练。旧词表行的梯度在每步更新前被丢弃、权重在每步后恢复，因此可配合 AdamW weight decay、梯度裁剪、梯度累积、GradScaler、DenseEMA 以及断点续训使用。
 
-阶段式训练使用两个独立作业：Stage 1 配置 `lm_train_mode: NEW_TOKENS_ONLY`，让新增 SID token 的嵌入适配目标任务；Stage 2 将配置改为 `lm_train_mode: FULL`，通过 `--fine_tune_checkpoint <Stage 1 输出目录>/train --ignore_restore_optimizer` 从 Stage 1 的 DCP 权重继续全参训练，无需导出或转换权重。从 `fine_tune_checkpoint` 恢复时学习率调度默认从头开始。
+阶段式训练使用两个独立作业：Stage 1 配置 `lm_train_mode: NEW_TOKENS_ONLY`，让新增 SID token 的嵌入适配目标任务；Stage 2 将配置改为 `lm_train_mode: FULL`，通过 `--fine_tune_checkpoint <Stage 1 的 model_dir> --ignore_restore_optimizer` 从 Stage 1 的 DCP 权重继续全参训练，无需导出或转换权重。从 `fine_tune_checkpoint` 恢复时学习率调度默认从头开始。
 
 #### 长度配置
 
