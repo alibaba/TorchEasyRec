@@ -149,7 +149,7 @@ grad_scaler {
 }
 ```
 
-- gradient_accumulation_steps: **梯度累计**，累计gradient_accumulation_steps步梯度更新参数，适用于batch_size小的情况，默认为0，不开启
+- gradient_accumulation_steps: 每累积指定步数的梯度后更新稠密参数，默认值 0 表示关闭。若在累积过程中保存 checkpoint，续训会恢复未应用的梯度、累积进度和 AMP 缩放状态。旧 checkpoint 缺少这些状态时，续训从新的累积窗口开始。
 
 - grad_clipping: **稠密梯度裁剪**，用于防止稠密参数梯度爆炸，默认不开启
 

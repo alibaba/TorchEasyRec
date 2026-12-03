@@ -713,15 +713,10 @@ class MainTest(unittest.TestCase):
         loader = mock.Mock()
         loader.get_iterator.side_effect = lambda: iter(range(next(pass_sizes)))
         batch = SimpleNamespace(checkpoint_info=None, data_timestamp=-1.0)
-        warming_up = ckpt_path is not None and not ignore_optimizer
 
         def progress(iterator):
-            nonlocal warming_up
             next(iterator)
-            if warming_up:
-                warming_up = False
-            else:
-                used_lrs.append(optimizer.param_groups[0]["lr"])
+            used_lrs.append(optimizer.param_groups[0]["lr"])
             optimizer.step()
             return {"loss": parameter.detach().sum()}, {}, batch
 

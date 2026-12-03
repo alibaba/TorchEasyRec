@@ -9,7 +9,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import shutil
 import unittest
+from unittest import mock
 
 import torch
 from fbgemm_gpu.split_embedding_configs import EmbOptimType
@@ -24,7 +26,8 @@ from parameterized import param, parameterized
 from torchrec.optim import KeyedOptimizerWrapper
 
 from tzrec.optim.optimizer import TZRecOptimizer, set_sparse_init_accumulator_value
-from tzrec.utils.test_util import parameterized_name_func
+from tzrec.utils import checkpoint_util
+from tzrec.utils.test_util import make_test_dir, parameterized_name_func
 
 
 class TZRecOptimizerTest(unittest.TestCase):
@@ -62,6 +65,42 @@ class TZRecOptimizerTest(unittest.TestCase):
         torch.testing.assert_close(param_1, torch.tensor([0.9980, 1.9960]))
         optimizer.zero_grad()
         torch.testing.assert_close(param_1.grad, None)
+
+    @parameterized.expand(
+        [("first", 1), ("later", 3), ("boundary", 4)], name_func=parameterized_name_func
+    )
+    def test_resume_accumulation(self, name, stop):
+        def build():
+            model = torch.nn.Linear(1, 1, bias=False)
+            inner = KeyedOptimizerWrapper(
+                dict(model.named_parameters()),
+                lambda ps: torch.optim.AdamW(ps, lr=0.02),
+            )
+            scaler = torch.amp.GradScaler("cpu", init_scale=4.0, growth_interval=1)
+            optimizer = TZRecOptimizer(
+                inner, scaler, gradient_accumulation_steps=2, dense_optimizers=(inner,)
+            )
+            return model, optimizer, scaler
+
+        def train(model, optimizer, scaler, start, end):
+            for i in range(start, end):
+                optimizer.zero_grad()
+                loss = model(torch.tensor([[float(i + 1)]])).sum()
+                scaler.scale(loss / 2).backward()
+                optimizer.step()
+
+        root = make_test_dir()
+        self.addCleanup(shutil.rmtree, root)
+        model, optimizer, scaler = build()
+        train(model, optimizer, scaler, 0, stop)
+        resumed, opt, new_scaler = build()
+        with mock.patch.object(checkpoint_util, "has_dynamicemb", False):
+            checkpoint_util.save_model(root, model, optimizer)
+            checkpoint_util.restore_model(root, resumed, opt)
+        train(model, optimizer, scaler, stop, 6)
+        train(resumed, opt, new_scaler, stop, 6)
+        torch.testing.assert_close(resumed.weight, model.weight, rtol=0, atol=0)
+        self.assertEqual(new_scaler.state_dict(), scaler.state_dict())
 
 
 class SparseInitAccumulatorValueTest(unittest.TestCase):

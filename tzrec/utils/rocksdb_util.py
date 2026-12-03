@@ -400,8 +400,8 @@ class RocksDBRuntime:
     def reset_for_import(self, model: nn.Module) -> None:
         """Start RocksDB tables from a fresh empty DB before ``DynamicEmbLoad``.
 
-        Empties the GPU caches first: rows touched before the restore (the
-        optimizer warm-up step) must not be written back into the new DB.
+        Clear GPU caches first so previously cached rows cannot overwrite
+        the imported values.
         """
         groups = rocksdb_modules(model)
         if not groups:
