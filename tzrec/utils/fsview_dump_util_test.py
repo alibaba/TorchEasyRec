@@ -1983,6 +1983,51 @@ class FsviewDumpUtilTest(unittest.TestCase):
             {1: 10, 2: 220, 3: 30, 4: 40, 5: 50, 9: 990},
         )
 
+    def test_clone_view_preserves_distinct_loading_client_and_closes_sessions(
+        self,
+    ) -> None:
+        from feature_store_py.fs_dynamic_embedding_feature_view import (
+            DynamicEmbeddingFeatureView,
+        )
+        from feature_store_py.utils.featuredb_utils import FeatureDBClient
+
+        main_client = FeatureDBClient(endpoint="http://main-fdb:8080", token="t_main")
+        load_client = FeatureDBClient(
+            endpoint="http://privatelink-fdb:8080", token="t_load"
+        )
+        base_view = DynamicEmbeddingFeatureView(
+            feature_view_id="1",
+            feature_view_name="fv_pl",
+            database_name="db",
+            schema_name="sc",
+            table_name="tbl",
+            featuredb_client=main_client,
+            pk_field="embedding_name",
+            sk_field="key_id",
+            embedding_field="embedding",
+            additional_fields={"score": "INT64"},
+            featuredb_loading_client=load_client,
+        )
+        try:
+            with fsview_dump_util._WorkerViewPool(base_view, 900) as pool:
+                cloned = pool.get()
+                self.assertIsNot(cloned._featuredb_client, main_client)
+                self.assertIsNot(cloned._featuredb_loading_client, load_client)
+                self.assertIsNot(
+                    cloned._featuredb_loading_client, cloned._featuredb_client
+                )
+                self.assertEqual(
+                    cloned._featuredb_client._endpoint, "http://main-fdb:8080"
+                )
+                self.assertEqual(
+                    cloned._featuredb_loading_client._endpoint,
+                    "http://privatelink-fdb:8080",
+                )
+                self.assertEqual(cloned._featuredb_loading_client._timeout, 900)
+                self.assertEqual(len(pool._sessions), 2)
+        finally:
+            fsview_dump_util._close_view_session(base_view)
+
 
 if __name__ == "__main__":
     unittest.main()

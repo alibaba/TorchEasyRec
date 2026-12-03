@@ -14,6 +14,7 @@
 import contextlib
 import copy
 import datetime
+import inspect
 import json
 import os
 import re
@@ -772,11 +773,20 @@ def _resolve_sparse_contract(
     return base_emb_meta, base_feat_meta, table_specs, [], [], False
 
 
+def _iter_view_sessions(view: Any) -> Iterator[Any]:
+    """Yield unique underlying FeatureDB HTTP sessions attached to *view*."""
+    seen: set[int] = set()
+    for attr in ("_featuredb_client", "_featuredb_loading_client"):
+        client = getattr(view, attr, None)
+        session = getattr(client, "_session", None)
+        if session is not None and id(session) not in seen:
+            seen.add(id(session))
+            yield session
+
+
 def _close_view_session(view: Any) -> None:
-    """Close the underlying FeatureDB HTTP session on *view*, if present."""
-    fdb_client = getattr(view, "_featuredb_client", None)
-    session = getattr(fdb_client, "_session", None)
-    if session is not None:
+    """Close underlying FeatureDB HTTP sessions on *view*, if present."""
+    for session in _iter_view_sessions(view):
         with contextlib.suppress(Exception):
             session.close()
 
@@ -845,7 +855,7 @@ def _open_feature_view(
     if not hasattr(view, "get_shard_count") or not hasattr(view, "iterate_features"):
         raise RuntimeError(
             "feature_store_py does not support get_shard_count()/iterate_features(); "
-            "install feature_store_py >= 2.2.15.dev1"
+            "install feature_store_py >= 2.2.16.dev1"
         )
 
     actual_type = (
@@ -881,11 +891,10 @@ class _WorkerViewPool:
         view = getattr(self._local, "view", None)
         if view is None:
             view = _clone_view_for_worker(self._base_view, self._read_timeout_secs)
-            fdb_client = getattr(view, "_featuredb_client", None)
-            session = getattr(fdb_client, "_session", None)
-            if session is not None:
+            new_sessions = list(_iter_view_sessions(view))
+            if new_sessions:
                 with self._lock:
-                    self._sessions.append(session)
+                    self._sessions.extend(new_sessions)
             self._local.view = view
         return view
 
@@ -956,15 +965,25 @@ def _clone_view_for_worker(view: Any, read_timeout_secs: int) -> Any:
     )
     from feature_store_py.utils.featuredb_utils import FeatureDBClient
 
-    timeout = max(int(getattr(fdb_client, "_timeout", 30)), int(read_timeout_secs))
-    retry_count = int(getattr(fdb_client, "_retry_count", 3))
-    worker_client = FeatureDBClient(
-        endpoint=fdb_client._endpoint,
-        token=getattr(fdb_client, "_token", None),
-        timeout=timeout,
-        retry_count=retry_count,
+    def _clone_fdb_client(src_client: Any) -> Any:
+        timeout = max(int(getattr(src_client, "_timeout", 30)), int(read_timeout_secs))
+        retry_count = int(getattr(src_client, "_retry_count", 3))
+        cloned_client = FeatureDBClient(
+            endpoint=src_client._endpoint,
+            token=getattr(src_client, "_token", None),
+            timeout=timeout,
+            retry_count=retry_count,
+        )
+        cloned_client._auth_signature = getattr(src_client, "_auth_signature", None)
+        return cloned_client
+
+    worker_client = _clone_fdb_client(fdb_client)
+    loading_client = getattr(view, "_featuredb_loading_client", None)
+    worker_loading_client = (
+        _clone_fdb_client(loading_client)
+        if loading_client is not None and loading_client is not fdb_client
+        else worker_client
     )
-    worker_client._auth_signature = getattr(fdb_client, "_auth_signature", None)
     additional_fields = getattr(view, "additional_fields", None)
     view_kwargs: Dict[str, Any] = {
         "feature_view_id": view.feature_view_id,
@@ -984,6 +1003,12 @@ def _clone_view_for_worker(view: Any, read_timeout_secs: int) -> Any:
     }
     if additional_fields:
         view_kwargs["additional_fields"] = additional_fields
+    if (
+        worker_loading_client is not worker_client
+        and "featuredb_loading_client"
+        in inspect.signature(DynamicEmbeddingFeatureView).parameters
+    ):
+        view_kwargs["featuredb_loading_client"] = worker_loading_client
     return DynamicEmbeddingFeatureView(**view_kwargs)
 
 
