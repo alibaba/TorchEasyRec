@@ -39,7 +39,7 @@ from tzrec.prompt.assembler import (
     MAX_SEQLEN,
     RESPONSE_LENGTHS,
 )
-from tzrec.prompt.types import CompiledPrompt, ResponseType
+from tzrec.prompt.types import CompiledPrompt, ResponseType, SlotSeg
 from tzrec.protos.model_pb2 import ModelConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 
@@ -197,20 +197,29 @@ class GenRecCausalLMModel(BaseGenRecModel):
         self._capped_widths = resolve_beam_config(common, space.codebook)
 
     def set_is_inference(self, is_inference: bool) -> None:
-        """Refuse inference for a token response, which has no decode path.
+        """Refuse inference for a token response or a pre-tokenized prompt slot.
 
         Args:
             is_inference: whether the model is entering inference.
 
         Raises:
-            ValueError: a TOKEN_IDS response is set to inference. Every export
-                and predict entry point flips this flag before wrapping, so
-                the refusal lands before any artifact is written.
+            ValueError: a TOKEN_IDS response or an input_type TOKEN_IDS body
+                slot is set to inference. Every export and predict entry point
+                flips this flag before wrapping, so the refusal lands before
+                any artifact is written.
         """
         if is_inference and self._response_type is not ResponseType.SID_CODES:
             raise ValueError(
                 "token response inference is not implemented; a response_type "
                 "TOKEN_IDS model supports training and evaluation only."
+            )
+        if is_inference and any(
+            isinstance(seg, SlotSeg) and seg.is_token_ids
+            for seg in self._prompt.prompt_plan.segments
+        ):
+            raise ValueError(
+                "pre-tokenized prompt inference is not implemented; an "
+                "input_type TOKEN_IDS model supports training and evaluation only."
             )
         super().set_is_inference(is_inference)
 

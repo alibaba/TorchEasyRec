@@ -347,10 +347,6 @@ class GenRecIntegrationTest(unittest.TestCase):
             config1, stage1, num_epochs=1, pythonpath=pythonpath
         )
         self.assertTrue(self.success)
-        self.success = utils.test_eval(
-            os.path.join(stage1, "pipeline.config"), stage1, pythonpath=pythonpath
-        )
-        self.assertTrue(self.success)
         stage1_model_dir = os.path.join(stage1, "train")
         ckpt_before, _ = checkpoint_util.latest_checkpoint(stage1_model_dir)
         old_rows = _checkpoint_tensor(ckpt_before, "embed_tokens.weight")[

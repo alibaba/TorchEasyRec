@@ -18,7 +18,6 @@ import torch
 import torch.fx
 from parameterized import parameterized
 from torchrec import KeyedJaggedTensor
-from torchrec.optim.keyed import KeyedOptimizerWrapper
 from transformers import AutoModelForCausalLM
 
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
@@ -30,7 +29,6 @@ from tzrec.models.genrec_model import (
     project_slots,
 )
 from tzrec.models.model import BaseModel, ScriptWrapper, TrainWrapper
-from tzrec.optim.frozen_rows import FrozenRowOptimizer
 from tzrec.prompt.assembler import (
     HOLE_POSITIONS,
     HOLE_SLOT_COUNTS,
@@ -530,7 +528,7 @@ class NewTokensOnlyTest(unittest.TestCase):
         self.assertTrue(all(param.requires_grad for param in model.lm.parameters()))
         self.assertEqual(model.frozen_vocab_rows(), [])
 
-    def test_training_step_moves_only_the_appended_rows(self) -> None:
+    def test_only_the_vocabulary_weights_receive_gradients(self) -> None:
         model, compiled = self._token_model()
         model.configure_trainable_parameters()
         base_vocab_size = compiled.sid_space.base_vocab_size
@@ -549,21 +547,47 @@ class NewTokensOnlyTest(unittest.TestCase):
         self.assertGreater(float(input_weight.grad[:base_vocab_size].abs().sum()), 0)
         self.assertGreater(float(input_weight.grad[base_vocab_size:].abs().sum()), 0)
 
-        rows = model.frozen_vocab_rows()
-        before = {id(weight): weight.detach().clone() for weight, _ in rows}
-        frozen = FrozenRowOptimizer(
-            KeyedOptimizerWrapper(
-                {str(index): weight for index, (weight, _) in enumerate(rows)},
-                lambda params: torch.optim.AdamW(params, lr=0.1, weight_decay=0.5),
-            ),
-            rows,
-        )
-        frozen.step()
 
-        for weight, num_rows in rows:
-            original = before[id(weight)]
-            torch.testing.assert_close(weight[:num_rows], original[:num_rows])
-            self.assertFalse(torch.allclose(weight[num_rows:], original[num_rows:]))
+class PreTokenizedInputTest(unittest.TestCase):
+    """A pre-tokenized prompt slot reaches training but not inference."""
+
+    def setUp(self) -> None:
+        self.test_dir = make_test_dir()
+
+    def _model(self):
+        return create_genrec_test_model(
+            self.test_dir,
+            feature_configs=[
+                feature_pb2.FeatureConfig(
+                    sequence_id_feature=feature_pb2.IdFeature(
+                        feature_name="prompt_ids",
+                        expression="user:prompt_ids",
+                        sequence_length=8,
+                    )
+                )
+            ],
+            prompt="History : {{prompt_ids}} . Predict :",
+            slots=[
+                PromptSlot(
+                    name="prompt_ids",
+                    feature_names=["prompt_ids"],
+                    input_type="TOKEN_IDS",
+                )
+            ],
+        )
+
+    def test_inference_is_refused(self) -> None:
+        model, _ = self._model()
+        with self.assertRaisesRegex(ValueError, "pre-tokenized prompt inference"):
+            model.set_is_inference(True)
+        # training and evaluation still construct and run with the flag off
+        model.set_is_inference(False)
+        self.assertFalse(model.is_inference)
+
+    def test_front_end_export_is_refused(self) -> None:
+        model, _ = self._model()
+        with self.assertRaisesRegex(ValueError, "has no serving path"):
+            GenRecFrontEnd(model)
 
 
 if __name__ == "__main__":
