@@ -105,8 +105,8 @@ class HfExportUtilTest(unittest.TestCase):
                 None,
             ),
         ]
-        with mock.patch.object(lm_checkpoint_util, "FileSystemReader") as reader:
-            metadata = reader.return_value.read_metadata.return_value
+        with mock.patch.object(lm_checkpoint_util, "_storage_setup") as storage_setup:
+            metadata = storage_setup.return_value.read_metadata.return_value
             for keys, expected in cases:
                 with self.subTest(keys=keys):
                     metadata.state_dict_metadata = dict.fromkeys(keys)
@@ -157,7 +157,7 @@ class HfExportUtilTest(unittest.TestCase):
         reader = mock.MagicMock()
         reader.read_metadata.return_value.state_dict_metadata = dict.fromkeys(keys)
         patched = mock.patch.object(
-            lm_checkpoint_util, "FileSystemReader", return_value=reader
+            lm_checkpoint_util, "_storage_setup", return_value=reader
         )
         with patched, self.assertRaisesRegex(RuntimeError, "Refusing to write"):
             dcp_to_hf(ckpt_dir, self.out_dir, self.lm.config)
@@ -165,15 +165,25 @@ class HfExportUtilTest(unittest.TestCase):
     def test_dcp_to_hf_loads_only_the_backbone_keys(self) -> None:
         """The rest of a genrec checkpoint is the sparse tables; never read them."""
         ckpt_dir = self._save_ckpt()
-        with mock.patch.object(
-            lm_checkpoint_util,
-            "_load_state_dict_from_keys",
-            wraps=lm_checkpoint_util._load_state_dict_from_keys,
-        ) as load:
+        with (
+            mock.patch.object(
+                lm_checkpoint_util,
+                "_storage_setup",
+                wraps=lm_checkpoint_util._storage_setup,
+            ) as storage_setup,
+            mock.patch.object(
+                lm_checkpoint_util,
+                "_load_state_dict",
+                wraps=lm_checkpoint_util._load_state_dict,
+            ) as load_sd,
+        ):
             dcp_to_hf(ckpt_dir, self.out_dir, self.lm.config)
-        load.assert_called_once_with(
+        self.assertGreaterEqual(storage_setup.call_count, 2)
+        load_sd.assert_called_once()
+        self.assertTrue(load_sd.call_args.kwargs["no_dist"])
+        self.assertEqual(
+            load_sd.call_args.kwargs["planner"].keys,
             {"model.lm." + k for k in self.lm.state_dict()},
-            checkpoint_id=os.path.join(ckpt_dir, "model"),
         )
 
     def test_dcp_to_hf_refuses_a_mismatched_architecture(self) -> None:

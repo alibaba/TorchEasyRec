@@ -11,12 +11,27 @@
 
 """Read HF or MCore backbone weights for checkpoint restore and HF export."""
 
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Dict, Iterable, Optional, Set, Tuple
 
 import torch
-from torch.distributed.checkpoint import FileSystemReader
-from torch.distributed.checkpoint.state_dict_loader import _load_state_dict_from_keys
+from torch.distributed.checkpoint.default_planner import _EmptyStateDictLoadPlanner
+from torch.distributed.checkpoint.state_dict_loader import (
+    _load_state_dict,
+    _storage_setup,
+)
 from transformers import AutoModelForCausalLM, PretrainedConfig
+
+
+def _load_keys(path: str, keys: Set[str]) -> Dict[str, torch.Tensor]:
+    """Read selected DCP keys locally without distributed collectives."""
+    state: Dict[str, torch.Tensor] = {}
+    _load_state_dict(
+        state,
+        storage_reader=_storage_setup(None, path, reader=True),
+        no_dist=True,
+        planner=_EmptyStateDictLoadPlanner(keys=keys),
+    )
+    return state
 
 
 class LMCheckpoint:
@@ -25,7 +40,8 @@ class LMCheckpoint:
     def __init__(self, path: str, config: PretrainedConfig) -> None:
         self.path = path
         self.config = config
-        self.metadata = FileSystemReader(path).read_metadata().state_dict_metadata
+        reader = _storage_setup(None, path, reader=True)
+        self.metadata = reader.read_metadata().state_dict_metadata
         with torch.device("meta"):
             model = AutoModelForCausalLM.from_config(config)
         self.hf_shapes = {k: tuple(v.shape) for k, v in model.state_dict().items()}
@@ -78,9 +94,7 @@ class LMCheckpoint:
                 f"{drifted[:3]} as (key, config shape, checkpoint shape). "
                 "Refusing to write a partially-loaded HF model."
             )
-        state = _load_state_dict_from_keys(
-            set(key_map.values()), checkpoint_id=self.path
-        )
+        state = _load_keys(self.path, set(key_map.values()))
         return {key: state[ck] for key, ck in key_map.items()}
 
     def load_hf(self) -> Dict[str, torch.Tensor]:
