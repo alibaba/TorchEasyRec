@@ -27,7 +27,7 @@ from transformers import (
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
 from tzrec.modules.genrec import shared_prefix_attention
-from tzrec.modules.genrec.backbone.base import BackboneOps
+from tzrec.modules.genrec.backbone.base_backbone import BackboneOps
 from tzrec.modules.genrec.shared_prefix_attention import (
     SharedPrefixLayout,
     packed_position_ids,

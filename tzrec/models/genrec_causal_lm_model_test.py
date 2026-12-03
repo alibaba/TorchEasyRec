@@ -23,7 +23,8 @@ from tzrec.models.genrec_causal_lm_model import (
     GenRecCausalLMModel,
     generate_codes,
 )
-from tzrec.modules.genrec.backbone.hf import HFVarlenBackboneOps
+from tzrec.modules.genrec.backbone.hf_backbone import HFVarlenBackboneOps
+from tzrec.modules.genrec.shared_prefix_attention import build_shared_prefix_layout
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     INPUT_IDS,
@@ -320,14 +321,12 @@ class LayoutInvarianceTest(unittest.TestCase):
         return model.to(device).eval(), compiled_prompt
 
     def test_layout_of_two_targets_one_target_and_none(self) -> None:
-        model, _ = self._eval_model(
-            "qwen2", "sdpa", torch.device("cpu"), GenRecModelConfig.FP32
-        )
         # rows: 2-token prompt + 2 SIDs, 4-token prompt + 1 SID, 3-token prompt
-        layout = model._build_multi_target_sid_layout(
+        layout = build_shared_prefix_layout(
             torch.tensor([0, 8, 15, 18], dtype=torch.int32),
             torch.tensor([6, 3, 0]),
             num_tokens=18,
+            num_levels=3,
         )
         self.assertEqual(
             layout.position_ids.tolist(),

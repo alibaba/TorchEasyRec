@@ -18,7 +18,7 @@ from unittest import mock
 import torch
 
 from tzrec.modules.genrec.backbone import create_backbone_ops
-from tzrec.modules.genrec.backbone.hf import (
+from tzrec.modules.genrec.backbone.hf_backbone import (
     HFPaddedBackboneOps,
     HFVarlenBackboneOps,
     _padded_sdpa_attention,
@@ -45,7 +45,7 @@ class HFBackboneOpsTest(unittest.TestCase):
 
     def test_padded_sdpa_attention_disables_cudnn(self) -> None:
         with mock.patch(
-            "tzrec.modules.genrec.backbone.hf.sdpa_attention_forward",
+            "tzrec.modules.genrec.backbone.hf_backbone.sdpa_attention_forward",
             side_effect=lambda *args, **kwargs: torch.backends.cuda.cudnn_sdp_enabled(),
         ):
             self.assertFalse(_padded_sdpa_attention())

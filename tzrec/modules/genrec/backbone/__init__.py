@@ -11,7 +11,7 @@
 
 """Factory for GenRec backbone strategy objects with lazy backend imports."""
 
-from tzrec.modules.genrec.backbone.base import PARAM_DTYPE, BackboneOps
+from tzrec.modules.genrec.backbone.base_backbone import PARAM_DTYPE, BackboneOps
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 
 
@@ -19,11 +19,11 @@ def create_backbone_ops(common: GenRecModelConfig) -> BackboneOps:
     """Build the stateless ``BackboneOps`` matching ``common``."""
     param_dtype = PARAM_DTYPE[common.lm_parameter_dtype]
     if common.lm_backend == GenRecModelConfig.MEGATRON_CORE:
-        from tzrec.modules.genrec.backbone.mcore import MCoreBackboneOps
+        from tzrec.modules.genrec.backbone.mcore_backbone import MCoreBackboneOps
 
         return MCoreBackboneOps(param_dtype, common.attn_kernel, common.mcore)
 
-    from tzrec.modules.genrec.backbone.hf import (
+    from tzrec.modules.genrec.backbone.hf_backbone import (
         HFPaddedBackboneOps,
         HFVarlenBackboneOps,
     )

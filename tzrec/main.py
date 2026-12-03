@@ -1399,8 +1399,8 @@ def export(
             raise ValueError("HF export: no checkpoint found to convert.")
         if compiled_prompt is None:
             raise ValueError("GenRec export requires a compiled prompt.")
-        from tzrec.modules.genrec.backbone.base import PARAM_DTYPE
-        from tzrec.modules.genrec.backbone.hf import load_hf_export_meta
+        from tzrec.modules.genrec.backbone.base_backbone import PARAM_DTYPE
+        from tzrec.modules.genrec.backbone.hf_backbone import load_hf_export_meta
 
         lm_cfg = pipeline_config.model_config.genrec_causal_lm_model
         backbone_config, generation_config = load_hf_export_meta(

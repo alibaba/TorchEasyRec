@@ -25,8 +25,8 @@ from torch import nn
 from transformers import AutoConfig, PretrainedConfig
 from transformers.modeling_rope_utils import dynamic_rope_update
 
-from tzrec.modules.genrec.backbone.base import BackboneOps
-from tzrec.modules.genrec.backbone.hf import hf_meta_skeleton
+from tzrec.modules.genrec.backbone.base_backbone import BackboneOps
+from tzrec.modules.genrec.backbone.hf_backbone import hf_meta_skeleton
 from tzrec.modules.genrec.shared_prefix_attention import (
     SharedPrefixLayout,
     packed_position_ids,

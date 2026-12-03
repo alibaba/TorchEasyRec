@@ -20,8 +20,8 @@ from safetensors.torch import save_file
 from torch import nn
 from transformers import AutoModelForCausalLM
 
-from tzrec.modules.genrec.backbone import mcore as mcore_backbone
-from tzrec.modules.genrec.backbone.mcore import (
+from tzrec.modules.genrec.backbone import mcore_backbone
+from tzrec.modules.genrec.backbone.mcore_backbone import (
     MCoreBackboneOps,
     _build_hf_rotary_embedding,
     packed_rotary_angles,

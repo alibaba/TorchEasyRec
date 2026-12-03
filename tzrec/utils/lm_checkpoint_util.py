@@ -62,7 +62,7 @@ class LMCheckpoint:
     """Reuse DCP metadata and an HF weight schema within one restore or export."""
 
     def __init__(self, path: str, config: PretrainedConfig) -> None:
-        from tzrec.modules.genrec.backbone.hf import hf_meta_skeleton
+        from tzrec.modules.genrec.backbone.hf_backbone import hf_meta_skeleton
 
         self.path = path
         self.config = config
@@ -119,7 +119,9 @@ class LMCheckpoint:
     def load_hf(self) -> Dict[str, torch.Tensor]:
         """Return CPU HF weights, converting MCore tensors through Bridge if needed."""
         if self.backend == GenRecModelConfig.MEGATRON_CORE:
-            from tzrec.modules.genrec.backbone.mcore import export_hf_from_loader
+            from tzrec.modules.genrec.backbone.mcore_backbone import (
+                export_hf_from_loader,
+            )
 
             return export_hf_from_loader(self.config, self._load_state)
         # DenseEMA omits tied parameters; ordinary model checkpoints may store both.
@@ -228,11 +230,11 @@ class CrossBackendLMRestore:
 
     def load_lm(self) -> None:
         """Convert LM weights on rank 0 via Megatron-Bridge and broadcast."""
-        from tzrec.modules.genrec.backbone import mcore
+        from tzrec.modules.genrec.backbone import mcore_backbone
 
         # Collective TP=PP=1 MPU init before rank-0 conversion prevents DDP deadlock.
         if dist.is_initialized():
-            mcore.ensure_single_rank_mpu()
+            mcore_backbone.ensure_single_rank_mpu()
 
         if not dist.is_initialized() or dist.get_rank() == 0:
             hf_state = self._checkpoint.load_hf()

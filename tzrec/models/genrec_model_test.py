@@ -28,7 +28,7 @@ from tzrec.models.genrec_model import (
     project_slots,
 )
 from tzrec.models.model import BaseModel, ScriptWrapper, TrainWrapper
-from tzrec.modules.genrec.backbone.base import PARAM_DTYPE as _PARAM_DTYPE
+from tzrec.modules.genrec.backbone.base_backbone import PARAM_DTYPE as _PARAM_DTYPE
 from tzrec.prompt.assembler import (
     HOLE_POSITIONS,
     HOLE_SLOT_COUNTS,
@@ -575,7 +575,7 @@ class GenRecFrontEndTest(unittest.TestCase):
             self.compiled_prompt,
             int(self.model.hf_config.hidden_size),
         )
-        self.assertTrue(from_cfg.embedding_group._is_inference)
+        self.assertTrue(from_cfg.is_inference)
         self.assertEqual(set(ScriptWrapper(from_cfg).state_dict()), names)
 
     def test_front_end_traces_and_scripts(self) -> None:

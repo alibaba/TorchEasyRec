@@ -30,8 +30,9 @@ from tzrec.features.feature import BaseFeature
 from tzrec.models.model import BaseModel
 from tzrec.modules.embedding import EmbeddingGroup
 from tzrec.modules.genrec.backbone import create_backbone_ops
-from tzrec.modules.genrec.backbone.base import BackboneOps
+from tzrec.modules.genrec.backbone.base_backbone import BackboneOps
 from tzrec.modules.prompt_projection import PromptProjection
+from tzrec.modules.utils import BaseModule
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     HOLE_POSITIONS,
@@ -282,7 +283,7 @@ def project_slots(
     return parts[0] if len(parts) == 1 else torch.cat(parts)
 
 
-class GenRecFrontEnd(nn.Module):
+class GenRecFrontEnd(BaseModule):
     """The served half of a genrec model, exported like any tzrec model.
 
     It shares the model's embedding group and projections, so under the
@@ -321,7 +322,6 @@ class GenRecFrontEnd(nn.Module):
         embedding_group, projections, slot_projections = build_prompt_inputs(
             features, compiled_prompt, hidden_size
         )
-        embedding_group.set_is_inference(True)
         front_end = cls.__new__(cls)
         front_end._init_front_end(
             embedding_group,
@@ -331,6 +331,7 @@ class GenRecFrontEnd(nn.Module):
             list(features),
             hidden_size,
         )
+        front_end.set_is_inference(True)
         return front_end
 
     def _init_front_end(

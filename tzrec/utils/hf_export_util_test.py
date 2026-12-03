@@ -20,7 +20,7 @@ from safetensors.torch import load_file
 from torch import nn
 from transformers import AutoModelForCausalLM
 
-from tzrec.modules.genrec.backbone import mcore as mcore_backbone
+from tzrec.modules.genrec.backbone import mcore_backbone
 from tzrec.prompt.types import ResolvedSidSpace
 from tzrec.utils import lm_checkpoint_util
 from tzrec.utils.checkpoint_util import save_model
