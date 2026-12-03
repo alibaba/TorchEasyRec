@@ -80,79 +80,70 @@ def left_pad(
     return padded, mask.long()
 
 
-class SharedPrefixFlashAttention(torch.nn.Module):
+def shared_prefix_flash_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    attn_kernel: str = "flash_attention_2",
+    kv_indices: Optional[torch.Tensor] = None,
+    dropout_p: float = 0.0,
+    softmax_scale: Optional[float] = None,
+) -> torch.Tensor:
     """Packed FA2/FA3 causal attention with optional shared-prefix K/V gather.
 
     Args:
+        query: packed queries, shaped (tokens, query heads, head dim).
+        key: packed keys, retaining the backbone's grouped KV heads.
+        value: packed values with the same layout as keys.
+        cu_seqlens_q: int32 query boundaries of the segments.
+        cu_seqlens_k: int32 key boundaries of the segments.
+        max_seqlen_q: maximum query segment length.
+        max_seqlen_k: maximum key segment length.
         attn_kernel: flash attention backend, ``"flash_attention_2"`` or
             ``"flash_attention_3"``.
-        dropout_p: attention dropout probability used during training for FA2;
-            FA3 requires ``0.0``.
+        kv_indices: optional indices expanding K/V for shared-prefix targets.
+        dropout_p: effective attention dropout, zero for evaluation and FA3.
+        softmax_scale: optional attention scale.
+
+    Returns:
+        Packed attention output with the same shape as query.
     """
+    if kv_indices is not None and kv_indices.numel() != key.size(0):
+        key = key.index_select(0, kv_indices)
+        value = value.index_select(0, kv_indices)
 
-    def __init__(
-        self,
-        attn_kernel: str = "flash_attention_2",
-        dropout_p: float = 0.0,
-    ) -> None:
-        super().__init__()
-        if attn_kernel == "flash_attention_3" and dropout_p != 0:
-            raise ValueError("FlashAttention-3 requires attention_dropout=0.")
-        self.attn_kernel = attn_kernel
-        self.dropout_p = dropout_p
+    if attn_kernel == "flash_attention_3":
+        from flash_attn_3.flash_attn_interface import flash_attn_varlen_func
 
-    def forward(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        cu_seqlens_q: torch.Tensor,
-        cu_seqlens_k: torch.Tensor,
-        max_seqlen_q: int,
-        max_seqlen_k: int,
-        *,
-        kv_indices: Optional[torch.Tensor] = None,
-        dropout_p: Optional[float] = None,
-        softmax_scale: Optional[float] = None,
-    ) -> torch.Tensor:
-        """Run varlen causal FlashAttention, gathering shared-prefix K/V if needed."""
-        if kv_indices is not None and kv_indices.numel() != key.size(0):
-            key = key.index_select(0, kv_indices)
-            value = value.index_select(0, kv_indices)
+        options: Dict[str, Any] = {"num_splits": 1}
+    else:
+        from flash_attn import flash_attn_varlen_func
 
-        if self.attn_kernel == "flash_attention_3":
-            from flash_attn_3.flash_attn_interface import flash_attn_varlen_func
+        options = {"dropout_p": dropout_p}
+    if softmax_scale is not None:
+        options["softmax_scale"] = softmax_scale
 
-            options: Dict[str, Any] = {"num_splits": 1}
-        else:
-            from flash_attn import flash_attn_varlen_func
-
-            effective_dropout = (
-                (self.dropout_p if self.training else 0.0)
-                if dropout_p is None
-                else dropout_p
-            )
-            options = {"dropout_p": effective_dropout}
-        if softmax_scale is not None:
-            options["softmax_scale"] = softmax_scale
-
-        # rotary embedding may promote q/k to fp32; v keeps the projection dtype
-        return flash_attn_varlen_func(
-            query.to(value.dtype),
-            key.to(value.dtype),
-            value,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            causal=True,
-            **options,
-        )
+    # rotary embedding may promote q/k to fp32; v keeps the projection dtype
+    return flash_attn_varlen_func(
+        query.to(value.dtype),
+        key.to(value.dtype),
+        value,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        causal=True,
+        **options,
+    )
 
 
 SHARED_PREFIX_ATTENTION = "genrec_shared_prefix_fa2"
 PADDED_SDPA_ATTENTION = "genrec_padded_sdpa"
-_HF_SHARED_PREFIX_FA2 = SharedPrefixFlashAttention("flash_attention_2")
 
 
 def _hf_shared_prefix_attention(
@@ -189,7 +180,7 @@ def _hf_shared_prefix_attention(
     """
     del module, attention_mask, kwargs
     layout = multi_target_layout
-    output = _HF_SHARED_PREFIX_FA2(
+    output = shared_prefix_flash_attention(
         query[0].transpose(0, 1),
         key[0].transpose(0, 1),
         value[0].transpose(0, 1),
@@ -239,7 +230,7 @@ class MCoreSharedPrefixFlashAttention(torch.nn.Module):
     """Packed FA2/FA3 attention inside an MCore layer with shared-prefix K/V gather.
 
     Rotates unique packed tokens via MCore's fused/unfused RoPE before delegating
-    K/V gather and varlen FlashAttention to ``SharedPrefixFlashAttention``.
+    K/V gather and varlen FlashAttention to ``shared_prefix_flash_attention``.
     """
 
     def __init__(
@@ -249,12 +240,11 @@ class MCoreSharedPrefixFlashAttention(torch.nn.Module):
         **kwargs: Any,
     ) -> None:
         super().__init__()
+        if attn_kernel == "flash_attention_3" and config.attention_dropout != 0:
+            raise ValueError("FlashAttention-3 requires attention_dropout=0.")
         self.config = config
+        self.attn_kernel = attn_kernel
         self.cp_group = kwargs["pg_collection"].cp
-        self.attention = SharedPrefixFlashAttention(
-            attn_kernel=attn_kernel,
-            dropout_p=config.attention_dropout,
-        )
 
     def forward(
         self,
@@ -289,7 +279,7 @@ class MCoreSharedPrefixFlashAttention(torch.nn.Module):
         ).squeeze(1)
 
         layout: Optional[SharedPrefixLayout] = params.genrec_layout
-        return self.attention(
+        return shared_prefix_flash_attention(
             query,
             key,
             value,
@@ -297,5 +287,7 @@ class MCoreSharedPrefixFlashAttention(torch.nn.Module):
             cu_seqlens_k=params.cu_seqlens_kv,
             max_seqlen_q=params.max_seqlen_q,
             max_seqlen_k=params.max_seqlen_kv,
+            attn_kernel=self.attn_kernel,
             kv_indices=None if layout is None else layout.kv_indices,
+            dropout_p=self.config.attention_dropout if self.training else 0.0,
         )

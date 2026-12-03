@@ -1015,14 +1015,14 @@ def _make_dynamicemb_input_tile_user_view(dynamicemb_path: str, view_path: str) 
     return view_path
 
 
-def _find_genrec_lm(model: nn.Module) -> Optional[Tuple[Any, Set[str]]]:
+def _find_genrec_lm(model: nn.Module) -> Optional[Tuple[Any, Tuple[str, ...]]]:
     """Return ``(genrec_model, lm_key_prefixes)`` if ``model`` wraps one."""
     from tzrec.models.genrec_model import BaseGenRecModel
 
     for name, mod in model.named_modules():
         if isinstance(mod, BaseGenRecModel):
             lm_name = f"{name}.lm" if name else "lm"
-            return mod, {f"{lm_name}.", f"{_strip_dmp_prefix(lm_name)}."}
+            return mod, (f"{lm_name}.", f"{_strip_dmp_prefix(lm_name)}.")
     return None
 
 
@@ -1122,38 +1122,33 @@ def restore_model(
         with open(meta_path, "r") as f:
             meta = json.load(f)
 
-    # Detect HF <-> MCore cross-backend GenRec restore from DCP metadata keys.
     genrec_model: Optional[Any] = None
     lm_checkpoint: Optional[LMCheckpoint] = None
-    lm_prefixes: Set[str] = set()
+    lm_prefixes: Tuple[str, ...] = ()
     cross_backend_desc = ""
-    if (
-        meta.get("load_model", True)
-        and os.path.exists(model_ckpt_path)
-        and (genrec_lm_info := _find_genrec_lm(model)) is not None
-    ):
-        genrec_model, lm_prefixes = genrec_lm_info
-        live_backend = (
-            "MEGATRON_CORE" if genrec_model.is_mcore_backend else "HUGGING_FACE"
-        )
-        lm_checkpoint = LMCheckpoint(model_ckpt_path, genrec_model.lm.config)
-        ckpt_backend = lm_checkpoint.backend
-        if ckpt_backend is not None and ckpt_backend != live_backend:
-            cross_backend_desc = f"checkpoint={ckpt_backend}, current={live_backend}"
-        else:
-            lm_checkpoint = None
-
-    def _is_lm_key(key: str) -> bool:
-        return any(key.startswith(prefix) for prefix in lm_prefixes)
-
     if not meta.get("load_model", True):
         pass
     elif os.path.exists(model_ckpt_path):
+        if (genrec_lm_info := _find_genrec_lm(model)) is not None:
+            genrec_model, lm_prefixes = genrec_lm_info
+            live_backend = (
+                "MEGATRON_CORE" if genrec_model.is_mcore_backend else "HUGGING_FACE"
+            )
+            lm_checkpoint = LMCheckpoint(model_ckpt_path, genrec_model.lm.config)
+            ckpt_backend = lm_checkpoint.backend
+            if ckpt_backend is not None and ckpt_backend != live_backend:
+                cross_backend_desc = (
+                    f"checkpoint={ckpt_backend}, current={live_backend}"
+                )
+            else:
+                lm_checkpoint = None
         if is_local_rank_zero:
             logger.info(f"Restoring model state from {model_ckpt_path}...")
         state_dict = model.state_dict()
         if lm_checkpoint is not None:
-            state_dict = {k: v for k, v in state_dict.items() if not _is_lm_key(k)}
+            state_dict = {
+                k: v for k, v in state_dict.items() if not k.startswith(lm_prefixes)
+            }
         if state_dict:
             planner = PartialLoadPlanner(
                 ckpt_param_map_path=ckpt_param_map_path,
@@ -1239,7 +1234,9 @@ def restore_model(
             state_dict = dict(model.named_parameters())
             if lm_checkpoint is not None:
                 # LM EMA weights were already loaded directly from dense_ema/.
-                state_dict = {k: v for k, v in state_dict.items() if not _is_lm_key(k)}
+                state_dict = {
+                    k: v for k, v in state_dict.items() if not k.startswith(lm_prefixes)
+                }
             if state_dict:
                 planner = PartialLoadPlanner(
                     ckpt_param_map_path=ckpt_param_map_path,

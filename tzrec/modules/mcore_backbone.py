@@ -124,16 +124,6 @@ def ensure_single_rank_mpu() -> None:
         )
 
 
-def mcore_lm_head(model: torch.nn.Module, hidden: torch.Tensor) -> torch.Tensor:
-    """Project hidden states to vocabulary logits via MCore's output_layer."""
-    weight = (
-        model.shared_embedding_or_output_weight()
-        if model.config.tie_word_embeddings
-        else None
-    )
-    return model.output_layer(hidden, weight=weight)[0]
-
-
 def forward_mcore_logits(
     model: torch.nn.Module,
     embeds: torch.Tensor,
@@ -163,7 +153,12 @@ def forward_mcore_logits(
         packed_seq_params=params,
     )[:, 0]
 
-    return mcore_lm_head(model, hidden[keep])
+    weight = (
+        model.shared_embedding_or_output_weight()
+        if model.config.tie_word_embeddings
+        else None
+    )
+    return model.output_layer(hidden[keep], weight=weight)[0]
 
 
 def load_hf_pretrained(model: torch.nn.Module, source: str) -> None:

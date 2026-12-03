@@ -19,7 +19,7 @@ slots, exported like any tzrec model beside the LM's HuggingFace weights.
 
 import importlib.util
 import inspect
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 import torchmetrics
@@ -58,12 +58,6 @@ _PARAM_DTYPE: Dict[int, torch.dtype] = {
     GenRecModelConfig.BF16: torch.bfloat16,
     GenRecModelConfig.FP16: torch.float16,
 }
-
-_REQUIRED_LM_ATTRS: Tuple[str, ...] = (
-    "get_input_embeddings",
-    "get_output_embeddings",
-    "resize_token_embeddings",
-)
 
 
 @torch.fx.wrap
@@ -227,12 +221,6 @@ class BaseGenRecModel(BaseModel):
             return self.lm.embedding.word_embeddings
         return self.lm.get_input_embeddings()
 
-    def lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Project hidden states to vocabulary logits for the active backend."""
-        if self.is_mcore_backend:
-            return mcore_backbone.mcore_lm_head(self.lm, hidden)
-        return self.lm.get_output_embeddings()(hidden)
-
     def _forward_hf_shared_prefix(
         self,
         embeds: torch.Tensor,
@@ -319,7 +307,7 @@ class BaseGenRecModel(BaseModel):
                 layout,
             )
         hidden = self._forward_hf_shared_prefix(embeds, cu_seqlens, layout)
-        return self.lm_head(hidden[score_indices])
+        return self.lm.get_output_embeddings()(hidden[score_indices])
 
     def _check_backbone_interfaces(self, hf_model_name_or_path: str) -> None:
         """Reject a backbone this model cannot drive.
@@ -331,10 +319,11 @@ class BaseGenRecModel(BaseModel):
             ValueError: the backbone lacks an interface the forward or the
                 banded decode needs.
         """
-        missing = [name for name in _REQUIRED_LM_ATTRS if not hasattr(self.lm, name)]
-        for name in ("vocab_size", "hidden_size"):
-            if not hasattr(self.lm.config, name):
-                missing.append(f"config.{name}")
+        missing = [
+            f"config.{name}"
+            for name in ("vocab_size", "hidden_size")
+            if not hasattr(self.lm.config, name)
+        ]
         if "logits_to_keep" not in inspect.signature(type(self.lm).forward).parameters:
             missing.append("forward(logits_to_keep)")
         if missing:

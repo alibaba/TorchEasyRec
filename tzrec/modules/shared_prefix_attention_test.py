@@ -18,10 +18,11 @@ from parameterized import parameterized
 
 from tzrec.modules.mcore_backbone import _build_hf_rotary_embedding
 from tzrec.modules.shared_prefix_attention import (
-    SharedPrefixFlashAttention,
+    MCoreSharedPrefixFlashAttention,
     _padded_sdpa_attention,
     left_pad,
     packed_rotary_angles,
+    shared_prefix_flash_attention,
 )
 from tzrec.utils.test_util import (
     create_tiny_causal_lm,
@@ -81,7 +82,9 @@ class SharedPrefixAttentionTest(unittest.TestCase):
 
     def test_fa3_rejects_nonzero_dropout(self) -> None:
         with self.assertRaisesRegex(ValueError, "attention_dropout=0"):
-            SharedPrefixFlashAttention("flash_attention_3", dropout_p=0.1)
+            MCoreSharedPrefixFlashAttention(
+                mock.Mock(attention_dropout=0.1), attn_kernel="flash_attention_3"
+            )
 
     @parameterized.expand(
         [["flash_attention_2"], ["flash_attention_3"]],
@@ -106,7 +109,7 @@ class SharedPrefixAttentionTest(unittest.TestCase):
             )
             for _ in range(3)
         ]
-        actual = SharedPrefixFlashAttention(attn_kernel)(
+        actual = shared_prefix_flash_attention(
             q,
             k,
             v,
@@ -114,6 +117,7 @@ class SharedPrefixAttentionTest(unittest.TestCase):
             cu_seqlens_k=torch.tensor([0, 4, 8], device="cuda", dtype=torch.int32),
             max_seqlen_q=4,
             max_seqlen_k=4,
+            attn_kernel=attn_kernel,
             kv_indices=torch.tensor([0, 1, 2, 3, 0, 1, 4, 5], device="cuda"),
         )
         mask = torch.ones(6, 6, device="cuda", dtype=torch.bool).tril()

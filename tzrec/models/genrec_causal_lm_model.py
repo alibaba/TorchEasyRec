@@ -373,7 +373,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
         embeds: torch.Tensor,
         batch: Batch,
         keep: torch.Tensor,
-        max_seqlen: Optional[int] = None,
+        max_seqlen: int,
     ) -> torch.Tensor:
         """Score every row in one varlen call, with no padding at all.
 
@@ -386,7 +386,7 @@ class GenRecCausalLMModel(BaseGenRecModel):
             batch: carries the row boundaries and the collator's width.
             keep: absolute packed positions to score, one per supervised
                 token.
-            max_seqlen: the widest row, when the caller already read it.
+            max_seqlen: the widest row, already read by the caller.
 
         Returns:
             ``(pairs, vocab)`` logits at those positions.
@@ -401,7 +401,6 @@ class GenRecCausalLMModel(BaseGenRecModel):
         ).unsqueeze(0)
         # varlen flash-attention wants int32 boundaries
         flash_cu_seqlens = cu_seqlens.to(torch.int32)
-        max_seqlen = int(infos[MAX_SEQLEN]) if max_seqlen is None else max_seqlen
         return self.forward_packed_logits(
             embeds, position_ids, flash_cu_seqlens, max_seqlen, keep
         )
