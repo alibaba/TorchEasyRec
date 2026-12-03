@@ -9,7 +9,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import io
 import os
+import re
 import shutil
 import unittest
 from typing import Any, Dict, List, Optional, cast
@@ -24,6 +26,17 @@ from torchrec import KeyedJaggedTensor, KeyedTensor
 from torchrec.modules.embedding_configs import EmbeddingBagConfig
 from torchrec.modules.embedding_modules import EmbeddingBagCollection
 
+from tzrec.acc.fx_graph_opt import (
+    _infer_tile_size,
+    _tzrec_eval_bn,
+    _tzrec_eval_bn_dice,
+    optimize_fx_graph,
+)
+from tzrec.acc.fx_graph_opt.batch_norm import _fuse_linear_bn, _rewrite_standalone_bn
+from tzrec.acc.fx_graph_opt.cleanup import _eliminate_eval_identities
+from tzrec.acc.fx_graph_opt.context import _OptContext
+from tzrec.acc.fx_graph_opt.dice import _fuse_bn_dice
+from tzrec.acc.fx_graph_opt.input_tile import _rewrite_tile_size
 from tzrec.datasets.data_parser import _tile_size
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
 from tzrec.features.feature import create_features
@@ -34,12 +47,6 @@ from tzrec.modules.utils import Transpose
 from tzrec.protos import feature_pb2, model_pb2
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.utils import checkpoint_util, export_util, misc_util
-from tzrec.utils.export_graph_opt import (
-    _infer_tile_size,
-    _tzrec_eval_bn,
-    _tzrec_eval_bn_dice,
-    optimize_fx_for_export,
-)
 from tzrec.utils.export_util import (
     build_dense_graph_module,
     finalize_dense_export,
@@ -67,6 +74,16 @@ def _count_call_function(script_module: torch.jit.ScriptModule, fn_suffix: str) 
             if name == fn_suffix or name.endswith("." + fn_suffix):
                 count += 1
     return count
+
+
+def _collect_serialized_anchor_qualnames(
+    script_module: torch.jit.ScriptModule,
+) -> List[str]:
+    buf = io.BytesIO()
+    torch.jit.save(script_module, buf)
+    buf.seek(0)
+    loaded = torch.jit.load(buf)
+    return re.findall(r"__torch__\.[A-Za-z0-9_.]+", loaded.code)
 
 
 def _init_bn_stats(bn: nn.BatchNorm1d, seed: int = 0) -> None:
@@ -130,12 +147,12 @@ class _DenseTower(nn.Module):
         return self.id_layer(h2) + h3.sum(dim=1)
 
 
-class ExportGraphOptTest(unittest.TestCase):
+class FxGraphOptTest(unittest.TestCase):
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, self.test_dir, ignore_errors=True)
 
-    def test_pass1_identities_and_regroup_preservation(self) -> None:
+    def test_eliminate_eval_identities_and_regroup_preservation(self) -> None:
         class RegroupModule(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -158,7 +175,7 @@ class ExportGraphOptTest(unittest.TestCase):
 
         mod = RegroupModule().eval()
         gm = symbolic_trace(mod)
-        opt_gm = optimize_fx_for_export(gm, emit_jit_anchors=True)
+        opt_gm = optimize_fx_graph(gm, emit_jit_anchors=True)
         self.assertNotIn("Dropout", opt_gm.code)
         self.assertNotIn("Identity", opt_gm.code)
         self.assertNotIn("dropout", opt_gm.code)
@@ -173,7 +190,7 @@ class ExportGraphOptTest(unittest.TestCase):
             scripted(v1, v2)["out"], mod(v1, v2)["out"], atol=1e-5, rtol=1e-5
         )
 
-    def test_pass1_skips_training_dropout(self) -> None:
+    def test_eliminate_eval_identities_skips_training_and_subclasses(self) -> None:
         class TrainDrop(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -184,7 +201,7 @@ class ExportGraphOptTest(unittest.TestCase):
 
         mod = TrainDrop().train()
         gm = symbolic_trace(mod)
-        opt_gm = optimize_fx_for_export(gm)
+        opt_gm = optimize_fx_graph(gm)
         self.assertIn("self.drop", opt_gm.code)
         self.assertTrue(mod.drop.training)
         self.assertTrue(opt_gm.drop.training)
@@ -208,13 +225,13 @@ class ExportGraphOptTest(unittest.TestCase):
 
         sub_mod = SubclassMod().eval()
         sub_gm = symbolic_trace(sub_mod, leaf_modules=["_SubDropout", "_SubIdentity"])
-        sub_opt = optimize_fx_for_export(sub_gm)
+        sub_opt = optimize_fx_graph(sub_gm)
         self.assertIn("self.sub_drop", sub_opt.code)
         self.assertIn("self.sub_id", sub_opt.code)
         x = torch.randn(2, 4)
         torch.testing.assert_close(sub_opt(x), sub_mod(x), atol=1e-5, rtol=1e-5)
 
-    def test_pass2_linear_bn_2d_and_3d_including_leaf_transpose_and_no_bias(
+    def test_fuse_linear_bn_2d_and_3d_including_leaf_transpose_and_no_bias(
         self,
     ) -> None:
         class LeafTransposeModel(nn.Module):
@@ -240,12 +257,11 @@ class ExportGraphOptTest(unittest.TestCase):
                 return y2, y3
 
         mod = LeafTransposeModel().eval()
-        # Trace with Transpose kept as leaf module to test call_module Transpose path.
         gm = symbolic_trace(mod, leaf_modules=["Transpose"])
         self.assertIn("self.t1", gm.code)
         self.assertIn("self.bn3", gm.code)
 
-        opt_gm = optimize_fx_for_export(gm, emit_jit_anchors=True)
+        opt_gm = optimize_fx_graph(gm, emit_jit_anchors=True)
         self.assertNotIn("BatchNorm1d", opt_gm.code)
         self.assertNotIn("transpose", opt_gm.code)
         self.assertNotIn("self.t1", opt_gm.code)
@@ -264,7 +280,7 @@ class ExportGraphOptTest(unittest.TestCase):
         torch.testing.assert_close(s2, ref2, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(s3, ref3, atol=1e-5, rtol=1e-5)
 
-    def test_pass3_dice_variants_and_skip_connection_guard(self) -> None:
+    def test_fuse_bn_dice_variants_and_skip_connection_guard(self) -> None:
         class DiceGallery(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -294,11 +310,10 @@ class ExportGraphOptTest(unittest.TestCase):
 
         mod = DiceGallery().eval()
         gm = symbolic_trace(mod)
-        opt_gm = optimize_fx_for_export(gm, emit_jit_anchors=True)
+        opt_gm = optimize_fx_graph(gm, emit_jit_anchors=True)
         self.assertNotIn("BatchNorm1d", opt_gm.code)
         self.assertNotIn("sigmoid", opt_gm.code)
 
-        # Verify anchor args (5 explicit positional args -> 6 TorchScript inputs).
         dice_nodes = [
             n
             for n in opt_gm.graph.nodes
@@ -312,7 +327,6 @@ class ExportGraphOptTest(unittest.TestCase):
         # d2=False, rsub2=False, d3=True, rsub3=True, d3_shared=False
         self.assertEqual(channel_last_flags, [False, False, True, True, False])
 
-        # Verify buffers are 1D FP32 contiguous non-trainable.
         for name, buf in opt_gm.named_buffers():
             self.assertEqual(buf.dtype, torch.float32, name)
             self.assertEqual(buf.dim(), 1, name)
@@ -332,8 +346,7 @@ class ExportGraphOptTest(unittest.TestCase):
         for r, o in zip(ref, out):
             torch.testing.assert_close(o, r, atol=1e-5, rtol=1e-5)
 
-        # Exercise ATen mode on DiceGallery (covers unsqueeze_1d=True).
-        opt_aten = optimize_fx_for_export(gm, emit_jit_anchors=False)
+        opt_aten = optimize_fx_graph(gm, emit_jit_anchors=False)
         self.assertNotIn("_tzrec_eval_bn_dice", opt_aten.code)
         self.assertIn("unsqueeze", opt_aten.code)
         for r, o in zip(ref, opt_aten(x2, x3)):
@@ -342,7 +355,6 @@ class ExportGraphOptTest(unittest.TestCase):
         for r, o in zip(ref, ep.module()(x2, x3)):
             torch.testing.assert_close(o, r, atol=1e-5, rtol=1e-5)
 
-        # Verify Perceptron(use_bn=False, activation="Dice") keeps Dice.bn for Pass 3.
         class PerceptronDiceNoBn(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -359,7 +371,7 @@ class ExportGraphOptTest(unittest.TestCase):
                 return self.p2(x2_in), self.p3(x3_in)
 
         p_mod = PerceptronDiceNoBn().eval()
-        p_opt = optimize_fx_for_export(symbolic_trace(p_mod), emit_jit_anchors=True)
+        p_opt = optimize_fx_graph(symbolic_trace(p_mod), emit_jit_anchors=True)
         p_dice_nodes = [
             n
             for n in p_opt.graph.nodes
@@ -371,7 +383,7 @@ class ExportGraphOptTest(unittest.TestCase):
         for r, o in zip(p_mod(x2, p_x3), p_opt(x2, p_x3)):
             torch.testing.assert_close(o, r, atol=1e-5, rtol=1e-5)
 
-    def test_pass4_standalone_bn_2d_3d_and_non_paired_3d(self) -> None:
+    def test_rewrite_standalone_bn_2d_3d_and_non_paired_3d(self) -> None:
         class StandaloneBnModel(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -394,7 +406,7 @@ class ExportGraphOptTest(unittest.TestCase):
 
         mod = StandaloneBnModel().eval()
         gm = symbolic_trace(mod)
-        opt_gm = optimize_fx_for_export(gm, emit_jit_anchors=True)
+        opt_gm = optimize_fx_graph(gm, emit_jit_anchors=True)
         bn_nodes = [
             n
             for n in opt_gm.graph.nodes
@@ -418,8 +430,7 @@ class ExportGraphOptTest(unittest.TestCase):
         for r, o in zip(ref, scripted(x2, x3)):
             torch.testing.assert_close(o, r, atol=1e-5, rtol=1e-5)
 
-        # Verify zero-transpose ATen BN for 2D, paired 3D, and channel-first 3D.
-        opt_aten = optimize_fx_for_export(gm, emit_jit_anchors=False)
+        opt_aten = optimize_fx_graph(gm, emit_jit_anchors=False)
         self.assertNotIn("_tzrec_eval_bn", opt_aten.code)
         self.assertNotIn("transpose(1, -1)", opt_aten.code)
         for r, o in zip(ref, opt_aten(x2, x3)):
@@ -469,7 +480,7 @@ class ExportGraphOptTest(unittest.TestCase):
     ) -> None:
         mod = _DenseTower().to(device=device, dtype=dtype).eval()
         gm = symbolic_trace(mod)
-        opt_gm = optimize_fx_for_export(gm, emit_jit_anchors=emit_jit_anchors)
+        opt_gm = optimize_fx_graph(gm, emit_jit_anchors=emit_jit_anchors)
 
         self.assertNotIn("BatchNorm1d", opt_gm.code)
         self.assertNotIn("Dropout", opt_gm.code)
@@ -506,17 +517,16 @@ class ExportGraphOptTest(unittest.TestCase):
         torch.testing.assert_close(out, ref, atol=tol[0], rtol=tol[1])
         torch.testing.assert_close(s_out, ref, atol=tol[0], rtol=tol[1])
 
-    def test_pass5_infer_tile_size_all_boundary_cases_and_fallback(self) -> None:
+    def test_rewrite_tile_size_all_boundary_cases_and_fallback(self) -> None:
         class TileModel(nn.Module):
             def forward(self, data: Dict[str, torch.Tensor]) -> torch.Tensor:
-                # Batch size read before user/item keys, matching DataParser order.
                 ts = _tile_size(data["batch_size"])
                 u = data["u__ebc_user"].tile(ts, 1)
                 it = data["it__ebc"]
                 return u + it
 
         gm = symbolic_trace(TileModel().eval())
-        opt_gm = optimize_fx_for_export(
+        opt_gm = optimize_fx_graph(
             gm,
             emit_jit_anchors=True,
             user_input_keys={"u__ebc_user"},
@@ -546,12 +556,11 @@ class ExportGraphOptTest(unittest.TestCase):
                 expected = u.tile(expected_ts, 1) + it
                 torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
 
-        # Fallback: missing user or item keys leaves _tile_size untouched.
         for u_keys, it_keys in (
             ({"u__ebc_user"}, set()),
             (set(), {"it__ebc"}),
         ):
-            opt_fallback = optimize_fx_for_export(
+            opt_fallback = optimize_fx_graph(
                 gm,
                 emit_jit_anchors=True,
                 user_input_keys=u_keys,
@@ -560,18 +569,26 @@ class ExportGraphOptTest(unittest.TestCase):
             self.assertIn("_tile_size", opt_fallback.code)
             self.assertNotIn("_infer_tile_size", opt_fallback.code)
 
+        # Compiler/ATen mode (emit_jit_anchors=False) skips TorchScript tile anchor.
+        opt_aten = optimize_fx_graph(
+            gm,
+            emit_jit_anchors=False,
+            user_input_keys={"u__ebc_user"},
+            item_input_keys={"it__ebc"},
+        )
+        self.assertIn("_tile_size", opt_aten.code)
+        self.assertNotIn("_infer_tile_size", opt_aten.code)
+
     @unittest.skipIf(*gpu_unavailable)
     @mark_ci_scope("gpu")
-    def test_pass5_infer_tile_size_cuda_zero_sync(self) -> None:
+    def test_rewrite_tile_size_cuda_zero_sync(self) -> None:
         class TileModel(nn.Module):
             def forward(self, data: Dict[str, torch.Tensor]) -> torch.Tensor:
                 ts = _tile_size(data["batch_size"])
                 return data["u"].tile(ts, 1) + data["it"]
 
         gm = symbolic_trace(TileModel().eval())
-        opt_gm = optimize_fx_for_export(
-            gm, user_input_keys={"u"}, item_input_keys={"it"}
-        )
+        opt_gm = optimize_fx_graph(gm, user_input_keys={"u"}, item_input_keys={"it"})
         scripted = torch.jit.script(opt_gm).to("cuda:0")
         for u_rows, it_rows, exp_ts in [(1, 4, 4), (1, 1, 1), (1, 0, 0), (4, 4, 1)]:
             u = torch.randn(u_rows, 3, device="cuda:0")
@@ -584,9 +601,77 @@ class ExportGraphOptTest(unittest.TestCase):
         mod = _DenseTower().eval()
         gm = symbolic_trace(mod)
         with mock.patch.dict(os.environ, {"TZREC_DISABLE_EXPORT_GRAPH_OPT": "1"}):
-            opt_gm = optimize_fx_for_export(gm)
+            opt_gm = optimize_fx_graph(gm)
         self.assertIs(opt_gm, gm)
-        self.assertIs(optimize_fx_for_export(cast(Any, mod)), mod)
+        self.assertIs(optimize_fx_graph(cast(Any, mod)), mod)
+
+    def test_context_encapsulation_pass_counts_and_anchor_qualnames(self) -> None:
+        class CompositeModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self._opt_bn_scale_0 = nn.Parameter(torch.ones(4))
+                self.drop = nn.Dropout(0.2)
+                self.lin = nn.Linear(4, 4)
+                self.bn_lin = nn.BatchNorm1d(4)
+                self.dice = Dice(4, dim=2)
+                self.bn_solo = nn.BatchNorm1d(4)
+                _init_bn_stats(self.bn_lin, seed=71)
+                _init_bn_stats(self.dice.bn, seed=72)
+                _init_bn_stats(self.bn_solo, seed=73)
+
+            def forward(self, data: Dict[str, torch.Tensor]) -> torch.Tensor:
+                ts = _tile_size(data["batch_size"])
+                x = data["u"].tile(ts, 1) + data["it"]
+                h = self.bn_solo(self.dice(self.bn_lin(self.lin(self.drop(x)))))
+                return h + self._opt_bn_scale_0
+
+        mod = CompositeModel().eval()
+        gm = symbolic_trace(mod)
+        ctx = _OptContext.from_graph_module(
+            gm,
+            emit_jit_anchors=True,
+            user_input_keys={"u"},
+            item_input_keys={"it"},
+        )
+
+        # Registering a nested module and buffer resolves cleanly via ctx getters
+        # and avoids colliding with pre-existing _opt_bn_scale_0 on gm.
+        nested = nn.Sequential(nn.Linear(2, 2))
+        nested_name = ctx.add_module("_custom_mod", nested)
+        buf_name = ctx.add_buffer("_opt_bn_scale", torch.ones(2, requires_grad=True))
+        self.assertNotEqual(buf_name, "_opt_bn_scale_0")
+        self.assertIs(ctx.get_module(f"{nested_name}.0"), nested[0])
+        self.assertIs(ctx.get_attr(f"{nested_name}.0.weight"), nested[0].weight)
+        self.assertFalse(ctx.get_attr(buf_name).requires_grad)
+
+        self.assertEqual(_eliminate_eval_identities(ctx), 1)
+        self.assertEqual(_fuse_linear_bn(ctx), 1)
+        self.assertEqual(_fuse_bn_dice(ctx), 1)
+        self.assertEqual(_rewrite_standalone_bn(ctx), 1)
+        self.assertEqual(_rewrite_tile_size(ctx), 1)
+
+        opt_gm = ctx.finalize()
+        # Dead custom registrations are pruned during finalize(); kept param shares
+        # underlying storage with gm without mutating gm's requires_grad flag.
+        self.assertFalse(hasattr(opt_gm, nested_name))
+        self.assertFalse(hasattr(opt_gm, buf_name))
+        self.assertTrue(gm._opt_bn_scale_0.requires_grad)
+        self.assertFalse(opt_gm._opt_bn_scale_0.requires_grad)
+        self.assertEqual(
+            opt_gm._opt_bn_scale_0.data_ptr(), gm._opt_bn_scale_0.data_ptr()
+        )
+
+        scripted = torch.jit.script(opt_gm)
+        qualnames = _collect_serialized_anchor_qualnames(scripted)
+        leaf_names = [
+            re.sub(r"___torch_mangle_\d+$", "", q.rsplit(".", 1)[-1]) for q in qualnames
+        ]
+        self.assertEqual(
+            leaf_names,
+            ["_infer_tile_size", "_tzrec_eval_bn_dice", "_tzrec_eval_bn"],
+        )
+        for q in qualnames:
+            self.assertTrue(q.startswith("__torch__.tzrec.acc.fx_graph_opt."), q)
 
     def test_non_mutation_and_multi_round_online_dense_export(self) -> None:
         tables = [
@@ -676,7 +761,6 @@ class ExportGraphOptTest(unittest.TestCase):
         gm, full_graph, dense_graph_config = build_dense_graph_module(
             model, warmup_data, torch.device("cpu")
         )
-        # Keep requires_grad=True on one linear to prove non-mutation of gm flags.
         gm.out_lin.weight.requires_grad_(True)
         orig_gm_keys = list(gm.state_dict().keys())
         orig_req_grad = {k: p.requires_grad for k, p in gm.named_parameters()}
@@ -700,7 +784,6 @@ class ExportGraphOptTest(unittest.TestCase):
             {k: p.requires_grad for k, p in gm.named_parameters()}, orig_req_grad
         )
 
-        # Round 2: update weights in place and forbid symbolic_trace on reuse path.
         snap2 = {
             k: (v + 0.5 if v.is_floating_point() else v.clone())
             for k, v in gm.state_dict().items()
@@ -729,7 +812,6 @@ class ExportGraphOptTest(unittest.TestCase):
             {k: p.requires_grad for k, p in gm.named_parameters()}, orig_req_grad
         )
 
-        # Verify IR invariants in gm_dense_opt.code and scripted_model.pt.
         with open(os.path.join(round2_dir, "gm_dense_opt.code")) as f:
             opt_code = f.read()
         self.assertNotIn("BatchNorm1d", opt_code)
@@ -934,7 +1016,7 @@ class ExportGraphOptTest(unittest.TestCase):
         mod = FnTransposeAndTrainBn().eval()
         mod.bn_train.train()
         gm = symbolic_trace(mod)
-        opt_gm = optimize_fx_for_export(gm, emit_jit_anchors=False)
+        opt_gm = optimize_fx_graph(gm, emit_jit_anchors=False)
         self.assertIn("_opt_fused_linear", opt_gm.code)
         self.assertNotIn("self.lin", opt_gm.code)
         self.assertNotIn("self.bn_eval", opt_gm.code)
@@ -950,7 +1032,6 @@ class ExportGraphOptTest(unittest.TestCase):
         with torch.no_grad():
             opt_out = opt_gm(x3_in)
         self.assertTrue(torch.equal(mod.bn_train.running_mean, orig_rm))
-        # Reset running stats so mod(x3_in) sees identical initial bn_train state.
         with torch.no_grad():
             _init_bn_stats(mod.bn_train, seed=302)
             assert opt_gm.bn_train.running_mean is not None
@@ -960,11 +1041,8 @@ class ExportGraphOptTest(unittest.TestCase):
         for r, o in zip(ref_out, opt_out):
             torch.testing.assert_close(o, r, atol=1e-5, rtol=1e-5)
 
-        # Standard ATen emit_jit_anchors=False tower compiles via torch.export.export.
         tower = _DenseTower().eval()
-        tower_opt = optimize_fx_for_export(
-            symbolic_trace(tower), emit_jit_anchors=False
-        )
+        tower_opt = optimize_fx_graph(symbolic_trace(tower), emit_jit_anchors=False)
         x2 = torch.randn(4, 8)
         x3 = torch.randn(4, 5, 6)
         ep = torch.export.export(tower_opt, (x2, x3))
@@ -972,7 +1050,6 @@ class ExportGraphOptTest(unittest.TestCase):
             ep.module()(x2, x3), tower(x2, x3), atol=1e-5, rtol=1e-5
         )
 
-        # Unconfigured RawFeature (no expression) must never be misclassified.
         ambiguous_feats = create_features(
             [
                 feature_pb2.FeatureConfig(

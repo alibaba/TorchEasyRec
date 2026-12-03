@@ -59,6 +59,7 @@ from torchrec.sparse import jagged_tensor
 from tzrec.acc import aot_utils
 from tzrec.acc import utils as acc_utils
 from tzrec.acc.aot_utils import export_model_aot, export_unified_model_aot
+from tzrec.acc.fx_graph_opt import optimize_fx_graph
 from tzrec.acc.trt_utils import export_model_trt
 from tzrec.constant import TARGET_REPEAT_INTERLEAVE_KEY, Mode
 from tzrec.datasets.data_parser import (
@@ -86,7 +87,6 @@ from tzrec.utils.dynamic_embedding_export import (
     get_dynamic_embedding_export,
     get_sharded_dynamic_embedding_export,
 )
-from tzrec.utils.export_graph_opt import optimize_fx_for_export
 from tzrec.utils.feature_store_uploader import FeatureStoreFullUploader
 from tzrec.utils.filesystem_util import url_to_fs
 from tzrec.utils.fx_util import (
@@ -643,7 +643,7 @@ def export_model_normal(
         user_input_keys, item_input_keys = _collect_normal_export_tile_input_keys(
             features
         )
-        opt_gm = optimize_fx_for_export(
+        opt_gm = optimize_fx_graph(
             gm,
             emit_jit_anchors=True,
             user_input_keys=user_input_keys,
@@ -3018,7 +3018,7 @@ def finalize_dense_export(
     user_input_keys, item_input_keys = _collect_dense_export_tile_input_keys(
         model, dense_graph_config
     )
-    opt_gm = optimize_fx_for_export(
+    opt_gm = optimize_fx_graph(
         dense_model_traced,
         emit_jit_anchors=True,
         user_input_keys=user_input_keys,
