@@ -488,7 +488,8 @@ def _train_and_evaluate(
     use_step = train_config.num_steps and train_config.num_steps > 0
     epochs_completed = dataloader_state.get(checkpoint_util.EPOCHS_COMPLETED, 0)
     if use_epoch and epochs_completed >= train_config.num_epochs:
-        # A completed run must not rewrite the checkpoint with fresh weights.
+        # nothing left to train; return before the model restore (inside the
+        # epoch loop) is skipped and a fresh-weight checkpoint is re-saved.
         if is_local_rank_zero:
             logger.warning(
                 f"{epochs_completed} epochs already completed in the restored "
@@ -642,33 +643,6 @@ def _train_and_evaluate(
     data_timestamp = -1.0
     pipeline = None
     try:
-        if ckpt_path is not None:
-            # A fine-tune checkpoint's schedule position belongs to the
-            # source job, like the step counter dropped in
-            # train_and_evaluate and the epoch budget popped with it.
-            restore_schedulers = (
-                lr_scheduler
-                if restore_from_model_dir and not ignore_restore_lr_scheduler
-                else None
-            )
-            ckpt_manager.restore(
-                ckpt_path,
-                model,
-                None if ignore_restore_optimizer else optimizer,
-                train_config.fine_tune_ckpt_param_map,
-                dense_ema=dense_ema,
-                lr_schedulers=restore_schedulers,
-            )
-            rocksdb = runtime.rocksdb
-            if rocksdb is not None:
-                rocksdb.refresh_background_io_rate()
-            if not restore_from_model_dir:
-                # a fine-tune checkpoint's train metric describes the source
-                # model, not the model this job is training.
-                _model.reset_train_metric()
-            if delta_embedding_dumper is not None:
-                delta_embedding_dumper.clear()
-
         for i_epoch in epoch_iter:
             pipeline = create_train_pipeline(
                 model,
@@ -682,6 +656,49 @@ def _train_and_evaluate(
                 plogger.set_description(f"Training Epoch {i_epoch}")
 
             train_iterator = train_dataloader.get_iterator()  # pyre-ignore[16]
+
+            # Restore model and optimizer checkpoint
+            if i_step == 0 and ckpt_path is not None:
+                # A fine-tune checkpoint's schedule position belongs to the
+                # source job, like the step counter dropped in
+                # train_and_evaluate and the epoch budget popped with it.
+                restore_schedulers = (
+                    lr_scheduler
+                    if restore_from_model_dir and not ignore_restore_lr_scheduler
+                    else None
+                )
+                if ignore_restore_optimizer:
+                    ckpt_manager.restore(
+                        ckpt_path,
+                        model,
+                        None,
+                        train_config.fine_tune_ckpt_param_map,
+                        dense_ema=dense_ema,
+                        lr_schedulers=restore_schedulers,
+                    )
+                else:
+                    # optimizer state is lazy, so peek one batch to init it
+                    # before restore.
+                    peek_batch = next(train_iterator)
+                    pipeline.progress(iter([peek_batch]))
+                    train_iterator = itertools.chain([peek_batch], train_iterator)
+                    ckpt_manager.restore(
+                        ckpt_path,
+                        model,
+                        optimizer,
+                        train_config.fine_tune_ckpt_param_map,
+                        dense_ema=dense_ema,
+                        lr_schedulers=restore_schedulers,
+                    )
+                rocksdb = runtime.rocksdb
+                if rocksdb is not None:
+                    rocksdb.refresh_background_io_rate()
+                if not restore_from_model_dir:
+                    # a fine-tune checkpoint's train metric describes the source
+                    # model, not the model this job is training.
+                    _model.reset_train_metric()
+                if delta_embedding_dumper is not None:
+                    delta_embedding_dumper.clear()
 
             for i_step in step_iter:
                 if i_step <= skip_steps:
@@ -1124,7 +1141,6 @@ def train_and_evaluate(
             combined_optimizer,
             grad_scaler=grad_scaler,
             gradient_accumulation_steps=train_config.gradient_accumulation_steps,
-            dense_optimizers=(dense_optimizer, *part_optimizers),
         )
         sparse_lr = optimizer_builder.create_scheduler(
             model.fused_optimizer, train_config.sparse_optimizer

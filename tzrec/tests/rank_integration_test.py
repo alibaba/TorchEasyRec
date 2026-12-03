@@ -1458,6 +1458,8 @@ class RankIntegrationTest(unittest.TestCase):
         edits = {
             "train_config.pipeline_type": "PREFETCH_SPARSE_DIST",
             "train_config.save_checkpoints_epochs": 1,
+            "train_config.gradient_accumulation_steps": 2,
+            "train_config.grad_scaler.init_scale": 8,
             "data_config.batch_size": 16,
             "eval_config.num_steps": 1,
         }
@@ -1496,8 +1498,6 @@ class RankIntegrationTest(unittest.TestCase):
             "train_config.num_epochs": 0,
             "train_config.num_steps": 3,
             "train_config.save_checkpoints_steps": 2,
-            "train_config.gradient_accumulation_steps": 2,
-            "train_config.grad_scaler.init_scale": 8,
             "train_config.delta_embedding_dump_config.paired_dump_interval_steps": 2,
             "data_config.batch_size": batch_size,
             "eval_config.num_steps": 1,
