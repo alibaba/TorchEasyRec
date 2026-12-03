@@ -23,6 +23,8 @@ from tzrec.prompt.types import ResolvedSidSpace
 from tzrec.utils.checkpoint_util import save_model
 from tzrec.utils.hf_export_util import (
     dcp_to_hf,
+    detect_dcp_lm_backend,
+    load_dcp_lm_as_hf,
     sid_space_config,
 )
 from tzrec.utils.test_util import (
@@ -86,20 +88,27 @@ class HfExportUtilTest(unittest.TestCase):
         lm = _tied_lm()
         hf_state, cfg = lm.state_dict(), lm.config
         saved = nn.Module()
-        saved.word_embeddings = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        saved.embedding = nn.Module()
+        saved.embedding.word_embeddings = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        saved.decoder = nn.Module()
+        saved.decoder.final_layernorm = nn.LayerNorm(cfg.hidden_size)
         with torch.no_grad():
-            saved.word_embeddings.weight.copy_(hf_state["model.embed_tokens.weight"])
+            saved.embedding.word_embeddings.weight.copy_(
+                hf_state["model.embed_tokens.weight"]
+            )
         ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(saved)))
 
         def _fake_export(hf_config, load_state):
             self.assertIs(hf_config, cfg)
-            key = "word_embeddings.weight"
-            w = load_state({key: tuple(saved.word_embeddings.weight.shape)})[key]
+            key = "embedding.word_embeddings.weight"
+            w = load_state({key: tuple(saved.embedding.word_embeddings.weight.shape)})[
+                key
+            ]
             return {**hf_state, "model.embed_tokens.weight": w, "lm_head.weight": w}
 
         out_dir = os.path.join(self.test_dir, "mcore_bridge_hf")
         with mock.patch.object(MCoreBackbone, "export_hf_from_loader", _fake_export):
-            dcp_to_hf(ckpt_dir, out_dir, cfg, is_mcore=True)
+            dcp_to_hf(ckpt_dir, out_dir, cfg)
 
         self.assertNotIn(
             "lm_head.weight", load_file(os.path.join(out_dir, "model.safetensors"))
@@ -108,6 +117,51 @@ class HfExportUtilTest(unittest.TestCase):
         restored = AutoModelForCausalLM.from_pretrained(out_dir).state_dict()
         for key, expected in hf_state.items():
             torch.testing.assert_close(restored[key], expected, atol=0, rtol=0)
+
+    def test_detect_dcp_lm_backend(self) -> None:
+        lm = _tied_lm()
+        cfg = lm.config
+        hf_keys = {"model.lm." + k for k in lm.state_dict()}
+        self.assertEqual(detect_dcp_lm_backend(hf_keys, cfg), "HUGGING_FACE")
+
+        # DenseEMA saves named_parameters(), omitting tied lm_head.weight.
+        hf_ema_keys = hf_keys - {"model.lm.lm_head.weight"}
+        self.assertEqual(detect_dcp_lm_backend(hf_ema_keys, cfg), "HUGGING_FACE")
+
+        mcore_keys = {
+            "model.lm.embedding.word_embeddings.weight",
+            "model.lm.decoder.final_layernorm.weight",
+            "model.embedding_group.table.weight",
+        }
+        self.assertEqual(detect_dcp_lm_backend(mcore_keys, cfg), "MEGATRON_CORE")
+
+        # Sparse-only or mixed-prefix keys must return None.
+        self.assertIsNone(
+            detect_dcp_lm_backend({"model.embedding_group.table.weight"}, cfg)
+        )
+        self.assertIsNone(
+            detect_dcp_lm_backend(
+                {
+                    "model.lm.embedding.word_embeddings.weight",
+                    "other.lm.decoder.final_layernorm.weight",
+                },
+                cfg,
+            )
+        )
+
+    def test_load_dcp_lm_as_hf_handles_dense_ema_without_tied_head(self) -> None:
+        from torch.distributed.checkpoint import save
+
+        lm = _tied_lm()
+        wrapped = _TrainWrapper(_GenRec(lm))
+        ema_dir = os.path.join(self.test_dir, "dense_ema")
+        # named_parameters() deduplicates tied lm_head.weight just like DenseEMA.
+        save(dict(wrapped.named_parameters()), checkpoint_id=ema_dir)
+        loaded = load_dcp_lm_as_hf(ema_dir, lm.config)
+        self.assertNotIn("lm_head.weight", loaded)
+        self.assertIn("model.embed_tokens.weight", loaded)
+        for key, value in loaded.items():
+            torch.testing.assert_close(value, lm.state_dict()[key], atol=0, rtol=0)
 
     def _save_ckpt(self, wrapped):
         ckpt_dir = os.path.join(self.test_dir, "model.ckpt-1")

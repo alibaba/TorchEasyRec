@@ -185,7 +185,8 @@ def _create_model(
     sample_weights: Optional[List[str]] = None,
     sampler_type: Optional[str] = None,
     compiled_prompt: Optional[CompiledPrompt] = None,
-    for_export: bool = False,
+    is_export: bool = False,
+    is_inference: bool = False,
 ) -> BaseModel:
     """Build model.
 
@@ -196,7 +197,8 @@ def _create_model(
         sample_weights (list): list of sample weight names.
         sampler_type (str): negative sampler type
         compiled_prompt (CompiledPrompt, optional): forwarded to prompt-native models.
-        for_export (bool): build only the served front-end for GenRec export.
+        is_export (bool): build only the served front-end for GenRec export.
+        is_inference (bool): build an inference-ready backbone (HF for GenRec).
 
     Return:
         model: a EasyRec Model.
@@ -210,7 +212,8 @@ def _create_model(
         sample_weights=sample_weights,
         sampler_type=sampler_type,
         compiled_prompt=compiled_prompt,
-        frontend_only=for_export,
+        is_export=is_export,
+        is_inference=is_inference,
     )
 
     kernel = Kernel[KernelProto.Name(model_config.kernel)]
@@ -1375,7 +1378,7 @@ def export(
             list(data_config.label_fields),
             sampler_type=None,
             compiled_prompt=compiled_prompt,
-            for_export=True,
+            is_export=True,
         )
         InferWrapper = ScriptWrapper
         # Flip to inference *before* wrapping so view-dependent state
@@ -1498,7 +1501,6 @@ def export(
                 compiled_prompt,
                 backbone_config,
                 generation_config,
-                is_mcore=model.model.is_mcore_backend,
             )
     else:
         export_model(
@@ -2008,6 +2010,7 @@ def predict_checkpoint(
         features,
         [],
         compiled_prompt=compiled_prompt,
+        is_inference=True,
     )
     model.set_is_inference(True)
     model = PredictWrapper(

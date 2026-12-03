@@ -196,7 +196,7 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 示例使用 FP32 参数，并通过 `train_config.mixed_precision: "BF16"` 开启混合精度计算。使用 `flash_attention_2` / `flash_attention_3` 时，需要 NVIDIA GPU、与项目环境匹配的 FlashAttention 依赖，并将混合精度设置为 BF16 或 FP16。
 
-当 `common.lm_backend` 为 `HUGGING_FACE` 时，会忽略 `common.mcore` 下的子选项；当 `common.lm_backend` 为 `MEGATRON_CORE` 时，支持训练和评估损失，生成 SID 或切换训练后端前需先用 `tzrec.export` 导出 HuggingFace 权重（参见[模型导出](../usage/export.md)）。`MEGATRON_CORE` 后端导出通过 Megatron-Bridge 转换权重，需在 CUDA 可见的 GPU 环境中执行（使用 meta 骨架与 CPU 转换，几乎不占显存）。
+当 `common.lm_backend` 为 `HUGGING_FACE` 时，会忽略 `common.mcore` 下的子选项；当 `common.lm_backend` 为 `MEGATRON_CORE` 时，支持训练、评估损失、直接通过 `tzrec.predict_checkpoint` 生成 SID 以及使用 `tzrec.export` 导出 HuggingFace 权重（参见[模型导出](../usage/export.md)）。`MEGATRON_CORE` 与 `HUGGING_FACE` 之间支持跨后端加载 checkpoint（通过 Megatron-Bridge 自动转换 LM 权重，完整保留 sparse/projection 权重及 sparse/projection 优化器，仅重置 LM 优化器与训练态 EMA）；MCore 权重导出与跨后端转换需在 CUDA 可见的 GPU 环境中执行（使用 meta 骨架与 CPU 转换，几乎不占显存）。
 
 模型自动计算交叉熵损失 `ce_loss`，并在评估时输出同名指标，无需额外声明 `model_config.losses` 或 `metrics`。召回的 HitRate、Recall 等指标需将预测 SID 映射为物品后，与真实物品另行计算。
 

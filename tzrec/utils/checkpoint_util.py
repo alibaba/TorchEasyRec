@@ -1013,6 +1013,69 @@ def _make_dynamicemb_input_tile_user_view(dynamicemb_path: str, view_path: str) 
     return view_path
 
 
+def _find_genrec_lm(model: nn.Module) -> Optional[Tuple[Any, Set[str]]]:
+    """Return ``(genrec_model, lm_key_prefixes)`` if ``model`` wraps one."""
+    from tzrec.models.genrec_model import BaseGenRecModel
+
+    for name, mod in model.named_modules():
+        if isinstance(mod, BaseGenRecModel) and hasattr(mod, "lm"):
+            lm_name = f"{name}.lm" if name else "lm"
+            return mod, {f"{lm_name}.", f"{_strip_dmp_prefix(lm_name)}."}
+    return None
+
+
+def _reset_lm_optimizer_state(
+    optimizer: optim.Optimizer, lm_params: Set[nn.Parameter]
+) -> None:
+    """Clear optimizer state entries belonging to LM parameters."""
+    stack: List[Any] = [optimizer]
+    seen: Set[int] = set()
+    while stack:
+        opt = stack.pop()
+        if id(opt) in seen:
+            continue
+        seen.add(id(opt))
+        if hasattr(opt, "_optimizer"):
+            stack.append(opt._optimizer)
+        if hasattr(opt, "optimizers"):
+            for sub in opt.optimizers:
+                stack.append(sub[1] if isinstance(sub, tuple) else sub)
+        state = getattr(opt, "state", None)
+        if isinstance(state, dict):
+            for param in lm_params:
+                state.pop(param, None)
+
+
+def _restore_genrec_lm_cross_backend(genrec_model: Any, lm_ckpt_path: str) -> None:
+    """Restore a GenRec LM across HF <-> MCore backends via Megatron-Bridge."""
+    from tzrec.modules.mcore_backbone import MCoreBackbone
+    from tzrec.utils.hf_export_util import load_dcp_lm_as_hf
+
+    # Collective TP=PP=1 MPU init before rank-0 conversion prevents DDP deadlock.
+    if dist.is_initialized():
+        MCoreBackbone.ensure_single_rank_mpu()
+
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        hf_state = load_dcp_lm_as_hf(lm_ckpt_path, genrec_model.lm.config)
+        if genrec_model._mcore is not None:
+            genrec_model._mcore.load_hf_state_dict(hf_state)
+        else:
+            if getattr(genrec_model.lm.config, "tie_word_embeddings", False):
+                tied = getattr(genrec_model.lm, "_tied_weights_keys", None) or {}
+                for key in tied:
+                    src = (
+                        tied[key]
+                        if isinstance(tied, dict)
+                        else "model.embed_tokens.weight"
+                    )
+                    hf_state.setdefault(key, hf_state[src])
+            genrec_model.lm.load_state_dict(hf_state, strict=True)
+
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        for tensor in (*genrec_model.lm.parameters(), *genrec_model.lm.buffers()):
+            dist.broadcast(tensor.data, src=0)
+
+
 def restore_model(
     checkpoint_dir: str,
     model: nn.Module,
@@ -1062,30 +1125,66 @@ def restore_model(
         with open(meta_path, "r") as f:
             meta = json.load(f)
 
+    # Detect HF <-> MCore cross-backend GenRec restore from DCP metadata keys.
+    genrec_model: Optional[Any] = None
+    lm_prefixes: Set[str] = set()
+    cross_backend_desc = ""
+    if (
+        meta.get("load_model", True)
+        and os.path.exists(model_ckpt_path)
+        and (genrec_lm_info := _find_genrec_lm(model)) is not None
+    ):
+        from torch.distributed.checkpoint.state_dict_loader import _storage_setup
+
+        from tzrec.utils.hf_export_util import detect_dcp_lm_backend
+
+        genrec_model, lm_prefixes = genrec_lm_info
+        live_backend = (
+            "MEGATRON_CORE" if genrec_model._mcore is not None else "HUGGING_FACE"
+        )
+        ckpt_keys = set(
+            _storage_setup(None, model_ckpt_path, reader=True)
+            .read_metadata()
+            .state_dict_metadata
+        )
+        ckpt_backend = detect_dcp_lm_backend(ckpt_keys, genrec_model.lm.config)
+        if ckpt_backend is not None and ckpt_backend != live_backend:
+            cross_backend_desc = f"checkpoint={ckpt_backend}, current={live_backend}"
+
+    def _is_lm_key(key: str) -> bool:
+        return any(key.startswith(prefix) for prefix in lm_prefixes)
+
     if not meta.get("load_model", True):
         pass
     elif os.path.exists(model_ckpt_path):
         if is_local_rank_zero:
             logger.info(f"Restoring model state from {model_ckpt_path}...")
         state_dict = model.state_dict()
-        planner = PartialLoadPlanner(
-            ckpt_param_map_path=ckpt_param_map_path,
-            skip_output_segments_tensor=needs_mch_redistribution,
-        )
-        load(
-            state_dict,
-            checkpoint_id=model_ckpt_path,
-            planner=planner,
-        )
-        if error_on_missing_keys and planner.skipped_keys:
-            raise RuntimeError(
-                f"checkpoint[{model_ckpt_path}] is missing "
-                f"{len(planner.skipped_keys)} model states: "
-                + ", ".join(sorted(planner.skipped_keys))
+        if cross_backend_desc:
+            state_dict = {k: v for k, v in state_dict.items() if not _is_lm_key(k)}
+        if state_dict:
+            planner = PartialLoadPlanner(
+                ckpt_param_map_path=ckpt_param_map_path,
+                skip_output_segments_tensor=needs_mch_redistribution,
             )
-        if needs_mch_redistribution:
-            _redistribute_mch_state(model)
-        model.load_state_dict(state_dict)
+            load(state_dict, checkpoint_id=model_ckpt_path, planner=planner)
+            if error_on_missing_keys and planner.skipped_keys:
+                raise RuntimeError(
+                    f"checkpoint[{model_ckpt_path}] is missing "
+                    f"{len(planner.skipped_keys)} model states: "
+                    + ", ".join(sorted(planner.skipped_keys))
+                )
+            if needs_mch_redistribution:
+                _redistribute_mch_state(model)
+            model.load_state_dict(state_dict, strict=not cross_backend_desc)
+        if cross_backend_desc:
+            assert genrec_model is not None
+            lm_ckpt_path = (
+                dense_ema_ckpt_path
+                if (use_dense_ema and os.path.exists(dense_ema_ckpt_path))
+                else model_ckpt_path
+            )
+            _restore_genrec_lm_cross_backend(genrec_model, lm_ckpt_path)
     else:
         raise RuntimeError(f"model_ckpt_path[{model_ckpt_path}] not exists.")
 
@@ -1104,13 +1203,29 @@ def restore_model(
                 ),
             )
             optimizer.load_state_dict(state_dict)
+            if cross_backend_desc:
+                assert genrec_model is not None
+                _reset_lm_optimizer_state(optimizer, set(genrec_model.lm.parameters()))
+                if is_local_rank_zero:
+                    logger.warning(
+                        f"Cross-backend GenRec restore ({cross_backend_desc}) "
+                        "preserved all model weights and sparse/projection optimizer "
+                        "states; LM optimizer states were reset."
+                    )
         else:
             if is_local_rank_zero:
                 logger.warning(f"optim_ckpt_path[{optim_ckpt_path}] not exists.")
 
     if dense_ema is not None:
         dense_ema.reset()
-        if os.path.exists(dense_ema_ckpt_path):
+        if cross_backend_desc:
+            if is_local_rank_zero:
+                logger.warning(
+                    f"Cross-backend GenRec restore ({cross_backend_desc}) reset "
+                    "Dense EMA from restored parameters; EMA will restart from the "
+                    "next optimizer step."
+                )
+        elif os.path.exists(dense_ema_ckpt_path):
             state_dict = dense_ema.state_dict()
             planner = PartialLoadPlanner(
                 ckpt_param_map_path=ckpt_param_map_path,
@@ -1131,15 +1246,19 @@ def restore_model(
     if use_dense_ema:
         if os.path.exists(dense_ema_ckpt_path):
             state_dict = dict(model.named_parameters())
-            planner = PartialLoadPlanner(
-                ckpt_param_map_path=ckpt_param_map_path,
-                warn_on_missing_keys=False,
-            )
-            load(
-                state_dict,
-                checkpoint_id=dense_ema_ckpt_path,
-                planner=planner,
-            )
+            if cross_backend_desc:
+                # LM EMA weights were already loaded directly from dense_ema/.
+                state_dict = {k: v for k, v in state_dict.items() if not _is_lm_key(k)}
+            if state_dict:
+                planner = PartialLoadPlanner(
+                    ckpt_param_map_path=ckpt_param_map_path,
+                    warn_on_missing_keys=False,
+                )
+                load(
+                    state_dict,
+                    checkpoint_id=dense_ema_ckpt_path,
+                    planner=planner,
+                )
         elif is_local_rank_zero:
             logger.warning(
                 f"Dense EMA checkpoint [{dense_ema_ckpt_path}] not found; "

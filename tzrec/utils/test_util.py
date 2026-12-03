@@ -79,14 +79,15 @@ mcore_unavailable: Tuple[bool, str] = (
 )
 
 
-def init_single_rank_nccl_pg(test_case: Any, test_dir: str) -> None:
+def init_single_rank_nccl_pg(test_case: Any, test_dir: Optional[str] = None) -> None:
     """Initialize a 1-rank NCCL process group for single-GPU tests if absent."""
+    del test_dir
     if not torch.distributed.is_initialized():
         torch.distributed.init_process_group(
             "nccl",
+            store=torch.distributed.HashStore(),
             rank=0,
             world_size=1,
-            init_method="file://" + os.path.abspath(os.path.join(test_dir, "pg")),
         )
 
         def _cleanup() -> None:

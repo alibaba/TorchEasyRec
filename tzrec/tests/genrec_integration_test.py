@@ -247,6 +247,50 @@ class GenRecIntegrationTest(unittest.TestCase):
             self.assertTrue(
                 utils.test_export(trained, self.test_dir, env_str="QUANT_EMB=0")
             )
+            # Direct 2-GPU predict_checkpoint on the MCore checkpoint (no export).
+            predict_input_dir = os.path.join(self.test_dir, "predict_input")
+            os.makedirs(predict_input_dir, exist_ok=True)
+            predict_sample = pq.read_table(sorted(glob.glob(self.data_glob))[0])
+            for part_idx in range(2):
+                pq.write_table(
+                    predict_sample.slice(part_idx * 4, 4),
+                    os.path.join(predict_input_dir, f"part-{part_idx}.parquet"),
+                )
+            predict_dir = os.path.join(self.test_dir, "predict_ckpt")
+            self.assertTrue(
+                utils.test_predict_checkpoint(
+                    trained,
+                    os.path.join(predict_input_dir, "*.parquet"),
+                    predict_dir,
+                    "answer",
+                    "generated_sids",
+                    self.test_dir,
+                )
+            )
+            predicted = pq.read_table(predict_dir)
+            self.assertIn("answer", predicted.column_names)
+            sids = predicted.column("generated_sids").to_pylist()
+            self.assertEqual(len(sids), 8)
+            for row in sids:
+                self.assertEqual([len(beam) for beam in row], [3, 3])
+                for beam in row:
+                    self.assertTrue(
+                        all(0 <= c < n for c, n in zip(beam, _CODEBOOK)), beam
+                    )
+
+            # 2-GPU cross-backend fine-tune: restore MCore checkpoint into HF.
+            ft_dir = os.path.join(self.test_dir, "hf_finetune")
+            os.makedirs(ft_dir, exist_ok=True)
+            hf_config = config_util.load_pipeline_config(trained)
+            hf_config.model_config.genrec_causal_lm_model.common.lm_backend = (
+                GenRecModelConfig.HUGGING_FACE
+            )
+            hf_config.train_config.fine_tune_checkpoint = checkpoint
+            hf_config.train_config.num_steps = 2
+            hf_config.train_config.save_checkpoints_steps = 2
+            hf_config_path = os.path.join(ft_dir, "hf_ft.config")
+            config_util.save_message(hf_config, hf_config_path)
+            self.assertTrue(utils.test_train_eval(hf_config_path, ft_dir))
         self.assertTrue(
             os.path.isfile(os.path.join(self.test_dir, "export/model.safetensors"))
         )

@@ -15,7 +15,7 @@ import json
 import os
 import shutil
 import tempfile
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, Optional, Set, Tuple
 
 import torch
 from safetensors.torch import save_file
@@ -27,6 +27,67 @@ from tzrec.utils.filesystem_util import url_to_fs
 
 SERVING_ARCH = "GenRecForCausalLM"
 SERVING_MODEL_TYPE = "genrec"
+_MCORE_KEY_ANCHORS: Tuple[str, ...] = (
+    "embedding.word_embeddings.weight",
+    "decoder.final_layernorm.weight",
+)
+
+
+def _match_dcp_keys(
+    target_keys: Iterable[str], ckpt_keys: Set[str]
+) -> Optional[Dict[str, str]]:
+    """Map relative backbone keys to unique DCP keys sharing one prefix."""
+    key_map: Dict[str, str] = {}
+    for tk in target_keys:
+        matches = [k for k in ckpt_keys if k == tk or k.endswith("." + tk)]
+        if len(matches) != 1:
+            return None
+        key_map[tk] = matches[0]
+    if not key_map:
+        return None
+    # one backbone under one prefix: a look-alike key elsewhere cannot stand in
+    if len({ck[: -len(tk)] for tk, ck in key_map.items()}) != 1:
+        return None
+    return key_map
+
+
+def _hf_meta_shapes_and_tied(
+    hf_config: PretrainedConfig,
+) -> Tuple[Dict[str, Tuple[int, ...]], Set[str]]:
+    """Return expected HF parameter shapes and tied weight keys on ``meta``."""
+    from transformers import AutoModelForCausalLM
+
+    with torch.device("meta"):
+        empty = AutoModelForCausalLM.from_config(hf_config)
+    shapes = {k: tuple(v.shape) for k, v in empty.state_dict().items()}
+    tied: Set[str] = set(getattr(empty, "_tied_weights_keys", None) or [])
+    del empty
+    return shapes, tied
+
+
+def _detect_backend(
+    ckpt_keys: Set[str],
+    hf_config: PretrainedConfig,
+    hf_shapes: Dict[str, Tuple[int, ...]],
+    tied_keys: Set[str],
+) -> Optional[str]:
+    required_hf_keys = set(hf_shapes)
+    if getattr(hf_config, "tie_word_embeddings", False):
+        # DenseEMA saves named_parameters(), which omits tied lm_head weights.
+        required_hf_keys -= tied_keys
+    if _match_dcp_keys(required_hf_keys, ckpt_keys) is not None:
+        return "HUGGING_FACE"
+    if _match_dcp_keys(_MCORE_KEY_ANCHORS, ckpt_keys) is not None:
+        return "MEGATRON_CORE"
+    return None
+
+
+def detect_dcp_lm_backend(
+    ckpt_keys: Set[str], hf_config: PretrainedConfig
+) -> Optional[str]:
+    """Identify whether DCP keys hold ``HUGGING_FACE`` or ``MEGATRON_CORE`` weights."""
+    hf_shapes, tied_keys = _hf_meta_shapes_and_tied(hf_config)
+    return _detect_backend(ckpt_keys, hf_config, hf_shapes, tied_keys)
 
 
 def _load_matched_dcp_state(
@@ -40,16 +101,7 @@ def _load_matched_dcp_state(
         _load_state_dict_from_keys,
     )
 
-    key_map: Optional[Dict[str, str]] = {}
-    for tk in target_shapes:
-        matches = [k for k in ckpt_keys if k == tk or k.endswith("." + tk)]
-        if len(matches) != 1:
-            key_map = None
-            break
-        key_map[tk] = matches[0]
-    # one backbone under one prefix: a look-alike key elsewhere cannot stand in
-    if key_map is not None and len({ck[: -len(tk)] for tk, ck in key_map.items()}) != 1:
-        key_map = None
+    key_map = _match_dcp_keys(target_shapes, ckpt_keys)
     if key_map is None:
         raise RuntimeError(
             "dcp_to_hf: cannot map the DCP state dict onto the backbone "
@@ -78,11 +130,40 @@ def _load_matched_dcp_state(
     return {tk: raw_state[ck] for tk, ck in key_map.items()}
 
 
+def load_dcp_lm_as_hf(
+    ckpt_sub_dir: str,
+    config: PretrainedConfig,
+    hf_meta: Optional[Tuple[Dict[str, Tuple[int, ...]], Set[str]]] = None,
+) -> Dict[str, torch.Tensor]:
+    """Read HF or MCore LM weights from a DCP subdir and return a CPU HF state dict."""
+    from torch.distributed.checkpoint.state_dict_loader import _storage_setup
+
+    reader = _storage_setup(None, ckpt_sub_dir, reader=True)
+    metadata = reader.read_metadata().state_dict_metadata
+    ckpt_keys: Set[str] = set(metadata)
+    target_shapes, tied_keys = hf_meta or _hf_meta_shapes_and_tied(config)
+    if _detect_backend(ckpt_keys, config, target_shapes, tied_keys) == "MEGATRON_CORE":
+        from tzrec.modules.mcore_backbone import MCoreBackbone
+
+        return MCoreBackbone.export_hf_from_loader(
+            hf_config=config,
+            load_state=lambda shapes: _load_matched_dcp_state(
+                ckpt_sub_dir, shapes, ckpt_keys, metadata
+            ),
+        )
+    if getattr(config, "tie_word_embeddings", False):
+        target_shapes = {
+            k: v
+            for k, v in target_shapes.items()
+            if k not in tied_keys or _match_dcp_keys((k,), ckpt_keys) is not None
+        }
+    return _load_matched_dcp_state(ckpt_sub_dir, target_shapes, ckpt_keys, metadata)
+
+
 def dcp_to_hf(
     ckpt_dir: str,
     out_dir: str,
     config: PretrainedConfig,
-    is_mcore: bool = False,
 ) -> None:
     """Write the backbone of a checkpoint as a ``from_pretrained`` safetensors file.
 
@@ -95,44 +176,17 @@ def dcp_to_hf(
         ckpt_dir: the checkpoint the weights come from.
         out_dir: where ``model.safetensors`` is written.
         config: the backbone config, read off the live model.
-        is_mcore: whether the checkpoint holds Megatron-Core backbone weights.
     """
-    from torch.distributed.checkpoint.state_dict_loader import _storage_setup
-    from transformers import AutoModelForCausalLM
-
     model_ckpt_path = os.path.join(ckpt_dir, "model")
     if not os.path.exists(model_ckpt_path):
         raise RuntimeError(f"dcp_to_hf: model DCP dir [{model_ckpt_path}] not exists.")
 
-    with torch.device("meta"):
-        empty = AutoModelForCausalLM.from_config(config)
-    tied_keys: Set[str] = set(getattr(empty, "_tied_weights_keys", None) or [])
-
-    # the mapping is decided on names alone, so the load below reads the
-    # backbone and not the sparse tables beside it
-    reader = _storage_setup(None, model_ckpt_path, reader=True)
-    metadata = reader.read_metadata().state_dict_metadata
-    ckpt_keys: Set[str] = set(metadata)
-    if is_mcore:
-        del empty
-        from tzrec.modules.mcore_backbone import MCoreBackbone
-
-        mapped = MCoreBackbone.export_hf_from_loader(
-            hf_config=config,
-            load_state=lambda target_shapes: _load_matched_dcp_state(
-                model_ckpt_path, target_shapes, ckpt_keys, metadata
-            ),
-        )
-    else:
-        target_shapes = {k: tuple(v.shape) for k, v in empty.state_dict().items()}
-        del empty
-        mapped = _load_matched_dcp_state(
-            model_ckpt_path, target_shapes, ckpt_keys, metadata
-        )
+    hf_meta = _hf_meta_shapes_and_tied(config)
+    mapped = load_dcp_lm_as_hf(model_ckpt_path, config, hf_meta=hf_meta)
 
     # from_pretrained re-ties them.
     if getattr(config, "tie_word_embeddings", False):
-        mapped = {k: v for k, v in mapped.items() if k not in tied_keys}
+        mapped = {k: v for k, v in mapped.items() if k not in hf_meta[1]}
     mapped = {k: v.contiguous() for k, v in mapped.items()}  # save_file rejects views
     os.makedirs(out_dir, exist_ok=True)
     save_file(mapped, os.path.join(out_dir, "model.safetensors"))
@@ -169,7 +223,6 @@ def export_hf_assets(
     compiled_prompt: CompiledPrompt,
     backbone_config: PretrainedConfig,
     generation_config: Optional[GenerationConfig],
-    is_mcore: bool = False,
 ) -> None:
     """Write what an LLM engine reads beside the scripted front-end.
 
@@ -187,13 +240,12 @@ def export_hf_assets(
             SID space are what the engine decodes with.
         backbone_config: the backbone config, read off the live model.
         generation_config: the backbone's generation config, when it has one.
-        is_mcore: whether the checkpoint holds Megatron-Core backbone weights.
     """
     fs, local_dir = url_to_fs(export_dir)
     if fs is not None:
         local_dir = tempfile.mkdtemp()
     try:
-        dcp_to_hf(checkpoint_path, local_dir, backbone_config, is_mcore=is_mcore)
+        dcp_to_hf(checkpoint_path, local_dir, backbone_config)
         if generation_config is not None:
             generation_config.save_pretrained(local_dir)
         backbone = json.loads(backbone_config.to_json_string())

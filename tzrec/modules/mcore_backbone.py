@@ -12,9 +12,12 @@
 """Megatron-Bridge backbone controller and HF weight bridge for GenRec."""
 
 import copy
+import os
+import tempfile
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import torch
+from safetensors.torch import save_file
 from torch import distributed as dist
 from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
 
@@ -77,8 +80,18 @@ class MCoreBackbone:
             for key, value in mcore.model.state_dict().items()
             if not key.endswith("_extra_state") and isinstance(value, torch.Tensor)
         }
+        # DenseEMA deduplicates tied parameters, so skip the tied output head
+        # and re-bind it to word_embeddings after assign-loading.
+        if getattr(mcore, "_tie_word_embeddings", False):
+            target_shapes.pop("output_layer.weight", None)
         mapped = load_state(target_shapes)
         mcore.model.load_state_dict(mapped, strict=False, assign=True)
+        if getattr(mcore, "_tie_word_embeddings", False) and hasattr(
+            mcore.model, "output_layer"
+        ):
+            mcore.model.output_layer.weight = (
+                mcore.model.embedding.word_embeddings.weight
+            )
         return mcore.export_hf_weights()
 
     def __init__(
@@ -132,7 +145,7 @@ class MCoreBackbone:
             },
         )
 
-        self._ensure_single_rank_mpu()
+        self.ensure_single_rank_mpu()
         provider._pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         mcore_model: Any = provider.provide(pre_process=True, post_process=True)
         mcore_model.config = resolved_config
@@ -144,7 +157,7 @@ class MCoreBackbone:
         self.model: Any = mcore_model
 
     @staticmethod
-    def _ensure_single_rank_mpu() -> None:
+    def ensure_single_rank_mpu() -> None:
         """Initialize global Megatron parallel state to TP=PP=1 if uninitialized."""
         from megatron.core import parallel_state as mpu
 
@@ -160,7 +173,12 @@ class MCoreBackbone:
 
     def lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
         """Project hidden states to vocabulary logits via MCore's output_layer."""
-        return self.model.output_layer(hidden)[0]
+        weight = (
+            self.model.shared_embedding_or_output_weight()
+            if self._tie_word_embeddings
+            else None
+        )
+        return self.model.output_layer(hidden, weight=weight)[0]
 
     def forward_decoder(
         self,
@@ -220,6 +238,14 @@ class MCoreBackbone:
                     emb, new_num_tokens=target_vocab_size, mean_resizing=True
                 ).weight
                 dst.copy_(resized.to(device=dst.device, dtype=dst.dtype))
+
+    def load_hf_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
+        """Load an in-memory HF state dict into MCore via Megatron-Bridge."""
+        with tempfile.TemporaryDirectory(prefix="tzrec_hf_state_") as tmp_dir:
+            self.model.config.save_pretrained(tmp_dir)
+            contiguous = {k: v.detach().cpu().contiguous() for k, v in state.items()}
+            save_file(contiguous, os.path.join(tmp_dir, "model.safetensors"))
+            self.bridge.load_hf_weights([self.model], hf_path=tmp_dir)
 
     def export_hf_weights(self) -> Dict[str, torch.Tensor]:
         """Export current MCore parameters as a CPU HF state dict via Bridge."""

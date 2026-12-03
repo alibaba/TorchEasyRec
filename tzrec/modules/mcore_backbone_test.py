@@ -17,7 +17,6 @@ from unittest import mock
 
 import torch
 from parameterized import parameterized
-from safetensors.torch import save_file
 from torch import nn
 
 from tzrec.modules.mcore_backbone import MCoreBackbone, _build_hf_rotary_embedding
@@ -85,6 +84,52 @@ class MCoreBackboneCpuTest(unittest.TestCase):
         self.assertEqual(seen_shapes, {"weight": (cfg.vocab_size, cfg.hidden_size)})
         torch.testing.assert_close(exported["w"], expected, atol=0, rtol=0)
 
+    def test_export_hf_from_loader_rebinds_tied_output_layer(self) -> None:
+        cfg = create_tiny_causal_lm(64, tie_word_embeddings=True).config
+        stub = nn.Module()
+        stub.embedding = nn.Module()
+        stub.embedding.word_embeddings = nn.Embedding(
+            cfg.vocab_size, cfg.hidden_size, device="meta"
+        )
+        stub.output_layer = nn.Linear(
+            cfg.hidden_size, cfg.vocab_size, bias=False, device="meta"
+        )
+        expected = torch.randn(cfg.vocab_size, cfg.hidden_size)
+        seen_shapes = {}
+
+        def _fake_init(self_obj, **kwargs) -> None:
+            self_obj._tie_word_embeddings = True
+            self_obj.model = stub
+            self_obj.bridge = SimpleNamespace(
+                export_hf_weights=lambda models, **_: iter(
+                    {
+                        "embed": models[0].embedding.word_embeddings.weight,
+                        "head": models[0].output_layer.weight,
+                    }.items()
+                )
+            )
+
+        with (
+            mock.patch(
+                "tzrec.modules.mcore_backbone.dist.is_initialized", return_value=True
+            ),
+            mock.patch.object(MCoreBackbone, "__init__", _fake_init),
+        ):
+            exported = MCoreBackbone.export_hf_from_loader(
+                hf_config=cfg,
+                load_state=lambda s: (
+                    seen_shapes.update(s)
+                    or {"embedding.word_embeddings.weight": expected}
+                ),
+            )
+
+        self.assertEqual(
+            seen_shapes,
+            {"embedding.word_embeddings.weight": (cfg.vocab_size, cfg.hidden_size)},
+        )
+        self.assertIs(exported["head"], exported["embed"])
+        torch.testing.assert_close(exported["head"], expected, atol=0, rtol=0)
+
 
 @unittest.skipIf(*nv_gpu_unavailable)
 @unittest.skipIf(*flash_attn_unavailable)
@@ -95,8 +140,8 @@ class MCoreBackboneGpuTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
-        init_single_rank_nccl_pg(self, self.test_dir)
         self.addCleanup(shutil.rmtree, self.test_dir, True)
+        init_single_rank_nccl_pg(self, self.test_dir)
 
     @parameterized.expand([["qwen2"], ["qwen3"]], name_func=parameterized_name_func)
     def test_load_pretrained_update_and_hf_round_trip(self, model_type: str) -> None:
@@ -130,14 +175,8 @@ class MCoreBackboneGpuTest(unittest.TestCase):
             )
         )
 
-        export_dir = os.path.join(self.test_dir, "exported")
-        backbone.model.config.save_pretrained(export_dir)
-        save_file(
-            {k: v.contiguous() for k, v in exported.items()},
-            os.path.join(export_dir, "model.safetensors"),
-        )
         restored = MCoreBackbone(source, target_vocab_size=80)
-        restored.bridge.load_hf_weights([restored.model], hf_path=export_dir)
+        restored.load_hf_state_dict(exported)
         restored.model = restored.model.cuda().eval()
         backbone.model.eval()
         for key, param in backbone.model.named_parameters():

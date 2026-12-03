@@ -17,6 +17,7 @@ the response; a family subclass owns its forward and decode path.
 slots, exported like any tzrec model beside the LM's HuggingFace weights.
 """
 
+import importlib.util
 import inspect
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
@@ -103,7 +104,8 @@ class BaseGenRecModel(BaseModel):
         labels: data_config label fields.
         sample_weights: optional sample weight fields.
         compiled_prompt: the compiled prompt; required.
-        frontend_only: build only front-end weights and HF export metadata.
+        is_export: build only front-end weights and meta HF export metadata.
+        is_inference: build an HF backbone directly for SID decoding.
     """
 
     def __init__(
@@ -113,7 +115,8 @@ class BaseGenRecModel(BaseModel):
         labels: List[str],
         sample_weights: Optional[List[str]] = None,
         compiled_prompt: Optional[CompiledPrompt] = None,
-        frontend_only: bool = False,
+        is_export: bool = False,
+        is_inference: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(model_config, features, labels, sample_weights, **kwargs)
@@ -134,13 +137,29 @@ class BaseGenRecModel(BaseModel):
         self._mcore: Optional["MCoreBackbone"] = None
         backbone_path = cfg.hf_model_name_or_path
         parameter_dtype = cfg.common.lm_parameter_dtype
-        if frontend_only:
+        if is_export:
             # Preserve HF generation defaults without allocating backbone weights.
             with torch.device("meta"):
                 self._init_hf_backbone(backbone_path, parameter_dtype, "eager")
+        elif is_inference:
+            # Decoding runs HF dynamic_beam_search; never instantiate MCore here.
+            self._init_hf_backbone(
+                backbone_path,
+                parameter_dtype,
+                self._resolve_hf_inference_attn_kernel(self._attn_kernel),
+            )
         else:
             self.init_backbone(backbone_path, parameter_dtype, self._attn_kernel)
         self.init_input()
+
+    @staticmethod
+    def _resolve_hf_inference_attn_kernel(attn_kernel: str) -> str:
+        """Map MCore-only FA3 to an HF-supported kernel for inference decoding."""
+        if attn_kernel != "flash_attention_3":
+            return attn_kernel
+        if importlib.util.find_spec("flash_attn") is not None:
+            return "flash_attention_2"
+        return "sdpa"
 
     def init_input(self) -> None:
         """Build the projected-slot embedding groups and projection modules."""
