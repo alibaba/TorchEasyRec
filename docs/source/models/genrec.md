@@ -170,7 +170,7 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 #### Token 序列监督
 
-`response_type: "TOKEN_IDS"` 将 `response` 声明为任意长度的 LM token id 序列，可用于自然语言 token；每个 response token 由它前一个位置的 token 预测，同一 response 内的 token 互相可见。
+`response_type: "TOKEN_IDS"` 将 `response` 声明为变长的 LM token id 序列，可混合自然语言 token、SID token 与静态文本；每个 response token 由它前一个位置的 token 预测，同一 response 内的 token 互相可见。
 
 `response_max_length` 须大于 `0`，超过该值、或出现非法 token id 时报错。每个 token 的损失等权平均。
 
@@ -233,7 +233,7 @@ model_config {
 
 通过 `sequence_length` 设置历史序列长度，SID 特征的 `value_dim` 须与码本层数一致。
 
-`max_length` 在配置校验时按单个目标 SID 计算目标长度，不会在运行时检查或自动截断多目标样本。使用多目标时，需按“Prompt 长度 + 目标数 × 码本层数”预估实际输入长度和显存用量。
+`max_length` 在配置校验时计算目标长度：`"SID_CODES"` 下按单个目标 SID 的码本层数计算；`"TOKEN_IDS"` 下按 `response_max_length` 加上 response 模板中的静态 token 数计算。它不会在运行时检查或自动截断多目标样本。使用多目标时，需按“Prompt 长度 + 目标数 × 码本层数”预估实际输入长度和显存用量。
 
 ### genrec_causal_lm_model
 

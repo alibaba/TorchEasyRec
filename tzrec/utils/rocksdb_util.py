@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from torchrec.distributed.planner.types import ShardingOption
     from tzrec_ext.rocksdb import BackendConfig, IOPhase
 
+ROCKSDB_SUPPORTED_SCORE_STRATEGIES = frozenset(("STEP", "TIMESTAMP", "LFU"))
+
 # Pinned staging budget for one storage chunk.
 STAGING_BUFFER_BYTES = 256 << 20
 
@@ -337,10 +339,11 @@ class RocksDBRuntime:
     def attach(self, model: nn.Module) -> None:
         """Check the built RocksDB groups and bind each storage to its cache.
 
-        Every table planned for RocksDB must sit in a CACHING_PS module whose
-        storage is a RocksDBStorage with a complete namespace map.
+        Every table planned for RocksDB must have a NINE GPU cache over a
+        RocksDBStorage with a complete namespace map.
         """
         from dynamicemb.dump_load import get_dynamic_emb_module
+        from dynamicemb.state.storage_layout import CachePolicy
         from tzrec_ext.rocksdb.storage import RocksDBStorage
 
         for m in cast(List[Any], get_dynamic_emb_module(model)):
@@ -352,12 +355,15 @@ class RocksDBRuntime:
             if not tables:
                 continue
             storage = m.tables
-            layout = m._storage_layout.name
-            if not isinstance(storage, RocksDBStorage) or layout != "CACHING_PS":
+            if (
+                not isinstance(storage, RocksDBStorage)
+                or m.cache is None
+                or m._storage_layout.cache_policy != CachePolicy.NINE
+            ):
                 raise RuntimeError(
                     f"dynamicemb tables {m.table_names} are planned for RocksDB but "
-                    f"were built with {type(storage).__name__} in layout {layout}; "
-                    "DynamicEmb ignores external storage in HBM_ONLY/HYBRID layouts."
+                    f"were built with {type(storage).__name__} in layout "
+                    f"{m._storage_layout}; RocksDB training requires a NINE GPU cache."
                 )
             if storage.namespaces != tables or len(set(storage.namespace_ids)) != len(
                 tables

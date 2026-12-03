@@ -146,8 +146,8 @@ def _validate_token_column(
             raise ValueError(
                 f"{subject} carries token ids in [{lo}, {hi}], outside the "
                 f"content vocabulary [0, {content_vocab_size}); a token id may "
-                f"name a base word or a SID atom, not padding or the "
-                f"projected-position sentinel."
+                f"name a base word or a SID atom, not vocab padding "
+                f"rows or the projected-position sentinel."
             )
 
 
