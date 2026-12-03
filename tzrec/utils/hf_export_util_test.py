@@ -83,7 +83,7 @@ class HfExportUtilTest(unittest.TestCase):
     def test_mcore_dcp_to_hf_via_bridge(self) -> None:
         from transformers import AutoModelForCausalLM
 
-        from tzrec.modules.mcore_backbone import MCoreBackbone
+        from tzrec.modules import mcore_backbone
 
         lm = _tied_lm()
         hf_state, cfg = lm.state_dict(), lm.config
@@ -107,7 +107,7 @@ class HfExportUtilTest(unittest.TestCase):
             return {**hf_state, "model.embed_tokens.weight": w, "lm_head.weight": w}
 
         out_dir = os.path.join(self.test_dir, "mcore_bridge_hf")
-        with mock.patch.object(MCoreBackbone, "export_hf_from_loader", _fake_export):
+        with mock.patch.object(mcore_backbone, "export_hf_from_loader", _fake_export):
             dcp_to_hf(ckpt_dir, out_dir, cfg)
 
         self.assertNotIn(

@@ -86,9 +86,9 @@ class LMCheckpoint:
     def load_hf(self) -> Dict[str, torch.Tensor]:
         """Return CPU HF weights, converting MCore tensors through Bridge if needed."""
         if self.backend == "MEGATRON_CORE":
-            from tzrec.modules.mcore_backbone import MCoreBackbone
+            from tzrec.modules.mcore_backbone import export_hf_from_loader
 
-            return MCoreBackbone.export_hf_from_loader(self.config, self._load_state)
+            return export_hf_from_loader(self.config, self._load_state)
         # DenseEMA omits tied parameters; ordinary model checkpoints may store both.
         shapes = {
             k: v

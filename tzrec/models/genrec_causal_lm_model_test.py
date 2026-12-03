@@ -79,7 +79,7 @@ def _stub_model(lm: Optional[nn.Module] = None) -> GenRecCausalLMModel:
     model = GenRecCausalLMModel.__new__(GenRecCausalLMModel)
     nn.Module.__init__(model)
     model.lm = _CapturingLM() if lm is None else lm
-    model._mcore = None
+    model._lm_backend = GenRecModelConfig.HUGGING_FACE
     model._attn_kernel = "flash_attention_2"
     return model
 

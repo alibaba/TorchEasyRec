@@ -132,8 +132,7 @@ class BaseGenRecModelTest(unittest.TestCase):
             compiled_prompt=self.compiled_prompt,
             is_export=True,
         )
-        self.assertTrue(model.is_mcore_backend)
-        self.assertIsNone(model._mcore)
+        self.assertFalse(model.is_mcore_backend)
         self.assertEqual(next(model.lm.parameters()).device.type, "meta")
 
     def test_is_inference_builds_hf_backbone_with_attn_fallback_under_mcore_config(
@@ -154,8 +153,7 @@ class BaseGenRecModelTest(unittest.TestCase):
                 compiled_prompt=self.compiled_prompt,
                 is_inference=True,
             )
-        self.assertTrue(model.is_mcore_backend)
-        self.assertIsNone(model._mcore)
+        self.assertFalse(model.is_mcore_backend)
         self.assertIs(model.hf_backbone(), model.lm)
         self.assertEqual(model.lm.config._attn_implementation, "sdpa")
 

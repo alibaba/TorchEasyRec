@@ -12,13 +12,12 @@
 import os
 import shutil
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 import torch
 from torch import nn
 
-from tzrec.modules.mcore_backbone import MCoreBackbone
+from tzrec.modules import mcore_backbone
 from tzrec.utils.test_util import (
     create_tiny_causal_lm,
     flash_attn_unavailable,
@@ -37,11 +36,14 @@ class MCoreBackboneCpuTest(unittest.TestCase):
         with self.assertRaisesRegex(
             ValueError, "flash_attention_2 or flash_attention_3"
         ):
-            MCoreBackbone("unused", target_vocab_size=64, attn_kernel="sdpa")
+            mcore_backbone.build_mcore_model(
+                "unused", target_vocab_size=64, attn_kernel="sdpa"
+            )
 
     def test_export_hf_from_loader(self) -> None:
         cfg = create_tiny_causal_lm(64, tie_word_embeddings=True).config
         stub = nn.Module()
+        stub.config = cfg
         stub.embedding = nn.Module()
         stub.embedding.word_embeddings = nn.Embedding(
             cfg.vocab_size, cfg.hidden_size, device="meta"
@@ -51,19 +53,6 @@ class MCoreBackboneCpuTest(unittest.TestCase):
         )
         expected = torch.randn(cfg.vocab_size, cfg.hidden_size)
         seen_shapes = {}
-
-        def _fake_init(self_obj, **kwargs) -> None:
-            self.assertTrue(kwargs["for_export_meta"])
-            self_obj._tie_word_embeddings = True
-            self_obj.model = stub
-            self_obj.bridge = SimpleNamespace(
-                export_hf_weights=lambda models, **_: iter(
-                    {
-                        "embed": models[0].embedding.word_embeddings.weight,
-                        "head": models[0].output_layer.weight,
-                    }.items()
-                )
-            )
 
         with (
             mock.patch(
@@ -75,9 +64,19 @@ class MCoreBackboneCpuTest(unittest.TestCase):
                 "state_dict",
                 return_value={**stub.state_dict(), "decoder._extra_state": None},
             ),
-            mock.patch.object(MCoreBackbone, "__init__", _fake_init),
+            mock.patch.object(
+                mcore_backbone, "build_mcore_model", return_value=stub
+            ) as build,
+            mock.patch.object(
+                mcore_backbone,
+                "export_hf_weights",
+                side_effect=lambda model: {
+                    "embed": model.embedding.word_embeddings.weight,
+                    "head": model.output_layer.weight,
+                },
+            ),
         ):
-            exported = MCoreBackbone.export_hf_from_loader(
+            exported = mcore_backbone.export_hf_from_loader(
                 hf_config=cfg,
                 load_state=lambda s: (
                     seen_shapes.update(s)
@@ -86,6 +85,7 @@ class MCoreBackboneCpuTest(unittest.TestCase):
             )
 
         init.assert_called_once()
+        self.assertTrue(build.call_args.kwargs["for_export_meta"])
         self.assertEqual(
             seen_shapes,
             {"embedding.word_embeddings.weight": (cfg.vocab_size, cfg.hidden_size)},
@@ -99,7 +99,7 @@ class MCoreBackboneCpuTest(unittest.TestCase):
 @unittest.skipIf(*mcore_unavailable)
 @mark_ci_scope("gpu")
 class MCoreBackboneGpuTest(unittest.TestCase):
-    """GPU tests for MCoreBackbone pretrained loading, forward, and HF weight bridge."""
+    """GPU tests for native MCore loading, forward, and HF weight conversion."""
 
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
@@ -110,26 +110,30 @@ class MCoreBackboneGpuTest(unittest.TestCase):
         source = os.path.join(self.test_dir, "hf_weights")
         create_tiny_causal_lm(64, model_type="qwen3").save_pretrained(source)
 
-        backbone = MCoreBackbone(source, target_vocab_size=80)
-        backbone.load_hf_pretrained(source, target_vocab_size=80)
-        backbone.model = backbone.model.cuda().train()
+        backbone = mcore_backbone.build_mcore_model(source, target_vocab_size=80)
+        mcore_backbone.load_hf_pretrained(backbone, source)
+        backbone = backbone.cuda().train()
 
         device = torch.device("cuda")
         ids = torch.tensor([1, 5, 70, 2, 7, 12, 71, 79], device=device)
         pos = torch.tensor([0, 1, 2, 0, 1, 2, 3, 4], device=device)
         cu = torch.tensor([0, 3, 8], dtype=torch.int32, device=device)
 
-        def _forward(b: MCoreBackbone) -> torch.Tensor:
-            return b.lm_head(b.forward_decoder(b.input_embeddings()(ids), pos, cu, 5))
+        keep = torch.arange(ids.numel(), device=device)
 
-        opt = torch.optim.Adam(backbone.model.parameters(), lr=1e-3)
+        def _forward(model: nn.Module) -> torch.Tensor:
+            return mcore_backbone.forward_mcore_logits(
+                model, model.embedding.word_embeddings(ids), pos, cu, 5, keep
+            )
+
+        opt = torch.optim.Adam(backbone.parameters(), lr=1e-3)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             loss = _forward(backbone).float().square().mean()
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
         opt.step()
 
-        exported = backbone.export_hf_weights()
+        exported = mcore_backbone.export_hf_weights(backbone)
         self.assertTrue(
             all(
                 v.dtype == torch.float32 and v.device.type == "cpu"
@@ -137,13 +141,13 @@ class MCoreBackboneGpuTest(unittest.TestCase):
             )
         )
 
-        restored = MCoreBackbone(source, target_vocab_size=80)
-        restored.load_hf_state_dict(exported)
-        restored.model = restored.model.cuda().eval()
-        backbone.model.eval()
-        for key, param in backbone.model.named_parameters():
+        restored = mcore_backbone.build_mcore_model(source, target_vocab_size=80)
+        mcore_backbone.load_hf_state_dict(restored, exported)
+        restored = restored.cuda().eval()
+        backbone.eval()
+        for key, param in backbone.named_parameters():
             torch.testing.assert_close(
-                param, restored.model.get_parameter(key), atol=0, rtol=0
+                param, restored.get_parameter(key), atol=0, rtol=0
             )
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
             torch.testing.assert_close(

@@ -19,7 +19,7 @@ slots, exported like any tzrec model beside the LM's HuggingFace weights.
 
 import importlib.util
 import inspect
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torchmetrics
@@ -30,7 +30,7 @@ from tzrec.acc import utils as acc_utils
 from tzrec.datasets.utils import Batch
 from tzrec.features.feature import BaseFeature
 from tzrec.models.model import BaseModel
-from tzrec.modules import shared_prefix_attention
+from tzrec.modules import mcore_backbone, shared_prefix_attention
 from tzrec.modules.embedding import EmbeddingGroup
 from tzrec.modules.prompt_projection import PromptProjection
 from tzrec.modules.shared_prefix_attention import (
@@ -50,9 +50,6 @@ from tzrec.protos.model_pb2 import FeatureGroupConfig, ModelConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils import env_util
 from tzrec.utils.logging_util import logger
-
-if TYPE_CHECKING:
-    from tzrec.modules.mcore_backbone import MCoreBackbone
 
 SLOT_EMBEDS = "slot_embeds"
 
@@ -134,7 +131,6 @@ class BaseGenRecModel(BaseModel):
         # the forward picks its layout from this: only the varlen kernel reads
         # cu_seq_lens, so every other kernel has to be handed padded rows
         self._attn_kernel = cfg.common.attn_kernel
-        self._mcore: Optional["MCoreBackbone"] = None
         backbone_path = cfg.hf_model_name_or_path
         parameter_dtype = cfg.common.lm_parameter_dtype
         if is_export:
@@ -181,6 +177,7 @@ class BaseGenRecModel(BaseModel):
             attn_implementation=attn_kernel,
             torch_dtype=_PARAM_DTYPE[lm_parameter_dtype],
         )
+        self._lm_backend = GenRecModelConfig.HUGGING_FACE
         self._check_backbone_interfaces(hf_model_name_or_path)
         self.lm.resize_token_embeddings(
             self._prompt.sid_space.target_vocab_size, mean_resizing=False
@@ -188,8 +185,8 @@ class BaseGenRecModel(BaseModel):
 
     @property
     def is_mcore_backend(self) -> bool:
-        """Whether ``lm_backend`` is configured as ``MEGATRON_CORE``."""
-        return self._model_config.common.lm_backend == GenRecModelConfig.MEGATRON_CORE
+        """Whether the active backbone uses MCore (inference and export use HF)."""
+        return self._lm_backend == GenRecModelConfig.MEGATRON_CORE
 
     def init_backbone(
         self,
@@ -205,37 +202,35 @@ class BaseGenRecModel(BaseModel):
             lm_parameter_dtype: dtype of the LM parameters.
             attn_kernel: attention implementation; MCore supports FA2 and FA3.
         """
-        if not self.is_mcore_backend:
+        if self._model_config.common.lm_backend == GenRecModelConfig.HUGGING_FACE:
             self._init_hf_backbone(
                 hf_model_name_or_path, lm_parameter_dtype, attn_kernel
             )
             return
-        from tzrec.modules.mcore_backbone import MCoreBackbone
-
-        self._mcore = MCoreBackbone(
+        self.lm = mcore_backbone.build_mcore_model(
             hf_config_or_path=hf_model_name_or_path,
             target_vocab_size=self._prompt.sid_space.target_vocab_size,
             param_dtype=_PARAM_DTYPE[lm_parameter_dtype],
             attn_kernel=attn_kernel,
             mcore_cfg=self._model_config.common.mcore,
         )
-        self.lm = self._mcore.model
+        self._lm_backend = GenRecModelConfig.MEGATRON_CORE
 
     @property
     def uses_varlen_attention(self) -> bool:
         """Whether the active backend consumes packed ``cu_seqlens`` directly."""
-        return self._mcore is not None or self._attn_kernel == "flash_attention_2"
+        return self.is_mcore_backend or self._attn_kernel == "flash_attention_2"
 
     def input_embeddings(self) -> nn.Module:
         """Return the backbone's token embedding lookup."""
-        if self._mcore is not None:
-            return self._mcore.input_embeddings()
+        if self.is_mcore_backend:
+            return self.lm.embedding.word_embeddings
         return self.lm.get_input_embeddings()
 
     def lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
         """Project hidden states to vocabulary logits for the active backend."""
-        if self._mcore is not None:
-            return self._mcore.lm_head(hidden)
+        if self.is_mcore_backend:
+            return mcore_backbone.mcore_lm_head(self.lm, hidden)
         return self.lm.get_output_embeddings()(hidden)
 
     def _forward_hf_shared_prefix(
@@ -289,11 +284,10 @@ class BaseGenRecModel(BaseModel):
         layout: Optional[SharedPrefixLayout] = None,
     ) -> torch.Tensor:
         """Run packed varlen forward on HF or MCore and project ``keep`` positions."""
-        if self._mcore is not None:
-            hidden = self._mcore.forward_decoder(
-                embeds, position_ids, cu_seqlens, max_seqlen, layout
+        if self.is_mcore_backend:
+            return mcore_backbone.forward_mcore_logits(
+                self.lm, embeds, position_ids, cu_seqlens, max_seqlen, keep, layout
             )
-            return self._mcore.lm_head(hidden[keep])
         outputs = self.lm(
             inputs_embeds=embeds.unsqueeze(0),
             attention_mask=None,
@@ -315,7 +309,7 @@ class BaseGenRecModel(BaseModel):
     ) -> torch.Tensor:
         """Score packed shared-prefix target positions with the active backend."""
         score_indices = layout.score_indices.flatten()
-        if self._mcore is not None:
+        if self.is_mcore_backend:
             return self.forward_packed_logits(
                 embeds,
                 layout.position_ids,
@@ -382,7 +376,7 @@ class BaseGenRecModel(BaseModel):
 
     def hf_backbone(self) -> nn.Module:
         """The HF module decode, export, and checkpointing reach for."""
-        if self._mcore is not None:
+        if self.is_mcore_backend:
             raise ValueError("Export MEGATRON_CORE weights to HF before generation.")
         return self.lm
 
@@ -463,14 +457,11 @@ class BaseGenRecModel(BaseModel):
     def init_from_pretrained(self) -> None:
         """Load HF weights once, on a cold start only."""
         source = self._model_config.hf_model_name_or_path
-        if self._mcore is not None:
+        if self.is_mcore_backend:
             logger.info(
                 f"streaming pretrained weights from [{source}] into MCore backbone."
             )
-            self._mcore.load_hf_pretrained(
-                source=source,
-                target_vocab_size=self._prompt.sid_space.target_vocab_size,
-            )
+            mcore_backbone.load_hf_pretrained(self.lm, source)
             return
         logger.info(f"loading pretrained weights from [{source}].")
         pretrained = AutoModelForCausalLM.from_pretrained(source)

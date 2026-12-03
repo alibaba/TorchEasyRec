@@ -1044,16 +1044,16 @@ def _restore_genrec_lm_cross_backend(
     genrec_model: Any, checkpoint: "LMCheckpoint"
 ) -> None:
     """Restore a GenRec LM across HF <-> MCore backends via Megatron-Bridge."""
-    from tzrec.modules.mcore_backbone import MCoreBackbone
+    from tzrec.modules import mcore_backbone
 
     # Collective TP=PP=1 MPU init before rank-0 conversion prevents DDP deadlock.
     if dist.is_initialized():
-        MCoreBackbone.ensure_single_rank_mpu()
+        mcore_backbone.ensure_single_rank_mpu()
 
     if not dist.is_initialized() or dist.get_rank() == 0:
         hf_state = checkpoint.load_hf()
-        if genrec_model._mcore is not None:
-            genrec_model._mcore.load_hf_state_dict(hf_state)
+        if genrec_model.is_mcore_backend:
+            mcore_backbone.load_hf_state_dict(genrec_model.lm, hf_state)
         else:
             if getattr(genrec_model.lm.config, "tie_word_embeddings", False):
                 tied = getattr(genrec_model.lm, "_tied_weights_keys", None) or {}
@@ -1134,7 +1134,7 @@ def restore_model(
     ):
         genrec_model, lm_prefixes = genrec_lm_info
         live_backend = (
-            "MEGATRON_CORE" if genrec_model._mcore is not None else "HUGGING_FACE"
+            "MEGATRON_CORE" if genrec_model.is_mcore_backend else "HUGGING_FACE"
         )
         lm_checkpoint = LMCheckpoint(model_ckpt_path, genrec_model.lm.config)
         ckpt_backend = lm_checkpoint.backend
