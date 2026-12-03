@@ -79,7 +79,8 @@ def create_planner(
         reserve_percent=host_reserve_percent,
     )
     allow_rocksdb = rocksdb is not None
-    if allow_rocksdb:
+    cfg = None
+    if rocksdb is not None:
         cfg = rocksdb.config
         sharing_ranks = (
             dist.get_world_size() if cfg.shared_across_nodes else local_world_size
@@ -105,7 +106,7 @@ def create_planner(
 
     ddr_caps = tuple(d.storage.ddr or 0 for d in topology.devices)
     if allow_rocksdb:
-        shared = rocksdb_util.shared_storage(local_world_size)
+        shared = rocksdb_util.shared_storage(local_world_size, cfg)
         for device_storage in topology.devices:
             if not shared.fits_in(device_storage.storage):
                 available = device_storage.storage
@@ -191,12 +192,29 @@ def create_planner(
             else None,
         )
 
+    rocksdb_mode = getattr(rocksdb, "mode", "train") if rocksdb is not None else "train"
+    rocksdb_row_cache_strategies = (
+        rocksdb_util.ROCKSDB_SUPPORTED_SCORE_STRATEGIES
+        if allow_rocksdb
+        and cfg is not None
+        and cfg.enable_row_cache
+        and rocksdb_mode != "export"
+        else frozenset()
+    )
+
     enumerator = EmbeddingEnumerator(
         topology=topology,
         batch_size=batch_size,
         fqn_constraints=fqn_constraints,
         global_constraints=global_constraints,
         allow_rocksdb=allow_rocksdb,
+        rocksdb_block_size=(
+            cfg.sst_block_size_bytes
+            if cfg is not None and cfg.HasField("sst_block_size_bytes")
+            else None
+        ),
+        rocksdb_block_align=cfg.block_align if cfg is not None else False,
+        rocksdb_row_cache_strategies=rocksdb_row_cache_strategies,
     )
     callbacks = None
     if allow_rocksdb:
@@ -205,6 +223,7 @@ def create_planner(
                 rocksdb_util.configure_backend,
                 ddr_caps=ddr_caps,
                 local_world_size=local_world_size,
+                config=cfg,
             )
         ]
     planner_type = os.environ.get("TZREC_PLANNER", "dp")

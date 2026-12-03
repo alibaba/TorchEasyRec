@@ -38,7 +38,8 @@ import hashlib
 import os
 import shutil
 import time
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple, cast
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, cast
 
 from torch import nn
 
@@ -48,16 +49,12 @@ from tzrec.utils.logging_util import logger
 if TYPE_CHECKING:
     from dynamicemb import DynamicEmbTableOptions
     from torchrec.distributed.planner.types import ShardingOption
+    from tzrec_ext.rocksdb import BackendConfig, IOPhase
 
-# Host memory a rank needs beyond the planned RocksDB budgets (table readers,
-# iterators, pinned blocks, allocator slack).
-_HOST_OVERHEAD_BYTES = 2 << 30
-# Planned host budgets that do not depend on the tables: the memtables, the
-# pinned staging of one storage call (larger calls are split) and the data
-# share of the block cache (other data blocks are left to the page cache).
-WRITE_BUFFER_BYTES = 1 << 30
+ROCKSDB_SUPPORTED_SCORE_STRATEGIES = frozenset(("STEP", "TIMESTAMP", "LFU"))
+
+# Pinned staging budget for one storage chunk.
 STAGING_BUFFER_BYTES = 256 << 20
-BLOCK_CACHE_DATA_BYTES = 1 << 30
 
 # Empirical SSD allowance for SST overhead and restore spill, not a peak bound.
 SST_FACTOR = 1.1
@@ -68,29 +65,72 @@ SSD_RESERVE_BYTES = 16 << 30
 def backend_config(
     local_world_size: int,
     *,
-    block_cache_bytes: int,
     import_budget_bytes: int,
-) -> Any:
-    """The common backend configuration a plan derives its budgets from.
+    metadata_bytes_per_rank: int = 0,
+    config: Optional[train_pb2.RocksDBConfig] = None,
+) -> "BackendConfig":
+    """Build the common backend configuration for planning.
 
-    Threads follow the CPUs one rank may use; the fixed buffers are planned
-    constants. Block-cache and import budgets come from the selected plan.
+    Threads follow the CPUs one rank may use. Block-cache and import budgets
+    depend on whether the planner has selected the tables. When the shared
+    block cache is non-empty, its high-priority pool ratio is sized to the
+    planned metadata share and clamped to ``[0.5, 0.9]``.
 
     Args:
         local_world_size: Number of ranks sharing the host's CPUs.
-        block_cache_bytes: Block-cache capacity per rank, including metadata.
         import_budget_bytes: Temporary host-memory budget for checkpoint import.
+        metadata_bytes_per_rank: Estimated SST metadata bytes to add to the cache.
+        config: User settings for the RocksDB backend.
+
+    Returns:
+        Rank-wide RocksDB backend configuration.
     """
     from tzrec_ext.rocksdb import BackendConfig
 
+    if config is None:
+        config = train_pb2.RocksDBConfig()
+    if config.write_buffer_bytes_per_rank == 0:
+        raise ValueError("write_buffer_bytes_per_rank must be positive")
+
     cpus = max(1, len(os.sched_getaffinity(0)) // max(local_world_size, 1))
+    backend_fields = {
+        "sst_block_size_bytes": "sst_block_size_bytes",
+        "block_align": "block_align",
+        "use_direct_reads": "use_direct_reads",
+        "direct_read_alignment_bytes": "direct_read_alignment_bytes",
+        "num_db_shards_per_rank": "num_db_shards",
+        "io_threads_per_rank": "io_threads",
+        "background_io_base_rate_per_rank_mib_per_sec": (
+            "background_io_base_rate_mib_per_sec"
+        ),
+        "background_io_max_rate_per_rank_mib_per_sec": (
+            "background_io_max_rate_mib_per_sec"
+        ),
+        "async_writeback": "async_writeback",
+        "score_cache_bytes_per_rank": "score_cache_bytes",
+        "score_cache_bucket_capacity": "score_cache_bucket_capacity",
+        "row_cache_admit_prob": "row_cache_admit_prob",
+    }
+    overrides = {
+        backend_field: getattr(config, field)
+        for field, backend_field in backend_fields.items()
+        if config.HasField(field)
+    }
+    num_db_shards = overrides.get("num_db_shards", 1)
+    overrides.setdefault("io_threads", max(4, cpus, num_db_shards))
+    block_cache_bytes = config.block_cache_data_bytes_per_rank + metadata_bytes_per_rank
+    if block_cache_bytes > 0:
+        # Floor at RocksDB's 0.5 default; cap at 0.9 to keep >=10% for data blocks.
+        overrides["block_cache_high_pri_pool_ratio"] = min(
+            0.9, max(0.5, metadata_bytes_per_rank / block_cache_bytes)
+        )
     return BackendConfig(
         block_cache_bytes=block_cache_bytes,
-        write_buffer_bytes=WRITE_BUFFER_BYTES,
+        write_buffer_bytes=config.write_buffer_bytes_per_rank,
         staging_buffer_bytes=STAGING_BUFFER_BYTES,
         import_budget_bytes=import_budget_bytes,
-        io_threads=max(4, cpus),
-        max_background_jobs=max(2, cpus // 4),
+        max_background_jobs=max(2 * num_db_shards, cpus // 4),
+        **overrides,
     )
 
 
@@ -99,6 +139,7 @@ def configure_backend(
     *,
     ddr_caps: Tuple[int, ...],
     local_world_size: int,
+    config: Optional[train_pb2.RocksDBConfig] = None,
 ) -> List["ShardingOption"]:
     """Configure the shared RocksDB backend from selected shard budgets.
 
@@ -107,6 +148,7 @@ def configure_backend(
         ddr_caps: Per-rank host budget shares before the shared RocksDB reserve,
             pooled per node to compute the import budget.
         local_world_size: Number of ranks sharing one host.
+        config: User settings for the RocksDB backend.
 
     Returns:
         The selected options with backend configuration attached to their
@@ -114,74 +156,107 @@ def configure_backend(
     """
     rocksdb_options = []
     metadata_bytes_per_rank = [0] * len(ddr_caps)
+    row_cache_bytes_per_rank = [0] * len(ddr_caps)
     import_available_per_node = [
         sum(ddr_caps[start : start + local_world_size])
         for start in range(0, len(ddr_caps), local_world_size)
     ]
     for option in selected:
         is_rocksdb = is_rocksdb_options(getattr(option, "dynamicemb_options", None))
+        row_cache_bytes = 0
         if is_rocksdb:
             rocksdb_options.append(option)
+            table_storage = getattr(option, "dynamicemb_storage", None)
+            if table_storage is not None:
+                row_cache_bytes = table_storage.row_cache_bytes
+            else:
+                row_cache_bytes = getattr(
+                    option.dynamicemb_options.external_storage, "row_cache_bytes", 0
+                )
         for shard in option.shards:
             rank = cast(int, shard.rank)
             ddr_bytes = shard.storage.ddr or 0
             if is_rocksdb:
-                metadata_bytes_per_rank[rank] += ddr_bytes
+                if row_cache_bytes > ddr_bytes:
+                    raise ValueError(
+                        f"{option.fqn}: row_cache_bytes ({row_cache_bytes}) exceeds "
+                        f"shard DDR estimate ({ddr_bytes})"
+                    )
+                metadata_bytes_per_rank[rank] += ddr_bytes - row_cache_bytes
+                row_cache_bytes_per_rank[rank] += row_cache_bytes
+                # Allocated row caches stay live across subsequent table imports.
+                import_available_per_node[rank // local_world_size] -= row_cache_bytes
             else:
                 import_available_per_node[rank // local_world_size] -= ddr_bytes
 
     if not rocksdb_options:
         return selected
 
-    block_cache_bytes = BLOCK_CACHE_DATA_BYTES + max(metadata_bytes_per_rank)
-    # Import reuses the empty memtable/cache budgets; built-in tables remain resident.
-    import_budget_bytes = (
-        min(import_available_per_node) // local_world_size
-        - STAGING_BUFFER_BYTES
-        - _HOST_OVERHEAD_BYTES
-    )
-    config = backend_config(
-        local_world_size=local_world_size,
-        block_cache_bytes=block_cache_bytes,
-        import_budget_bytes=import_budget_bytes,
+    # Import reuses the fresh DB's write and block/score cache budgets, while
+    # built-in DDR tables and allocated host row caches stay live in RAM.
+    backend = backend_config(
+        local_world_size,
+        import_budget_bytes=min(import_available_per_node) // local_world_size
+        - STAGING_BUFFER_BYTES,
+        metadata_bytes_per_rank=max(metadata_bytes_per_rank),
+        config=config,
     )
     for option in rocksdb_options:
         options = option.dynamicemb_options
         options.external_storage = dataclasses.replace(
-            options.external_storage, backend_config=config
+            options.external_storage, backend_config=backend
         )
+    max_row_cache = max(row_cache_bytes_per_rank)
+    row_cache_summary = (
+        f"; row_cache={max_row_cache / (1 << 30):.3f}GiB/rank"
+        if max_row_cache > 0
+        else ""
+    )
+    table_summaries = []
+    for option in rocksdb_options:
+        rc_bytes = option.dynamicemb_options.external_storage.row_cache_bytes
+        summary = f"{option.fqn} cache ratio {option.cache_load_factor}"
+        if rc_bytes > 0:
+            summary += f" (row_cache={rc_bytes / (1 << 30):.3f}GiB)"
+        table_summaries.append(summary)
     logger.info(
         "dynamicemb tables offloaded to RocksDB (per rank): "
-        + ", ".join(
-            f"{option.fqn} cache ratio {option.cache_load_factor}"
-            for option in rocksdb_options
-        )
-        + f"; backend {config}"
+        + ", ".join(table_summaries)
+        + row_cache_summary
+        + f"; backend {backend}"
     )
     return selected
 
 
-def shared_storage(local_world_size: int) -> Any:
+def shared_storage(
+    local_world_size: int, config: Optional[train_pb2.RocksDBConfig] = None
+) -> Any:
     """Shared per-rank resources reserved before RocksDB candidate enumeration.
 
-    DDR covers fixed buffers and host headroom; SSD covers compaction and
+    DDR covers the session's shared buffers; SSD covers compaction and
     other DB files. Table SSD estimates use SST_FACTOR as an empirical
     allowance for restore spill. Filesystem reserve is deducted separately.
+
+    Args:
+        local_world_size: Number of ranks sharing the host's CPUs.
+        config: User settings for the RocksDB backend.
+
+    Returns:
+        Shared storage reserved per rank.
     """
     from torchrec.distributed.planner.types import Storage
-    from tzrec_ext.rocksdb import disk_overheads
+    from tzrec_ext.rocksdb import ddr_overheads, disk_overheads
 
-    overheads = disk_overheads(
-        backend_config(local_world_size, block_cache_bytes=0, import_budget_bytes=0)
+    backend = backend_config(
+        local_world_size,
+        import_budget_bytes=0,
+        config=config,
     )
-    return Storage(
-        hbm=0,
-        ddr=WRITE_BUFFER_BYTES
-        + STAGING_BUFFER_BYTES
-        + BLOCK_CACHE_DATA_BYTES
-        + _HOST_OVERHEAD_BYTES,
-        ssd=overheads["compaction_headroom"] + overheads["other_files"],
-    )
+    ddr_bytes = ddr_overheads(backend)
+    if backend.async_writeback:
+        # Each DB can hold one copied write batch beyond the reusable staging.
+        ddr_bytes += backend.num_db_shards * backend.staging_buffer_bytes
+    return Storage(hbm=0, ddr=ddr_bytes, ssd=disk_overheads(backend))
 
 
 def is_rocksdb_options(options: Optional["DynamicEmbTableOptions"]) -> bool:
@@ -264,10 +339,11 @@ class RocksDBRuntime:
     def attach(self, model: nn.Module) -> None:
         """Check the built RocksDB groups and bind each storage to its cache.
 
-        Every table planned for RocksDB must sit in a CACHING_PS module whose
-        storage is a RocksDBStorage with a complete namespace map.
+        Every table planned for RocksDB must have a NINE GPU cache over a
+        RocksDBStorage with a complete namespace map.
         """
         from dynamicemb.dump_load import get_dynamic_emb_module
+        from dynamicemb.state.storage_layout import CachePolicy
         from tzrec_ext.rocksdb.storage import RocksDBStorage
 
         for m in cast(List[Any], get_dynamic_emb_module(model)):
@@ -279,12 +355,15 @@ class RocksDBRuntime:
             if not tables:
                 continue
             storage = m.tables
-            layout = m._storage_layout.name
-            if not isinstance(storage, RocksDBStorage) or layout != "CACHING_PS":
+            if (
+                not isinstance(storage, RocksDBStorage)
+                or m.cache is None
+                or m._storage_layout.cache_policy != CachePolicy.NINE
+            ):
                 raise RuntimeError(
                     f"dynamicemb tables {m.table_names} are planned for RocksDB but "
-                    f"were built with {type(storage).__name__} in layout {layout}; "
-                    "DynamicEmb ignores external storage in HBM_ONLY/HYBRID layouts."
+                    f"were built with {type(storage).__name__} in layout "
+                    f"{m._storage_layout}; RocksDB training requires a NINE GPU cache."
                 )
             if storage.namespaces != tables or len(set(storage.namespace_ids)) != len(
                 tables
@@ -296,13 +375,27 @@ class RocksDBRuntime:
             self.groups.append(m)
 
     def evict(self) -> None:
-        """Evict every RocksDB table above its capacity.
+        """Reclaim excess persisted rows from each RocksDB table.
 
         Call only with no lookup in flight (a completed update, or the end of
         a pass).
         """
         for m in self.groups:
-            m.tables.evict_to_capacity()
+            m.tables.maybe_evict_records()
+
+    @contextmanager
+    def io_phase(self, phase: "IOPhase") -> Iterator[None]:
+        """Apply the I/O phase to the bound session."""
+        if self.session is None:
+            yield
+        else:
+            with self.session.io_phase(phase):
+                yield
+
+    def refresh_background_io_rate(self) -> None:
+        """Adjust the background I/O rate according to compaction pressure."""
+        if self.session is not None:
+            self.session.refresh_background_io_rate()
 
     def reset_for_import(self, model: nn.Module) -> None:
         """Start RocksDB tables from a fresh empty DB before ``DynamicEmbLoad``.

@@ -56,6 +56,12 @@ from tzrec.utils.logging_util import logger
 _DYNAMICEMB_CACHING_X_EFF_BASE = 0.28
 _DYNAMICEMB_HYBRID_X_EFF_BASE = 0.11
 _DYNAMICEMB_X_EFF_TIEBREAK = 0.01
+# Concave Michaelis-Menten saturation curve modeling conditional host row-cache
+# hit rate on GPU cache misses as a function of the table's row-cache byte ratio.
+# Capped strictly below 1.0 so built-in DDR CACHING remains preferred when HBM
+# and DDR accommodate the full table.
+_DYNAMICEMB_ROW_CACHE_MAX_HIT_RATE = 0.85
+_DYNAMICEMB_ROW_CACHE_HALF_SATURATION = 0.05
 
 DYNAMICEMB_CACHE_BUCKET_CAPACITY = 1024
 _DYNAMICEMB_CACHE_OVERFLOW_BUCKETS = 3
@@ -74,12 +80,18 @@ class DynamicEmbTableStorage(NamedTuple):
             runtime, before physical bucket rounding.
         storage: table-only HBM/DDR/SSD costs, excluding admission counters,
             pipeline I/O and any shared backend overhead.
+        row_cache_bytes: exact allocated host DDR row-cache bytes for RocksDB
+            candidates, included in ``storage.ddr``.
+        row_cache_ratio: realized host row-cache bytes divided by the shard's
+            full compact value bytes, clamped to ``[0, 1]``.
     """
 
     resident_rows: int
     backing_rows: int
     local_hbm_for_values: int
     storage: Storage
+    row_cache_bytes: int = 0
+    row_cache_ratio: float = 0.0
 
     @classmethod
     def from_options(
@@ -88,6 +100,9 @@ class DynamicEmbTableStorage(NamedTuple):
         options: "dynamicemb.DynamicEmbTableOptions",
         *,
         ratio: float,
+        rocksdb_block_size: Optional[int] = None,
+        rocksdb_block_align: bool = False,
+        row_cache_ratio: Optional[float] = None,
     ) -> "DynamicEmbTableStorage":
         """Estimate the value budget and HBM, DDR and SSD costs for one shard.
 
@@ -109,7 +124,6 @@ class DynamicEmbTableStorage(NamedTuple):
             physical_hbm_rows = resident_rows + overflow_rows
             storage.hbm = physical_hbm_rows * row_bytes + key_map_bytes_total
             storage.ddr = backing_rows * row_bytes
-            key_map_bytes = slots * (8 + 1 + 8 * score_words + 4) + 4 * buckets
 
         Here overflow_rows is zero outside CACHING, and key_map_bytes_total
         includes all tier maps charged to HBM.
@@ -122,11 +136,11 @@ class DynamicEmbTableStorage(NamedTuple):
 
         Built-in tiers keep their key maps on HBM, including the host tier.
         A RocksDB backing keeps its key map in the database instead. Each slot
-        stores a key, digest, score words and reference counter; each bucket also
-        has a size counter. LRU+LFU stores two score words (timestamp and frequency);
-        other policies store one. The cache overflow has its own map. A full
-        NO_EVICTION map stores the value row index in its score word and has twice
-        as many slots as value rows.
+        stores a key, digest and score words; each bucket also has a size
+        counter. Single-tier storage tracks value rows, and the GPU-only path
+        and caches also track slot references. A built-in cache keeps only
+        timestamps, while its backing table owns the scores. A NO_EVICTION map
+        has twice as many slots as value rows.
 
         RocksDB charges backing metadata to DDR and live records, eviction
         indexes and cache-writeback versions to SSD. Temporary growth before
@@ -139,6 +153,17 @@ class DynamicEmbTableStorage(NamedTuple):
         NO_EVICTION cannot form a HYBRID group and has zero backing_rows at
         the full endpoint. The storage estimator charges admission counters
         and pipeline I/O separately.
+
+        Args:
+            tensor: Embedding parameter with optimizer metadata.
+            options: Candidate table options.
+            ratio: Fraction of the value budget requested for HBM.
+            rocksdb_block_size: Effective RocksDB SST data block size in bytes.
+            rocksdb_block_align: Whether RocksDB pads SST data blocks to
+                ``rocksdb_block_size`` boundaries.
+            row_cache_ratio: Optional fraction of compact value bytes requested
+                for RocksDB host row cache; when ``None``, falls back to
+                ``options.external_storage.row_cache_bytes``.
         """
         caching = options.caching
         rocksdb_backing = rocksdb_util.is_rocksdb_options(options)
@@ -157,7 +182,7 @@ class DynamicEmbTableStorage(NamedTuple):
         width = options.bucket_capacity
         strategy = options.score_strategy
         score_words = score_policy_num_scores(get_score_policy(strategy).policy)
-        no_eviction = strategy == DynamicEmbScoreStrategy.NO_EVICTION
+        no_eviction = has_no_eviction(strategy)
         full_bytes = shard_rows * row_bytes
         budget = (
             full_bytes
@@ -165,7 +190,11 @@ class DynamicEmbTableStorage(NamedTuple):
             else min(int(ratio * shard_rows * row_bytes), full_bytes - 1)
         )
         full_index = _keymap_bytes(
-            shard_rows * (2 if no_eviction else 1), width, score_words
+            shard_rows * (2 if no_eviction else 1),
+            width,
+            score_words,
+            value_rows=True,
+            ref_counter=ratio == 1,
         )
 
         if no_eviction and ratio in (0, 1):
@@ -179,12 +208,14 @@ class DynamicEmbTableStorage(NamedTuple):
                 max(1, int(shard_rows * fraction)), cache_width
             )
             if caching:
+                resident = _budget_capacity(shard_rows, fraction, cache_width)
                 overflow = _DYNAMICEMB_CACHE_OVERFLOW_BUCKETS * cache_width
-                cache_words = 1 if no_eviction else score_words
+                cache_words = score_words if rocksdb_backing else 1
                 hbm, host = resident + overflow, shard_rows
                 index = _keymap_bytes(
-                    resident, cache_width, cache_words
-                ) + _keymap_bytes(overflow, overflow, cache_words)
+                    resident, cache_width, cache_words, ref_counter=True
+                ) + _keymap_bytes(overflow, overflow, cache_words, ref_counter=True)
+                index += 8  # Offset for this table's overflow rows.
                 if not rocksdb_backing:
                     index += full_index
             else:
@@ -195,33 +226,67 @@ class DynamicEmbTableStorage(NamedTuple):
                 index = _keymap_bytes(hbm, cache_width, score_words) + _keymap_bytes(
                     host, width, score_words
                 )
-                if ratio == 1:
+                if ratio in (0, 1):
                     index = max(index, full_index)
         storage = Storage(hbm=hbm * row_bytes + index, ddr=host * row_bytes, ssd=0)
+        row_cache_allocated = 0
+        realized_row_cache_ratio = 0.0
         if rocksdb_backing:
             from tzrec_ext.rocksdb import (
                 index_entry_bytes,
                 logical_row_bytes,
                 metadata_cache_bytes,
+                row_cache_capacity_bytes,
+                value_record_bytes,
             )
 
-            record_bytes = logical_row_bytes(
+            db_row_bytes = logical_row_bytes(
+                dim, optimizer_state_dim, tensor.element_size()
+            )
+            val_record_bytes = value_record_bytes(
                 dim, optimizer_state_dim, tensor.element_size()
             )
             index_bytes = index_entry_bytes() if not no_eviction else 0
-            storage.ddr = metadata_cache_bytes(
-                shard_rows, record_bytes, not no_eviction
+            metadata_kwargs: Dict[str, Any] = {}
+            if rocksdb_block_size is not None:
+                metadata_kwargs["block_size"] = rocksdb_block_size
+            if rocksdb_block_align:
+                metadata_kwargs["block_align"] = True
+            metadata_ddr = metadata_cache_bytes(
+                shard_rows,
+                db_row_bytes,
+                **metadata_kwargs,
             )
-            live_bytes = shard_rows * (record_bytes + index_bytes)
+            full_val_bytes = shard_rows * val_record_bytes
+            if row_cache_ratio is not None:
+                if not 0.0 <= row_cache_ratio <= 1.0:
+                    raise ValueError(f"invalid row_cache_ratio: {row_cache_ratio}")
+                requested_row_cache = int(row_cache_ratio * full_val_bytes)
+            else:
+                requested_row_cache = getattr(
+                    options.external_storage, "row_cache_bytes", 0
+                )
+            if requested_row_cache > 0:
+                row_cache_allocated = row_cache_capacity_bytes(
+                    requested_row_cache, val_record_bytes, not no_eviction
+                )
+                if row_cache_allocated > 0 and full_val_bytes > 0:
+                    realized_row_cache_ratio = min(
+                        1.0, row_cache_allocated / full_val_bytes
+                    )
+            storage.ddr = metadata_ddr + row_cache_allocated
+            live_bytes = shard_rows * (db_row_bytes + index_bytes)
             storage.ssd = (
                 math.ceil(rocksdb_util.SST_FACTOR * live_bytes)
-                + resident * record_bytes
+                + resident * db_row_bytes
             )
         return cls(
             resident_rows=resident,
             backing_rows=host,
             local_hbm_for_values=budget,
             storage=storage,
+            row_cache_bytes=row_cache_allocated,
+            row_cache_ratio=realized_row_cache_ratio,
         )
 
 
@@ -230,9 +295,17 @@ def _bucket_rounded_rows(rows: int, width: int) -> int:
     return (rows + width - 1) // width * width
 
 
-def _keymap_bytes(slots: int, width: int, score_words: int) -> int:
-    """Count keys, digests, score words, reference counters and bucket sizes."""
-    return slots * (8 + 1 + 8 * score_words + 4) + 4 * (slots // width)
+def _keymap_bytes(
+    slots: int,
+    width: int,
+    score_words: int,
+    *,
+    value_rows: bool = False,
+    ref_counter: bool = False,
+) -> int:
+    """Count per-slot metadata, bucket sizes, and per-table row counters."""
+    slot_bytes = 8 + 1 + 8 * score_words + 8 * value_rows + 4 * ref_counter
+    return slots * slot_bytes + 4 * (slots // width) + 16 * value_rows
 
 
 # Armed by train() when delta dump publishes evicted-key tombstones: that
@@ -332,8 +405,10 @@ def _dynamicemb_effective_bandwidth(
     fits, so this remains a per-table approximation. All cases scale the
     weighted bandwidth by 0.1. Bandwidth units follow the topology.
 
-    RocksDB-backed candidates use SSD bandwidth for the backing link in this
-    approximation; the topology's host-link bandwidth remains unchanged.
+    RocksDB-backed candidates blend SSD and host-link bandwidth on the backing
+    link according to a concave saturation curve over the table's host
+    row-cache byte ratio (strictly below 1.0, so built-in DDR CACHING remains
+    preferred when capacity allows); zero row cache uses SSD bandwidth alone.
 
     Args:
         sharding_option: Candidate carrying DynamicEmb options and cache stats.
@@ -361,11 +436,24 @@ def _dynamicemb_effective_bandwidth(
             else _DYNAMICEMB_HYBRID_X_EFF_BASE
         )
         weight = base + _DYNAMICEMB_X_EFF_TIEBREAK * x
-    backing_bw = (
-        topology.ssd_mem_bw
-        if rocksdb_util.is_rocksdb_options(options)
-        else topology.hbm_to_ddr_mem_bw
-    )
+    if rocksdb_util.is_rocksdb_options(options):
+        table_storage = getattr(sharding_option, "dynamicemb_storage", None)
+        row_cache_ratio = (
+            table_storage.row_cache_ratio if table_storage is not None else 0.0
+        )
+        host_hit_rate = (
+            _DYNAMICEMB_ROW_CACHE_MAX_HIT_RATE
+            * row_cache_ratio
+            / (row_cache_ratio + _DYNAMICEMB_ROW_CACHE_HALF_SATURATION)
+            if row_cache_ratio > 0.0
+            else 0.0
+        )
+        backing_bw = (
+            host_hit_rate * topology.hbm_to_ddr_mem_bw
+            + (1.0 - host_hit_rate) * topology.ssd_mem_bw
+        )
+    else:
+        backing_bw = topology.hbm_to_ddr_mem_bw
     return (weight * topology.hbm_mem_bw + (1 - weight) * backing_bw) / 10
 
 
@@ -376,6 +464,7 @@ def _log_dynamicemb_table_plan(
     caching: bool,
     hbm_bytes: int,
     ddr_bytes: int,
+    row_cache_bytes: int = 0,
 ) -> None:
     """Per-table mode log on rank 0.
 
@@ -388,11 +477,17 @@ def _log_dynamicemb_table_plan(
         return
     hbm_gib = hbm_bytes / (1 << 30)
     dram_gib = ddr_bytes / (1 << 30)
+    row_cache_suffix = (
+        f" row_cache={row_cache_bytes / (1 << 30):.3f}GiB"
+        if row_cache_bytes > 0
+        else ""
+    )
     logger.info(
         f"[dynamicemb plan] {fqn}: mode={'CACHING' if caching else 'NON_CACHING'} "
         f"cache_load_factor={cache_load_factor:.4g} "
         f"local_hbm={hbm_gib:.3f}GiB "
         f"local_dram={dram_gib:.3f}GiB"
+        f"{row_cache_suffix}"
     )
 
 
@@ -417,10 +512,8 @@ def lookup_embeddings_for_publish(
     from dynamicemb.key_value_table import (
         DynamicEmbStorage,
         HybridStorage,
-        _find_keys,
-        _flat_row_indices_for_value_load,
-        load_from_flat,
     )
+    from dynamicemb.state.key_index_ops import _find_keys
     from dynamicemb.types import CopyMode
 
     cache, storage = module.cache, module.tables
@@ -442,14 +535,13 @@ def lookup_embeddings_for_publish(
     cache_copy_done = None
     for state in states:
         tids = torch.full_like(keys, table_id, dtype=torch.int64)
-        nmiss, missing_keys, _, _, _, hits, scores, slots = _find_keys(
+        nmiss, missing_keys, _, _, _, hits, _, rows = _find_keys(
             state, keys, tids, const_lookup=True
         )
         if external:
             missing_cpu = missing_keys.cpu()
         if nmiss < keys.numel():
-            rows = _flat_row_indices_for_value_load(state, hits, scores, slots)
-            block = load_from_flat(state, rows, tids, CopyMode.EMBEDDING)
+            block = state.buffers.load_to_padded(rows, tids, CopyMode.EMBEDDING)
             tier_keys = keys[hits] if nmiss else keys
             tier_values = block[hits, :dim] if nmiss else block[:, :dim]
             hit_chunks.append(
@@ -533,44 +625,20 @@ try:
     )
     from dynamicemb.dynamicemb_config import (
         DEFAULT_BUCKET_CAPACITY,
+        _budget_capacity,
         _sharded_table_bucket_layout,
     )
-    from dynamicemb.key_value_table import get_score_policy
     from dynamicemb.planner import (
         DynamicEmbParameterConstraints,
         DynamicEmbParameterSharding,
     )
-    from dynamicemb.scored_hashtable import score_policy_num_scores
+    from dynamicemb.score.spec import get_score_policy, score_policy_num_scores
+    from dynamicemb.score.strategy import has_no_eviction
     from dynamicemb.shard import (
         DynamicEmbeddingBagCollectionSharder,
         DynamicEmbeddingCollectionSharder,
     )
-    from dynamicemb.shard.embedding import DynamicEmbeddingCollectionContext
     from dynamicemb.types import BUCKET_ALIGNMENT
-
-    # torchrec 1.7.0 no longer coerces EmbeddingCollectionContext's None list-fields
-    # to []; dynamicemb still passes None (breaks sharded EC forward), so re-coerce.
-    _orig_demb_ctx_init = DynamicEmbeddingCollectionContext.__init__
-
-    def _demb_ctx_init_coerce_none(
-        self,
-        sharding_contexts=None,  # pyre-ignore [2]
-        input_features=None,  # pyre-ignore [2]
-        reverse_indices=None,  # pyre-ignore [2]
-        seq_vbe_ctx=None,  # pyre-ignore [2]
-        frequency_counters=None,  # pyre-ignore [2]
-    ):  # pyre-ignore [3]
-        _orig_demb_ctx_init(
-            self,
-            sharding_contexts if sharding_contexts is not None else [],
-            input_features if input_features is not None else [],
-            reverse_indices if reverse_indices is not None else [],
-            seq_vbe_ctx if seq_vbe_ctx is not None else [],
-            frequency_counters,
-        )
-
-    # pyre-ignore [9]
-    DynamicEmbeddingCollectionContext.__init__ = _demb_ctx_init_coerce_none
 
     @dataclasses.dataclass
     class TZRecDynamicEmbParameterSharding(DynamicEmbParameterSharding):
@@ -913,6 +981,13 @@ if has_dynamicemb:
                     caching=bool(dynamicemb_options.caching),
                     hbm_bytes=int(shards[0].storage.hbm),
                     ddr_bytes=int(shards[0].storage.ddr),
+                    row_cache_bytes=int(
+                        getattr(
+                            getattr(dynamicemb_options, "external_storage", None),
+                            "row_cache_bytes",
+                            0,
+                        )
+                    ),
                 )
             else:
                 # A data_parallel table is replicated and updated by the dense
@@ -1074,7 +1149,9 @@ if has_dynamicemb:
             counter = dynamicemb_options.admit_strategy.counter
             width = _bucket_rounded_rows(counter.bucket_capacity, BUCKET_ALIGNMENT)
             slots = _bucket_rounded_rows(counter.capacity, width)
-            counter_hbm_specific_size = _keymap_bytes(slots, width, score_words=1)
+            counter_hbm_specific_size = _keymap_bytes(
+                slots, width, score_words=1, ref_counter=True
+            )
 
         table_storage = dynamicemb_storage.storage
         return [

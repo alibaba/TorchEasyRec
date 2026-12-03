@@ -10,8 +10,9 @@
 # limitations under the License.
 
 import copy
+import dataclasses
 import math
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Collection, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 from torch import nn
@@ -52,9 +53,14 @@ from torchrec.modules.embedding_modules import (
     EmbeddingCollection,
 )
 
-from tzrec.utils.dynamicemb_util import DynamicEmbTableStorage
+from tzrec.utils.dynamicemb_util import (
+    DYNAMICEMB_CACHE_BUCKET_CAPACITY,
+    DynamicEmbTableStorage,
+    _bucket_rounded_rows,
+)
 from tzrec.utils.logging_util import logger
 from tzrec.utils.planner.shard_estimators import EmbeddingStorageEstimator
+from tzrec.utils.rocksdb_util import ROCKSDB_SUPPORTED_SCORE_STRATEGIES
 
 
 def _extract_constraints_for_param(
@@ -121,6 +127,7 @@ def _extract_constraints_for_param(
 
 
 _DYNAMICEMB_WORKING_SET_MULTIPLIER = 5
+_ROCKSDB_ROW_CACHE_RATIOS = tuple(np.geomspace(0.01, 0.75, num=7).tolist())
 
 
 def _dynamicemb_partial_ratios(low: float) -> List[float]:
@@ -137,6 +144,9 @@ def _emit_dynamicemb_variants(
     base_option: ShardingOption,
     unique_id_factor: Optional[float],
     allow_rocksdb: bool = False,
+    rocksdb_block_size: Optional[int] = None,
+    rocksdb_row_cache_strategies: Collection[str] = (),
+    rocksdb_block_align: bool = False,
 ) -> List[ShardingOption]:
     """Expand a DynamicEmb sharding option into caching and non-caching candidates.
 
@@ -159,16 +169,35 @@ def _emit_dynamicemb_variants(
     only the resident and backing rows. The planner uses the candidates'
     resource and performance costs to select a plan.
 
-    With RocksDB planning, a table with a supported single score strategy
-    can also use CACHING_PS. An explicit partial ratio requests exactly that
-    value budget. Only automatic search uses the ten-point geometric grid
-    from the working-set floor to ``0.5``. A cache that cannot cover the
-    batch or already covers the whole shard needs no RocksDB candidate.
+    A supported single eviction strategy also permits a NINE GPU cache over
+    RocksDB. ``NO_EVICTION`` excludes HYBRID and RocksDB candidates. An explicit
+    partial ratio requests exactly that value budget. Only automatic search uses
+    the ten-point geometric grid from the working-set floor to ``0.5``. A cache
+    that cannot cover the batch or already covers the whole shard needs no
+    RocksDB candidate. When the table's score strategy is in
+    ``rocksdb_row_cache_strategies``, each RocksDB GPU ratio is crossed with
+    deduplicated host DDR row-cache budgets starting from ``0``.
 
     The caller supplies base_option.dynamicemb_options. Each emitted option
     owns a deep copy of its table options and reports the allocated share as
     its load factor; its storage estimate retains the byte budget for runtime.
+
+    Args:
+        base_option: Unexpanded sharding option.
+        unique_id_factor: Deduplicated working-set estimate.
+        allow_rocksdb: Whether to offer RocksDB candidates.
+        rocksdb_block_size: Effective RocksDB SST data block size in bytes.
+        rocksdb_row_cache_strategies: Score strategy names eligible for
+            positive host DDR row-cache budgets.
+        rocksdb_block_align: Whether RocksDB pads SST data blocks to
+            ``rocksdb_block_size`` boundaries.
+
+    Raises:
+        RuntimeError: An explicit budget leaves no candidate because its GPU
+            cache cannot hold the working set.
     """
+    from dynamicemb.score.strategy import has_no_eviction
+
     tensor = base_option.tensor
     template = copy.copy(base_option)
     template.dynamicemb_options = copy.copy(base_option.dynamicemb_options)
@@ -193,51 +222,87 @@ def _emit_dynamicemb_variants(
         builtin_floor = rocksdb_floor = max(required, 1) / rows
 
     params = base_option.cache_params
-    requests: List[Tuple[bool, float, Any]]
+    strategy_name = getattr(options.score_strategy, "name", None)
+    no_eviction = has_no_eviction(options.score_strategy)
+    requests: List[Tuple[bool, float, Any, Optional[float]]]
     rocksdb_ratios: List[float] = []
+    cache_floor_rows = 0
+    cache_floor = 0.0
     if params is None:
-        requests = [(False, 0.0, None)]
+        if required > DYNAMICEMB_CACHE_BUCKET_CAPACITY:
+            cache_floor_rows = _bucket_rounded_rows(
+                required, DYNAMICEMB_CACHE_BUCKET_CAPACITY
+            )
+            cache_floor = cache_floor_rows / rows
+        requests = [(False, 0.0, None, None)]
         requests.extend(
-            (False, r, None)
+            (False, r, None, None)
             for r in _dynamicemb_partial_ratios(min(builtin_floor, 0.1))
         )
         requests.extend(
-            (True, r, None) for r in _dynamicemb_partial_ratios(max(builtin_floor, 0.1))
+            (True, r, None, None)
+            for r in _dynamicemb_partial_ratios(max(builtin_floor, cache_floor, 0.1))
         )
-        requests.append((False, 1.0, None))
+        requests.append((False, 1.0, None, None))
+        rocksdb_floor = max(rocksdb_floor, cache_floor)
         if allow_rocksdb and rocksdb_floor <= 0.5:
             rocksdb_ratios = sorted(
                 set(np.geomspace(rocksdb_floor, 0.5, num=10).tolist())
             )
     else:
         ratio = float(params.load_factor)
-        requests = [(False, ratio, None)]
+        requests = [(False, ratio, None, None)]
         if 0 < ratio < 1:
-            requests.append((True, ratio, None))
+            requests.append((True, ratio, None, None))
             rocksdb_ratios = [ratio]
 
     if (
         allow_rocksdb
         and rocksdb_ratios
-        and getattr(options.score_strategy, "name", None)
-        in ("STEP", "TIMESTAMP", "LFU", "NO_EVICTION")
+        and strategy_name in ROCKSDB_SUPPORTED_SCORE_STRATEGIES
     ):
         from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
 
         factory = RocksDBStorageFactory(None, base_option.fqn)
-        requests.extend((True, ratio, factory) for ratio in rocksdb_ratios)
+        use_row_cache = strategy_name in rocksdb_row_cache_strategies
+        row_cache_ratios = (
+            (0.0, *_ROCKSDB_ROW_CACHE_RATIOS) if use_row_cache else (0.0,)
+        )
+        requests.extend(
+            (True, ratio, factory, rc_ratio)
+            for rc_ratio in row_cache_ratios
+            for ratio in rocksdb_ratios
+        )
 
     candidates = []
     seen = set()
-    for caching, requested, external_storage in requests:
+    seen_rocksdb: set[Tuple[float, int]] = set()
+    rejected_cache_rows = None
+    for caching, requested, external_storage, rc_ratio in requests:
+        if no_eviction and not caching and 0 < requested < 1:
+            continue
         options.caching = caching
         options.external_storage = external_storage
         ratio = requested
         dynamicemb_storage = DynamicEmbTableStorage.from_options(
-            tensor, options, ratio=ratio
+            tensor,
+            options,
+            ratio=ratio,
+            rocksdb_block_size=rocksdb_block_size,
+            rocksdb_block_align=rocksdb_block_align,
+            row_cache_ratio=rc_ratio,
         )
-        if ratio > 0 and dynamicemb_storage.local_hbm_for_values == 0:
+        if (
+            caching
+            and requested == cache_floor
+            and dynamicemb_storage.resident_rows
+            == cache_floor_rows - DYNAMICEMB_CACHE_BUCKET_CAPACITY
+        ):
+            # Byte-budget rounding can drop a bucket at the exact grid floor.
+            ratio = (cache_floor_rows + 1) / rows
+        elif ratio > 0 and dynamicemb_storage.local_hbm_for_values == 0:
             if options.caching:
+                rejected_cache_rows = 0
                 continue
             ratio = 0.0
         elif (
@@ -250,11 +315,22 @@ def _emit_dynamicemb_variants(
             ratio = 1.0
         if ratio != requested:
             dynamicemb_storage = DynamicEmbTableStorage.from_options(
-                tensor, options, ratio=ratio
+                tensor,
+                options,
+                ratio=ratio,
+                rocksdb_block_size=rocksdb_block_size,
+                rocksdb_block_align=rocksdb_block_align,
+                row_cache_ratio=rc_ratio,
             )
         if options.caching and dynamicemb_storage.resident_rows < required:
+            rejected_cache_rows = dynamicemb_storage.resident_rows
             continue
-        if params is None and external_storage is None:
+        if external_storage is not None:
+            rocksdb_key = (requested, dynamicemb_storage.row_cache_bytes)
+            if rocksdb_key in seen_rocksdb:
+                continue
+            seen_rocksdb.add(rocksdb_key)
+        elif params is None:
             endpoint = ratio if ratio in (0, 1) else None
             key = (
                 options.caching,
@@ -277,12 +353,23 @@ def _emit_dynamicemb_variants(
         else:
             allocated = ratio
         option = copy.deepcopy(template)
+        if external_storage is not None and dynamicemb_storage.row_cache_bytes > 0:
+            option.dynamicemb_options.external_storage = dataclasses.replace(
+                external_storage,
+                row_cache_bytes=dynamicemb_storage.row_cache_bytes,
+            )
         option.cache_params = CacheParams(
             load_factor=allocated, stats=params.stats if params else None
         )
         option.dynamicemb_storage = dynamicemb_storage
         candidates.append(option)
 
+    if not candidates and params is not None and rejected_cache_rows is not None:
+        raise RuntimeError(
+            f"DynamicEmb table {base_option.fqn} with "
+            f"cache_load_factor={params.load_factor:g} provides {rejected_cache_rows} "
+            f"GPU cache rows for a working set of {required} rows."
+        )
     return candidates
 
 
@@ -303,6 +390,11 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         global_constraints (Optional[ParameterConstraints]): all parameters provided
             ParameterConstraints.
         allow_rocksdb: Whether to enumerate eligible RocksDB candidates.
+        rocksdb_block_size: Effective RocksDB SST data block size in bytes.
+        rocksdb_row_cache_strategies: Score strategy names eligible for
+            positive host DDR row-cache budgets.
+        rocksdb_block_align: Whether RocksDB pads SST data blocks to
+            ``rocksdb_block_size`` boundaries.
     """
 
     def __init__(
@@ -315,6 +407,9 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         fqn_constraints: Optional[Dict[str, ParameterConstraints]] = None,
         global_constraints: Optional[ParameterConstraints] = None,
         allow_rocksdb: bool = False,
+        rocksdb_block_size: Optional[int] = None,
+        rocksdb_row_cache_strategies: Collection[str] = (),
+        rocksdb_block_align: bool = False,
     ) -> None:
         if not estimator:
             estimator = [
@@ -327,6 +422,9 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
         self._fqn_constraints = fqn_constraints
         self._global_constraints = global_constraints
         self.allow_rocksdb = allow_rocksdb
+        self._rocksdb_block_size = rocksdb_block_size
+        self._rocksdb_row_cache_strategies = rocksdb_row_cache_strategies
+        self._rocksdb_block_align = rocksdb_block_align
 
     def _get_constraints(
         self, child_path: str, name: str
@@ -494,6 +592,9 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
                                     sharding_option,
                                     unique_id_factor,
                                     self.allow_rocksdb,
+                                    self._rocksdb_block_size,
+                                    self._rocksdb_row_cache_strategies,
+                                    self._rocksdb_block_align,
                                 )
                             )
                         else:

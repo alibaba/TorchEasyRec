@@ -368,6 +368,33 @@ class PlanUtilDynamicEmbE2ETest(unittest.TestCase):
                 (False, 4096, int(requested * 4096 * 32 * 4)),
             )
 
+    @parameterized.expand(
+        [("cache_too_small", 0.25, 2048), ("subbyte_budget", 2**-30, 0)],
+        name_func=parameterized_name_func,
+    )
+    def test_no_eviction_reports_insufficient_explicit_cache(self, _, ratio, resident):
+        model, constraints = _model_and_constraints(
+            {
+                "table_de": (
+                    8192,
+                    64,
+                    {"score_strategy": "NO_EVICTION", "cache_load_factor": ratio},
+                    24.0,
+                )
+            }
+        )
+        enumerator = EmbeddingEnumerator(
+            topology=Topology(world_size=1, compute_device="cuda"),
+            batch_size=128,
+            fqn_constraints=constraints,
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            rf"sparse\.ebc\.table_de with cache_load_factor=\S+ provides {resident} "
+            r"GPU cache rows for a working set of 3072 rows",
+        ):
+            enumerator.enumerate(model, plan_util.get_default_sharders())
+
     def test_large_table_under_tight_hbm(self):
         options, _ = self._enumerate(rows=40_000_000)
         budget = Topology(
@@ -530,7 +557,16 @@ class RocksDBPlannerTest(unittest.TestCase):
         except ImportError:
             self.skipTest("tzrec_ext.rocksdb is not installed")
 
-    def _planner(self, tables, hbm_gib, ddr_gib, ssd_gib=None, ssd_mem_bw=None):
+    def _planner(
+        self,
+        tables,
+        hbm_gib,
+        ddr_gib,
+        ssd_gib=None,
+        ssd_mem_bw=None,
+        rocksdb_config=None,
+        rocksdb_mode="train",
+    ):
         """Build the production planner with deterministic resource capacities."""
         model, constraints = _model_and_constraints(tables)
         topo_kwargs = {}
@@ -574,7 +610,10 @@ class RocksDBPlannerTest(unittest.TestCase):
                 device,
                 batch_size=128,
                 model=model,
-                rocksdb=mock.Mock(config=train_pb2.RocksDBConfig(root_dir="unused")),
+                rocksdb=mock.Mock(
+                    config=rocksdb_config or train_pb2.RocksDBConfig(root_dir="unused"),
+                    mode=rocksdb_mode,
+                ),
             )
         return planner, model
 
@@ -610,18 +649,18 @@ class RocksDBPlannerTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            param("rocksdb", input_lengths=[1.0], rows=1 << 24, first_grid_index=0),
+            param("rocksdb", input_lengths=[1.0], rows=1 << 24, floor=0.01),
             param(
                 "rocksdb_lookup_floor",
                 input_lengths=[5000.0],
                 rows=1 << 24,
-                first_grid_index=4,
+                floor=640_000 / (1 << 24),
             ),
-            param("rounded_cache", input_lengths=[1.0], rows=4096, first_grid_index=0),
+            param("rounded_cache", input_lengths=[1.0], rows=4096, floor=0.01),
         ],
         name_func=parameterized_name_func,
     )
-    def test_memory_table_layouts(self, _, input_lengths, rows, first_grid_index):
+    def test_memory_table_layouts(self, _, input_lengths, rows, floor):
         model, constraints = _model_and_constraints(
             {"a": (rows, 64, {}, input_lengths[0])}
         )
@@ -664,8 +703,7 @@ class RocksDBPlannerTest(unittest.TestCase):
         required = math.ceil(128 * input_lengths[0])
         self.assertTrue(ps)
         expected_budgets = [
-            int(r * rows * 64 * 4)
-            for r in np.geomspace(0.01, 0.5, num=10)[first_grid_index:]
+            int(r * rows * 64 * 4) for r in np.geomspace(floor, 0.5, num=10)
         ]
         self.assertEqual(
             [o.dynamicemb_storage.local_hbm_for_values for o in ps], expected_budgets
@@ -731,17 +769,57 @@ class RocksDBPlannerTest(unittest.TestCase):
         )
         self.assertTrue(offloaded, "the faster mixed plan must win")
 
-    def test_offload_when_memory_is_short(self):
+    @parameterized.expand(
+        [
+            ("default_blocks", None, False, None),
+            ("small_blocks", 2048, False, None),
+            ("block_align_only", None, True, None),
+            ("aligned_small_blocks", 1024, True, 64 << 20),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_offload_when_memory_is_short(
+        self, _, block_size, block_align, data_cache_bytes
+    ):
+        from tzrec_ext.rocksdb import logical_row_bytes, metadata_cache_bytes
+        from tzrec_ext.rocksdb.resources import BLOCK_SIZE
+
         tables = {"a": self.BIG, "b": self.BIG, "c": (1 << 20, 64, {})}
-        _, offloaded, planner = self._plan_with_ssd_room(tables, 4, 4.75)
+        rocksdb_config = train_pb2.RocksDBConfig(root_dir="unused")
+        if block_size is not None:
+            rocksdb_config.sst_block_size_bytes = block_size
+        if block_align:
+            rocksdb_config.block_align = True
+        if data_cache_bytes is not None:
+            rocksdb_config.block_cache_data_bytes_per_rank = data_cache_bytes
+        _, offloaded, planner = self._plan_with_ssd_room(
+            tables, 4, 4.75, rocksdb_config=rocksdb_config
+        )
         self.assertTrue(offloaded)
         self.assertNotIn("c", offloaded)
         configs = {o.external_storage.backend_config for o in offloaded.values()}
         self.assertEqual(len(configs), 1)
         (config,) = configs
-        self.assertGreater(
-            config.block_cache_bytes, rocksdb_util.BLOCK_CACHE_DATA_BYTES
+        self.assertEqual(config.sst_block_size_bytes, block_size or BLOCK_SIZE)
+        self.assertEqual(config.block_align, block_align)
+        expected_meta = sum(
+            metadata_cache_bytes(
+                o.max_capacity,
+                logical_row_bytes(o.dim, 0, 4),
+                block_size=config.sst_block_size_bytes,
+                block_align=block_align,
+            )
+            for o in offloaded.values()
         )
+        self.assertEqual(
+            config.block_cache_bytes,
+            rocksdb_config.block_cache_data_bytes_per_rank + expected_meta,
+        )
+        expected_ratio = min(0.9, max(0.5, expected_meta / config.block_cache_bytes))
+        self.assertAlmostEqual(config.block_cache_high_pri_pool_ratio, expected_ratio)
+        if data_cache_bytes is not None:
+            self.assertGreater(config.block_cache_high_pri_pool_ratio, 0.5)
+            self.assertLess(config.block_cache_high_pri_pool_ratio, 0.9)
         self.assertGreater(config.import_budget_bytes, 0)
         for name, o in offloaded.items():
             factory = o.external_storage
@@ -756,7 +834,7 @@ class RocksDBPlannerTest(unittest.TestCase):
             self.assertIn(o.local_hbm_for_values, budgets)
         self.assertEqual(
             planner._topology.devices[0].storage.ddr,
-            int(4.75 * GIB) - rocksdb_util.shared_storage(1).ddr,
+            int(4.75 * GIB) - rocksdb_util.shared_storage(1, rocksdb_config).ddr,
         )
 
     def test_rocksdb_preserves_explicit_cache_budget(self):
@@ -825,6 +903,9 @@ class RocksDBPlannerTest(unittest.TestCase):
             o for o in options if rocksdb_util.is_rocksdb_options(o.dynamicemb_options)
         ]
         floor = max(required, 1) / rows
+        cache_floor = (
+            (math.ceil(required / 1024) * 1024) / rows if required > 1024 else 0
+        )
         for caching in (False, True):
             partial = [
                 o
@@ -834,7 +915,7 @@ class RocksDBPlannerTest(unittest.TestCase):
                 and 0 < o.dynamicemb_storage.local_hbm_for_values < rows * 64 * 4
             ]
             self.assertTrue(partial)
-            builtin_floor = max(floor, 0.1) if caching else min(floor, 0.1)
+            builtin_floor = max(floor, cache_floor, 0.1) if caching else min(floor, 0.1)
             self.assertEqual(
                 partial[0].dynamicemb_storage.local_hbm_for_values,
                 int(builtin_floor * rows * 64 * 4),
@@ -845,7 +926,10 @@ class RocksDBPlannerTest(unittest.TestCase):
         # The grid maps to the requested byte budgets (SGD carries no
         # optimizer state, so one value row is dim * 4 bytes).
         expected = sorted(
-            {int(r * rows * 64 * 4) for r in np.geomspace(floor, 0.5, num=10)}
+            {
+                int(r * rows * 64 * 4)
+                for r in np.geomspace(max(floor, cache_floor), 0.5, num=10)
+            }
         )
         self.assertEqual(
             sorted(o.dynamicemb_storage.local_hbm_for_values for o in ps), expected
@@ -860,6 +944,47 @@ class RocksDBPlannerTest(unittest.TestCase):
         for o in ps:
             self.assertGreaterEqual(o.dynamicemb_storage.resident_rows, required)
             self.assertLess(o.dynamicemb_storage.resident_rows, rows)
+
+    @parameterized.expand(
+        [
+            ("rounding_shortfall", 47_744, 56.0, 7169),
+            ("exact_half", 6144, 24.0, 3072),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_cache_floor_budget_survives_bucket_rounding(
+        self, _, rows, pooling, budget_rows
+    ):
+        model, constraints = _model_and_constraints({"a": (rows, 64, {}, pooling)})
+        enumerator = EmbeddingEnumerator(
+            topology=Topology(world_size=1, compute_device="cuda"),
+            batch_size=128,
+            fqn_constraints=constraints,
+            allow_rocksdb=True,
+        )
+        options = enumerator.enumerate(model, plan_util.get_default_sharders())
+        required = int(128 * pooling)
+        row_bytes = 64 * 4
+        for rocksdb in (False, True):
+            with self.subTest(rocksdb=rocksdb):
+                estimates = [
+                    o.dynamicemb_storage
+                    for o in options
+                    if o.dynamicemb_options.caching
+                    and rocksdb_util.is_rocksdb_options(o.dynamicemb_options) == rocksdb
+                ]
+                self.assertTrue(estimates)
+                self.assertEqual(estimates[0].resident_rows, required)
+                self.assertEqual(
+                    estimates[0].local_hbm_for_values, budget_rows * row_bytes
+                )
+                if rocksdb:
+                    ratios = np.geomspace(required / rows, 0.5, num=10)
+                    expected = {int(ratio * rows * row_bytes) for ratio in ratios[1:]}
+                    expected.add(budget_rows * row_bytes)
+                    self.assertEqual(
+                        [e.local_hbm_for_values for e in estimates], sorted(expected)
+                    )
 
     def test_shared_table_factor_takes_the_maximum(self):
         # Two features share table "a"; the working-set floor uses the
@@ -1003,6 +1128,148 @@ class RocksDBPlannerTest(unittest.TestCase):
             ),
             before,
         )
+
+    def test_row_cache_three_tier_bandwidth_ordering(self):
+        model, constraints = _model_and_constraints({"a": self.BIG})
+        topology = Topology(world_size=1, compute_device="cuda", ssd_mem_bw=104857.6)
+        enumerator = plan_util.EmbeddingEnumerator(
+            topology=topology,
+            batch_size=128,
+            fqn_constraints=constraints,
+            allow_rocksdb=True,
+            rocksdb_row_cache_strategies=rocksdb_util.ROCKSDB_SUPPORTED_SCORE_STRATEGIES,
+        )
+        options = enumerator.enumerate(model, plan_util.get_default_sharders())
+        by_gpu_ratio: dict[float, list[tuple[int, float]]] = {}
+        builtin_perf: dict[float, float] = {}
+        for o in options:
+            if rocksdb_util.is_rocksdb_options(o.dynamicemb_options):
+                by_gpu_ratio.setdefault(float(o.cache_load_factor), []).append(
+                    (o.dynamicemb_storage.row_cache_bytes, o.total_perf)
+                )
+            elif o.dynamicemb_options.caching:
+                builtin_perf[float(o.cache_load_factor)] = o.total_perf
+        self.assertTrue(by_gpu_ratio)
+        linear = sorted(builtin_perf)
+        for gpu_ratio, entries in by_gpu_ratio.items():
+            entries.sort(key=lambda item: item[0])
+            self.assertGreater(len(entries), 1)
+            self.assertEqual(entries[0][0], 0)
+            # Increasing host row-cache bytes strictly lowers estimated cost
+            # with diminishing marginal returns per byte, while staying slower
+            # than built-in DDR CACHING at the same or larger GPU ratio.
+            for (rc0, perf0), (rc1, perf1) in zip(entries, entries[1:]):
+                self.assertGreater(rc1, rc0)
+                self.assertLess(perf1, perf0)
+            slopes = [
+                (p0 - p1) / (rc1 - rc0)
+                for (rc0, p0), (rc1, p1) in zip(entries, entries[1:])
+            ]
+            for s0, s1 in zip(slopes, slopes[1:]):
+                self.assertGreater(s0, s1)
+            faster_builtin = min(b for b in linear if b >= gpu_ratio)
+            self.assertGreater(entries[-1][1], builtin_perf[faster_builtin])
+
+    def test_milp_plans_row_cache_and_prioritizes_hotter_table(self):
+        from tzrec_ext.rocksdb import logical_row_bytes, metadata_cache_bytes
+
+        tables = {
+            "hot": (1 << 24, 64, {}, 100.0),
+            "cold": (1 << 24, 64, {}, 1.0),
+        }
+        rocksdb_config = train_pb2.RocksDBConfig(
+            root_dir="unused",
+            enable_row_cache=True,
+            row_cache_admit_prob=0.125,
+        )
+        # 2 GiB HBM + 5.0 GiB DDR leaves ~2.75 GiB DDR after shared reserve
+        # (2.25 GiB), so neither 4 GiB table fits built-in DDR: both offload
+        # to RocksDB and MILP allocates more RowCache to the hotter table.
+        _, offloaded, _ = self._plan_with_ssd_room(
+            tables, 2, 5.0, rocksdb_config=rocksdb_config
+        )
+        self.assertEqual(set(offloaded), {"hot", "cold"})
+        hot_rc = offloaded["hot"].external_storage.row_cache_bytes
+        cold_rc = offloaded["cold"].external_storage.row_cache_bytes
+        self.assertGreater(hot_rc, 0)
+        self.assertGreater(hot_rc, cold_rc)
+        backend = offloaded["hot"].external_storage.backend_config
+        self.assertEqual(backend.row_cache_admit_prob, 0.125)
+        expected_meta = sum(
+            metadata_cache_bytes(
+                o.max_capacity,
+                logical_row_bytes(o.dim, 0, 4),
+                block_size=backend.sst_block_size_bytes,
+            )
+            for o in offloaded.values()
+        )
+        self.assertEqual(
+            backend.block_cache_bytes,
+            rocksdb_config.block_cache_data_bytes_per_rank + expected_meta,
+        )
+        self.assertEqual(
+            backend.import_budget_bytes,
+            int(5.0 * GIB) - hot_rc - cold_rc - rocksdb_util.STAGING_BUFFER_BYTES,
+        )
+        self.assertGreater(backend.import_budget_bytes, 0)
+
+        # With 6.5 GiB DDR, "hot" fits completely in built-in DDR CACHING
+        # (strictly faster than RocksDB + RowCache), so only "cold" offloads.
+        _, mixed_offloaded, _ = self._plan_with_ssd_room(
+            tables, 2, 6.5, rocksdb_config=rocksdb_config
+        )
+        self.assertEqual(set(mixed_offloaded), {"cold"})
+
+        # When DDR only fits shared reserve + metadata (not even the smallest
+        # RowCache tier), MILP stays feasible by selecting zero RowCache.
+        tight_ddr_gib = (
+            rocksdb_util.shared_storage(1, rocksdb_config).ddr + expected_meta
+        ) / GIB + 0.01
+        _, tight_offloaded, _ = self._plan_with_ssd_room(
+            tables, 2, tight_ddr_gib, rocksdb_config=rocksdb_config
+        )
+        self.assertEqual(set(tight_offloaded), {"hot", "cold"})
+        self.assertEqual(tight_offloaded["hot"].external_storage.row_cache_bytes, 0)
+        self.assertEqual(tight_offloaded["cold"].external_storage.row_cache_bytes, 0)
+
+    @parameterized.expand(
+        [
+            ("train", "train", True),
+            ("eval", "eval", True),
+            ("predict_checkpoint", "predict_checkpoint", True),
+            ("export", "export", False),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_row_cache_mode_gating(self, _, mode, expect_indexed_rc):
+        tables = {
+            "evict": (1 << 20, 64, {"score_strategy": "STEP"}),
+            "keep": (1 << 20, 64, {"score_strategy": "NO_EVICTION"}),
+        }
+        rocksdb_config = train_pb2.RocksDBConfig(
+            root_dir="unused", enable_row_cache=True
+        )
+        planner, model = self._planner(
+            tables, 4, 8, rocksdb_config=rocksdb_config, rocksdb_mode=mode
+        )
+        space = planner._enumerator.enumerate(model, plan_util.get_default_sharders())
+        rocksdb_opts = {
+            name: [
+                o
+                for o in space
+                if o.name == name
+                and rocksdb_util.is_rocksdb_options(o.dynamicemb_options)
+            ]
+            for name in ("evict", "keep")
+        }
+        self.assertTrue(rocksdb_opts["evict"])
+        self.assertEqual(
+            any(
+                o.dynamicemb_storage.row_cache_bytes > 0 for o in rocksdb_opts["evict"]
+            ),
+            expect_indexed_rc,
+        )
+        self.assertEqual(rocksdb_opts["keep"], [])
 
 
 if __name__ == "__main__":

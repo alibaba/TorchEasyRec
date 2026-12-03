@@ -12,7 +12,7 @@
 """Shared causal-LM plumbing for generative recommendation models.
 
 Builds the causal LM, resizes its vocabulary, wires slot projections and scores
-the response window; a family subclass owns its forward and decode path.
+the response; a family subclass owns its forward and decode path.
 ``GenRecFrontEnd`` is the served half, the assembled prompt and the projected
 slots, exported like any tzrec model beside the LM's HuggingFace weights.
 """
@@ -38,7 +38,7 @@ from tzrec.prompt.assembler import (
     INPUT_IDS,
 )
 from tzrec.prompt.hole_keys import HOLE_KEYS
-from tzrec.prompt.types import CompiledPrompt, PromptPlan
+from tzrec.prompt.types import CompiledPrompt, PromptPlan, ResponseType
 from tzrec.protos.model_pb2 import FeatureGroupConfig, ModelConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils import env_util
@@ -53,49 +53,36 @@ _PARAM_DTYPE: Dict[int, torch.dtype] = {
 }
 
 _REQUIRED_LM_ATTRS: Tuple[str, ...] = (
-    "loss_function",
     "get_input_embeddings",
+    "get_output_embeddings",
     "resize_token_embeddings",
 )
 
 
 @torch.fx.wrap
 def _fx_wrapped_genrec_loss(
-    model: "BaseGenRecModel", predictions: Dict[str, torch.Tensor]
+    predictions: Dict[str, torch.Tensor],
 ) -> torch.Tensor:
-    """Keep the shape-dependent SID target loss outside symbolic tracing.
+    """Keep the response loss outside symbolic tracing.
+
+    Every forward returns the same aligned pair: one (pairs, vocab) score and
+    one label per supervised token. A SID response with several targets per row
+    also carries the per-token weight of its target.
 
     Args:
-        model: model owning the LM loss and ignore index.
-        predictions: logits and labels, plus per-target row weights for a SID
-            response.
+        predictions: logits, labels and optional per-token loss weights.
 
     Returns:
-        Scalar cross entropy, averaging targets within each row first.
+        Scalar cross entropy over the supervised tokens.
     """
-    if "target_weights" not in predictions:
-        return model.lm.loss_function(
-            logits=predictions["logits"],
-            labels=predictions["labels"],
-            vocab_size=model.lm.config.vocab_size,
-            ignore_index=model._ignore_index,
-        )
     logits, labels = predictions["logits"], predictions["labels"]
-    if labels.shape[-1] != model._prompt.sid_space.num_levels:
-        # a single-target window starts at the token before the response
-        logits, labels = logits[:, :-1], labels[:, 1:]
-    target_loss = (
-        nn.functional.cross_entropy(
-            logits.float().flatten(0, 1),
-            labels.flatten(),
-            ignore_index=model._ignore_index,
-            reduction="none",
-        )
-        .view_as(labels)
-        .mean(dim=-1)
-    )
-    weights = predictions["target_weights"]
-    return (target_loss * weights).sum() / weights.sum()
+    if "loss_weights" not in predictions:
+        return nn.functional.cross_entropy(logits.float(), labels, reduction="mean")
+    weights = predictions["loss_weights"]
+    if weights.ndim == 0:
+        return nn.functional.cross_entropy(logits.float(), labels, reduction="mean")
+    loss = nn.functional.cross_entropy(logits.float(), labels, reduction="none")
+    return (loss * weights).sum() / weights.sum()
 
 
 class BaseGenRecModel(BaseModel):
@@ -125,16 +112,9 @@ class BaseGenRecModel(BaseModel):
                 f"compile_prompt(pipeline_config.prompt_config, features) and "
                 f"pass it to _create_model."
             )
-        if compiled_prompt.prompt_plan.logits_suffix_len is None:
-            raise ValueError(
-                f"{type(self).__name__}: the response is unbounded, so the "
-                f"supervised window cannot be sized and predict would retain a "
-                f"full (batch, length, vocab) logits tensor."
-            )
         self._prompt = compiled_prompt
         cfg = self._model_config
 
-        self._ignore_index = int(cfg.common.ignore_index)
         self.lm: nn.Module
         self._attn_kernel: str
         # the forward picks its layout from this: only the varlen kernel reads
@@ -278,7 +258,7 @@ class BaseGenRecModel(BaseModel):
         Returns:
             The named loss.
         """
-        return {"ce_loss": _fx_wrapped_genrec_loss(self, predictions)}
+        return {"ce_loss": _fx_wrapped_genrec_loss(predictions)}
 
     def init_metric(self) -> None:
         """Register a mean-CE metric for the eval loop."""
@@ -371,11 +351,23 @@ class GenRecFrontEnd(nn.Module):
 
     def __init__(self, model: BaseGenRecModel) -> None:
         super().__init__()
-        if acc_utils.is_aot() or acc_utils.is_trt() or env_util.use_rtp():
+        if model._prompt.prompt_plan.response_type is not ResponseType.SID_CODES:
             raise ValueError(
-                "the genrec front-end is exported with TorchScript only: its "
-                "prompt walk has data-dependent shapes, which AOT, TRT and RTP "
-                "export cannot capture. Unset ENABLE_AOT / ENABLE_TRT / USE_RTP."
+                "the genrec front-end is exported for SID decoding; a "
+                "response_type TOKEN_IDS model has no token-response serving "
+                "path."
+            )
+        if (
+            (acc_utils.is_aot() and not acc_utils.use_distributed_embedding())
+            or acc_utils.is_trt()
+            or env_util.use_rtp()
+        ):
+            raise ValueError(
+                "the genrec front-end is exported with TorchScript or distributed "
+                "AOT only: its prompt walk has data-dependent shapes, which "
+                "non-distributed AOT, TRT and RTP export cannot capture. Set "
+                "USE_DISTRIBUTED_EMBEDDING=1 for AOT, or unset ENABLE_AOT / "
+                "ENABLE_TRT / USE_RTP."
             )
         self.embedding_group = model.embedding_group
         self.projections = model.projections
