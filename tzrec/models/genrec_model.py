@@ -286,11 +286,12 @@ class BaseGenRecModel(BaseModel):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         keep: torch.Tensor,
+        layout: Optional[SharedPrefixLayout] = None,
     ) -> torch.Tensor:
         """Run packed varlen forward on HF or MCore and project ``keep`` positions."""
         if self._mcore is not None:
             hidden = self._mcore.forward_decoder(
-                embeds, position_ids, cu_seqlens, max_seqlen
+                embeds, position_ids, cu_seqlens, max_seqlen, layout
             )
             return self._mcore.lm_head(hidden[keep])
         outputs = self.lm(
@@ -315,14 +316,14 @@ class BaseGenRecModel(BaseModel):
         """Score packed shared-prefix target positions with the active backend."""
         score_indices = layout.score_indices.flatten()
         if self._mcore is not None:
-            hidden = self._mcore.forward_decoder(
+            return self.forward_packed_logits(
                 embeds,
                 layout.position_ids,
                 cu_seqlens,
                 layout.max_seqlen,
+                score_indices,
                 layout,
             )
-            return self._mcore.lm_head(hidden[score_indices])
         hidden = self._forward_hf_shared_prefix(embeds, cu_seqlens, layout)
         return self.lm_head(hidden[score_indices])
 

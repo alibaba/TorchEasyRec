@@ -56,6 +56,7 @@ class MCoreBackboneCpuTest(unittest.TestCase):
 
         def _fake_init(self_obj, **kwargs) -> None:
             self.assertTrue(kwargs.get("for_export_meta"))
+            self_obj._tie_word_embeddings = False
             self_obj.model = stub
             self_obj.bridge = SimpleNamespace(
                 export_hf_weights=lambda models, **_: iter(

@@ -20,13 +20,13 @@ from safetensors.torch import load_file
 from torch import nn
 
 from tzrec.prompt.types import ResolvedSidSpace
+from tzrec.utils import lm_checkpoint_util
 from tzrec.utils.checkpoint_util import save_model
 from tzrec.utils.hf_export_util import (
     dcp_to_hf,
-    detect_dcp_lm_backend,
-    load_dcp_lm_as_hf,
     sid_space_config,
 )
+from tzrec.utils.lm_checkpoint_util import LMCheckpoint
 from tzrec.utils.test_util import (
     create_tiny_causal_lm,
     make_test_dir,
@@ -121,6 +121,14 @@ class HfExportUtilTest(unittest.TestCase):
     def test_detect_dcp_lm_backend(self) -> None:
         lm = _tied_lm()
         cfg = lm.config
+
+        def detect_dcp_lm_backend(keys, config):
+            with mock.patch.object(lm_checkpoint_util, "FileSystemReader") as reader:
+                reader.return_value.read_metadata.return_value.state_dict_metadata = (
+                    dict.fromkeys(keys)
+                )
+                return LMCheckpoint("unused", config).backend
+
         hf_keys = {"model.lm." + k for k in lm.state_dict()}
         self.assertEqual(detect_dcp_lm_backend(hf_keys, cfg), "HUGGING_FACE")
 
@@ -157,7 +165,7 @@ class HfExportUtilTest(unittest.TestCase):
         ema_dir = os.path.join(self.test_dir, "dense_ema")
         # named_parameters() deduplicates tied lm_head.weight just like DenseEMA.
         save(dict(wrapped.named_parameters()), checkpoint_id=ema_dir)
-        loaded = load_dcp_lm_as_hf(ema_dir, lm.config)
+        loaded = LMCheckpoint(ema_dir, lm.config).load_hf()
         self.assertNotIn("lm_head.weight", loaded)
         self.assertIn("model.embed_tokens.weight", loaded)
         for key, value in loaded.items():
@@ -197,8 +205,6 @@ class HfExportUtilTest(unittest.TestCase):
 
     def test_dcp_to_hf_refuses_keys_from_two_prefixes(self) -> None:
         """One backbone lives under one prefix; a look-alike key cannot stand in."""
-        from torch.distributed.checkpoint import state_dict_loader
-
         lm = _tied_lm()
         ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(lm)))
         keys = ["model.lm." + k for k in lm.state_dict()]
@@ -206,7 +212,7 @@ class HfExportUtilTest(unittest.TestCase):
         reader = mock.MagicMock()
         reader.read_metadata.return_value.state_dict_metadata = dict.fromkeys(keys)
         patched = mock.patch.object(
-            state_dict_loader, "_storage_setup", return_value=reader
+            lm_checkpoint_util, "FileSystemReader", return_value=reader
         )
         out_dir = os.path.join(self.test_dir, "hf_out_mixed")
         with patched, self.assertRaisesRegex(RuntimeError, "Refusing to write"):
@@ -214,18 +220,16 @@ class HfExportUtilTest(unittest.TestCase):
 
     def test_dcp_to_hf_loads_only_the_backbone_keys(self) -> None:
         """The rest of a genrec checkpoint is the sparse tables; never read them."""
-        from torch.distributed.checkpoint import state_dict_loader
-
         lm = _tied_lm()
         ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(lm)))
-        original = state_dict_loader._load_state_dict_from_keys
+        original = lm_checkpoint_util._load_state_dict_from_keys
         requested = []
 
         def _spy(keys=None, **kwargs):
             requested.append(keys)
             return original(keys, **kwargs)
 
-        with mock.patch.object(state_dict_loader, "_load_state_dict_from_keys", _spy):
+        with mock.patch.object(lm_checkpoint_util, "_load_state_dict_from_keys", _spy):
             out_dir = os.path.join(self.test_dir, "hf_out_keys")
             dcp_to_hf(ckpt_dir, out_dir, lm.config)
         self.assertEqual(len(requested), 1)

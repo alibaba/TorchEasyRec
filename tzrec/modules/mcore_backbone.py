@@ -82,13 +82,11 @@ class MCoreBackbone:
         }
         # DenseEMA deduplicates tied parameters, so skip the tied output head
         # and re-bind it to word_embeddings after assign-loading.
-        if getattr(mcore, "_tie_word_embeddings", False):
+        if mcore._tie_word_embeddings:
             target_shapes.pop("output_layer.weight", None)
         mapped = load_state(target_shapes)
         mcore.model.load_state_dict(mapped, strict=False, assign=True)
-        if getattr(mcore, "_tie_word_embeddings", False) and hasattr(
-            mcore.model, "output_layer"
-        ):
+        if mcore._tie_word_embeddings:
             mcore.model.output_layer.weight = (
                 mcore.model.embedding.word_embeddings.weight
             )
