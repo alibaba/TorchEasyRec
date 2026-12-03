@@ -1474,7 +1474,7 @@ def export(
         # HuggingFace weights, so the copy built here is dead weight on every
         # rank once its config is read
         lm = model.model.lm
-        backbone_config = lm.config
+        backbone_config = model.model.hf_config
         # the engine runs the LM at the export precision, not in the parameter
         # dtype training kept its weights in
         export_dtype = acc_utils.mixed_precision_to_dtype(

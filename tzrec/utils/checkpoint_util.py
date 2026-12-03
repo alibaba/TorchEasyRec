@@ -1134,7 +1134,7 @@ def restore_model(
             live_backend = (
                 "MEGATRON_CORE" if genrec_model.is_mcore_backend else "HUGGING_FACE"
             )
-            lm_checkpoint = LMCheckpoint(model_ckpt_path, genrec_model.lm.config)
+            lm_checkpoint = LMCheckpoint(model_ckpt_path, genrec_model.hf_config)
             ckpt_backend = lm_checkpoint.backend
             if ckpt_backend is not None and ckpt_backend != live_backend:
                 cross_backend_desc = (
@@ -1168,7 +1168,7 @@ def restore_model(
             assert genrec_model is not None
             if use_dense_ema and os.path.exists(dense_ema_ckpt_path):
                 lm_checkpoint = LMCheckpoint(
-                    dense_ema_ckpt_path, genrec_model.lm.config
+                    dense_ema_ckpt_path, genrec_model.hf_config
                 )
             _restore_genrec_lm_cross_backend(genrec_model, lm_checkpoint)
     else:

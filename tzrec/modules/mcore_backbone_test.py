@@ -15,7 +15,9 @@ import unittest
 from unittest import mock
 
 import torch
+from safetensors.torch import save_file
 from torch import nn
+from transformers import AutoModelForCausalLM
 
 from tzrec.modules import mcore_backbone
 from tzrec.utils.test_util import (
@@ -43,7 +45,7 @@ class MCoreBackboneCpuTest(unittest.TestCase):
     def test_export_hf_from_loader(self) -> None:
         cfg = create_tiny_causal_lm(64, tie_word_embeddings=True).config
         stub = nn.Module()
-        stub.config = cfg
+        stub.hf_config = cfg
         stub.embedding = nn.Module()
         stub.embedding.word_embeddings = nn.Embedding(
             cfg.vocab_size, cfg.hidden_size, device="meta"
@@ -107,10 +109,14 @@ class MCoreBackboneGpuTest(unittest.TestCase):
         init_single_rank_nccl_pg(self, self.test_dir)
 
     def test_load_pretrained_update_and_hf_round_trip(self) -> None:
+        from megatron.core.transformer.transformer_config import TransformerConfig
+
         source = os.path.join(self.test_dir, "hf_weights")
         create_tiny_causal_lm(64, model_type="qwen3").save_pretrained(source)
 
         backbone = mcore_backbone.build_mcore_model(source, target_vocab_size=80)
+        self.assertIsInstance(backbone.config, TransformerConfig)
+        self.assertEqual(backbone.hf_config.vocab_size, 80)
         mcore_backbone.load_hf_pretrained(backbone, source)
         backbone = backbone.cuda().train()
 
@@ -140,6 +146,23 @@ class MCoreBackboneGpuTest(unittest.TestCase):
                 for v in exported.values()
             )
         )
+
+        export_dir = os.path.join(self.test_dir, "hf_export")
+        backbone.hf_config.save_pretrained(export_dir)
+        save_file(
+            {k: v.contiguous() for k, v in exported.items()},
+            os.path.join(export_dir, "model.safetensors"),
+            metadata={"format": "pt"},
+        )
+        hf_model, loading_info = AutoModelForCausalLM.from_pretrained(
+            export_dir,
+            attn_implementation="eager",
+            torch_dtype=torch.float32,
+            output_loading_info=True,
+        )
+        self.assertFalse(loading_info["missing_keys"])
+        self.assertFalse(loading_info["unexpected_keys"])
+        torch.testing.assert_close(hf_model.state_dict(), exported, atol=0, rtol=0)
 
         restored = mcore_backbone.build_mcore_model(source, target_vocab_size=80)
         mcore_backbone.load_hf_state_dict(restored, exported)

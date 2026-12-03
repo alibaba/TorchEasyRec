@@ -19,12 +19,12 @@ slots, exported like any tzrec model beside the LM's HuggingFace weights.
 
 import importlib.util
 import inspect
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, cast
 
 import torch
 import torchmetrics
 from torch import nn
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
 
 from tzrec.acc import utils as acc_utils
 from tzrec.datasets.utils import Batch
@@ -181,6 +181,14 @@ class BaseGenRecModel(BaseModel):
     def is_mcore_backend(self) -> bool:
         """Whether the active backbone uses MCore (inference and export use HF)."""
         return self._lm_backend == GenRecModelConfig.MEGATRON_CORE
+
+    @property
+    def hf_config(self) -> PretrainedConfig:
+        """Return the HF configuration used for weight conversion and export."""
+        return cast(
+            PretrainedConfig,
+            self.lm.hf_config if self.is_mcore_backend else self.lm.config,
+        )
 
     def init_backbone(
         self,

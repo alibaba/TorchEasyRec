@@ -181,16 +181,16 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 ### genrec_causal_lm_model
 
-| 参数                               | 说明                                                                                                                                                                |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hf_model_name_or_path`            | 可选，预训练骨干模型的 HuggingFace 模型 ID 或本地目录，默认 `Qwen/Qwen2.5-0.5B`                                                                                     |
-| `common.lm_parameter_dtype`        | 可选，LM 参数精度，`FP32`、`BF16` 或 `FP16`，默认 `FP32`；计算的混合精度由 `train_config.mixed_precision` 控制                                                      |
-| `common.attn_kernel`               | 可选，注意力计算方式，默认 `"sdpa"`；`MEGATRON_CORE` 支持 `"flash_attention_2"` 和 `"flash_attention_3"`（FA3 需安装 `flash_attn_3` 且 `attention_dropout` 为 `0`） |
-| `common.lm_backend`                | 可选，训练计算后端，默认 `HUGGING_FACE`；设为 `MEGATRON_CORE` 时通过 Megatron Core 进行数据并行训练（需关闭滑动窗口注意力，并安装对应 MCore/Bridge 依赖）           |
-| `common.mcore.apply_rope_fusion`   | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，开启融合旋转位置编码                                                                                                   |
-| `common.mcore.bias_dropout_fusion` | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，融合残差连接中的偏置、dropout 和加法                                                                                   |
-| `common.beam_widths`               | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选                                                         |
-| `common.generated_sids_key`        | 可选，预测输出列名，默认 `"generated_sids"`                                                                                                                         |
+| 参数                               | 说明                                                                                                                                                                                                         |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `hf_model_name_or_path`            | 可选，预训练骨干模型的 HuggingFace 模型 ID 或本地目录，默认 `Qwen/Qwen2.5-0.5B`                                                                                                                              |
+| `common.lm_parameter_dtype`        | 可选，LM 参数精度，`FP32`、`BF16` 或 `FP16`，默认 `FP32`；计算的混合精度由 `train_config.mixed_precision` 控制                                                                                               |
+| `common.attn_kernel`               | 可选，默认 `"sdpa"`；`HUGGING_FACE` 支持 `"sdpa"`、`"flash_attention_2"`；`MEGATRON_CORE` 必须选择 `"flash_attention_2"` 或 `"flash_attention_3"`（FA3 需安装 `flash_attn_3` 且 `attention_dropout` 为 `0`） |
+| `common.lm_backend`                | 可选，训练计算后端，默认 `HUGGING_FACE`；设为 `MEGATRON_CORE` 时通过 Megatron Core 进行数据并行训练，需选择 FA2/FA3、关闭滑动窗口注意力，并安装对应 MCore/Bridge 依赖                                        |
+| `common.mcore.apply_rope_fusion`   | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，开启融合旋转位置编码                                                                                                                                            |
+| `common.mcore.bias_dropout_fusion` | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，融合残差连接中的偏置、dropout 和加法                                                                                                                            |
+| `common.beam_widths`               | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选                                                                                                  |
+| `common.generated_sids_key`        | 可选，预测输出列名，默认 `"generated_sids"`                                                                                                                                                                  |
 
 `hf_model_name_or_path` 指定模型 ID 时，所需配置和预训练权重会自动下载并缓存。
 

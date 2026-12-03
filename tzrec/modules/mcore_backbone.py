@@ -106,7 +106,8 @@ def build_mcore_model(
     ensure_single_rank_mpu()
     provider._pg_collection = ProcessGroupCollection.use_mpu_process_groups()
     mcore_model: Any = provider.provide(pre_process=True, post_process=True)
-    mcore_model.config = resolved_config
+    # NOTE: Bridge reads model.config as the native MCore configuration.
+    mcore_model.hf_config = resolved_config
     if not for_export_meta:
         mcore_model.rotary_emb = _build_hf_rotary_embedding(resolved_config)
 
@@ -155,7 +156,7 @@ def forward_mcore_logits(
 
     weight = (
         model.shared_embedding_or_output_weight()
-        if model.config.tie_word_embeddings
+        if model.hf_config.tie_word_embeddings
         else None
     )
     return model.output_layer(hidden[keep], weight=weight)[0]
@@ -166,8 +167,8 @@ def load_hf_pretrained(model: torch.nn.Module, source: str) -> None:
     from megatron.bridge import AutoBridge
     from megatron.bridge.models.hf_pretrained import PreTrainedCausalLM
 
-    bridge = AutoBridge.from_hf_config(model.config)
-    target_vocab_size = model.config.vocab_size
+    bridge = AutoBridge.from_hf_config(model.hf_config)
+    target_vocab_size = model.hf_config.vocab_size
 
     if int(AutoConfig.from_pretrained(source).vocab_size) == target_vocab_size:
         bridge.load_hf_weights([model], hf_path=source)
@@ -182,11 +183,11 @@ def load_hf_pretrained(model: torch.nn.Module, source: str) -> None:
         ],
     )
     hf_state = PreTrainedCausalLM.from_pretrained(source).state
-    skeleton = _meta_hf_model(model.config)
+    skeleton = _meta_hf_model(model.hf_config)
     vocab_targets = [
         ("model.embed_tokens.weight", model.embedding.word_embeddings.weight)
     ]
-    if not model.config.tie_word_embeddings:
+    if not model.hf_config.tie_word_embeddings:
         vocab_targets.append(("lm_head.weight", model.output_layer.weight))
     with torch.no_grad():
         for hf_key, dst in vocab_targets:
@@ -200,7 +201,7 @@ def load_hf_pretrained(model: torch.nn.Module, source: str) -> None:
 def load_hf_state_dict(model: torch.nn.Module, state: Dict[str, torch.Tensor]) -> None:
     """Load an in-memory HF state dict into MCore via Megatron-Bridge."""
     with tempfile.TemporaryDirectory(prefix="tzrec_hf_state_") as tmp_dir:
-        model.config.save_pretrained(tmp_dir)
+        model.hf_config.save_pretrained(tmp_dir)
         contiguous = {k: v.detach().cpu().contiguous() for k, v in state.items()}
         save_file(contiguous, os.path.join(tmp_dir, "model.safetensors"))
         load_hf_pretrained(model, tmp_dir)
@@ -210,7 +211,7 @@ def export_hf_weights(model: torch.nn.Module) -> Dict[str, torch.Tensor]:
     """Export current MCore parameters as a CPU HF state dict via Bridge."""
     from megatron.bridge import AutoBridge
 
-    bridge = AutoBridge.from_hf_config(model.config)
+    bridge = AutoBridge.from_hf_config(model.hf_config)
     return dict(bridge.export_hf_weights([model], cpu=True, show_progress=False))
 
 
@@ -235,10 +236,10 @@ def export_hf_from_loader(
     }
     # DenseEMA deduplicates tied parameters, so skip the tied output head
     # and re-bind it to word_embeddings after assign-loading.
-    if model.config.tie_word_embeddings:
+    if model.hf_config.tie_word_embeddings:
         target_shapes.pop("output_layer.weight", None)
     mapped = load_state(target_shapes)
     model.load_state_dict(mapped, strict=False, assign=True)
-    if model.config.tie_word_embeddings:
+    if model.hf_config.tie_word_embeddings:
         model.output_layer.weight = model.embedding.word_embeddings.weight
     return export_hf_weights(model)
