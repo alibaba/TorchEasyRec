@@ -40,11 +40,19 @@ from tzrec.utils.test_util import make_test_dir, parameterized_name_func
 
 
 class _FakeEKKVStream:
-    def __init__(self, batches: Sequence[pa.RecordBatch], next_ts: int) -> None:
+    def __init__(
+        self,
+        batches: Sequence[pa.RecordBatch],
+        next_ts: int,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> None:
         self._batches = list(batches)
         self._idx = 0
         self._next_ts = next_ts
         self._complete = False
+        self._response = (
+            mock.Mock(headers=dict(headers)) if headers is not None else None
+        )
 
     def __enter__(self) -> "_FakeEKKVStream":
         return self
@@ -1734,8 +1742,13 @@ class FsviewDumpUtilTest(unittest.TestCase):
 
     def test_resolve_server_end_ts_retry_echo_and_exhaustion(self) -> None:
         class _ProbeView:
-            def __init__(self, responses: Sequence[Any]) -> None:
+            def __init__(
+                self,
+                responses: Sequence[Any],
+                headers: Optional[Dict[str, str]] = None,
+            ) -> None:
                 self._responses = list(responses)
+                self._headers = headers
                 self.probe_ts_calls: List[int] = []
 
             def iterate_features(
@@ -1745,7 +1758,11 @@ class FsviewDumpUtilTest(unittest.TestCase):
                 resp = self._responses.pop(0)
                 if isinstance(resp, Exception):
                     raise resp
-                return _FakeEKKVStream([], ts if resp == "echo" else int(resp))
+                return _FakeEKKVStream(
+                    [],
+                    ts if resp == "echo" else int(resp),
+                    headers=self._headers,
+                )
 
         client_ns = 1_764_000_000_000_000_000
         # Echo on first probe, authoritative server timestamp on second probe.
@@ -1769,7 +1786,20 @@ class FsviewDumpUtilTest(unittest.TestCase):
             )
         self.assertEqual(ts2, 1_763_999_970_000)
 
-        # All three probes echo probe_ts -> fail closed rather than fabricating end_ts.
+        # All three probes echo probe_ts with HTTP Date header -> use server Date.
+        echo_with_date = _ProbeView(
+            ["echo", "echo", "echo"],
+            headers={"Date": "Thu, 03 Dec 2026 09:07:23 GMT"},
+        )
+        with mock.patch(
+            "tzrec.utils.fsview_dump_util.time.time_ns", return_value=client_ns
+        ):
+            ts3 = fsview_dump_util._resolve_server_end_ts(
+                echo_with_date, "ol_v1", ["embedding_name", "key_id", "embedding"]
+            )
+        self.assertEqual(ts3, 1_796_288_843_000)
+
+        # All three probes echo probe_ts without Date header -> fail closed.
         all_echo = _ProbeView(["echo", "echo", "echo"])
         with (
             mock.patch(

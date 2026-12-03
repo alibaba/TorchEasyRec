@@ -25,6 +25,7 @@ import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, cast
 
 import numpy as np
@@ -915,6 +916,25 @@ class _WorkerViewPool:
         return False
 
 
+def _parse_response_date_ms(stream: Any) -> Optional[int]:
+    """Parse the HTTP Date response header from a FeatureDB stream into epoch ms."""
+    response = getattr(stream, "_response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    date_header = headers.get("Date") or headers.get("date")
+    if not date_header:
+        return None
+    try:
+        dt = parsedate_to_datetime(str(date_header))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    date_ms = int(dt.timestamp() * 1000)
+    return date_ms if date_ms > 0 else None
+
+
 def _resolve_server_end_ts(
     view: Any,
     version: str,
@@ -923,6 +943,7 @@ def _resolve_server_end_ts(
     """Obtain FeatureDB's authoritative server timestamp via an incremental probe."""
     client_ms = max(1, time.time_ns() // 1_000_000)
     last_exc: Optional[Exception] = None
+    server_date_ms: Optional[int] = None
     for lookback_ms in (5_000, 60_000, 3_600_000):
         probe_ts = max(1, client_ms - lookback_ms)
         try:
@@ -931,6 +952,9 @@ def _resolve_server_end_ts(
                 version=version,
                 output_fields=base_fields,
             ) as stream:
+                parsed_date_ms = _parse_response_date_ms(stream)
+                if parsed_date_ms is not None:
+                    server_date_ms = parsed_date_ms
                 for _ in stream:
                     pass
                 next_ts = int(stream.next_ts)
@@ -941,6 +965,13 @@ def _resolve_server_end_ts(
             raise ValueError(f"FeatureDB returned non-positive Next-Ts: {next_ts}")
         if next_ts != probe_ts:
             return next_ts
+    if server_date_ms is not None:
+        logger.info(
+            "FeatureDB echoed probe_ts on all end_ts probes (no recent writes); "
+            "using server HTTP Date timestamp end_ts=%s",
+            server_date_ms,
+        )
+        return server_date_ms
     if last_exc is not None:
         raise last_exc
     raise RuntimeError(
