@@ -960,6 +960,15 @@ def train_and_evaluate(
         edit_config_json = json.loads(edit_config_json)
         config_util.edit_config(pipeline_config, edit_config_json)
 
+    pipeline_types = {
+        "DEFAULT": PipelineType.NONE,
+        "PREFETCH_SPARSE_DIST": PipelineType.TRAIN_PREFETCH_SPARSE_DIST,
+    }
+    if train_config.pipeline_type not in pipeline_types:
+        raise ValueError(
+            f"Unknown train_config.pipeline_type {train_config.pipeline_type!r}. "
+            f"Expected one of {', '.join(pipeline_types)}."
+        )
     device, backend = init_process_group()
     is_rank_zero = int(os.environ.get("RANK", 0)) == 0
     is_local_rank_zero = int(os.environ.get("LOCAL_RANK", 0)) == 0
@@ -1076,9 +1085,8 @@ def train_and_evaluate(
             batch_size=train_dataloader.dataset.sampled_batch_size,
             checkpoint_path=ckpt_path,
             pipeline_type=(
-                PipelineType.TRAIN_PREFETCH_SPARSE_DIST
+                pipeline_types[train_config.pipeline_type]
                 if device.type == "cuda"
-                and train_config.pipeline_type == TrainConfig.PREFETCH_SPARSE_DIST
                 else PipelineType.NONE
             ),
         )

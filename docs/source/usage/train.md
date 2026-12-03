@@ -61,7 +61,7 @@ KafkaTrain[rank-0] step=1200 cumulative_offset_deltas={'topic:1': 600}
 
 训练配置是指配置文件中的train_config，详细参考[配置参考手册](../reference.md)
 
-`train_config.pipeline_type` 控制训练时的 embedding 预取。默认值 `DEFAULT` 沿用原有训练流水线。在 CUDA 上设置 `PREFETCH_SPARSE_DIST` 后，如果分片计划选中了带 GPU 缓存的 DynamicEmb 表（包括 RocksDB NINE）或静态 `fused_uvm_caching` 表，训练会在独立 CUDA stream 上预取。纯稠密模型和未选中这类表的作业仍使用默认流水线。计划中含有 FBGEMM 的 `key_value` 或虚拟表时，所有 rank 使用默认流水线，日志会指出触发回退的表和内核。
+`train_config.pipeline_type` 控制训练时的 embedding 预取。默认值 `"DEFAULT"` 沿用原有训练流水线。在 CUDA 上配置 `pipeline_type: "PREFETCH_SPARSE_DIST"` 后，如果分片计划选中了带 GPU 缓存的 DynamicEmb 表（包括 RocksDB NINE）或静态 `fused_uvm_caching` 表，训练会在独立 CUDA stream 上预取。纯稠密模型和未选中这类表的作业仍使用默认流水线。计划中含有 FBGEMM 的 `key_value` 或虚拟表时，所有 rank 使用默认流水线，日志会指出触发回退的表和内核。
 
 预取在本步 RocksDB 容量维护完成后启动。遇到 checkpoint、增量发布或在线交接检查时，下一批的 embedding 查找延后到下一训练步。按事件时间保存 checkpoint 或按分钟发布增量时，每步都可能触发边界，实际重叠时间会相应缩短。评估和预测沿用原有流水线。
 

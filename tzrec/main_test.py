@@ -119,6 +119,15 @@ class MainTest(unittest.TestCase):
         mock_export.assert_called_once()
         self.assertEqual(mock_export.call_args.kwargs["edit_config_json"], edit)
 
+    def test_train_rejects_unknown_pipeline_type(self):
+        config_path = os.path.join(self.test_dir, "pipeline.config")
+        with open(config_path, "w") as f:
+            f.write('train_config { pipeline_type: "PREFTECH" }')
+        with self.assertRaisesRegex(
+            ValueError, "pipeline_type 'PREFTECH'.*DEFAULT, PREFETCH_SPARSE_DIST"
+        ):
+            train_and_evaluate(config_path)
+
     def test_export_edit_config_dynamicemb_enables_dist_emb_before_features(
         self,
     ) -> None:

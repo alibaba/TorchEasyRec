@@ -215,13 +215,6 @@ message RocksDBConfig {
 }
 
 message TrainConfig {
-    enum PipelineType {
-        // Choose the existing dense or sparse-distribution schedule.
-        DEFAULT = 0;
-        // Prefetch eligible sharded embedding caches on a dedicated stream.
-        PREFETCH_SPARSE_DIST = 1;
-    }
-
     // embedding part optimizer
     required SparseOptimizer sparse_optimizer = 1;
     // dense part optimizer
@@ -283,7 +276,7 @@ message TrainConfig {
     // enabling this reserves shared resources even if no table is offloaded.
     // Planning fails if the shared reserve exceeds the available capacity.
     optional RocksDBConfig rocksdb_config = 26;
-    // Training schedule for sharded embeddings on CUDA.
-    optional PipelineType pipeline_type = 27 [default = DEFAULT];
+    // Training schedule: DEFAULT or PREFETCH_SPARSE_DIST (CUDA embedding prefetch).
+    optional string pipeline_type = 27 [default = "DEFAULT"];
     // TBD: qcomm config
 }
