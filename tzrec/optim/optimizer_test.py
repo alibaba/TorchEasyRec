@@ -9,6 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import shutil
 import unittest
 from unittest import mock
@@ -25,6 +26,7 @@ from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
 from parameterized import param, parameterized
 from torchrec.optim import KeyedOptimizerWrapper
 
+from tzrec.optim.ema import DenseEMA
 from tzrec.optim.optimizer import TZRecOptimizer, set_sparse_init_accumulator_value
 from tzrec.utils import checkpoint_util
 from tzrec.utils.test_util import make_test_dir, parameterized_name_func
@@ -101,6 +103,84 @@ class TZRecOptimizerTest(unittest.TestCase):
         train(resumed, opt, new_scaler, stop, 6)
         torch.testing.assert_close(resumed.weight, model.weight, rtol=0, atol=0)
         self.assertEqual(new_scaler.state_dict(), scaler.state_dict())
+
+    @parameterized.expand(
+        [("first_window", 1), ("completed", 2), ("pending", 3)],
+        name_func=parameterized_name_func,
+    )
+    def test_restore_mapped_optimizer_state(self, name, stop):
+        def build(names):
+            model = torch.nn.ModuleDict(
+                {key: torch.nn.Linear(1, 1, bias=False) for key in names}
+            )
+            inner = KeyedOptimizerWrapper(
+                dict(model.named_parameters()),
+                lambda ps: torch.optim.AdamW(ps, lr=0.02),
+            )
+            optimizer = TZRecOptimizer(
+                inner, gradient_accumulation_steps=2, dense_optimizers=(inner,)
+            )
+            return model, optimizer
+
+        def train(model, optimizer, step):
+            optimizer.zero_grad()
+            loss = sum(
+                layer.weight.square().sum() * (step + 1) for layer in model.values()
+            )
+            (loss / 2).backward()
+            optimizer.step()
+
+        root = make_test_dir()
+        self.addCleanup(shutil.rmtree, root)
+        model, optimizer = build(["old", "kept", "shadowed"])
+        for step in range(stop):
+            train(model, optimizer, step)
+        resumed, restored = build(["new", "kept", "added", "weights_only", "shadowed"])
+        mapping = os.path.join(root, "mapping.txt")
+        with open(mapping, "w") as f:
+            f.write("new.weight old.weight\nweights_only.weight old.weight\n")
+            for slot in ("step", "exp_avg", "exp_avg_sq"):
+                f.write(f"state.new.weight.{slot} state.old.weight.{slot}\n")
+                f.write(f"state.shadowed.weight.{slot} state.absent.weight.{slot}\n")
+            f.write("accumulation.grads.new.weight accumulation.grads.old.weight\n")
+            f.write(
+                "accumulation.grads.shadowed.weight accumulation.grads.absent.weight\n"
+            )
+
+        ema = DenseEMA(dict(model.named_parameters()), decay=0.5)
+        restored_ema = DenseEMA(dict(resumed.named_parameters()), decay=0.5)
+        with mock.patch.object(checkpoint_util, "has_dynamicemb", False):
+            checkpoint_util.save_model(root, model, optimizer, dense_ema=ema)
+            with mock.patch("tzrec.utils.checkpoint_util.open", wraps=open) as opened:
+                checkpoint_util.restore_model(
+                    root, resumed, restored, mapping, dense_ema=restored_ema
+                )
+        self.assertEqual(sum(c.args[0] == mapping for c in opened.call_args_list), 1)
+        torch.testing.assert_close(
+            restored_ema.state_dict()["new.weight"], ema.state_dict()["old.weight"]
+        )
+        torch.testing.assert_close(resumed["weights_only"].weight, model["old"].weight)
+        for key in ("added", "weights_only", "shadowed"):
+            self.assertNotIn(resumed[key].weight, restored.state)
+            self.assertIsNone(resumed[key].weight.grad)
+        for current, source in (("new", "old"), ("kept", "kept")):
+            param, original = resumed[current].weight, model[source].weight
+            torch.testing.assert_close(
+                restored.state.get(param), optimizer.state.get(original)
+            )
+            torch.testing.assert_close(param.grad, original.grad if stop % 2 else None)
+        for step in range(stop, 4):
+            train(model, optimizer, step)
+            train(resumed, restored, step)
+        torch.testing.assert_close(
+            resumed["new"].weight, model["old"].weight, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            restored.state[resumed["new"].weight], optimizer.state[model["old"].weight]
+        )
+        self.assertEqual(
+            restored.state[resumed["added"].weight]["step"].item(), 2 - stop // 2
+        )
 
 
 class SparseInitAccumulatorValueTest(unittest.TestCase):

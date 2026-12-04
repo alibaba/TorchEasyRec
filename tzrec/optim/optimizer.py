@@ -9,6 +9,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+from contextlib import ExitStack
+from itertools import chain
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Union
 
 import torch
@@ -93,45 +95,63 @@ class TZRecOptimizer(OptimizerWrapper):
             }
         return state
 
-    def state_dict_for_load(
+    def prepare_state_dict_for_load(
         self,
         checkpoint_dir: str,
-        param_map_path: Optional[str] = None,
+        ckpt_param_map: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Allocate DCP destinations without consuming a training batch."""
-        metadata = FileSystemReader(checkpoint_dir).read_metadata()
-        saved = {
-            path[1]
-            for path in metadata.planner_data.values()
-            if len(path) > 1 and path[0] == "state"
+        """Initialize saved optimizer slots and allocate pending gradients for DCP.
+
+        Args:
+            checkpoint_dir: Optimizer checkpoint directory.
+            ckpt_param_map: Exact current-to-checkpoint FQNs used by the load planner.
+        """
+        keys = FileSystemReader(checkpoint_dir).read_metadata().state_dict_metadata
+        mapping = ckpt_param_map or {}
+
+        def has_key(fqn: str) -> bool:
+            """Check the exact source FQN the planner will read."""
+            return mapping.get(fqn, fqn) in keys
+
+        # Dense slots have FQNs of the form state.<dotted parameter name>.<slot>.
+        saved_state_prefixes = {
+            fqn.rsplit(".", 1)[0]
+            for fqn in chain(keys, mapping)
+            if fqn.startswith("state.") and has_key(fqn)
         }
         for optimizer in self._dense_optimizers:
-            if optimizer.state or not (
-                param_map_path or saved.intersection(optimizer.params)
-            ):
+            params = {
+                param
+                for name, param in optimizer.params.items()
+                if f"state.{name}" in saved_state_prefixes
+            }
+            if optimizer.state or not params:
                 continue
-            _init_optim_state(optimizer)
-            if not param_map_path:
-                # A checkpoint can precede the first optimizer update.
-                for name, param in optimizer.params.items():
-                    if name not in saved:
-                        optimizer._optimizer.state.pop(param, None)
+            # Limit PyTorch's zero-gradient initialization to restored parameters.
+            with ExitStack() as stack:
+                for group in optimizer.param_groups:
+                    stack.callback(group.__setitem__, "params", group["params"])
+                    group["params"] = [p for p in group["params"] if p in params]
+                _init_optim_state(optimizer)
+            for name, param in optimizer.params.items():
+                slots = optimizer.state.get(param, {})
+                if slots and not any(has_key(f"state.{name}.{slot}") for slot in slots):
+                    optimizer._optimizer.state.pop(param, None)
         state = super().state_dict()
-        keys = metadata.state_dict_metadata
-        if "grad_scaler.scale" in keys:
+        if has_key("grad_scaler.scale"):
             state["grad_scaler"] = (
                 self._grad_scaler.state_dict()
                 if self._grad_scaler is not None and self._grad_scaler.is_enabled()
                 else {"scale": 1.0}
             )
-        if "accumulation.position" in keys:
+        if has_key("accumulation.position"):
             state["accumulation"] = {
                 "position": 0,
                 "steps": 0,
                 "grads": {
                     name: torch.empty_like(param)
                     for name, param in self.params.items()
-                    if f"accumulation.grads.{name}" in keys
+                    if has_key(f"accumulation.grads.{name}")
                 },
             }
         return state
