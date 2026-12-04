@@ -362,7 +362,7 @@ class MainTest(unittest.TestCase):
             [
                 "restore",
                 "dumper",
-                "dumper().discard_retained_evictions",
+                "dumper().clear",
                 "dumper().start",
                 "loop",
                 "dumper().close",

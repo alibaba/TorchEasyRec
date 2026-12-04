@@ -1112,7 +1112,7 @@ def train_and_evaluate(
             if delta_embedding_dumper is not None:
                 if ckpt_path is not None:
                     # Checkpoint import can retain evicted keys in the embedding tables.
-                    delta_embedding_dumper.discard_retained_evictions()
+                    delta_embedding_dumper.clear()
                 delta_embedding_dumper.start()
             # when slice batch by sample cost, data on all workers may not be balanced
             check_all_workers_data_status = data_config.HasField("batch_cost_size")
