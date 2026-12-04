@@ -17,9 +17,9 @@ import runpy
 import shutil
 import sys
 import unittest
-from contextlib import ExitStack
+from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Optional
+from typing import Iterator, Optional
 from unittest import mock
 
 import pyarrow as pa
@@ -278,35 +278,40 @@ class MainTest(unittest.TestCase):
         # a collective; missing ranks would hang it on exception paths
         exporter.finalize_publish.assert_not_called()
 
-    def _run_train_entry(
+    @contextmanager
+    def _mock_train_entry(
         self,
-        manager: mock.Mock,
-        train_loop: mock.Mock,
-        dumper: Optional[mock.Mock] = None,
-        dump_enabled: bool = True,
-    ) -> None:
-        """Run a fully mocked train_and_evaluate with the given train loop."""
-        config = EasyRecConfig(
-            model_dir=self.test_dir, train_input_path="train", eval_input_path=""
-        )
-        config.train_config.num_steps = 1
-        if dump_enabled:
-            config.train_config.delta_embedding_dump_config.CopyFrom(
-                DeltaEmbeddingDumpConfig(paired_dump_interval_steps=1)
+        manager,
+        train_config: Optional[TrainConfig] = None,
+        model_dir: Optional[str] = None,
+    ) -> Iterator[SimpleNamespace]:
+        """Mock the data, model and optimizer builders for training entry tests."""
+        if train_config is None:
+            train_config = _train_config(
+                delta_embedding_dump_config=DeltaEmbeddingDumpConfig(
+                    paired_dump_interval_steps=1
+                )
             )
-        train_dataloader = mock.Mock()
+        config = EasyRecConfig(
+            model_dir=model_dir or self.test_dir,
+            train_input_path="train",
+            eval_input_path="",
+            train_config=train_config,
+        )
+        os.makedirs(config.model_dir, exist_ok=True)
         wrapped_model = mock.Mock()
         wrapped_model.model.sparse_parameters.return_value = ([], [])
-        dmp_model = mock.Mock()
-        dmp_model.named_parameters.return_value = []
-        optimizer_builder = mock.Mock()
-        optimizer_builder.create_sparse_optimizer.return_value = (torch.optim.SGD, {})
-        optimizer_builder.create_dense_optimizer.return_value = (torch.optim.SGD, {})
-        optimizer_builder.create_part_optimizer.return_value = (torch.optim.SGD, {}, [])
-        optimizer_builder.group_param_by_regex_pattern.return_value = ({}, {})
-        optimizer_builder.build_part_optimizers.return_value = ([], [])
-        optimizer_builder.create_part_optim_schedulers.return_value = []
-        patches = [
+        model = mock.Mock()
+        model.named_parameters.return_value = []
+        model.module.model.compute_train_metric.return_value = {}
+        builder = mock.Mock()
+        builder.create_sparse_optimizer.return_value = (torch.optim.SGD, {})
+        builder.create_dense_optimizer.return_value = (torch.optim.SGD, {})
+        builder.create_part_optimizer.return_value = ([], [], [])
+        builder.group_param_by_regex_pattern.return_value = ({}, {})
+        builder.build_part_optimizers.return_value = ([], [])
+        builder.create_part_optim_schedulers.return_value = []
+        with (
             mock.patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "0"}),
             mock.patch(
                 "tzrec.main.config_util.load_pipeline_config", return_value=config
@@ -318,46 +323,117 @@ class MainTest(unittest.TestCase):
             mock.patch("tzrec.main.acc_utils.allow_tf32"),
             mock.patch("tzrec.main._create_features", return_value=[]),
             mock.patch("tzrec.utils.runtime.CheckpointManager", return_value=manager),
-            mock.patch("tzrec.main.create_dataloader", return_value=train_dataloader),
-            mock.patch("tzrec.main._create_model", return_value=mock.Mock()),
+            mock.patch("tzrec.main.create_dataloader") as loader,
+            mock.patch("tzrec.main._create_model"),
             mock.patch("tzrec.main.TrainWrapper", return_value=wrapped_model),
             mock.patch("tzrec.main.apply_optimizer_in_backward"),
-            mock.patch("tzrec.utils.runtime.create_planner", return_value=mock.Mock()),
-            mock.patch("tzrec.utils.runtime.get_default_sharders", return_value=[]),
+            mock.patch.object(ShardedModelRuntime, "shard", return_value=model),
             mock.patch("torch.distributed.barrier"),
-            mock.patch("tzrec.main.config_util.save_message"),
-            mock.patch(
-                "tzrec.utils.runtime.DistributedModelParallel", return_value=dmp_model
-            ),
-            mock.patch("tzrec.main.DeltaEmbeddingDumper", return_value=dumper),
-            mock.patch("tzrec.main.optimizer_builder", optimizer_builder),
-            mock.patch("tzrec.main.KeyedOptimizerWrapper", return_value=mock.Mock()),
-            mock.patch("tzrec.main.CombinedOptimizer", return_value=mock.Mock()),
-            mock.patch("tzrec.main.TZRecOptimizer", return_value=mock.Mock()),
-            mock.patch("tzrec.main._train_and_evaluate", side_effect=train_loop),
-        ]
-        with ExitStack() as stack:
-            for patch in patches:
-                stack.enter_context(patch)
-            train_and_evaluate("pipeline.config")
+            mock.patch("tzrec.main.config_util.save_message") as save_config,
+            mock.patch("tzrec.main.DeltaEmbeddingDumper") as dumper,
+            mock.patch("tzrec.main.optimizer_builder", builder),
+            mock.patch("tzrec.main.KeyedOptimizerWrapper"),
+            mock.patch("tzrec.main.CombinedOptimizer"),
+            mock.patch("tzrec.main.TZRecOptimizer") as optimizer,
+        ):
+            yield SimpleNamespace(
+                model=model,
+                loader=loader,
+                builder=builder,
+                optimizer=optimizer,
+                dumper=dumper,
+                save_config=save_config,
+            )
 
-    def test_train_entry_drains_uploader_and_closes_manager(self) -> None:
-        """A normal return drains the started uploader and closes the manager.
-
-        The no-work return of the loop takes this same path: the entry, not
-        the loop, owns both, and the loop borrows the runtime's manager.
-        """
-        dumper = mock.Mock()
+    def test_train_entry_restores_before_starting_dumper(self) -> None:
         manager = mock.Mock()
-        manager.latest_checkpoint.return_value = (None, 0)
-        train_loop = mock.Mock()
+        manager.latest_checkpoint.return_value = ("checkpoint", 1)
+        manager.restore_dataloader_state.return_value = {"partition": 42}
+        config = _train_config(
+            num_steps=4,
+            dense_optimizer=DenseOptimizer(ema=EMAConfig()),
+            delta_embedding_dump_config=DeltaEmbeddingDumpConfig(
+                paired_dump_interval_steps=1
+            ),
+        )
+        order = mock.Mock()
+        with (
+            self._mock_train_entry(manager, config) as entry,
+            mock.patch("tzrec.main.DenseEMA") as ema,
+            mock.patch("tzrec.main._train_and_evaluate") as loop,
+        ):
+            order.attach_mock(manager.restore, "restore")
+            order.attach_mock(entry.dumper, "dumper")
+            order.attach_mock(loop, "loop")
+            train_and_evaluate("pipeline.config", continue_train=True)
 
-        self._run_train_entry(manager, train_loop, dumper=dumper)
-
-        dumper.start.assert_called_once()
-        dumper.close.assert_called_once_with()
+        self.assertEqual(
+            [name for name, _, _ in order.mock_calls],
+            [
+                "restore",
+                "dumper",
+                "dumper().start",
+                "loop",
+                "dumper().close",
+            ],
+        )
+        self.assertEqual(
+            entry.loader.call_args.kwargs["checkpoint_state"], {"partition": 42}
+        )
+        self.assertIs(manager.restore.call_args.kwargs["dense_ema"], ema.return_value)
+        self.assertIs(
+            manager.restore.call_args.kwargs["lr_schedulers"], loop.call_args.args[4]
+        )
+        self.assertEqual(loop.call_args.kwargs["start_step"], 2)
+        self.assertIs(loop.call_args.kwargs["runtime"].checkpoints, manager)
+        entry.model.module.model.reset_train_metric.assert_not_called()
         manager.close.assert_called_once()
-        self.assertIs(train_loop.call_args.kwargs["runtime"].checkpoints, manager)
+
+    def test_fine_tune_reuses_offsets_with_fresh_training_budget(self):
+        checkpoint = os.path.join(self.test_dir, "model.ckpt-8")
+        os.makedirs(checkpoint)
+        manager = mock.Mock()
+        manager.latest_checkpoint.return_value = (None, -1)
+        manager.restore_dataloader_state.return_value = {
+            checkpoint_util.EPOCHS_COMPLETED: 2,
+            "partition": 42,
+        }
+        config = _train_config(num_steps=0, num_epochs=2)
+        with (
+            self._mock_train_entry(manager, config) as entry,
+            mock.patch("tzrec.main._train_and_evaluate") as loop,
+        ):
+            train_and_evaluate(
+                "pipeline.config", continue_train=True, fine_tune_checkpoint=checkpoint
+            )
+        self.assertEqual(
+            entry.loader.call_args.kwargs["checkpoint_state"], {"partition": 42}
+        )
+        self.assertEqual(loop.call_args.kwargs["start_step"], 0)
+        self.assertIsNone(manager.restore.call_args.kwargs["lr_schedulers"])
+        entry.model.module.model.reset_train_metric.assert_called_once_with()
+
+    def test_completed_epochs_skip_initialization(self):
+        manager = mock.Mock()
+        manager.latest_checkpoint.return_value = ("checkpoint", 5)
+        manager.restore_dataloader_state.return_value = {
+            checkpoint_util.EPOCHS_COMPLETED: 2
+        }
+        config = _train_config(
+            num_steps=0,
+            num_epochs=2,
+            delta_embedding_dump_config=DeltaEmbeddingDumpConfig(
+                paired_dump_interval_steps=1
+            ),
+        )
+        with self._mock_train_entry(manager, config) as entry:
+            train_and_evaluate("pipeline.config", continue_train=True)
+        entry.loader.assert_not_called()
+        entry.dumper.assert_not_called()
+        entry.save_config.assert_not_called()
+        manager.restore.assert_not_called()
+        manager.maybe_save.assert_not_called()
+        manager.close.assert_called_once()
 
     @parameterized.expand(
         [
@@ -375,18 +451,19 @@ class MainTest(unittest.TestCase):
         in-memory deltas are dropped; a secondary abort failure is only
         logged and the original training error still propagates.
         """
-        dumper = mock.Mock()
-        if abort_raises:
-            dumper.close.side_effect = RuntimeError("abort boom")
         manager = mock.Mock()
-        manager.latest_checkpoint.return_value = (None, 0)
-
-        with self.assertRaisesRegex(RuntimeError, "train boom"):
-            self._run_train_entry(
-                manager,
-                mock.Mock(side_effect=RuntimeError("train boom")),
-                dumper=dumper,
-            )
+        manager.latest_checkpoint.return_value = (None, -1)
+        with (
+            self._mock_train_entry(manager) as entry,
+            mock.patch(
+                "tzrec.main._train_and_evaluate", side_effect=RuntimeError("train boom")
+            ),
+            self.assertRaisesRegex(RuntimeError, "train boom"),
+        ):
+            dumper = entry.dumper.return_value
+            if abort_raises:
+                dumper.close.side_effect = RuntimeError("abort boom")
+            train_and_evaluate("pipeline.config")
 
         dumper.close.assert_called_once_with(raise_on_error=False, drain=False)
         manager.close.assert_called_once()
@@ -710,8 +787,6 @@ class MainTest(unittest.TestCase):
             else LinearDecayLR(optimizer, num_training_steps=10)
         )
         used_lrs = []
-        model = mock.Mock()
-        model.module.model.compute_train_metric.return_value = {}
         # a fine-tune keeps its own step budget, so it trains from batch 0
         skip_steps = (
             checkpoint_util._get_checkpoint_step(ckpt_path)
@@ -723,27 +798,18 @@ class MainTest(unittest.TestCase):
         loader = mock.Mock()
         loader.get_iterator.side_effect = lambda: iter(range(next(pass_sizes)))
         batch = SimpleNamespace(checkpoint_info=None, data_timestamp=-1.0)
-        warming_up = ckpt_path is not None and not ignore_optimizer
 
         def progress(iterator):
-            nonlocal warming_up
             next(iterator)
-            if warming_up:
-                warming_up = False
-            else:
-                used_lrs.append(optimizer.param_groups[0]["lr"])
+            used_lrs.append(optimizer.param_groups[0]["lr"])
             optimizer.step()
             return {"loss": parameter.detach().sum()}, {}, batch
 
         pipeline = mock.Mock()
         pipeline.progress.side_effect = progress
-        dataloader_state = (
-            checkpoint_util.restore_dataloader_state(ckpt_path) if ckpt_path else None
-        )
-        if dataloader_state and fine_tune:
-            # fine-tune checkpoints do not carry this job's epoch budget
-            dataloader_state.pop(checkpoint_util.EPOCHS_COMPLETED, None)
-        manager = checkpoint_util.CheckpointManager(os.path.join(self.test_dir, name))
+        model_dir = os.path.join(self.test_dir, name)
+        manager = checkpoint_util.CheckpointManager(model_dir)
+        latest = (ckpt_path, skip_steps) if not fine_tune else (None, -1)
         config = _train_config(
             num_steps=0 if by_epoch else 6,
             num_epochs=3 if by_epoch else 0,
@@ -754,7 +820,8 @@ class MainTest(unittest.TestCase):
             {} if ignore_lr is None else {"ignore_restore_lr_scheduler": ignore_lr}
         )
         with (
-            mock.patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "0"}),
+            self._mock_train_entry(manager, config, model_dir) as entry,
+            mock.patch.object(manager, "latest_checkpoint", return_value=latest),
             mock.patch("tzrec.main.create_train_pipeline", return_value=pipeline),
             mock.patch(
                 "tzrec.main.OnlineDenseExportManager",
@@ -764,23 +831,23 @@ class MainTest(unittest.TestCase):
             mock.patch("tzrec.utils.checkpoint_util.save_model"),
             mock.patch("tzrec.utils.checkpoint_util.restore_model") as restore_model,
         ):
-            _train_and_evaluate(
-                model,
-                optimizer,
-                loader,
-                None,
-                [scheduler],
-                os.path.join(self.test_dir, name),
-                config,
-                EvalConfig(),
-                ShardedModelRuntime(manager, None),
-                ckpt_path=ckpt_path,
-                skip_steps=skip_steps,
+            entry.loader.return_value = loader
+            entry.optimizer.return_value = optimizer
+            entry.builder.create_scheduler.side_effect = [
+                scheduler,
+                mock.Mock(by_epoch=False, last_epoch=0),
+            ]
+            train_and_evaluate(
+                "pipeline.config",
+                continue_train=ckpt_path is not None,
+                fine_tune_checkpoint=ckpt_path if fine_tune else None,
                 ignore_restore_optimizer=ignore_optimizer,
-                restore_from_model_dir=ckpt_path is not None and not fine_tune,
-                dataloader_state=dataloader_state,
                 **restore_kwargs,
             )
+        if fine_tune:
+            entry.model.module.model.reset_train_metric.assert_called_once_with()
+        else:
+            entry.model.module.model.reset_train_metric.assert_not_called()
         if ckpt_path:
             self.assertEqual(restore_model.call_count, 1)
             self.assertIs(
@@ -854,6 +921,11 @@ class MainTest(unittest.TestCase):
         if ignore_lr:
             # one epoch behind with decay_factor=0.5 ⇒ every rate doubles
             expected = [lr * 2 for lr in expected]
+        checkpoints = os.listdir(os.path.join(self.test_dir, "resumed"))
+        self.assertCountEqual(
+            [name for name in checkpoints if name.startswith("model.ckpt-")],
+            [f"model.ckpt-{i}" for i in range(step + 1, len(reference))],
+        )
         torch.testing.assert_close(actual, expected)
 
     @parameterized.expand(
@@ -877,9 +949,9 @@ class MainTest(unittest.TestCase):
         if ckpt_step is not None:
             ckpt_dir = os.path.join(self.test_dir, "source") if fine_tune else model_dir
             ckpt_path = os.path.join(ckpt_dir, f"model.ckpt-{ckpt_step}")
-        restore_from_model_dir = ckpt_path is not None and not fine_tune
-        model = mock.Mock()
-        model.module.model.compute_train_metric.return_value = {}
+            os.makedirs(ckpt_path)
+        manager = checkpoint_util.CheckpointManager(model_dir)
+        config = _train_config(num_steps=num_steps, log_step_count_steps=1)
         loader = mock.Mock()
         loader.get_iterator.return_value = iter(range(num_steps))
         batch = SimpleNamespace(checkpoint_info=None, data_timestamp=-1.0)
@@ -898,7 +970,7 @@ class MainTest(unittest.TestCase):
             "save_success_marker",
         )
         with (
-            mock.patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "0"}),
+            self._mock_train_entry(manager, config, model_dir) as entry,
             mock.patch("tzrec.main.create_train_pipeline", return_value=pipeline),
             mock.patch(
                 "tzrec.main.OnlineDenseExportManager",
@@ -910,20 +982,12 @@ class MainTest(unittest.TestCase):
                 "tzrec.utils.checkpoint_util", **{w: mock.DEFAULT for w in writes}
             ) as write_mocks,
         ):
-            _train_and_evaluate(
-                model,
-                mock.Mock(),
-                loader,
-                None,
-                [],
-                model_dir,
-                _train_config(num_steps=num_steps, log_step_count_steps=1),
-                EvalConfig(),
-                ShardedModelRuntime(checkpoint_util.CheckpointManager(model_dir), None),
-                skip_steps=ckpt_step if restore_from_model_dir else -1,
-                ckpt_path=ckpt_path,
+            entry.loader.return_value = loader
+            train_and_evaluate(
+                "pipeline.config",
+                continue_train=ckpt_path is not None and not fine_tune,
+                fine_tune_checkpoint=ckpt_path if fine_tune else None,
                 ignore_restore_optimizer=True,
-                restore_from_model_dir=restore_from_model_dir,
             )
         # the trailing _log_train call reports the final step after the loop
         trained_steps = [call.args[0] for call in log_train.call_args_list[:-1]]
@@ -931,6 +995,8 @@ class MainTest(unittest.TestCase):
         if start >= num_steps:
             for w in writes:
                 write_mocks[w].assert_not_called()
+            entry.loader.assert_not_called()
+            entry.save_config.assert_not_called()
             pipeline.progress.assert_not_called()
             restore_model.assert_not_called()
         else:

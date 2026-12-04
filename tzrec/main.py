@@ -446,18 +446,14 @@ def _train_and_evaluate(
     train_config: TrainConfig,
     eval_config: EvalConfig,
     runtime: ShardedModelRuntime,
-    skip_steps: int = -1,
-    ckpt_path: Optional[str] = None,
+    start_step: int = 0,
     eval_result_filename: str = TRAIN_EVAL_RESULT_FILENAME,
     check_all_workers_data_status: bool = False,
-    ignore_restore_optimizer: bool = False,
-    restore_from_model_dir: bool = False,
     dataloader_state: Optional[Dict[str, Any]] = None,
     delta_embedding_dumper: Optional[DeltaEmbeddingDumper] = None,
     pipeline_config_path: Optional[str] = None,
     dense_ema: Optional[DenseEMA] = None,
     export_config: Optional[ExportConfig] = None,
-    ignore_restore_lr_scheduler: bool = False,
 ) -> None:
     """Train and evaluate the model."""
     is_rank_zero = int(os.environ.get("RANK", 0)) == 0
@@ -480,31 +476,9 @@ def _train_and_evaluate(
         and dataset_config.kafka_log_every_n_messages > 0
     )
 
-    assert train_config.num_steps ^ train_config.num_epochs, (
-        "train_config.num_epochs or train_config.num_steps should be set, "
-        "and can not be set at the same time."
-    )
     use_epoch = train_config.num_epochs and train_config.num_epochs > 0
     use_step = train_config.num_steps and train_config.num_steps > 0
     epochs_completed = dataloader_state.get(checkpoint_util.EPOCHS_COMPLETED, 0)
-    if use_epoch and epochs_completed >= train_config.num_epochs:
-        # nothing left to train; return before the model restore (inside the
-        # epoch loop) is skipped and a fresh-weight checkpoint is re-saved.
-        if is_local_rank_zero:
-            logger.warning(
-                f"{epochs_completed} epochs already completed in the restored "
-                "checkpoint, no epochs left to train."
-            )
-        return
-    if use_step and restore_from_model_dir and skip_steps >= train_config.num_steps - 1:
-        # nothing left to train; the final save would rewrite the restored
-        # model.ckpt-{skip_steps} in place.
-        if is_local_rank_zero:
-            logger.warning(
-                f"restored checkpoint at step {skip_steps} already reaches "
-                f"num_steps={train_config.num_steps}, no steps left to train."
-            )
-        return
     epoch_iter = (
         range(epochs_completed, train_config.num_epochs)
         if use_epoch
@@ -512,7 +486,11 @@ def _train_and_evaluate(
     )
     # one-shot: the data-pass chain below continues from i_step+1, not from 0;
     # a bare range would reset the counter and collide model.ckpt-{step}.
-    step_iter = iter(range(train_config.num_steps)) if use_step else itertools.count(0)
+    step_iter = (
+        iter(range(start_step, train_config.num_steps))
+        if use_step
+        else itertools.count(start_step)
+    )
 
     save_checkpoints_steps, save_checkpoints_epochs = 0, 0
     if train_config.save_checkpoints_epochs > 0:
@@ -536,7 +514,7 @@ def _train_and_evaluate(
     tb_summaries = list()
     tb_summaries_set = set(["loss", "learning_rate"])
     if is_local_rank_zero:
-        plogger = ProgressLogger(desc="Training Epoch 0", start_n=skip_steps)
+        plogger = ProgressLogger(desc="Training Epoch 0", start_n=start_step - 1)
     if is_rank_zero and train_config.use_tensorboard:
         summary_writer = SummaryWriter(model_dir)
         eval_summary_writer = SummaryWriter(os.path.join(model_dir, "eval_val"))
@@ -657,52 +635,7 @@ def _train_and_evaluate(
 
             train_iterator = train_dataloader.get_iterator()  # pyre-ignore[16]
 
-            # Restore model and optimizer checkpoint
-            if i_step == 0 and ckpt_path is not None:
-                # A fine-tune checkpoint's schedule position belongs to the
-                # source job, like the step counter dropped in
-                # train_and_evaluate and the epoch budget popped with it.
-                restore_schedulers = (
-                    lr_scheduler
-                    if restore_from_model_dir and not ignore_restore_lr_scheduler
-                    else None
-                )
-                if ignore_restore_optimizer:
-                    ckpt_manager.restore(
-                        ckpt_path,
-                        model,
-                        None,
-                        train_config.fine_tune_ckpt_param_map,
-                        dense_ema=dense_ema,
-                        lr_schedulers=restore_schedulers,
-                    )
-                else:
-                    # optimizer state is lazy, so peek one batch to init it
-                    # before restore.
-                    peek_batch = next(train_iterator)
-                    pipeline.progress(iter([peek_batch]))
-                    train_iterator = itertools.chain([peek_batch], train_iterator)
-                    ckpt_manager.restore(
-                        ckpt_path,
-                        model,
-                        optimizer,
-                        train_config.fine_tune_ckpt_param_map,
-                        dense_ema=dense_ema,
-                        lr_schedulers=restore_schedulers,
-                    )
-                rocksdb = runtime.rocksdb
-                if rocksdb is not None:
-                    rocksdb.refresh_background_io_rate()
-                if not restore_from_model_dir:
-                    # a fine-tune checkpoint's train metric describes the source
-                    # model, not the model this job is training.
-                    _model.reset_train_metric()
-                if delta_embedding_dumper is not None:
-                    delta_embedding_dumper.clear()
-
             for i_step in step_iter:
-                if i_step <= skip_steps:
-                    continue
                 try:
                     losses, predictions, batch = pipeline.progress(train_iterator)
                     # Update dataloader checkpoint state
@@ -961,35 +894,31 @@ def train_and_evaluate(
     )
 
     data_config = pipeline_config.data_config
-    # Build feature
-    features = _create_features(list(pipeline_config.feature_configs), data_config)
-    compiled_prompt = _compile_prompt(pipeline_config, features)
-
     # The runtime owns the checkpoint manager for the whole job: discovery,
     # planning, restore, training and the final save all borrow it, and its
     # close() drains the queued prune work on every exit path.
     with ShardedModelRuntime.open(pipeline_config, mode="train") as runtime:
-        # Get Restore Ckpt Path
         ckpt_path = None
-        skip_steps = -1
-        if pipeline_config.train_config.fine_tune_checkpoint:
+        start_step = 0
+        if train_config.fine_tune_checkpoint:
             # fine_tune_checkpoint is an external dir, outside the manager's model_dir.
             ckpt_path, _ = checkpoint_util.latest_checkpoint(
-                pipeline_config.train_config.fine_tune_checkpoint
+                train_config.fine_tune_checkpoint
             )
             if ckpt_path is None or not os.path.exists(ckpt_path):
                 raise RuntimeError(
                     "fine_tune_checkpoint"
-                    f"[{pipeline_config.train_config.fine_tune_checkpoint}] not exists."
+                    f"[{train_config.fine_tune_checkpoint}] not exists."
                 )
         restore_from_model_dir = False
         if os.path.exists(pipeline_config.model_dir):
             # Find the latest checkpoint in model_dir when continuing training
-            latest_ckpt_path, skip_steps = runtime.checkpoints.latest_checkpoint()
+            latest_ckpt_path, last_step = runtime.checkpoints.latest_checkpoint()
             if latest_ckpt_path:
                 if continue_train:
                     ckpt_path = latest_ckpt_path
                     restore_from_model_dir = True
+                    start_step = last_step + 1
                 else:
                     raise RuntimeError(
                         f"model_dir[{pipeline_config.model_dir}] already exists "
@@ -1005,6 +934,30 @@ def train_and_evaluate(
             if dataloader_state and not restore_from_model_dir:
                 # fine-tune checkpoints do not carry this job's epoch budget
                 dataloader_state.pop(checkpoint_util.EPOCHS_COMPLETED, None)
+
+        assert bool(train_config.num_steps) != bool(train_config.num_epochs), (
+            "Set exactly one of train_config.num_epochs and train_config.num_steps."
+        )
+        epochs_completed = (dataloader_state or {}).get(
+            checkpoint_util.EPOCHS_COMPLETED, 0
+        )
+        if train_config.num_epochs and epochs_completed >= train_config.num_epochs:
+            if is_local_rank_zero:
+                logger.warning(
+                    f"{epochs_completed} epochs already completed in the restored "
+                    "checkpoint, no epochs left to train."
+                )
+            return
+        if train_config.num_steps and start_step >= train_config.num_steps:
+            if is_local_rank_zero:
+                logger.warning(
+                    f"restored checkpoint at step {start_step - 1} already reaches "
+                    f"num_steps={train_config.num_steps}, no steps left to train."
+                )
+            return
+
+        features = _create_features(list(pipeline_config.feature_configs), data_config)
+        compiled_prompt = _compile_prompt(pipeline_config, features)
 
         # Build dataloader
         train_dataloader = create_dataloader(
@@ -1069,16 +1022,6 @@ def train_and_evaluate(
                 else PipelineType.NONE
             ),
         )
-        delta_embedding_dumper = None
-        if enable_delta_embedding_dump:
-            delta_embedding_dumper = DeltaEmbeddingDumper(
-                model,
-                train_config.delta_embedding_dump_config,
-                pipeline_config.model_dir,
-                device,
-                rocksdb=runtime.rocksdb,
-            )
-
         dense_optim_cls, dense_optim_kwargs = optimizer_builder.create_dense_optimizer(
             train_config.dense_optimizer
         )
@@ -1141,6 +1084,7 @@ def train_and_evaluate(
             combined_optimizer,
             grad_scaler=grad_scaler,
             gradient_accumulation_steps=train_config.gradient_accumulation_steps,
+            dense_optimizers=(dense_optimizer, *part_optimizers),
         )
         sparse_lr = optimizer_builder.create_scheduler(
             model.fused_optimizer, train_config.sparse_optimizer
@@ -1151,6 +1095,25 @@ def train_and_evaluate(
         part_lrs = optimizer_builder.create_part_optim_schedulers(
             part_optimizers, train_config.dense_optimizer, part_optim_indices
         )
+
+        lr_schedulers = [sparse_lr, dense_lr, *part_lrs]
+        if ckpt_path is not None:
+            runtime.checkpoints.restore(
+                ckpt_path,
+                model,
+                None if ignore_restore_optimizer else optimizer,
+                train_config.fine_tune_ckpt_param_map,
+                dense_ema=dense_ema,
+                lr_schedulers=(
+                    lr_schedulers
+                    if restore_from_model_dir and not ignore_restore_lr_scheduler
+                    else None
+                ),
+            )
+            if runtime.rocksdb is not None:
+                runtime.rocksdb.refresh_background_io_rate()
+            if not restore_from_model_dir:
+                model.module.model.reset_train_metric()
 
         # use barrier to sync all workers, prevent rank zero save_message and create
         # model_dir first, other slow rank find model_dir already exists and
@@ -1165,6 +1128,16 @@ def train_and_evaluate(
             with open(os.path.join(pipeline_config.model_dir, "version"), "w") as f:
                 f.write(tzrec_version + "\n")
 
+        delta_embedding_dumper = None
+        if enable_delta_embedding_dump:
+            delta_embedding_dumper = DeltaEmbeddingDumper(
+                model,
+                train_config.delta_embedding_dump_config,
+                pipeline_config.model_dir,
+                device,
+                rocksdb=runtime.rocksdb,
+            )
+
         try:
             if delta_embedding_dumper is not None:
                 delta_embedding_dumper.start()
@@ -1175,17 +1148,13 @@ def train_and_evaluate(
                 optimizer,
                 train_dataloader,
                 eval_dataloader,
-                [sparse_lr, dense_lr, *part_lrs],
+                lr_schedulers,
                 pipeline_config.model_dir,
                 train_config=train_config,
                 eval_config=pipeline_config.eval_config,
                 runtime=runtime,
-                skip_steps=skip_steps,
-                ckpt_path=ckpt_path,
+                start_step=start_step,
                 check_all_workers_data_status=check_all_workers_data_status,
-                ignore_restore_optimizer=ignore_restore_optimizer,
-                ignore_restore_lr_scheduler=ignore_restore_lr_scheduler,
-                restore_from_model_dir=restore_from_model_dir,
                 dataloader_state=dataloader_state,
                 delta_embedding_dumper=delta_embedding_dumper,
                 pipeline_config_path=os.path.join(
@@ -1194,10 +1163,6 @@ def train_and_evaluate(
                 dense_ema=dense_ema,
                 export_config=pipeline_config.export_config,
             )
-            # Drain background uploads after a normal return: full training
-            # already drained inside the loop before its final publish (this
-            # close is then idempotent), and a no-work return still needs its
-            # started uploader drained.
             if delta_embedding_dumper is not None:
                 delta_embedding_dumper.close()
         except BaseException:

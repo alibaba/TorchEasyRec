@@ -19,6 +19,7 @@ from unittest import mock
 import numpy as np
 import torch
 from pyarrow import dataset as ds
+from torch.distributed.checkpoint import load
 
 from tzrec.acc import aot_utils, trt_utils
 from tzrec.constant import TRAIN_EVAL_RESULT_FILENAME, Mode
@@ -1631,6 +1632,13 @@ class RankIntegrationTest(unittest.TestCase):
             num_parts=nproc,
         )
         config.model_dir = os.path.join(self.test_dir, "train")
+        config.train_config.gradient_accumulation_steps = 2
+        config.train_config.grad_scaler.init_scale = 8
+        dense = config.train_config.dense_optimizer
+        dense.adamw_optimizer.lr = 0.001
+        part = dense.part_optimizers.add(regex_pattern=r".*\.bias")
+        part.adamw_optimizer.lr = 0.002
+        part.adamw_optimizer.amsgrad = True
         config.train_config.num_steps = 20
         config_path = os.path.join(self.test_dir, "pipeline.config")
         config_util.save_message(config, config_path)
@@ -1668,6 +1676,32 @@ class RankIntegrationTest(unittest.TestCase):
                 any(begin <= start < end for begin, end in remaining),
                 f"resumed read at {key} is outside {remaining}",
             )
+
+        def output_slots(step):
+            width = config.model_config.deepfm.deep.hidden_units[-1]
+            slots = {
+                name: {
+                    "step": torch.empty(()),
+                    "exp_avg": torch.empty(shape),
+                    "exp_avg_sq": torch.empty(shape),
+                }
+                for name, shape in [
+                    ("model.output_mlp.weight", (1, width)),
+                    ("model.output_mlp.bias", (1,)),
+                ]
+            }
+            slots["model.output_mlp.bias"]["max_exp_avg_sq"] = torch.empty(1)
+            path = os.path.join(config.model_dir, f"model.ckpt-{step}", "optimizer")
+            state = {"state": slots, "grad_scaler": {"scale": 0.0}}
+            load(state, checkpoint_id=path, no_dist=True)
+            self.assertEqual(state["grad_scaler"]["scale"], 8)
+            return state["state"]
+
+        # Step 20 accumulates gradients before the next optimizer update.
+        before = output_slots(19)
+        torch.testing.assert_close(output_slots(20), before, rtol=0, atol=0)
+        for slots in output_slots(24).values():
+            self.assertEqual(slots["step"].item(), 12)
         self.success = True
 
 
