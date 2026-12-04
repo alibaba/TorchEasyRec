@@ -1290,89 +1290,32 @@ class KafkaDatasetTest(unittest.TestCase):
         os.environ.get("CI_ALIKAFKA_INSTANCE_ID", "") == "", "ci kafka is not exists."
     )
     def test_kafka_dataset_checkpoint_resume(self):
-        feature_cfgs, input_fields, _ = self._create_test_table_and_feature_cfgs()
-        features = create_features(feature_cfgs, fg_mode=FgMode.FG_DAG)
-
-        # First, read some batches and capture checkpoint info
-        dataset1 = KafkaDataset(
-            data_config=data_pb2.DataConfig(
-                batch_size=8196,
-                dataset_type=data_pb2.DatasetType.KafkaDataset,
-                input_fields=input_fields,
-                fg_mode=FgMode.FG_DAG,
-                label_fields=["label"],
-            ),
-            features=features,
-            input_path=(
-                f"kafka://{self.brokers}/{self.test_topic}"
-                f"?group.id={self.test_group}&auto.offset.reset=earliest"
-            ),
+        # One message per batch makes the first resumed offset directly observable.
+        cfg, path, _, metadata = self._checkpoint_input(
+            "BATCH", 2, rows_per_message=8, messages_per_partition=16, shuffle=False
         )
-        dataloader1 = DataLoader(
-            dataset=dataset1,
+        checkpoint = {f"{self.test_topic}:{p}": p + 1 for p in range(4)}
+        dataset = KafkaDataset(
+            data_config=cfg, features=utils.raw_c_features(), input_path=path
+        )
+        dataset.load_state_dict(checkpoint)
+        dataloader = DataLoader(
+            dataset,
             batch_size=None,
-            num_workers=2,
-            pin_memory=True,
+            num_workers=cfg.num_workers,
             collate_fn=lambda x: x,
         )
-        iterator1 = iter(dataloader1)
+        iterator = iter(dataloader)
+        for _ in range(cfg.num_workers):
+            batch = next(iterator)
+            values = batch.to_dict()["raw_c.values"]
+            self.assertEqual(len(values), cfg.batch_size)
+            for value in values:
+                source, offset, _ = metadata[int(value)]
+                self.assertEqual(offset, checkpoint[source] + 1)
+                self.assertEqual(batch.checkpoint_info, {source: offset})
 
-        # Read first batch and capture checkpoint
-        checkpoint_state_acc = {}
-        batch1 = next(iterator1)
-        first_checkpoint_state = batch1.checkpoint_info.copy()
-        update_dataloder_state(checkpoint_state_acc, first_checkpoint_state)
-        self.assertIsNotNone(first_checkpoint_state)
-        self.assertGreater(len(first_checkpoint_state), 0)
-        # Read more batches
-        for _ in range(8):
-            batch1 = next(iterator1)
-            update_dataloder_state(checkpoint_state_acc, batch1.checkpoint_info.copy())
-        del iterator1
-        del dataloader1
-
-        # Now create a new dataset with checkpoint state set
-        dataset2 = KafkaDataset(
-            data_config=data_pb2.DataConfig(
-                batch_size=8196,
-                dataset_type=data_pb2.DatasetType.KafkaDataset,
-                input_fields=input_fields,
-                fg_mode=FgMode.FG_DAG,
-                label_fields=["label"],
-            ),
-            features=features,
-            input_path=(
-                f"kafka://{self.brokers}/{self.test_topic}"
-                f"?group.id={self.test_group}&auto.offset.reset=earliest"
-            ),
-        )
-        dataloader2 = DataLoader(
-            dataset=dataset2,
-            batch_size=None,
-            num_workers=2,
-            pin_memory=True,
-            collate_fn=lambda x: x,
-        )
-        # Set first batch checkpoint state to resume from saved offsets
-        dataloader2.dataset.load_state_dict(first_checkpoint_state)
-        iterator2 = iter(dataloader2)
-
-        # Read batch from resumed dataset
-        batch2 = next(iterator2)
-
-        # The resumed batch should have offsets greater than the checkpoint
-        # (since we resume from checkpoint_offset + 1)
-        for key, new_offset in batch2.checkpoint_info.items():
-            if key in first_checkpoint_state:
-                # New offset should be greater than or equal to first checkpoint offset
-                # (equal if we consumed the next message after checkpoint)
-                self.assertGreaterEqual(new_offset, first_checkpoint_state[key])
-            if key in checkpoint_state_acc:
-                # New offset should be less than or equal to acc checkpoint offset
-                # (equal if we consumed the next message after checkpoint)
-                self.assertLessEqual(new_offset, checkpoint_state_acc[key])
-
-    def _sample_shuffle_input(
+    def _checkpoint_input(
         self,
         mode,
         num_workers,
@@ -1445,7 +1388,7 @@ class KafkaDatasetTest(unittest.TestCase):
         )
 
         def alarm(signum, frame):
-            raise TimeoutError("timed out waiting for sample-shuffle batches")
+            raise TimeoutError("timed out waiting for Kafka batches")
 
         old_handler = signal.signal(signal.SIGALRM, alarm)
         self.addCleanup(signal.signal, signal.SIGALRM, old_handler)
@@ -1467,7 +1410,7 @@ class KafkaDatasetTest(unittest.TestCase):
     def test_sample_shuffle_checkpoint_resume(
         self, _name, mode, num_workers, round_robin
     ):
-        cfg, path, _, metadata = self._sample_shuffle_input(
+        cfg, path, _, metadata = self._checkpoint_input(
             mode, num_workers, 24, 16, kafka_partition_round_robin=round_robin
         )
         state = {}
@@ -1526,7 +1469,7 @@ class KafkaDatasetTest(unittest.TestCase):
         os.environ.get("CI_ALIKAFKA_INSTANCE_ID", "") == "", "ci kafka is not exists."
     )
     def test_sample_shuffle_end_timestamp(self, _name, mode, min_batch_size, expected):
-        cfg, path, end, metadata = self._sample_shuffle_input(
+        cfg, path, end, metadata = self._checkpoint_input(
             mode, 0, 3, 8, split_at=5, min_batch_size=min_batch_size
         )
         assert end is not None
