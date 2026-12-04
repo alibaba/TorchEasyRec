@@ -1448,6 +1448,19 @@ class RankIntegrationTest(unittest.TestCase):
             )
         self.assertTrue(self.success)
 
+    @staticmethod
+    def _prefetch_edits():
+        edits = {
+            "train_config.pipeline_type": "PREFETCH_SPARSE_DIST",
+            "train_config.gradient_accumulation_steps": 2,
+            "train_config.grad_scaler.init_scale": 8,
+            "data_config.batch_size": 16,
+            "eval_config.num_steps": 1,
+        }
+        for i in (3, 4):
+            edits[f"feature_configs[{i}].id_feature.dynamicemb.cache_load_factor"] = 0.5
+        return edits
+
     @unittest.skipIf(
         gpu_unavailable[0]
         or not dynamicemb_util.has_dynamicemb
@@ -1456,16 +1469,8 @@ class RankIntegrationTest(unittest.TestCase):
     )
     @mark_ci_scope("gpu")
     def test_prefetch_pipeline_across_epochs(self):
-        edits = {
-            "train_config.pipeline_type": "PREFETCH_SPARSE_DIST",
-            "train_config.save_checkpoints_epochs": 1,
-            "train_config.gradient_accumulation_steps": 2,
-            "train_config.grad_scaler.init_scale": 8,
-            "data_config.batch_size": 16,
-            "eval_config.num_steps": 1,
-        }
-        for i in (3, 4):
-            edits[f"feature_configs[{i}].id_feature.dynamicemb.cache_load_factor"] = 0.5
+        edits = self._prefetch_edits()
+        edits["train_config.save_checkpoints_epochs"] = 1
         self.assertTrue(
             utils.test_train_eval(
                 "tzrec/tests/configs/multi_tower_din_dynamicemb_ftrl_mock.config",
@@ -1491,23 +1496,22 @@ class RankIntegrationTest(unittest.TestCase):
     )
     @mark_ci_scope("gpu")
     def test_prefetch_step_limit_and_resume(self):
-        batch_size = 16
-        rows_per_step = batch_size * utils._get_nproc_per_node()
+        edits = self._prefetch_edits()
+        rows_per_step = edits["data_config.batch_size"] * utils._get_nproc_per_node()
         num_steps = 8
-        edits = {
-            "train_config.pipeline_type": "PREFETCH_SPARSE_DIST",
-            "train_config.num_epochs": 0,
-            "train_config.num_steps": 3,
-            "train_config.save_checkpoints_steps": 2,
-            "train_config.delta_embedding_dump_config.paired_dump_interval_steps": 2,
-            "data_config.batch_size": batch_size,
-            "eval_config.num_steps": 1,
-        }
-        for i in (3, 4):
-            edits[f"feature_configs[{i}].id_feature.dynamicemb.cache_load_factor"] = 0.5
+        edits["train_config.num_epochs"] = 0
+        edits["train_config.num_steps"] = 3
+        edits["train_config.save_checkpoints_steps"] = 2
+        edits["train_config.grad_scaler.growth_interval"] = 1
+        edits["train_config.delta_embedding_dump_config.paired_dump_interval_steps"] = 2
 
         def consumed(step):
             ckpt = os.path.join(self.test_dir, "train", f"model.ckpt-{step}")
+            optimizer = {"accumulation": {"position": 0}, "grad_scaler": {"scale": 0.0}}
+            load(optimizer, checkpoint_id=os.path.join(ckpt, "optimizer"), no_dist=True)
+            updates, position = divmod(step + 1, 2)
+            self.assertEqual(optimizer["accumulation"]["position"], position)
+            self.assertEqual(optimizer["grad_scaler"]["scale"], 8 * 2**updates)
             state = checkpoint_util.restore_dataloader_state(ckpt)
             return {
                 row
