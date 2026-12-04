@@ -28,7 +28,6 @@ from typing import (
     Container,
     Dict,
     List,
-    Mapping,
     Optional,
     Set,
     Tuple,
@@ -125,7 +124,6 @@ class PartialLoadPlanner(DefaultLoadPlanner):
             ``validate_state()``. Set this when the saved world size is
             not a multiple divisor of the current world size.
         warn_on_missing_keys (bool): Log states absent from the checkpoint.
-        ckpt_param_map: Exact current-to-checkpoint FQNs shared across loads.
 
     Model states missing from the checkpoint are skipped with a warning and
     recorded in ``skipped_keys``.
@@ -138,20 +136,19 @@ class PartialLoadPlanner(DefaultLoadPlanner):
         ckpt_param_map_path: Optional[str] = None,
         skip_output_segments_tensor: bool = False,
         warn_on_missing_keys: bool = True,
-        *,
-        ckpt_param_map: Optional[Mapping[str, str]] = None,
     ) -> None:
         super().__init__(flatten_state_dict, flatten_sharded_tensors)
-        self._skip_output_segments_tensor = skip_output_segments_tensor
-        self._warn_on_missing_keys = warn_on_missing_keys
+        self.skip_output_segments_tensor = skip_output_segments_tensor
+        self.warn_on_missing_keys = warn_on_missing_keys
         self.skipped_keys: List[str] = []
+        self.ckpt_param_map: Dict[str, str] = {}
         if ckpt_param_map_path:
             with open(ckpt_param_map_path) as f:
-                ckpt_param_map = dict(line.split() for line in f)
-        self.ckpt_param_map = ckpt_param_map or {}
+                self.ckpt_param_map = dict(line.split() for line in f)
 
     def create_local_plan(self) -> LoadPlan:
-        """Create local load plan."""
+        """Create a local load plan and track missing keys for this load."""
+        self.skipped_keys.clear()
         requests = []
 
         # mapping old __BASE__.ec_list.0 to new __BASE__.ec_dict.{dim}
@@ -173,7 +170,7 @@ class PartialLoadPlanner(DefaultLoadPlanner):
 
         # pyre-ignore [16]
         for fqn, obj in self.state_dict.items():
-            if self._skip_output_segments_tensor and fqn.endswith(
+            if self.skip_output_segments_tensor and fqn.endswith(
                 "._output_segments_tensor"
             ):
                 continue
@@ -207,7 +204,7 @@ class PartialLoadPlanner(DefaultLoadPlanner):
             if meta_fqn in self.metadata.state_dict_metadata:
                 md = self.metadata.state_dict_metadata[meta_fqn]
             else:
-                if self._warn_on_missing_keys:
+                if self.warn_on_missing_keys:
                     logger.warning(f"Skip restore state [{fqn}]")
                 self.skipped_keys.append(fqn)
                 continue
@@ -1063,7 +1060,6 @@ def restore_model(
         ckpt_param_map_path=ckpt_param_map_path,
         skip_output_segments_tensor=needs_mch_redistribution,
     )
-    ckpt_param_map = planner.ckpt_param_map
     if not meta.get("load_model", True):
         pass
     elif os.path.exists(model_ckpt_path):
@@ -1087,13 +1083,13 @@ def restore_model(
     else:
         raise RuntimeError(f"model_ckpt_path[{model_ckpt_path}] not exists.")
 
+    planner.skip_output_segments_tensor = False
     if optimizer:
         if not meta.get("load_optim", True):
             pass
         elif os.path.exists(optim_ckpt_path):
             if is_local_rank_zero:
                 logger.info(f"Restoring optimizer state from {optim_ckpt_path}...")
-            planner = PartialLoadPlanner(ckpt_param_map=ckpt_param_map)
             state_dict = (
                 optimizer.prepare_state_dict_for_load(
                     optim_ckpt_path, planner.ckpt_param_map
@@ -1107,14 +1103,11 @@ def restore_model(
             if is_local_rank_zero:
                 logger.warning(f"optim_ckpt_path[{optim_ckpt_path}] not exists.")
 
+    planner.warn_on_missing_keys = False
     if dense_ema is not None:
         dense_ema.reset()
         if os.path.exists(dense_ema_ckpt_path):
             state_dict = dense_ema.state_dict()
-            planner = PartialLoadPlanner(
-                ckpt_param_map=ckpt_param_map,
-                warn_on_missing_keys=False,
-            )
             load(
                 state_dict,
                 checkpoint_id=dense_ema_ckpt_path,
@@ -1130,10 +1123,6 @@ def restore_model(
     if use_dense_ema:
         if os.path.exists(dense_ema_ckpt_path):
             state_dict = dict(model.named_parameters())
-            planner = PartialLoadPlanner(
-                ckpt_param_map=ckpt_param_map,
-                warn_on_missing_keys=False,
-            )
             load(
                 state_dict,
                 checkpoint_id=dense_ema_ckpt_path,
