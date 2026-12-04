@@ -983,7 +983,13 @@ class DeltaEmbeddingDumper:
         )
 
     def clear(self) -> None:
-        """Discard tracked sparse IDs and retained eviction events."""
+        """Clear tracked sparse ids, usually after restore-time dummy steps.
+
+        The restored state is the baseline the serving side already holds, so
+        events recorded during the dummy forwards must not show up in the next
+        dump; retained evicted keys are popped and discarded for the same
+        reason.
+        """
         self._tracker.clear(_CONSUMER)
         if not self._dump_evicted_tombstones:
             return
