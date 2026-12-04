@@ -10,6 +10,7 @@
 # limitations under the License.
 
 import copy
+import importlib.util
 import itertools
 import json
 import os
@@ -176,6 +177,27 @@ def _get_model_class(model_config: ModelConfig) -> Type[BaseModel]:
     model_cls_name = config_util.which_msg(model_config, "model")
     # pyre-ignore [16]
     return BaseModel.create_class(model_cls_name)
+
+
+def _serving_model_config(model_config: ModelConfig) -> ModelConfig:
+    """Normalize GenRec config so inference decoding always uses an HF backbone."""
+    if model_config.WhichOneof("model") != "genrec_causal_lm_model":
+        return model_config
+    from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
+
+    cfg = copy.deepcopy(model_config)
+    common = cfg.genrec_causal_lm_model.common
+    common.lm_backend = GenRecModelConfig.HUGGING_FACE
+    if common.attn_kernel == "flash_attention_3":
+        common.attn_kernel = (
+            "flash_attention_2"
+            if importlib.util.find_spec("flash_attn") is not None
+            else "sdpa"
+        )
+        logger.warning(
+            f"flash_attention_3 is MCore-only; decoding with {common.attn_kernel}."
+        )
+    return cfg
 
 
 def _create_model(
@@ -1367,7 +1389,7 @@ def export(
     ):
         # Build model
         model = _create_model(
-            pipeline_config.model_config,
+            _serving_model_config(pipeline_config.model_config),
             features,
             list(data_config.label_fields),
             sampler_type=None,
@@ -1487,6 +1509,13 @@ def export(
             use_distributed_embedding=use_dist_emb,
             input_tile=model_input_tile,
         )
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            from tzrec.utils.lm_checkpoint_util import is_mcore_checkpoint
+
+            if is_mcore_checkpoint(checkpoint_path):
+                from tzrec.modules.genrec.backbone import mcore_backbone
+
+                mcore_backbone.ensure_single_rank_mpu()
         if is_rank_zero:
             export_hf_assets(
                 checkpoint_path,
@@ -1999,7 +2028,7 @@ def predict_checkpoint(
 
     # Build model
     model = _create_model(
-        pipeline_config.model_config,
+        _serving_model_config(pipeline_config.model_config),
         features,
         [],
         compiled_prompt=compiled_prompt,

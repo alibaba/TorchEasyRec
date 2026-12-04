@@ -21,14 +21,14 @@ from torchrec import KeyedJaggedTensor
 from transformers import AutoModelForCausalLM
 
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
-from tzrec.main import _create_model
+from tzrec.main import _create_model, _serving_model_config
 from tzrec.models.genrec_model import (
-    _PARAM_DTYPE,
     SLOT_EMBEDS,
     GenRecFrontEnd,
     project_slots,
 )
 from tzrec.models.model import BaseModel, ScriptWrapper, TrainWrapper
+from tzrec.modules.genrec.backbone.base_backbone import PARAM_DTYPE as _PARAM_DTYPE
 from tzrec.prompt.assembler import (
     HOLE_POSITIONS,
     HOLE_SLOT_COUNTS,
@@ -38,7 +38,7 @@ from tzrec.prompt.assembler import (
 from tzrec.prompt.hole_keys import HOLE_KEYS, HoleKeyBuilder
 from tzrec.protos import feature_pb2
 from tzrec.protos.model_pb2 import ModelConfig
-from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
+from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig, MCoreConfig
 from tzrec.protos.prompt_pb2 import PromptSlot
 from tzrec.utils.fx_util import symbolic_trace
 from tzrec.utils.state_dict_util import init_parameters
@@ -48,8 +48,10 @@ from tzrec.utils.test_util import (
     GENREC_LONG_HIST_CODES,
     create_genrec_test_model,
     flash_attn_unavailable,
+    init_single_rank_nccl_pg,
     make_test_dir,
     mark_ci_scope,
+    mcore_unavailable,
     nv_gpu_unavailable,
     parameterized_name_func,
 )
@@ -114,6 +116,28 @@ class BaseGenRecModelTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "needs a compiled prompt"):
             _create_model(model_config, [], ["answer"], compiled_prompt=None)
+
+    def test_serving_model_config_normalizes_mcore_and_fa3_to_hf(self) -> None:
+        model_config = ModelConfig()
+        common = model_config.genrec_causal_lm_model.common
+        common.lm_backend = GenRecModelConfig.MEGATRON_CORE
+        common.attn_kernel = "flash_attention_3"
+
+        with mock.patch("importlib.util.find_spec", return_value=None):
+            sdpa_cfg = _serving_model_config(model_config)
+        self.assertEqual(
+            sdpa_cfg.genrec_causal_lm_model.common.lm_backend,
+            GenRecModelConfig.HUGGING_FACE,
+        )
+        self.assertEqual(sdpa_cfg.genrec_causal_lm_model.common.attn_kernel, "sdpa")
+        # Original config stays untouched.
+        self.assertEqual(common.lm_backend, GenRecModelConfig.MEGATRON_CORE)
+
+        with mock.patch("importlib.util.find_spec", return_value=object()):
+            fa2_cfg = _serving_model_config(model_config)
+        self.assertEqual(
+            fa2_cfg.genrec_causal_lm_model.common.attn_kernel, "flash_attention_2"
+        )
 
     @parameterized.expand(
         [
@@ -349,6 +373,113 @@ class BaseGenRecModelTest(unittest.TestCase):
                     rtol=3e-2 if flash else 3e-4,
                     msg=name,
                 )
+
+    @unittest.skipIf(*nv_gpu_unavailable)
+    @unittest.skipIf(*flash_attn_unavailable)
+    @unittest.skipIf(*mcore_unavailable)
+    @mark_ci_scope("gpu")
+    def test_cross_backend_restore_mcore_and_hf_round_trip(self) -> None:
+        from torchrec.optim.keyed import CombinedOptimizer, KeyedOptimizerWrapper
+
+        from tzrec.optim.ema import DenseEMA
+        from tzrec.utils.checkpoint_util import restore_model, save_model
+
+        init_single_rank_nccl_pg(self)
+
+        def _build(backend):
+            model, _ = self._projected_model(
+                lm_backend=backend,
+                attn_kernel="flash_attention_2",
+                tie_word_embeddings=True,
+                mcore=MCoreConfig(apply_rope_fusion=True, bias_dropout_fusion=True),
+            )
+            return model.cuda()
+
+        def _opt_ema(wrapped):
+            params = dict(wrapped.named_parameters())
+            return (
+                CombinedOptimizer(
+                    [
+                        KeyedOptimizerWrapper(
+                            params, lambda p: torch.optim.Adam(p, lr=1e-2)
+                        )
+                    ]
+                ),
+                DenseEMA(params, decay=0.5),
+            )
+
+        def _loss(model):
+            model.eval()
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                return model.loss(model.predict(batch), batch)["ce_loss"]
+
+        def _step(model, opt, ema):
+            model.train()
+            opt.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                model.loss(model.predict(batch), batch)["ce_loss"].backward()
+            opt.step()
+            ema.update()
+
+        mcore = _build(GenRecModelConfig.MEGATRON_CORE)
+        batch = _projected_batch(mcore._prompt).to(torch.device("cuda"))
+        mcore.init_from_pretrained()
+        mcore_wrapped = TrainWrapper(mcore)
+        mcore_opt, mcore_ema = _opt_ema(mcore_wrapped)
+        for _ in range(2):
+            _step(mcore, mcore_opt, mcore_ema)
+
+        mcore_ckpt = os.path.join(self.test_dir, "mcore_ckpt")
+        hf_ckpt = os.path.join(self.test_dir, "hf_ckpt")
+        with mock.patch("tzrec.utils.checkpoint_util.has_dynamicemb", False):
+            save_model(mcore_ckpt, mcore_wrapped, mcore_opt, dense_ema=mcore_ema)
+
+            # 1. MCore DCP -> HF (with stale peek_batch optimizer state & EMA).
+            hf = _build(GenRecModelConfig.HUGGING_FACE)
+            hf_wrapped = TrainWrapper(hf)
+            hf_opt, hf_ema = _opt_ema(hf_wrapped)
+            _step(hf, hf_opt, hf_ema)
+            restore_model(mcore_ckpt, hf_wrapped, hf_opt, dense_ema=hf_ema)
+
+            for name, p in mcore.named_parameters():
+                if not name.startswith("lm."):
+                    torch.testing.assert_close(
+                        hf.get_parameter(name), p, atol=0, rtol=0
+                    )
+            torch.testing.assert_close(_loss(hf), _loss(mcore), atol=5e-3, rtol=1e-2)
+            inner_opt = hf_opt.optimizers[0][1]._optimizer
+            self.assertTrue(all(p not in inner_opt.state for p in hf.lm.parameters()))
+            proj_p = next(iter(hf.projections.parameters()))
+            self.assertEqual(int(inner_opt.state[proj_p]["step"].item()), 2)
+            self.assertEqual(int(hf_ema.n_averaged.item()), 0)
+
+            # 2. MCore dense_ema/ -> HF (use_dense_ema=True).
+            hf_ema_eval = _build(GenRecModelConfig.HUGGING_FACE)
+            restore_model(mcore_ckpt, TrainWrapper(hf_ema_eval), use_dense_ema=True)
+            with mcore_ema.average_parameters():
+                torch.testing.assert_close(
+                    next(iter(hf_ema_eval.projections.parameters())),
+                    next(iter(mcore.projections.parameters())),
+                    atol=0,
+                    rtol=0,
+                )
+                torch.testing.assert_close(
+                    _loss(hf_ema_eval), _loss(mcore), atol=5e-3, rtol=1e-2
+                )
+
+            # 3. HF DCP -> MCore round trip.
+            save_model(hf_ckpt, hf_wrapped)
+            mcore2 = _build(GenRecModelConfig.MEGATRON_CORE)
+            restore_model(hf_ckpt, TrainWrapper(mcore2))
+            torch.testing.assert_close(
+                dict(mcore2.named_parameters()),
+                dict(mcore.named_parameters()),
+                atol=1e-6,
+                rtol=1e-6,
+            )
+            torch.testing.assert_close(
+                _loss(mcore2), _loss(mcore), atol=1e-5, rtol=1e-5
+            )
 
 
 class GenRecFrontEndTest(unittest.TestCase):

@@ -15,103 +15,42 @@ import json
 import os
 import shutil
 import tempfile
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional
 
-import torch
 from safetensors.torch import save_file
 from transformers import GenerationConfig, PretrainedConfig
 
 from tzrec.prompt.compile import save_tokenizer_dir
 from tzrec.prompt.types import CompiledPrompt, ResolvedSidSpace
 from tzrec.utils.filesystem_util import url_to_fs
+from tzrec.utils.lm_checkpoint_util import LMCheckpoint
 
 SERVING_ARCH = "GenRecForCausalLM"
 SERVING_MODEL_TYPE = "genrec"
 
 
 def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
-    """Write the backbone of a checkpoint as a ``from_pretrained`` safetensors file.
+    """Write the LM backbone of a DCP checkpoint as ``model.safetensors``.
 
-    The backbone's keys are found by suffix, under whatever prefix the training
-    wrapper gave them. Keys that do not map 1:1 onto ``config`` raise rather
-    than write a partial model. No config is written: the caller composes the
-    one ``config.json`` the export carries.
+    Delegates key/shape validation and MCore->HF conversion to ``LMCheckpoint``.
+    No config is written: the caller composes the one ``config.json`` the export
+    carries.
 
     Args:
         ckpt_dir: the checkpoint the weights come from.
         out_dir: where ``model.safetensors`` is written.
         config: the backbone config, read off the live model.
     """
-    from torch.distributed.checkpoint.state_dict_loader import (
-        _load_state_dict_from_keys,
-        _storage_setup,
-    )
-    from transformers import AutoModelForCausalLM
-
     model_ckpt_path = os.path.join(ckpt_dir, "model")
     if not os.path.exists(model_ckpt_path):
         raise RuntimeError(f"dcp_to_hf: model DCP dir [{model_ckpt_path}] not exists.")
 
-    with torch.device("meta"):
-        empty = AutoModelForCausalLM.from_config(config)
-    target_shapes = {k: tuple(v.shape) for k, v in empty.state_dict().items()}
-    target_keys: Set[str] = set(target_shapes)
-    tied_keys: Set[str] = set(getattr(empty, "_tied_weights_keys", None) or [])
-    del empty
-
-    # the mapping is decided on names alone, so the load below reads the
-    # backbone and not the sparse tables beside it
-    reader = _storage_setup(None, model_ckpt_path, reader=True)
-    metadata = reader.read_metadata().state_dict_metadata
-    ckpt_keys: Set[str] = set(metadata)
-
-    def _derive_by_suffix() -> Optional[Dict[str, str]]:
-        """Each target key is a unique suffix of exactly one DCP key; None if not."""
-        out: Dict[str, str] = {}
-        for tk in target_keys:
-            matches = [k for k in ckpt_keys if k == tk or k.endswith("." + tk)]
-            if len(matches) != 1:
-                return None
-            out[tk] = matches[0]
-        return out
-
-    key_map = _derive_by_suffix()
-    # one backbone under one prefix: a look-alike key elsewhere cannot stand in
-    if key_map is not None and len({ck[: -len(tk)] for tk, ck in key_map.items()}) != 1:
-        key_map = None
-    if key_map is None:
-        raise RuntimeError(
-            "dcp_to_hf: cannot map the DCP state dict onto the backbone "
-            f"architecture. Wanted {len(target_keys)} keys like "
-            f"{sorted(target_keys)[:3]}; the checkpoint holds {len(ckpt_keys)} "
-            f"like {sorted(ckpt_keys)[:3]}. Refusing to write a partially-loaded "
-            "HF model."
-        )
-    # names alone would let a resized vocabulary or a swapped backbone through
-    drifted = [
-        (tk, target_shapes[tk], tuple(metadata[ck].size))
-        for tk, ck in key_map.items()
-        if tuple(metadata[ck].size) != target_shapes[tk]
-    ]
-    if drifted:
-        raise RuntimeError(
-            "dcp_to_hf: the checkpoint's tensors do not fit the exported config, "
-            f"e.g. {drifted[:3]} as (key, config shape, checkpoint shape); was it "
-            "trained under a different sid_space or backbone? Refusing to write "
-            "a partially-loaded HF model."
-        )
-
-    # non-distributed => full tensors locally
-    raw_state: Dict[str, torch.Tensor] = _load_state_dict_from_keys(
-        set(key_map.values()), checkpoint_id=model_ckpt_path
-    )
-    mapped = {tk: raw_state[ck] for tk, ck in key_map.items()}
+    checkpoint = LMCheckpoint(model_ckpt_path, config)
+    mapped = checkpoint.load_hf()
 
     # from_pretrained re-ties them.
-    if getattr(config, "tie_word_embeddings", False):
-        mapped = {k: v for k, v in mapped.items() if k not in tied_keys}
+    mapped = {k: v for k, v in mapped.items() if k not in checkpoint.tied_keys}
     mapped = {k: v.contiguous() for k, v in mapped.items()}  # save_file rejects views
-    del raw_state
     os.makedirs(out_dir, exist_ok=True)
     save_file(mapped, os.path.join(out_dir, "model.safetensors"))
 
