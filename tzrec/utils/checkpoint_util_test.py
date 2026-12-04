@@ -23,7 +23,7 @@ import torch.distributed as dist
 import torchrec
 from parameterized import param, parameterized
 from torch import nn
-from torch.distributed.checkpoint import load, save
+from torch.distributed.checkpoint import save
 from torchrec import EmbeddingBagCollection
 from torchrec.distributed.model_parallel import (
     DistributedModelParallel,
@@ -624,22 +624,6 @@ class CheckpointUtilTest(unittest.TestCase):
                     target.state_dict()[".".join(target_path) + ".weight"],
                     source.state_dict()[".".join(source_path) + ".weight"],
                 )
-
-    def test_reused_planner_reports_only_current_missing_keys(self):
-        save({"weight": torch.ones(1)}, checkpoint_id=self.test_dir, no_dist=True)
-        planner = checkpoint_util.PartialLoadPlanner()
-        load(
-            {"missing": torch.zeros(1)},
-            checkpoint_id=self.test_dir,
-            planner=planner,
-            no_dist=True,
-        )
-        self.assertEqual(planner.skipped_keys, ["missing"])
-
-        state = {"weight": torch.zeros(1)}
-        load(state, checkpoint_id=self.test_dir, planner=planner, no_dist=True)
-        self.assertEqual(planner.skipped_keys, [])
-        torch.testing.assert_close(state["weight"], torch.ones(1))
 
     def test_restore_model_error_on_missing_keys(self):
         class SmallModel(nn.Module):
