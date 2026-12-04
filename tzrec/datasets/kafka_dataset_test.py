@@ -1291,7 +1291,7 @@ class KafkaDatasetTest(unittest.TestCase):
     )
     def test_kafka_dataset_checkpoint_resume(self):
         # One message per batch makes the first resumed offset directly observable.
-        cfg, path, _, metadata = self._checkpoint_input(
+        cfg, path, _, metadata = self._create_input_with_metadata(
             "BATCH", 2, rows_per_message=8, messages_per_partition=16, shuffle=False
         )
         checkpoint = {f"{self.test_topic}:{p}": p + 1 for p in range(4)}
@@ -1315,7 +1315,7 @@ class KafkaDatasetTest(unittest.TestCase):
                 self.assertEqual(offset, checkpoint[source] + 1)
                 self.assertEqual(batch.checkpoint_info, {source: offset})
 
-    def _checkpoint_input(
+    def _create_input_with_metadata(
         self,
         mode,
         num_workers,
@@ -1410,7 +1410,7 @@ class KafkaDatasetTest(unittest.TestCase):
     def test_sample_shuffle_checkpoint_resume(
         self, _name, mode, num_workers, round_robin
     ):
-        cfg, path, _, metadata = self._checkpoint_input(
+        cfg, path, _, metadata = self._create_input_with_metadata(
             mode, num_workers, 24, 16, kafka_partition_round_robin=round_robin
         )
         state = {}
@@ -1469,7 +1469,7 @@ class KafkaDatasetTest(unittest.TestCase):
         os.environ.get("CI_ALIKAFKA_INSTANCE_ID", "") == "", "ci kafka is not exists."
     )
     def test_sample_shuffle_end_timestamp(self, _name, mode, min_batch_size, expected):
-        cfg, path, end, metadata = self._checkpoint_input(
+        cfg, path, end, metadata = self._create_input_with_metadata(
             mode, 0, 3, 8, split_at=5, min_batch_size=min_batch_size
         )
         assert end is not None
