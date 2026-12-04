@@ -10,12 +10,14 @@
 # limitations under the License.
 
 
+import json
 import os
 import random
 import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import pyarrow as pa
@@ -37,6 +39,7 @@ from odps.apis.storage_api import (
     Status,
     StorageApiArrowClient,
     TableBatchScanRequest,
+    TableBatchScanResponse,
     TableBatchWriteRequest,
     WriteRowsRequest,
 )
@@ -314,6 +317,32 @@ def _create_read_session(
     return session_id, _get_session_record_count(client, sess_req)
 
 
+def _check_shared_session(
+    client: StorageApiArrowClient, entry: Dict[str, Any], refresh: bool = False
+) -> TableBatchScanResponse:
+    """Verify a published RowOffset session against its live metadata."""
+    session_id = entry["id"]
+    rows = entry["rows"]
+    if not isinstance(session_id, str) or not session_id or type(rows) is not int:
+        raise ValueError(f"Invalid ODPS manifest entry: {entry!r}")
+    resp = client.get_read_session(SessionRequest(session_id, refresh=refresh))
+    if (
+        resp.session_status != SessionStatus.NORMAL
+        or resp.session_id != session_id
+        or rows < 0
+        or resp.record_count != rows
+    ):
+        raise RuntimeError(
+            f"ODPS session {session_id}: status={resp.session_status}, "
+            f"returned id={resp.session_id}, rows={resp.record_count}, expected {rows}."
+        )
+    logger.info(
+        f"ODPS session {session_id}, refresh={refresh}, rows={rows}, "
+        f"ExpirationTime={resp.expiration_time}"
+    )
+    return resp
+
+
 def _reader_iter(
     client: StorageApiArrowClient,
     sess_req: SessionRequest,
@@ -419,6 +448,7 @@ class OdpsDataset(BaseDataset):
         data_config: data_pb2.DataConfig,
         features: List[BaseFeature],
         input_path: str,
+        refresh_sessions: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(data_config, features, input_path, **kwargs)
@@ -438,6 +468,10 @@ class OdpsDataset(BaseDataset):
             min_batch_size=self._min_batch_size,
             equalize_rank_steps=self._mode != Mode.PREDICT,
             init_session_threads=max(self._data_config.num_workers, 1),
+            session_manifest=os.environ.get(
+                f"TZREC_ODPS_{self._mode.name}_SESSION_MANIFEST"
+            ),
+            refresh_sessions=refresh_sessions,
         )
 
 
@@ -520,6 +554,8 @@ class OdpsReader(BaseReader):
         batch_cost_size (int): batch cost limit size.
         init_session_threads (int): threads per rank to create read sessions and
             fetch their record counts.
+        session_manifest (str): shared NAS path containing the pinned session IDs.
+        refresh_sessions (bool): run a daemon for locally created sessions.
         min_batch_size (int): drop a final batch with fewer rows, 0 disables.
         equalize_rank_steps (bool): make every rank yield the same number of batches.
     """
@@ -538,6 +574,8 @@ class OdpsReader(BaseReader):
         sample_cost_field: Optional[str] = None,
         batch_cost_size: Optional[int] = None,
         init_session_threads: int = 1,
+        session_manifest: Optional[str] = None,
+        refresh_sessions: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -554,6 +592,7 @@ class OdpsReader(BaseReader):
         self._pg = dist_util.get_dataset_process_group(self._world_size)
         self._is_orderby_partition = is_orderby_partition
         self._init_session_threads = init_session_threads
+        self._session_manifest = session_manifest
         self._quota_name = quota_name
         self._compression = _get_compression_type(compression)
         os.environ["STORAGE_API_QUOTA_NAME"] = quota_name
@@ -569,8 +608,7 @@ class OdpsReader(BaseReader):
 
         fields = []
         self._ordered_cols = []
-        _, table_name, _, _ = _parse_table_path(self._input_path.split(",")[0])
-        table = self._table_to_cli[table_name].table
+        table = self._table_to_cli[self._input_path.split(",")[0]].table
         for column in table.schema.simple_columns:
             if not self._selected_cols or column.name in self._selected_cols:
                 column_type = str(column.type).upper()
@@ -584,7 +622,7 @@ class OdpsReader(BaseReader):
                 )
                 self._ordered_cols.append(column.name)
         self._schema = pa.schema(fields)
-        self._init_session()
+        self._init_session(refresh_sessions)
 
     @property
     def schema(self) -> pa.Schema:
@@ -669,31 +707,137 @@ class OdpsReader(BaseReader):
 
     def _init_client(self) -> None:
         """Init storage api client."""
+        clients = {}
         for input_path in self._input_path.split(","):
-            project, table_name, _, _ = _parse_table_path(input_path)
-            if table_name in self._table_to_cli:
-                continue
-            o, client = _create_storage_client(
-                input_path,
-                self._account,
-                self._odps_endpoint,
-                self._quota_name,
-                o=self._proj_to_o.get(project),
-            )
-            self._proj_to_o[project] = o
-            self._table_to_cli[table_name] = client
+            project, table_name, _, schema = _parse_table_path(input_path)
+            key = (project, schema, table_name)
+            if key not in clients:
+                o, client = _create_storage_client(
+                    input_path,
+                    self._account,
+                    self._odps_endpoint,
+                    self._quota_name,
+                    o=self._proj_to_o.get((project, schema)),
+                )
+                self._proj_to_o[(project, schema)] = o
+                clients[key] = client
+            self._table_to_cli[input_path] = clients[key]
 
-    def _init_session(self) -> None:
+    def _scan_spec(self) -> Dict[str, Any]:
+        """Describe the scan parameters that must match across jobs."""
+        return {
+            "version": 1,
+            "split_mode": "RowOffset",
+            "input_path": self._input_path,
+            "endpoint": self._odps_endpoint.rstrip("/"),
+            "quota": self._quota_name,
+            "order_by_partition": self._is_orderby_partition,
+            "columns": [[f.name, str(f.type)] for f in self._schema],
+        }
+
+    def session_manifest(self) -> Dict[str, Any]:
+        """Export the sessions in partition order, including empty partitions."""
+        return {
+            "scan": self._scan_spec(),
+            "sessions": {
+                path: [
+                    {
+                        "partitions": partitions,
+                        "id": request.session_id,
+                        "rows": self._sess_row_counts[request.session_id],
+                    }
+                    for partitions, request in zip(
+                        self._partition_groups(path), requests
+                    )
+                ]
+                for path, requests in self._input_to_sess.items()
+            },
+        }
+
+    def _partition_groups(self, input_path: str) -> List[Optional[List[str]]]:
+        """Return one partition selection per scan session, in read order."""
+        _, _, partitions, _ = _parse_table_path(input_path)
+        if self._is_orderby_partition and partitions is not None:
+            return [[p] for p in partitions]
+        return [partitions]
+
+    def _attach_sessions(self, path: str) -> None:
+        """Validate once on rank zero and broadcast the IDs or the failure."""
+        message: List[Any] = [None, None]
+        if self._rank == 0:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    manifest = json.load(f)
+                spec = self._scan_spec()
+                if manifest["scan"] != spec:
+                    fields = [k for k in spec if manifest["scan"].get(k) != spec[k]]
+                    raise ValueError(f"ODPS manifest scan mismatch: {fields}")
+                pinned = manifest["sessions"]
+                paths = self._input_path.split(",")
+                if not isinstance(pinned, dict) or set(pinned) != set(paths):
+                    raise ValueError("ODPS manifest has incorrect input paths")
+                seen = set()
+                with ThreadPoolExecutor(self._init_session_threads) as executor:
+                    for p in paths:
+                        entries = pinned[p]
+                        partition_groups = self._partition_groups(p)
+                        if not isinstance(entries, list) or len(entries) != len(
+                            partition_groups
+                        ):
+                            raise ValueError(
+                                f"ODPS manifest partition count mismatch: {p}"
+                            )
+                        for idx, (partitions, entry) in enumerate(
+                            zip(partition_groups, entries)
+                        ):
+                            if (
+                                not isinstance(entry, dict)
+                                or "partitions" not in entry
+                                or entry["partitions"] != partitions
+                            ):
+                                raise ValueError(
+                                    f"ODPS manifest partition mismatch for {p} "
+                                    f"at index {idx}: expected {partitions!r}"
+                                )
+                        check = partial(_check_shared_session, self._table_to_cli[p])
+                        for response in executor.map(check, entries):
+                            sid = response.session_id
+                            if sid in seen:
+                                raise ValueError(
+                                    f"Duplicate ODPS session {sid} in {path}"
+                                )
+                            seen.add(sid)
+                message[0] = manifest
+            except Exception as exc:
+                if self._pg is None:
+                    raise
+                message[1] = f"{type(exc).__name__}: {exc}"
+        if self._pg is not None:
+            dist.broadcast_object_list(message, src=0, group=self._pg)
+        if message[1] is not None:
+            raise RuntimeError(f"Cannot attach ODPS sessions from {path}: {message[1]}")
+        manifest = message[0]
+        if manifest["scan"] != self._scan_spec():
+            raise ValueError(f"ODPS scan differs from rank zero on rank {self._rank}")
+        for p, entries in manifest["sessions"].items():
+            self._input_to_sess[p] = [SessionRequest(e["id"]) for e in entries]
+            self._sess_row_counts.update({e["id"]: e["rows"] for e in entries})
+            if self._rank == 0:
+                self._sess_id_to_cli.update(
+                    {e["id"]: self._table_to_cli[p] for e in entries}
+                )
+                logger.info(f"Attached ODPS sessions for {p}: {entries}")
+
+    def _init_session(self, refresh_sessions: bool) -> None:
         """Init table scan session."""
+        if self._session_manifest is not None:
+            self._attach_sessions(self._session_manifest)
+            return
         rank = self._rank
         world_size = self._world_size
         for input_path in self._input_path.split(","):
-            _, table_name, partitions, _ = _parse_table_path(input_path)
-            client = self._table_to_cli[table_name]
-            if self._is_orderby_partition and partitions is not None:
-                splited_partitions = [[x] for x in partitions]
-            else:
-                splited_partitions = [partitions]
+            client = self._table_to_cli[input_path]
+            splited_partitions = self._partition_groups(input_path)
             # every rank creates a strided slice of the sessions, then all gather
             rank_partitions = splited_partitions[rank::world_size]
             with ThreadPoolExecutor(max_workers=self._init_session_threads) as executor:
@@ -719,7 +863,7 @@ class OdpsReader(BaseReader):
             if rank == 0:
                 self._sess_id_to_cli.update((x, client) for x, _ in sessions)
         # refresh session
-        if rank == 0:
+        if rank == 0 and refresh_sessions:
             t = threading.Thread(
                 target=_refresh_sessions_daemon,
                 args=(self._sess_id_to_cli,),
@@ -755,6 +899,16 @@ class OdpsReader(BaseReader):
             if not sep or not sess_idx.isdigit():
                 # "{input_path}#{session_id}" key of an older version
                 input_path, sess_idx = input_and_idx, "-1"
+            if self._session_manifest is not None:
+                sessions = self._input_to_sess.get(input_path, [])
+                idx = int(sess_idx)
+                if not (
+                    0 <= idx < len(sessions) and sessions[idx].session_id == session_id
+                ):
+                    raise RuntimeError(
+                        f"Checkpoint conflicts with ODPS session manifest: {key}"
+                    )
+                continue
             sess_by_input.setdefault(input_path, {})[int(sess_idx)] = session_id
 
         for input_path, idx_to_sess in sess_by_input.items():
@@ -764,8 +918,7 @@ class OdpsReader(BaseReader):
                     "Input paths may have changed since checkpoint was saved."
                 )
                 continue
-            _, table_name, _, _ = _parse_table_path(input_path)
-            client = self._table_to_cli[table_name]
+            client = self._table_to_cli[input_path]
             sess_reqs = list(self._input_to_sess[input_path])
 
             for sess_idx, session_id in idx_to_sess.items():
@@ -831,7 +984,7 @@ class OdpsReader(BaseReader):
             for i, ((prefix, _, input_path, sess_req, name), intervals) in enumerate(
                 zip(sessions, plan)
             ):
-                client = self._table_to_cli[_parse_table_path(input_path)[1]]
+                client = self._table_to_cli[input_path]
                 if worker_id == 0 and any(start < end for start, end in intervals):
                     logger.info(f"Reading {name} ({i + 1}/{len(sessions)})")
                 for start, end in intervals:

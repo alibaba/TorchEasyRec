@@ -9,6 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import shutil
 import time
@@ -21,6 +22,7 @@ from unittest import mock
 import pyarrow as pa
 import torch
 import torch.multiprocessing as mp
+from odps.apis.storage_api import SessionStatus
 from parameterized import parameterized
 from pyarrow import parquet
 from torch import distributed as dist
@@ -76,14 +78,18 @@ def _check_readers(test_dir, pg):
     csv_reader = CsvReader(os.path.join(test_dir, "*.csv"), 1)
     case.assertEqual(len(csv_reader._input_files), 1)
 
+    odps_path = "odps://project/tables/table"
+    odps_client = mock.Mock()
+    odps_client.table.schema.simple_columns = [SimpleNamespace(name="x", type="bigint")]
+    odps_client.get_read_session.return_value = SimpleNamespace(
+        session_id="session",
+        session_status=SessionStatus.NORMAL,
+        record_count=4,
+        expiration_time=123,
+    )
+
     def init_client(reader):
-        reader._table_to_cli["table"] = SimpleNamespace(
-            table=SimpleNamespace(
-                schema=SimpleNamespace(
-                    simple_columns=[SimpleNamespace(name="x", type="bigint")]
-                )
-            )
-        )
+        reader._table_to_cli[odps_path] = odps_client
 
     with (
         mock.patch(
@@ -93,12 +99,29 @@ def _check_readers(test_dir, pg):
         mock.patch(
             "tzrec.datasets.odps_dataset._create_read_session",
             return_value=("session", 4),
-        ),
+        ) as create_session,
         mock.patch("tzrec.datasets.odps_dataset._refresh_sessions_daemon"),
     ):
-        odps_reader = OdpsReader("odps://project/tables/table", 1)
+        odps_reader = OdpsReader(odps_path, 1)
+        manifest = os.path.join(test_dir, "odps-sessions.json")
+        rank_zero = pg is None or dist.get_rank(pg) == 0
+        if rank_zero:
+            with open(manifest, "w", encoding="utf-8") as f:
+                json.dump(odps_reader.session_manifest(), f)
+        create_session.reset_mock()
+        attached_reader = OdpsReader(odps_path, 1, session_manifest=manifest)
+        create_session.assert_not_called()
+        if rank_zero:
+            odps_client.get_read_session.assert_called_once()
+        else:
+            odps_client.get_read_session.assert_not_called()
+        with case.assertRaisesRegex(
+            FileNotFoundError if pg is None else RuntimeError, "missing.json"
+        ):
+            OdpsReader(odps_path, 1, session_manifest=manifest + ".missing.json")
     case.assertIs(odps_reader._pg, pg)
     case.assertEqual(odps_reader._sess_row_counts, {"session": 4})
+    case.assertEqual(attached_reader.session_manifest(), odps_reader.session_manifest())
 
 
 def _dataset_worker(rank, backend, timeout_seconds, test_dir):

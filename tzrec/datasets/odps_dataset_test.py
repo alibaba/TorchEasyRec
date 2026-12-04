@@ -1107,7 +1107,8 @@ class OdpsRestoreSessionsTest(unittest.TestCase):
         reader._input_to_sess = {
             self.input_path: [SessionRequest(session_id=f"new{i}") for i in range(3)]
         }
-        reader._table_to_cli = {"t": _StubScanClient()}
+        reader._session_manifest = None
+        reader._table_to_cli = {self.input_path: _StubScanClient()}
         reader._sess_row_counts = {"new0": 100, "new1": 0, "new2": 100}
         reader._sess_id_to_cli = {}
         return reader
@@ -1154,7 +1155,9 @@ class OdpsRestoreSessionsTest(unittest.TestCase):
 
     def test_restore_rejects_expired_session(self):
         reader = self._reader()
-        reader._table_to_cli["t"] = _StubScanClient(status=SessionStatus.EXPIRED)
+        reader._table_to_cli[self.input_path] = _StubScanClient(
+            status=SessionStatus.EXPIRED
+        )
         with self.assertRaisesRegex(RuntimeError, "has expired"):
             reader._restore_sessions({f"{self.input_path}#0#old0:0": 49})
         self.assertNotIn("old0", reader._sess_id_to_cli)
