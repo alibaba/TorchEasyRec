@@ -22,7 +22,7 @@ from fbgemm_gpu.split_table_batched_embeddings_ops_common import (
 )
 from torch import nn
 from torch.amp import GradScaler
-from torch.distributed.checkpoint import FileSystemReader
+from torch.distributed.checkpoint import FileSystemReader, TensorStorageMetadata
 from torch.distributed.checkpoint.state_dict import _init_optim_state
 from torch.optim.optimizer import Optimizer
 from torchrec import optim as trec_optim
@@ -145,14 +145,25 @@ class TZRecOptimizer(OptimizerWrapper):
                 else {"scale": 1.0}
             )
         if has_key("accumulation.position"):
+            grads = {}
+            for name, param in self.params.items():
+                fqn = f"accumulation.grads.{name}"
+                source = mapping.get(fqn, fqn)
+                metadata = keys.get(source)
+                if metadata is None:
+                    continue
+                if not isinstance(metadata, TensorStorageMetadata):
+                    raise ValueError(f"Expected a tensor for {fqn} from {source}")
+                if metadata.size != param.shape:
+                    raise ValueError(
+                        f"Gradient shape mismatch for {fqn} from {source}: "
+                        f"saved {tuple(metadata.size)}, expected {tuple(param.shape)}"
+                    )
+                grads[name] = torch.empty_like(param)
             state["accumulation"] = {
                 "position": 0,
                 "steps": 0,
-                "grads": {
-                    name: torch.empty_like(param)
-                    for name, param in self.params.items()
-                    if has_key(f"accumulation.grads.{name}")
-                },
+                "grads": grads,
             }
         return state
 

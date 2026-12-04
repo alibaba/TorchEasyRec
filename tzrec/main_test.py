@@ -911,6 +911,11 @@ class MainTest(unittest.TestCase):
         if ignore_lr:
             # one epoch behind with decay_factor=0.5 ⇒ every rate doubles
             expected = [lr * 2 for lr in expected]
+        checkpoints = os.listdir(os.path.join(self.test_dir, "resumed"))
+        self.assertCountEqual(
+            [name for name in checkpoints if name.startswith("model.ckpt-")],
+            [f"model.ckpt-{i}" for i in range(step + 1, len(reference))],
+        )
         torch.testing.assert_close(actual, expected)
 
     @parameterized.expand(
