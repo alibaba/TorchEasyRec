@@ -141,7 +141,9 @@ class SlotSeg:
         fill: INLINE writes token ids, PROJECTED writes sentinels and a hole.
         width: position count of this slot.
         id_shift: added to INLINE values to reach LM token ids; 0 for tokenizer
-            word ids and PROJECTED, ``base_vocab_size`` for offset SID codes.
+            word ids, PROJECTED and TOKEN_IDS, ``base_vocab_size`` for offset
+            SID codes.
+        is_token_ids: the INLINE values are already final LM token ids.
     """
 
     slot_id: int
@@ -152,6 +154,7 @@ class SlotSeg:
     fill: FillMode
     width: Width
     id_shift: int
+    is_token_ids: bool = False
 
 
 Segment = Union[Static, SlotSeg]
@@ -184,6 +187,27 @@ class PromptPlan:
     static_prefix_len: int
     projected_slots: Tuple[SlotSeg, ...]
     response_type: ResponseType = ResponseType.SID_CODES
+
+    def check_sid_serving(self, action: str) -> None:
+        """Reject a plan that has no path through SID decoding.
+
+        Args:
+            action: what the caller is about to do, e.g. ``"inference"``.
+
+        Raises:
+            ValueError: the response is a token sequence or a body slot carries
+                pre-tokenized ids; neither has a serving path.
+        """
+        if self.response_type is not ResponseType.SID_CODES:
+            raise ValueError(
+                f"token response {action} is not implemented; a response_type "
+                f"TOKEN_IDS model supports training and evaluation only."
+            )
+        if any(isinstance(seg, SlotSeg) and seg.is_token_ids for seg in self.segments):
+            raise ValueError(
+                f"pre-tokenized prompt {action} is not implemented; an "
+                f"input_type TOKEN_IDS model supports training and evaluation only."
+            )
 
 
 @dataclass(frozen=True)

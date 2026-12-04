@@ -930,6 +930,83 @@ class MainTest(unittest.TestCase):
                 [os.path.join(model_dir, f"model.ckpt-{num_steps - 1}")],
             )
 
+    @parameterized.expand(
+        [
+            ("continue_train", True, False, True),
+            ("ignore_optimizer", True, True, False),
+            ("fine_tune", False, False, False),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_dense_ema_restore_follows_the_checkpoint_kind(
+        self,
+        _name: str,
+        restore_from_model_dir: bool,
+        ignore_optimizer: bool,
+        restored: bool,
+    ) -> None:
+        """A fine-tune or weights-only restore starts EMA over the new weights."""
+        model_dir = os.path.join(self.test_dir, "ema_model")
+        ckpt_dir = os.path.join(self.test_dir, "ema_ckpt")
+        os.makedirs(ckpt_dir)
+        model = mock.Mock()
+        model.module.model.compute_train_metric.return_value = {}
+        loader = mock.Mock()
+        loader.get_iterator.side_effect = lambda: iter(range(2))
+        batch = SimpleNamespace(checkpoint_info=None, data_timestamp=-1.0)
+        pipeline = mock.Mock()
+
+        def progress(iterator):
+            next(iterator)
+            return {"loss": torch.tensor(1.0)}, {}, batch
+
+        pipeline.progress.side_effect = progress
+        dense_ema = mock.Mock()
+        writes = (
+            "save_model",
+            "save_lr_schedulers",
+            "save_dataloader_state",
+            "save_meta",
+            "save_success_marker",
+        )
+        with (
+            mock.patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "0"}),
+            mock.patch("tzrec.main.create_train_pipeline", return_value=pipeline),
+            mock.patch(
+                "tzrec.main.OnlineDenseExportManager",
+                return_value=mock.Mock(enabled=False),
+            ),
+            mock.patch("tzrec.main._log_train"),
+            mock.patch("tzrec.utils.checkpoint_util.restore_model") as restore_model,
+            mock.patch.multiple(
+                "tzrec.utils.checkpoint_util", **{w: mock.DEFAULT for w in writes}
+            ),
+        ):
+            _train_and_evaluate(
+                model,
+                mock.Mock(),
+                loader,
+                None,
+                [],
+                model_dir,
+                _train_config(num_steps=2, log_step_count_steps=1),
+                EvalConfig(),
+                ShardedModelRuntime(checkpoint_util.CheckpointManager(model_dir), None),
+                ckpt_path=ckpt_dir,
+                skip_steps=0 if restore_from_model_dir else -1,
+                ignore_restore_optimizer=ignore_optimizer,
+                restore_from_model_dir=restore_from_model_dir,
+                dense_ema=dense_ema,
+            )
+
+        self.assertIs(
+            restore_model.call_args.kwargs["dense_ema"], dense_ema if restored else None
+        )
+        if restored:
+            dense_ema.reset.assert_not_called()
+        else:
+            dense_ema.reset.assert_called_once_with()
+
 
 class KafkaOffsetLogTest(unittest.TestCase):
     """Cumulative Kafka offset logging from trained batches."""
