@@ -90,7 +90,7 @@ class SharedOdpsSessionTest(unittest.TestCase):
         manifest["sessions"][self.path].reverse()
         self.manifest.write_text(json.dumps(manifest))
         self.client.get_read_session.reset_mock()
-        with self.assertRaisesRegex(ValueError, "partition mismatch.*index 0"):
+        with self.assertRaisesRegex(ValueError, "partition mismatch"):
             self.reader(session_manifest=str(self.manifest))
         self.client.get_read_session.assert_not_called()
         self.client.create_read_session.assert_not_called()

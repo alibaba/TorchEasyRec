@@ -16,7 +16,10 @@ shift
 : "${SESSION_MANIFEST:?Set a versioned manifest path on NAS}"
 : "${ODPS_ENDPOINT:?Set the MaxCompute endpoint used by the training jobs}"
 
-command='python -u -m tzrec.tools.keep_odps_sessions --pipeline_config_path "$PIPELINE_CONFIG_PATH" --manifest "$SESSION_MANIFEST" --mode "$KEEPER_MODE" --input_path "$KEEPER_INPUT_PATH"'
+command='python -u -m tzrec.tools.keep_odps_sessions --pipeline_config_path "$PIPELINE_CONFIG_PATH" --manifest "$SESSION_MANIFEST" --mode "$KEEPER_MODE"'
+if [ -n "${KEEPER_INPUT_PATH:-}" ]; then
+    command+=' --input_path "$KEEPER_INPUT_PATH"'
+fi
 exec pai dlc job submit \
     --name "${KEEPER_NAME:-tzrec-odps-keeper}" \
     --workspace-id "$PAI_WORKSPACE_ID" --resource-id "$PAI_RESOURCE_ID" \

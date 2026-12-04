@@ -51,27 +51,38 @@ def _expiration_time(response: TableBatchScanResponse) -> float:
 
 def _refresh(reader: OdpsReader, expirations: Dict[str, float]) -> bool:
     """Refresh due sessions and report whether the next poll should use backoff."""
-    pending = dict(reader._sess_id_to_cli)
+    pending = {
+        session_id: (client, rows)
+        for session_id, client, rows in reader.iter_sessions()
+    }
+    session_ids = list(pending)
+    refreshed = 0
     for delay in (0, 5, 15, 45):
         if delay:
             time.sleep(delay)
-        for sid, client in list(pending.items()):
-            entry = {"id": sid, "rows": reader._sess_row_counts[sid]}
+        for sid, (client, rows) in list(pending.items()):
             try:
-                current = _check_shared_session(client, entry)
+                current = _check_shared_session(client, sid, rows)
                 expirations[sid] = _expiration_time(current)
                 if expirations[sid] - time.time() <= _REFRESH_WINDOW:
-                    renewed = _check_shared_session(client, entry, refresh=True)
+                    renewed = _check_shared_session(client, sid, rows, refresh=True)
                     expiration = _expiration_time(renewed)
                     if expiration <= expirations[sid]:
                         logger.warning(f"ODPS expiry did not advance for {sid}")
                         continue
                     expirations[sid] = expiration
+                    refreshed += 1
             except (ODPSError, RequestException, HTTPError) as exc:
                 logger.warning(f"Could not refresh ODPS session {sid}: {exc}")
                 continue
             del pending[sid]
         if not pending:
+            now = time.time()
+            earliest = min(expirations[sid] - now for sid in session_ids)
+            logger.info(
+                f"ODPS sessions: {len(session_ids)} checked, {refreshed} refreshed, "
+                f"earliest expiry in {earliest / 3600:.1f}h"
+            )
             return True
     now = time.time()
     for sid in pending:
@@ -136,25 +147,24 @@ def main() -> None:
         resume = path.exists()
         if not resume and not args.create_if_missing:
             parser.error(f"Missing {path}; use --create-if-missing for the first run")
-        env_name = f"TZREC_ODPS_{mode.name}_SESSION_MANIFEST"
-        if resume:
-            os.environ[env_name] = str(path)
-        else:
-            os.environ.pop(env_name, None)
-        config.data_config.num_workers = 1
         features = _create_features(list(config.feature_configs), config.data_config)
         dataset = OdpsDataset(
-            config.data_config, features, input_path, mode=mode, refresh_sessions=False
+            config.data_config,
+            features,
+            input_path,
+            mode=mode,
+            refresh_sessions=False,
+            session_manifest=str(path) if resume else "",
         )
         reader = dataset._reader
         assert isinstance(reader, OdpsReader)
         expirations: Dict[str, float] = {}
-        healthy = _refresh(reader, expirations)
+        healthy = True
         if not resume:
+            healthy = _refresh(reader, expirations)
             _publish(path, reader)
-        logger.info(
-            f"ODPS keeper ready: {path} ({len(reader._sess_row_counts)} sessions)"
-        )
+        session_count = sum(1 for _ in reader.iter_sessions())
+        logger.info(f"ODPS keeper ready: {path} ({session_count} sessions)")
         while True:
             time.sleep(
                 ODPS_READ_SESSION_REFRESH_INTERVAL if healthy else _RETRY_INTERVAL
