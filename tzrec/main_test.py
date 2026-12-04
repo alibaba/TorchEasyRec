@@ -362,7 +362,6 @@ class MainTest(unittest.TestCase):
             [
                 "restore",
                 "dumper",
-                "dumper().clear",
                 "dumper().start",
                 "loop",
                 "dumper().close",
