@@ -241,6 +241,9 @@ class KeeperMainTest(unittest.TestCase):
         self.assertRegex(path.name, r"^table\.train\.\d{8}-\d{6}-\d{3}\.json$")
         self.assertTrue(self.output_dir.is_dir())
         self.assertEqual(keeper.OdpsDataset.call_args.kwargs["session_manifest"], "")
+        self.assertEqual(
+            keeper.OdpsDataset.call_args.args[2], self.config.train_input_path
+        )
 
     def test_resume_attaches_existing_manifest(self):
         manifest = self.output_dir / "existing.json"

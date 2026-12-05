@@ -128,7 +128,6 @@ def main() -> None:
         help="Keep the sessions listed in an existing manifest",
     )
     parser.add_argument("--mode", choices=("train", "eval"), default="train")
-    parser.add_argument("--input_path", help="Override the selected pipeline input")
     args = parser.parse_args()
     if int(os.environ.get("WORLD_SIZE", 1)) != 1 or int(os.environ.get("RANK", 0)) != 0:
         parser.error("Run one worker with python, WORLD_SIZE=1 and RANK=0")
@@ -136,7 +135,7 @@ def main() -> None:
     if config.data_config.dataset_type != data_pb2.OdpsDataset:
         parser.error("The pipeline must use OdpsDataset (MaxCompute Storage API)")
     mode = Mode[args.mode.upper()]
-    input_path = args.input_path or getattr(config, f"{args.mode}_input_path")
+    input_path = getattr(config, f"{args.mode}_input_path")
     paths = input_path.split(",")
     if not all(p.startswith("odps://") for p in paths) or len(paths) != len(set(paths)):
         parser.error("Expected distinct ODPS input paths for the selected mode")
