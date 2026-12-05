@@ -73,6 +73,61 @@ odps://{project}/tables/{table_name}/{partition}，多表按逗号分隔
 
 nproc-per-node: 如果是cpu训练，则设置为固定值1
 
+### 多个 DLC 复用 ODPS 读会话
+
+多个训练任务需要读取相同的 MaxCompute 数据时，可以通过独立的 Keeper 任务创建并保活 Read Session，供多个 DLC 共享。
+
+Keeper 和训练任务需使用支持该功能的 tzrec 版本，相同的 ODPS endpoint、quota、输入路径、列配置和分区读取配置，并挂载同一个 NAS。NAS 需支持硬链接，且训练任务具有 Session Manifest 的读取权限。Manifest 会记录这些配置，训练任务附件时自动校验，不一致会直接报错。
+
+#### 创建 Keeper 任务
+
+在 DLC 中创建单 Worker、1 vCPU、0 GPU 的 CPU 任务，沿用训练任务的 ODPS 环境和角色配置，执行：
+
+```bash
+python -u -m tzrec.tools.keep_odps_sessions \
+    --pipeline_config_path /mnt/data/pipeline.config \
+    --output_dir /mnt/data/odps-sessions
+```
+
+- `--pipeline_config_path`: 训练用的配置文件路径。
+- `--output_dir`: Session Manifest 的保存目录。
+- `--train_input_path` / `--eval_input_path`: 覆盖 pipeline 配置中对应 mode 的输入路径。
+- `--duration_hours`: Keeper 最长运行小时数，默认 720（30 天）。到时停止续期并正常退出，不删除 Manifest，也不主动使 Session 失效。
+
+Keeper 自动创建并续期 Session，启动成功后输出 Manifest 文件路径：
+
+```text
+ODPS keeper ready: /mnt/data/odps-sessions/xxx.json
+```
+
+#### 启动训练任务
+
+在各训练任务的所有节点上，在原有训练命令前设置：
+
+```bash
+export TZREC_ODPS_TRAIN_SESSION_MANIFEST=/mnt/data/odps-sessions/xxx.json
+```
+
+其余训练命令保持不变，不同训练任务使用各自的 `--model_dir`。
+
+如需共享评估数据，使用 `--mode eval` 启动独立的 Keeper，并设置 `TZREC_ODPS_EVAL_SESSION_MANIFEST`。
+
+#### 恢复 Keeper
+
+如果 Keeper 意外退出且 Session 尚未过期，可以使用原 Manifest 恢复：
+
+```bash
+python -u -m tzrec.tools.keep_odps_sessions \
+    --pipeline_config_path /mnt/data/pipeline.config \
+    --manifest /mnt/data/odps-sessions/xxx.json
+```
+
+#### 注意事项
+
+- 多个训练任务共享 Session，但各自独立读取数据和保存 checkpoint。
+- 同一组 Session 只需运行一个 Keeper。Session 过期后需重新创建，原数据读取进度无法直接恢复。
+- 建议使用已完成写入的 ODPS 分区，避免底层数据发生变化。
+
 ### 评估命令
 
 完成模型训练后，进行模型评估：
