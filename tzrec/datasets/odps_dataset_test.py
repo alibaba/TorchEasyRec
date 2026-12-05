@@ -984,6 +984,36 @@ class OdpsDatasetConfigTest(unittest.TestCase):
         self.assertEqual(m_reader.call_args.kwargs["shuffle"], expected_shuffle)
         self.assertEqual(m_reader.call_args.kwargs["shuffle_buffer_size"], 64)
 
+    def test_session_manifest_env_reaches_reader(self):
+        data_config = data_pb2.DataConfig(
+            batch_size=4,
+            dataset_type=data_pb2.DatasetType.OdpsDataset,
+            fg_mode=data_pb2.FgMode.FG_NONE,
+            label_fields=["label"],
+        )
+        features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    id_feature=feature_pb2.IdFeature(feature_name="id_a")
+                )
+            ]
+        )
+        with (
+            mock.patch.object(odps_dataset, "OdpsReader") as m_reader,
+            mock.patch.dict(
+                os.environ, {"TZREC_ODPS_TRAIN_SESSION_MANIFEST": "/manifest.json"}
+            ),
+        ):
+            OdpsDataset(
+                data_config=data_config,
+                features=features,
+                input_path="odps://test_project/tables/test_table/dt=20240319",
+                mode=Mode.TRAIN,
+            )
+        self.assertEqual(
+            m_reader.call_args.kwargs["session_manifest"], "/manifest.json"
+        )
+
 
 class OdpsSamplePlanTest(unittest.TestCase):
     """The rank plan is built from sessions without contacting odps."""
@@ -1096,6 +1126,42 @@ class OdpsReaderClientCacheTest(unittest.TestCase):
         self.assertEqual(len({id(project_a), id(project_b), id(schema_b)}), 3)
         m_account.assert_called_once()
         self.assertEqual(m_client.call_count, 3)
+
+    def test_init_client_separates_project_tables(self):
+        def init_client(input_paths, returns):
+            reader = odps_dataset.OdpsReader.__new__(odps_dataset.OdpsReader)
+            reader._input_path = input_paths
+            reader._account = "account"
+            reader._odps_endpoint = "endpoint"
+            reader._quota_name = "quota"
+            reader._proj_to_o = {}
+            reader._table_to_cli = {}
+            with mock.patch.object(
+                odps_dataset, "_create_storage_client", side_effect=returns
+            ) as m_client:
+                reader._init_client()
+            return reader, m_client
+
+        clients = [object(), object(), object()]
+        reader, m_client = init_client(
+            "odps://p1/tables/t/dt=1,odps://p2/tables/t/dt=1,odps://p1/tables/s.t/dt=1",
+            [(object(), client) for client in clients],
+        )
+        self.assertEqual(m_client.call_count, 3)
+        self.assertEqual(
+            [id(reader._table_to_cli[p]) for p in reader._input_path.split(",")],
+            [id(client) for client in clients],
+        )
+
+        client = object()
+        reader, m_client = init_client(
+            "odps://p/tables/t/dt=1,odps://p/tables/t/dt=2", [(object(), client)]
+        )
+        self.assertEqual(m_client.call_count, 1)
+        self.assertIs(
+            reader._table_to_cli["odps://p/tables/t/dt=1"],
+            reader._table_to_cli["odps://p/tables/t/dt=2"],
+        )
 
 
 @ci_resources(split="case", timeout=600)

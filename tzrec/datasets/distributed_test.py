@@ -86,9 +86,7 @@ def _check_readers(test_dir, pg):
         session_status=SessionStatus.NORMAL,
         record_count=4,
         expiration_time=123,
-        data_schema=SimpleNamespace(
-            data_columns=[SimpleNamespace(name="x", type="bigint")]
-        ),
+        data_schema=SimpleNamespace(data_columns=[SimpleNamespace(name="x")]),
     )
 
     def init_client(reader):
