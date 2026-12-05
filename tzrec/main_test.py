@@ -56,6 +56,7 @@ from tzrec.protos.train_pb2 import (
 )
 from tzrec.utils import checkpoint_util, predict_util
 from tzrec.utils.delta_embedding_dump import DumpDecision
+from tzrec.utils.dist_util import PrefetchTrainPipelineSparseDist
 from tzrec.utils.online_learning_util import OnlineLearningHandover
 from tzrec.utils.runtime import ShardedModelRuntime
 from tzrec.utils.test_util import make_test_dir, parameterized_name_func
@@ -117,6 +118,15 @@ class MainTest(unittest.TestCase):
             runpy.run_module("tzrec.export", run_name="__main__")
         mock_export.assert_called_once()
         self.assertEqual(mock_export.call_args.kwargs["edit_config_json"], edit)
+
+    def test_train_rejects_unknown_pipeline_type(self):
+        config_path = os.path.join(self.test_dir, "pipeline.config")
+        with open(config_path, "w") as f:
+            f.write('train_config { pipeline_type: "PREFTECH" }')
+        with self.assertRaisesRegex(
+            ValueError, "pipeline_type 'PREFTECH'.*DEFAULT, PREFETCH_SPARSE_DIST"
+        ):
+            train_and_evaluate(config_path)
 
     def test_export_edit_config_dynamicemb_enables_dist_emb_before_features(
         self,
@@ -1490,7 +1500,7 @@ class OnlineLearningHandoverTest(unittest.TestCase):
         train_dataloader = mock.Mock()
         train_dataloader.get_iterator.return_value = iter([object()] * 10)
         batch = SimpleNamespace(checkpoint_info=None, data_timestamp=17.0)
-        pipeline = mock.Mock(input_drained=False)
+        pipeline = mock.Mock(spec=PrefetchTrainPipelineSparseDist, input_drained=False)
         pipeline.progress.return_value = ({"loss": torch.tensor(1.0)}, {}, batch)
         ckpt_manager = mock.Mock()
         ckpt_manager.maybe_save.return_value = False
@@ -1536,6 +1546,7 @@ class OnlineLearningHandoverTest(unittest.TestCase):
             [mock.call(0, 17.0), mock.call(2, 17.0)],
         )
         self.assertEqual(pipeline.progress.call_count, 3)
+        pipeline.finish.assert_called()
         self.assertEqual(exporter.poll_publish.call_count, 3)
         for call in ckpt_manager.maybe_save.call_args_list:
             self.assertNotIn("epoch", call.kwargs)

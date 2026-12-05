@@ -11,6 +11,7 @@
 
 import copy
 import os
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from queue import Queue
 from typing import Callable, Dict, Iterator, List, Optional, Tuple, Type, Union, cast
@@ -21,6 +22,7 @@ from torch import nn
 from torch.autograd.profiler import record_function
 from torchrec.distributed.embedding_types import (
     KJTList,
+    ShardedEmbeddingModule,
 )
 from torchrec.distributed.embeddingbag import (
     ShardedEmbeddingBagCollection,
@@ -35,6 +37,9 @@ from torchrec.distributed.mc_embeddingbag import (
 from torchrec.distributed.model_parallel import DataParallelWrapper
 from torchrec.distributed.model_parallel import (
     DistributedModelParallel as _DistributedModelParallel,
+)
+from torchrec.distributed.train_pipeline import (
+    PrefetchTrainPipelineSparseDist as _PrefetchTrainPipelineSparseDist,
 )
 from torchrec.distributed.train_pipeline import TrainPipelineBase as _TrainPipelineBase
 from torchrec.distributed.train_pipeline import TrainPipelineContext
@@ -225,20 +230,21 @@ def DistributedModelParallel(
     return model
 
 
+def _training_loss(
+    loss: torch.Tensor, optimizer: torch.optim.Optimizer
+) -> torch.Tensor:
+    """Apply gradient accumulation and AMP scaling to the loss used by backward."""
+    steps = getattr(optimizer, "_gradient_accumulation_steps", 0)
+    if steps > 1:
+        loss = loss / steps
+    scaler = getattr(optimizer, "_grad_scaler", None)
+    return scaler.scale(loss) if scaler is not None else loss
+
+
 def _pipeline_backward(losses: torch.Tensor, optimizer: torch.optim.Optimizer) -> None:
+    """Backpropagate the scaled sum of the current batch's losses."""
     with record_function("## backward ##"):
-        loss = torch.sum(losses, dim=0)
-        if (
-            hasattr(optimizer, "_gradient_accumulation_steps")
-            # pyre-ignore [16]
-            and optimizer._gradient_accumulation_steps > 1
-        ):
-            loss = loss / optimizer._gradient_accumulation_steps
-        # pyre-ignore [16]
-        if hasattr(optimizer, "_grad_scaler") and optimizer._grad_scaler is not None:
-            optimizer._grad_scaler.scale(loss).backward()
-        else:
-            loss.backward()
+        _training_loss(torch.sum(losses, dim=0), optimizer).backward()
 
 
 class TrainPipelineBase(_TrainPipelineBase):
@@ -253,49 +259,22 @@ class TrainPipelineBase(_TrainPipelineBase):
         _pipeline_backward(losses, self._optimizer)
 
 
-class TrainPipelineSparseDist(_TrainPipelineSparseDist):
-    """TorchEasyRec's TrainPipelineSparseDist, make backward support grad scaler."""
+class _SparsePipelineInput(_TrainPipelineSparseDist):
+    """Share rank-coordinated input exhaustion between sparse training schedules."""
 
-    def __init__(
-        self,
-        model: torch.nn.Module,
-        optimizer: torch.optim.Optimizer,
-        device: torch.device,
-        execute_all_batches: bool = True,
-        apply_jit: bool = False,
-        context_type: Type[TrainPipelineContext] = TrainPipelineContext,
-        # keep for backward compatibility
-        pipeline_postproc: bool = False,
-        custom_model_fwd: Optional[
-            Callable[[Optional[In]], Tuple[torch.Tensor, Out]]
-        ] = None,
-        dmp_collection_sync_interval_batches: Optional[int] = 1,
-        enqueue_batch_after_forward: bool = False,
-        check_all_workers_data_status: bool = False,
-    ) -> None:
-        super().__init__(
-            model,
-            optimizer,
-            device,
-            execute_all_batches,
-            apply_jit,
-            context_type,
-            pipeline_postproc,
-            custom_model_fwd,
-            dmp_collection_sync_interval_batches,
-            enqueue_batch_after_forward,
-        )
+    def _configure_input(self, check_all_workers_data_status: bool) -> None:
+        """Configure the input-availability collective and legacy NCCL workaround."""
         self._check_all_workers_data_status = check_all_workers_data_status
         self._sync_at_progress_entry = (
-            device.type == "cuda"
+            self._device.type == "cuda"
             and dist.is_initialized()
-            and torch.cuda.get_device_capability(device)[0] < 7
+            and torch.cuda.get_device_capability(self._device)[0] < 7
         )
         if self._sync_at_progress_entry and int(os.environ.get("RANK", 0)) == 0:
             logger.info(
                 "TrainPipelineSparseDist: cc<7.0 detected on %s; "
                 "enabling per-iter dist.barrier() at progress() entry",
-                device,
+                self._device,
             )
 
     def progress(self, dataloader_iter: Iterator[In]) -> Out:
@@ -307,6 +286,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         return super().progress(dataloader_iter)
 
     def _next_batch(self, dataloader_iter: Iterator[In]) -> Optional[In]:
+        """Read the next batch and optionally align exhaustion across ranks."""
         if dataloader_iter is not self._dataloader_iter:
             self._dataloader_iter = dataloader_iter
             self._dataloader_exhausted = False
@@ -339,8 +319,166 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         """Whether the input is exhausted and its last batch has been processed."""
         return self._dataloader_exhausted and not self.batches
 
+
+class TrainPipelineSparseDist(_SparsePipelineInput):
+    """TorchEasyRec's TrainPipelineSparseDist, make backward support grad scaler."""
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        optimizer: torch.optim.Optimizer,
+        device: torch.device,
+        execute_all_batches: bool = True,
+        apply_jit: bool = False,
+        context_type: Type[TrainPipelineContext] = TrainPipelineContext,
+        # keep for backward compatibility
+        pipeline_postproc: bool = False,
+        custom_model_fwd: Optional[
+            Callable[[Optional[In]], Tuple[torch.Tensor, Out]]
+        ] = None,
+        dmp_collection_sync_interval_batches: Optional[int] = 1,
+        enqueue_batch_after_forward: bool = False,
+        check_all_workers_data_status: bool = False,
+    ) -> None:
+        super().__init__(
+            model,
+            optimizer,
+            device,
+            execute_all_batches,
+            apply_jit,
+            context_type,
+            pipeline_postproc,
+            custom_model_fwd,
+            dmp_collection_sync_interval_batches,
+            enqueue_batch_after_forward,
+        )
+        self._configure_input(check_all_workers_data_status)
+
     def _backward(self, losses: torch.Tensor) -> None:
         _pipeline_backward(losses, self._optimizer)
+
+
+class PrefetchTrainPipelineSparseDist(
+    _SparsePipelineInput, _PrefetchTrainPipelineSparseDist
+):
+    """TorchRec prefetch scheduling with TorchEasyRec loss and input semantics.
+
+    The native loop sums the loss and calls backward directly. Its custom
+    forward hook supplies the scaled loss and preserves the original output.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        device: torch.device,
+        check_all_workers_data_status: bool = False,
+    ) -> None:
+        def scaled_forward(batch: Optional[In]) -> Tuple[torch.Tensor, Out]:
+            """Scale the loss operand of the native backward."""
+            losses, output = model(batch)
+            return _training_loss(losses, optimizer), output
+
+        scale_loss = (
+            getattr(optimizer, "_grad_scaler", None) is not None
+            or getattr(optimizer, "_gradient_accumulation_steps", 0) > 1
+        )
+        super().__init__(
+            model,
+            optimizer,
+            device,
+            pipeline_postproc=False,
+            custom_model_fwd=scaled_forward if scale_loss else None,
+        )
+        self._configure_input(check_all_workers_data_status)
+        from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
+            SplitTableBatchedEmbeddingBagsCodegen,
+        )
+
+        self._split_tables = [
+            m
+            for collection in model.modules()
+            if isinstance(collection, ShardedEmbeddingModule)
+            for lookup in collection._lookups
+            for m in lookup.modules()
+            if isinstance(m, SplitTableBatchedEmbeddingBagsCodegen)
+            and m.prefetch_pipeline
+        ]
+
+    def progress(self, dataloader_iter: Iterator[In]) -> Out:
+        """Order prefetch and step-boundary readers on their CUDA streams."""
+        stream = torch.cuda.current_stream(self._device)
+        # TorchRec passes this stream to the kernel to record tensor lifetimes.
+        self._default_stream = stream
+        assert self._prefetch_stream is not None
+        self._prefetch_stream.wait_stream(stream)
+        try:
+            return super().progress(dataloader_iter)
+        finally:
+            stream.wait_stream(self._prefetch_stream)
+
+    @contextmanager
+    def pause_for_eval(self) -> Iterator[None]:
+        """Keep the next training batch pinned while eval runs its own lookups."""
+        attached = self._model_attached
+        if attached:
+            self.detach()
+        with ExitStack() as stack:
+            for cache in self._split_tables:
+                # FBGEMM forward always pops its FIFO, including under no_grad.
+                for name in ("timesteps_prefetched", "lxu_cache_locations_list"):
+                    stack.callback(setattr, cache, name, getattr(cache, name))
+                    setattr(cache, name, [])
+                if cache.lxu_cache_weights.numel():
+                    stack.enter_context(
+                        cache.register_forward_hook(_release_eval_locks)
+                    )
+            yield
+        if attached:
+            self.attach(sparse_dist=False)
+
+    def finish(self) -> None:
+        """Release queued lookups and detach the completed training pass."""
+        if not self._model_attached and not self.batches:
+            return
+        from tzrec.utils.dynamicemb_util import has_dynamicemb
+
+        if has_dynamicemb:
+            from dynamicemb.batched_dynamicemb_function import (
+                refresh_slots_after_rehash,
+                release_slot_pins,
+            )
+            from dynamicemb.dump_load import get_dynamic_emb_module
+
+            for module in get_dynamic_emb_module(self._model):
+                while module._prefetch_states:
+                    state = module._prefetch_states.popleft()
+                    state.record_stream(torch.cuda.current_stream(self._device))
+                    if state.slot_indices is not None:
+                        owner = state.slot_owner
+                        refresh_slots_after_rehash(owner._state, state)
+                        release_slot_pins(
+                            owner, state.slot_indices, state.unique_table_ids
+                        )
+                module.prefetch_stream = None
+        for cache in self._split_tables:
+            for locations in cache.lxu_cache_locations_list:
+                torch.ops.fbgemm.lxu_cache_locking_counter_decrement(
+                    cache.lxu_cache_locking_counter, locations
+                )
+            cache.lxu_cache_locations_list.clear()
+            cache.timesteps_prefetched.clear()
+            cache.prefetch_stream = None
+        if self._model_attached:
+            self.detach()
+        self.reset()
+
+
+def _release_eval_locks(cache: nn.Module, args: tuple, output: torch.Tensor) -> None:
+    """Release only the cache lines just read by an evaluation forward."""
+    torch.ops.fbgemm.lxu_cache_locking_counter_decrement(
+        cache.lxu_cache_locking_counter, cache.lxu_cache_locations
+    )
 
 
 class PredictPipelineSparseDist(_TrainPipelineSparseDist):
@@ -377,7 +515,7 @@ def create_train_pipeline(
     model: nn.Module,
     optimizer: Optional[torch.optim.Optimizer] = None,
     check_all_workers_data_status: bool = False,
-) -> Union[TrainPipelineBase, TrainPipelineSparseDist]:
+) -> Union[TrainPipelineBase, TrainPipelineSparseDist, PrefetchTrainPipelineSparseDist]:
     """Create TrainPipeline.
 
     Args:
@@ -406,6 +544,19 @@ def create_train_pipeline(
         # use TrainPipelineBase when model do not have sparse parameters.
         # pyre-ignore [6]
         return TrainPipelineBase(model, optimizer, model.device)
+    elif (
+        optimizer is not None
+        and isinstance(model, _DistributedModelParallel)
+        and model.device.type == "cuda"
+        and any(
+            table.cache_params is not None and table.cache_params.prefetch_pipeline
+            for tables in model.plan.plan.values()
+            for table in tables.values()
+        )
+    ):
+        return PrefetchTrainPipelineSparseDist(
+            model, optimizer, model.device, check_all_workers_data_status
+        )
     else:
         return TrainPipelineSparseDist(
             model,

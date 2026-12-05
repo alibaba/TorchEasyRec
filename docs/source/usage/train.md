@@ -61,6 +61,10 @@ KafkaTrain[rank-0] step=1200 cumulative_offset_deltas={'topic:1': 600}
 
 训练配置是指配置文件中的train_config，详细参考[配置参考手册](../reference.md)
 
+`train_config.pipeline_type` 默认为 `"DEFAULT"`。CUDA 训练可设为 `"PREFETCH_SPARSE_DIST"`，在当前批次反向传播前，为带 GPU 缓存的 DynamicEmb 表或静态 `fused_uvm_caching` 表预取下一批 embedding。分片计划含 RocksDB 动态表、FBGEMM `key_value` 或虚拟表时，所有 rank 回退到默认流水线。
+
+预取可能提前准入新 ID、更新分数和准入计数，或触发淘汰。Checkpoint 和增量发布可以反映这些变化。数据位点和已训练步数只随完成反向传播的批次推进。
+
 - sparse_optimizer: 稀疏参数（Embedding）的优化器和LR策略设置
 
 ```

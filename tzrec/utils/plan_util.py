@@ -31,7 +31,7 @@ from torchrec.distributed.planner.types import PlannerError, PlannerErrorType, T
 from torchrec.distributed.sharding_plan import (
     get_default_sharders as _get_default_sharders,
 )
-from torchrec.distributed.types import ModuleSharder
+from torchrec.distributed.types import ModuleSharder, PipelineType
 
 from tzrec.protos import feature_pb2
 from tzrec.utils import env_util, resource_util, rocksdb_util
@@ -48,6 +48,7 @@ def create_planner(
     global_constraints_cfg: Optional[feature_pb2.ParameterConstraints] = None,
     model: Optional[nn.Module] = None,
     rocksdb: Optional["rocksdb_util.RocksDBRuntime"] = None,
+    pipeline_type: PipelineType = PipelineType.NONE,
 ) -> EmbeddingPlannerBase:
     """Create an embedding sharding planner.
 
@@ -208,6 +209,7 @@ def create_planner(
         fqn_constraints=fqn_constraints,
         global_constraints=global_constraints,
         allow_rocksdb=allow_rocksdb,
+        pipeline_type=pipeline_type,
         rocksdb_block_size=(
             cfg.sst_block_size_bytes
             if cfg is not None and cfg.HasField("sst_block_size_bytes")

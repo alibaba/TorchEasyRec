@@ -16,9 +16,11 @@ from unittest import mock
 
 import torch
 from parameterized import param, parameterized
+from torchrec.distributed.types import CacheParams, ParameterSharding, ShardingPlan
+from torchrec.modules.embedding_modules import EmbeddingCollection
 
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
-from tzrec.utils.runtime import ShardedModelRuntime
+from tzrec.utils.runtime import ShardedModelRuntime, _configure_prefetch
 from tzrec.utils.test_util import parameterized_name_func
 
 
@@ -36,6 +38,47 @@ def _pipeline_config(
 
 class ShardedModelRuntimeTest(unittest.TestCase):
     """The runtime owns the job's manager and forwards the sharding setup."""
+
+    def test_prefetch_uses_one_schedule_for_mixed_tables(self) -> None:
+        cached = ParameterSharding(
+            "row_wise", "fused_uvm_caching", cache_params=CacheParams(load_factor=0.25)
+        )
+        plain = ParameterSharding("row_wise", "fused")
+        ssd = ParameterSharding("row_wise", "key_value")
+        tables = {"cached": cached, "plain": plain, "ssd": ssd}
+        plan = ShardingPlan({"ebc": tables})
+        model = torch.nn.Module()
+        model.ebc = torch.nn.Module()
+        _configure_prefetch(plan, model)
+        self.assertIsNone(cached.cache_params.prefetch_pipeline)
+        del tables["ssd"]
+        _configure_prefetch(plan, model)
+        self.assertTrue(cached.cache_params.prefetch_pipeline)
+        self.assertEqual(cached.cache_params.load_factor, 0.25)
+        self.assertIsNone(plain.cache_params)
+        model.ebc = EmbeddingCollection(tables=[])
+        _configure_prefetch(plan, model)
+        self.assertTrue(plain.cache_params.prefetch_pipeline)
+
+    def test_rocksdb_disables_prefetch_for_all_tables(self):
+        from types import SimpleNamespace
+
+        try:
+            from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
+        except ModuleNotFoundError:
+            self.skipTest("requires tzrec-ext RocksDB")
+        cached = ParameterSharding("row_wise", "fused_uvm_caching")
+        rocks = ParameterSharding("row_wise", "customized_kernel")
+        rocks.dynamicemb_options = SimpleNamespace(
+            caching=True, external_storage=RocksDBStorageFactory(None, "rocks")
+        )
+        model = torch.nn.Module()
+        model.ebc = torch.nn.Module()
+        _configure_prefetch(
+            ShardingPlan({"ebc": {"cached": cached, "rocks": rocks}}), model
+        )
+        self.assertIsNone(cached.cache_params)
+        self.assertIsNone(rocks.cache_params)
 
     def test_train_mode_keeps_retention_and_export_settings(self) -> None:
         config = _pipeline_config()
