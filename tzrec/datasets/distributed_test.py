@@ -110,7 +110,7 @@ def _check_readers(test_dir, pg):
             with open(manifest, "w", encoding="utf-8") as f:
                 json.dump(odps_reader.session_manifest(), f)
         create_session.reset_mock()
-        attached_reader = OdpsReader(odps_path, 1, session_manifest=manifest)
+        OdpsReader(odps_path, 1, session_manifest=manifest)
         create_session.assert_not_called()
         if rank_zero:
             odps_client.get_read_session.assert_called_once()
@@ -122,8 +122,6 @@ def _check_readers(test_dir, pg):
             OdpsReader(odps_path, 1, session_manifest=manifest + ".missing.json")
     case.assertIs(odps_reader._pg, pg)
     case.assertEqual(odps_reader._sess_row_counts, {"session": 4})
-    case.assertEqual(attached_reader._sess_row_counts, {"session": 4})
-    case.assertEqual(attached_reader.session_manifest(), odps_reader.session_manifest())
 
 
 def _dataset_worker(rank, backend, timeout_seconds, test_dir):

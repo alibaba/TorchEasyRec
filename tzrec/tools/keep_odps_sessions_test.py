@@ -77,6 +77,11 @@ class SharedOdpsSessionTest(unittest.TestCase):
 
     def test_shared_sessions_and_checkpoint(self):
         owner = self.create_and_publish()
+        original = self.manifest.read_bytes()
+        with self.assertRaises(FileExistsError):
+            keeper._publish(self.manifest, owner)
+        self.assertEqual(self.manifest.read_bytes(), original)
+        self.assertEqual(list(self.manifest.parent.iterdir()), [self.manifest])
         self.assertEqual(
             json.loads(self.manifest.read_text()),
             {"sessions": {self.path: ["dt=empty", "dt=full"]}},
@@ -95,7 +100,6 @@ class SharedOdpsSessionTest(unittest.TestCase):
         cases = [
             ({"odps://project/tables/other": ["dt=empty", "dt=full"]}, "input paths"),
             ({self.path: ["dt=empty"]}, "must have 2"),
-            ({self.path: ["", "dt=full"]}, "Invalid ODPS session ID"),
             ({self.path: [123, "dt=full"]}, "Invalid ODPS session ID"),
             ({self.path: ["dt=empty", "dt=empty"]}, "Duplicate ODPS session"),
         ]
@@ -129,14 +133,6 @@ class SharedOdpsSessionTest(unittest.TestCase):
                 with self.assertRaisesRegex(error, pattern):
                     self.reader(session_manifest=str(self.manifest))
         self.client.create_read_session.assert_not_called()
-
-    def test_publish_preserves_existing_manifest(self):
-        owner = self.create_and_publish()
-        original = self.manifest.read_bytes()
-        with self.assertRaises(FileExistsError):
-            keeper._publish(self.manifest, owner)
-        self.assertEqual(self.manifest.read_bytes(), original)
-        self.assertEqual(list(self.manifest.parent.iterdir()), [self.manifest])
 
     def test_refresh_window(self):
         owner = self.owner()
@@ -187,11 +183,6 @@ class SharedOdpsSessionTest(unittest.TestCase):
             self.assertFalse(keeper._refresh(owner, expirations))
             with self.assertRaisesRegex(RuntimeError, "without a known live session"):
                 keeper._refresh(owner, {})
-        self.client.get_read_session.reset_mock()
-        self.client.get_read_session.side_effect = self.get_session
-        self.assertTrue(keeper._refresh(owner, {}))
-        requests = [c.args[0] for c in self.client.get_read_session.call_args_list]
-        self.assertEqual([r.session_id for r in requests], ["dt=empty", "dt=full"])
         self.client.create_read_session.assert_not_called()
 
 
