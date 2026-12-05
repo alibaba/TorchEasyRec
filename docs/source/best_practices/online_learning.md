@@ -258,6 +258,30 @@ subprocess.run(cmd + ["modify", service_name, "-s", "service.json"], check=True)
 
 `model_config` 中其余参数见[模型服务](../usage/serving.md)，与线上服务保持一致即可。EAS 会滚动更新实例，滚动更新进度可在 EAS 控制台查看。
 
+## 定期导出 FeatureDB 稀疏快照（`dump_fsview`）
+
+长时间运行的流式训练任务会持续向 FeatureDB 写入增量 embedding。随着增量不断累积，EAS 实例重启或扩容时从 `ts=0` 全量拉取 FeatureDB 的冷启动耗时会逐渐变长。可以定期运行 `tzrec.tools.dump_fsview`，将 FeatureDB 中的最新稀疏参数与基线导出目录合并并固化为版本化快照，写入 `<model_dir>/sparse_fs_dump/`：
+
+```bash
+FEATUREDB_USERNAME=<FeatureDB 用户名> FEATUREDB_PASSWORD=<FeatureDB 密码> \
+torchrun --nproc-per-node=<并发进程数> \
+    -m tzrec.tools.dump_fsview \
+    --pipeline_config_path /mnt/data/online/stream.config \
+    --model_dir /mnt/data/online/daily/${bizdate}/export \
+    --edit_config_json "{\"train_config.delta_embedding_dump_config.feature_store_config.version\":\"ol_${bizdate}\"}" \
+    --keep_versions 3
+```
+
+常用参数与行为说明：
+
+- `--pipeline_config_path`：流式训练配置路径（支持本地路径与 `oss://`），从中读取 `train_config.delta_embedding_dump_config.feature_store_config`（含 `region`、`project_name`、`feature_view_name`、`version`）及量化配置 `quant_type`。
+- `--model_dir`：模型导出目录（支持本地共享目录及单机 `oss://` URI）。当存在 `<model_dir>/sparse/` 基线 NPZ 时，执行零洗牌合并（保留未更新基线行、覆盖 FeatureDB 最新行、过滤动态表删除 tombstone）；当不存在基线 `sparse/` 时，直接根据 `pipeline_config` 推导稀疏表元数据并从 FeatureDB 产出完整快照（不含依赖基线 `default_value` 的 ZCH 表）。
+- `--max_workers`：每个 rank 内并发拉取 shard / 写出 part 的线程数，默认取 `feature_store_config.max_workers`。
+- `--read_chunk_size_mb`：流式压缩、基线 score 扫描与 NPZ 合并的单个分块内存预算（单位 MiB，默认 `64`）。
+- `--keep_versions`：`sparse_fs_dump/versions/` 下保留的 `READY` 版本总数，包含本次新发布的版本（默认 `3`，设为 `0` 表示全部保留）。
+- 产物与发布协议：每个版本目录 `sparse_fs_dump/versions/<version>/` 内包含 `sparse_dynamic_embedding-*.npz`、`sparse_embeddings-00-of-01.npz`、`sparse_embedding.json`、`sparse_features.json`、`fsview_dump_meta.json`（记录 `start_ts=0` 与服务端权威 `end_ts`）以及最后写入的 `READY` 标记文件；全部校验通过后再更新 `sparse_fs_dump/current.json`（本地采用临时文件原子替换，`oss://` 直接覆盖写入）。
+- 多机运行要求：多机 `torchrun` 运行时，`--model_dir` 必须位于所有节点可见的共享文件系统（例如挂载目录）；直接使用 `oss://` URI 仅支持单机模式。
+
 ## 运维建议
 
 - Kafka 保留时长 ≥ 天级样本延迟 + 天级训练与导出耗时 + 追赶耗时 + 一天的重跑余量。
