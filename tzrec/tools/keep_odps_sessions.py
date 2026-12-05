@@ -10,11 +10,11 @@
 # limitations under the License.
 
 import argparse
-import fcntl
 import json
 import os
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Dict
 
@@ -29,6 +29,7 @@ from tzrec.datasets.odps_dataset import (
     OdpsDataset,
     OdpsReader,
     _check_shared_session,
+    _parse_table_path,
 )
 from tzrec.main import _create_features
 from tzrec.protos import data_pb2
@@ -51,21 +52,18 @@ def _expiration_time(response: TableBatchScanResponse) -> float:
 
 def _refresh(reader: OdpsReader, expirations: Dict[str, float]) -> bool:
     """Refresh due sessions and report whether the next poll should use backoff."""
-    pending = {
-        session_id: (client, rows)
-        for session_id, client, rows in reader.iter_sessions()
-    }
+    pending = dict(reader.iter_sessions())
     session_ids = list(pending)
     refreshed = 0
     for delay in (0, 5, 15, 45):
         if delay:
             time.sleep(delay)
-        for sid, (client, rows) in list(pending.items()):
+        for sid, client in list(pending.items()):
             try:
-                current = _check_shared_session(client, sid, rows)
+                current = _check_shared_session(client, sid)
                 expirations[sid] = _expiration_time(current)
                 if expirations[sid] - time.time() <= _REFRESH_WINDOW:
-                    renewed = _check_shared_session(client, sid, rows, refresh=True)
+                    renewed = _check_shared_session(client, sid, refresh=True)
                     expiration = _expiration_time(renewed)
                     if expiration <= expirations[sid]:
                         logger.warning(f"ODPS expiry did not advance for {sid}")
@@ -118,14 +116,19 @@ def main() -> None:
     """Create or resume a set of ODPS sessions on a single CPU worker."""
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("--pipeline_config_path", required=True)
-    parser.add_argument("--manifest", required=True, type=Path)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument(
+        "--output_dir",
+        type=Path,
+        help="Create sessions and publish their IDs to a new file in this directory",
+    )
+    target.add_argument(
+        "--manifest",
+        type=Path,
+        help="Keep the sessions listed in an existing manifest",
+    )
     parser.add_argument("--mode", choices=("train", "eval"), default="train")
     parser.add_argument("--input_path", help="Override the selected pipeline input")
-    parser.add_argument(
-        "--create-if-missing",
-        action="store_true",
-        help="Allow first publication; an existing manifest always takes precedence",
-    )
     args = parser.parse_args()
     if int(os.environ.get("WORLD_SIZE", 1)) != 1 or int(os.environ.get("RANK", 0)) != 0:
         parser.error("Run one worker with python, WORLD_SIZE=1 and RANK=0")
@@ -137,39 +140,38 @@ def main() -> None:
     paths = input_path.split(",")
     if not all(p.startswith("odps://") for p in paths) or len(paths) != len(set(paths)):
         parser.error("Expected distinct ODPS input paths for the selected mode")
-    path = args.manifest
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(str(path) + ".lock", "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            parser.exit(1, f"A keeper already holds the lock for {path}\n")
-        resume = path.exists()
-        if not resume and not args.create_if_missing:
-            parser.error(f"Missing {path}; use --create-if-missing for the first run")
-        features = _create_features(list(config.feature_configs), config.data_config)
-        dataset = OdpsDataset(
-            config.data_config,
-            features,
-            input_path,
-            mode=mode,
-            refresh_sessions=False,
-            session_manifest=str(path) if resume else "",
-        )
-        reader = dataset._reader
-        assert isinstance(reader, OdpsReader)
-        expirations: Dict[str, float] = {}
-        healthy = True
-        if not resume:
-            healthy = _refresh(reader, expirations)
-            _publish(path, reader)
-        session_count = sum(1 for _ in reader.iter_sessions())
-        logger.info(f"ODPS keeper ready: {path} ({session_count} sessions)")
-        while True:
-            time.sleep(
-                ODPS_READ_SESSION_REFRESH_INTERVAL if healthy else _RETRY_INTERVAL
-            )
-            healthy = _refresh(reader, expirations)
+    if args.manifest is not None:
+        path = args.manifest
+        if not path.exists():
+            parser.error(f"Missing session manifest {path}")
+        session_manifest = str(path)
+    else:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        _, table_name, _, _ = _parse_table_path(paths[0])
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
+        path = args.output_dir / f"{table_name}.{args.mode}.{timestamp}.json"
+        session_manifest = ""
+    features = _create_features(list(config.feature_configs), config.data_config)
+    dataset = OdpsDataset(
+        config.data_config,
+        features,
+        input_path,
+        mode=mode,
+        refresh_sessions=False,
+        session_manifest=session_manifest,
+    )
+    reader = dataset._reader
+    assert isinstance(reader, OdpsReader)
+    expirations: Dict[str, float] = {}
+    healthy = True
+    if args.manifest is None:
+        healthy = _refresh(reader, expirations)
+        _publish(path, reader)
+    session_count = sum(1 for _ in reader.iter_sessions())
+    logger.info(f"ODPS keeper ready: {path} ({session_count} sessions)")
+    while True:
+        time.sleep(ODPS_READ_SESSION_REFRESH_INTERVAL if healthy else _RETRY_INTERVAL)
+        healthy = _refresh(reader, expirations)
 
 
 if __name__ == "__main__":

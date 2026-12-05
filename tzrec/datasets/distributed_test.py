@@ -86,6 +86,9 @@ def _check_readers(test_dir, pg):
         session_status=SessionStatus.NORMAL,
         record_count=4,
         expiration_time=123,
+        data_schema=SimpleNamespace(
+            data_columns=[SimpleNamespace(name="x", type="bigint")]
+        ),
     )
 
     def init_client(reader):
@@ -121,6 +124,7 @@ def _check_readers(test_dir, pg):
             OdpsReader(odps_path, 1, session_manifest=manifest + ".missing.json")
     case.assertIs(odps_reader._pg, pg)
     case.assertEqual(odps_reader._sess_row_counts, {"session": 4})
+    case.assertEqual(attached_reader._sess_row_counts, {"session": 4})
     case.assertEqual(attached_reader.session_manifest(), odps_reader.session_manifest())
 
 
