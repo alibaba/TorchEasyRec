@@ -90,7 +90,7 @@ def _check_readers(test_dir, pg):
     )
 
     def init_client(reader):
-        reader._table_to_cli[odps_path] = odps_client
+        reader._input_to_cli[odps_path] = odps_client
 
     with (
         mock.patch(
@@ -101,7 +101,7 @@ def _check_readers(test_dir, pg):
             "tzrec.datasets.odps_dataset._create_read_session",
             return_value=("session", 4),
         ) as create_session,
-        mock.patch("tzrec.datasets.odps_dataset._refresh_sessions_daemon"),
+        mock.patch("tzrec.datasets.odps_dataset._keep_sessions_alive"),
     ):
         odps_reader = OdpsReader(odps_path, 1)
         manifest = os.path.join(test_dir, "odps-sessions.json")

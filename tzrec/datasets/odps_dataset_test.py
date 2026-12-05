@@ -1135,7 +1135,7 @@ class OdpsReaderClientCacheTest(unittest.TestCase):
             reader._odps_endpoint = "endpoint"
             reader._quota_name = "quota"
             reader._proj_to_o = {}
-            reader._table_to_cli = {}
+            reader._input_to_cli = {}
             with mock.patch.object(
                 odps_dataset, "_create_storage_client", side_effect=returns
             ) as m_client:
@@ -1149,7 +1149,7 @@ class OdpsReaderClientCacheTest(unittest.TestCase):
         )
         self.assertEqual(m_client.call_count, 3)
         self.assertEqual(
-            [id(reader._table_to_cli[p]) for p in reader._input_path.split(",")],
+            [id(reader._input_to_cli[p]) for p in reader._input_path.split(",")],
             [id(client) for client in clients],
         )
 
@@ -1159,8 +1159,8 @@ class OdpsReaderClientCacheTest(unittest.TestCase):
         )
         self.assertEqual(m_client.call_count, 1)
         self.assertIs(
-            reader._table_to_cli["odps://p/tables/t/dt=1"],
-            reader._table_to_cli["odps://p/tables/t/dt=2"],
+            reader._input_to_cli["odps://p/tables/t/dt=1"],
+            reader._input_to_cli["odps://p/tables/t/dt=2"],
         )
 
 
@@ -1174,7 +1174,7 @@ class OdpsRestoreSessionsTest(unittest.TestCase):
             self.input_path: [SessionRequest(session_id=f"new{i}") for i in range(3)]
         }
         reader._session_manifest = None
-        reader._table_to_cli = {self.input_path: _StubScanClient()}
+        reader._input_to_cli = {self.input_path: _StubScanClient()}
         reader._sess_row_counts = {"new0": 100, "new1": 0, "new2": 100}
         reader._sess_id_to_cli = {}
         return reader
@@ -1221,7 +1221,7 @@ class OdpsRestoreSessionsTest(unittest.TestCase):
 
     def test_restore_rejects_expired_session(self):
         reader = self._reader()
-        reader._table_to_cli[self.input_path] = _StubScanClient(
+        reader._input_to_cli[self.input_path] = _StubScanClient(
             status=SessionStatus.EXPIRED
         )
         with self.assertRaisesRegex(RuntimeError, "has expired"):

@@ -58,7 +58,7 @@ class SharedOdpsSessionTest(unittest.TestCase):
 
     def reader(self, **kwargs):
         return odps_dataset.OdpsReader(
-            self.path, 2, is_orderby_partition=True, refresh_sessions=False, **kwargs
+            self.path, 2, is_orderby_partition=True, auto_keep_alive=False, **kwargs
         )
 
     def owner(self):
@@ -68,24 +68,38 @@ class SharedOdpsSessionTest(unittest.TestCase):
 
     def create_and_publish(self):
         owner = self.owner()
-        keeper._refresh(owner, {})
+        odps_dataset._refresh_sessions(owner._sess_id_to_cli, {})
         keeper._publish(self.manifest, owner)
+        self.client.get_read_session.reset_mock()
         return owner
-
-    def write_manifest(self, sessions):
-        self.manifest.write_text(json.dumps({"sessions": sessions}))
 
     def test_shared_sessions_and_checkpoint(self):
         owner = self.create_and_publish()
+        manifest = json.loads(self.manifest.read_text())
+        self.assertEqual(manifest["version"], 1)
+        self.assertEqual(
+            manifest["scan"],
+            {
+                "endpoint": "endpoint",
+                "quota": "pay-as-you-go",
+                "order_by_partition": True,
+                "columns": [["id", "int64"]],
+            },
+        )
+        self.assertEqual(
+            manifest["sessions"],
+            {
+                self.path: [
+                    {"partitions": ["dt=empty"], "id": "dt=empty"},
+                    {"partitions": ["dt=full"], "id": "dt=full"},
+                ]
+            },
+        )
         original = self.manifest.read_bytes()
         with self.assertRaises(FileExistsError):
             keeper._publish(self.manifest, owner)
         self.assertEqual(self.manifest.read_bytes(), original)
         self.assertEqual(list(self.manifest.parent.iterdir()), [self.manifest])
-        self.assertEqual(
-            json.loads(self.manifest.read_text()),
-            {"sessions": {self.path: ["dt=empty", "dt=full"]}},
-        )
         readers = [self.reader(session_manifest=str(self.manifest)) for _ in range(2)]
         for reader in readers:
             self.assertEqual(reader.session_manifest(), owner.session_manifest())
@@ -97,22 +111,53 @@ class SharedOdpsSessionTest(unittest.TestCase):
         self.client.create_read_session.assert_not_called()
 
     def test_invalid_manifest(self):
+        self.create_and_publish()
+        manifest = json.loads(self.manifest.read_text())
         cases = [
-            ({"odps://project/tables/other": ["dt=empty", "dt=full"]}, "input paths"),
-            ({self.path: ["dt=empty"]}, "must have 2"),
-            ({self.path: [123, "dt=full"]}, "Invalid ODPS session ID"),
-            ({self.path: ["dt=empty", "dt=empty"]}, "Duplicate ODPS session"),
+            ("version", lambda m: m.__setitem__("version", 2), "version"),
+            (
+                "quota",
+                lambda m: m["scan"].__setitem__("quota", "other"),
+                "scan mismatch",
+            ),
+            (
+                "paths",
+                lambda m: m["sessions"].__setitem__(
+                    "odps://project/tables/other", m["sessions"].pop(self.path)
+                ),
+                "input paths",
+            ),
+            ("count", lambda m: m["sessions"][self.path].pop(), "must have 2"),
+            (
+                "id",
+                lambda m: m["sessions"][self.path][0].__setitem__("id", 123),
+                "Invalid ODPS session ID",
+            ),
+            (
+                "duplicate",
+                lambda m: m["sessions"][self.path][1].__setitem__(
+                    "id", m["sessions"][self.path][0]["id"]
+                ),
+                "Duplicate ODPS session",
+            ),
+            (
+                "partitions",
+                lambda m: m["sessions"][self.path].reverse(),
+                "partition mismatch",
+            ),
         ]
-        for sessions, error in cases:
-            with self.subTest(sessions=sessions):
-                self.write_manifest(sessions)
+        for name, mutate, error in cases:
+            with self.subTest(name=name):
+                case = json.loads(json.dumps(manifest))
+                mutate(case)
+                self.manifest.write_text(json.dumps(case))
                 with self.assertRaisesRegex(ValueError, error):
                     self.reader(session_manifest=str(self.manifest))
         self.client.get_read_session.assert_not_called()
         self.client.create_read_session.assert_not_called()
 
     def test_invalid_live_session(self):
-        self.write_manifest({self.path: ["dt=empty", "dt=full"]})
+        self.create_and_publish()
 
         def expired(req):
             response = self.get_session(req)
@@ -137,7 +182,7 @@ class SharedOdpsSessionTest(unittest.TestCase):
     def test_refresh_window(self):
         owner = self.owner()
         self.client.get_read_session.reset_mock()
-        self.assertTrue(keeper._refresh(owner, {}))
+        self.assertTrue(odps_dataset._refresh_sessions(owner._sess_id_to_cli, {}))
         requests = [c.args[0] for c in self.client.get_read_session.call_args_list]
         self.assertEqual([r.session_id for r in requests], ["dt=empty", "dt=full"])
         self.assertFalse(any(r.refresh for r in requests))
@@ -149,8 +194,8 @@ class SharedOdpsSessionTest(unittest.TestCase):
 
         self.client.get_read_session.reset_mock()
         self.client.get_read_session.side_effect = stuck
-        with mock.patch.object(keeper.time, "sleep"):
-            self.assertFalse(keeper._refresh(owner, {}))
+        with mock.patch.object(odps_dataset.time, "sleep"):
+            self.assertFalse(odps_dataset._refresh_sessions(owner._sess_id_to_cli, {}))
         self.client.create_read_session.assert_not_called()
 
     def test_refresh_retry(self):
@@ -169,21 +214,36 @@ class SharedOdpsSessionTest(unittest.TestCase):
             return response
 
         self.client.get_read_session.side_effect = transient
-        with mock.patch.object(keeper.time, "sleep"):
-            self.assertTrue(keeper._refresh(owner, {}))
+        with mock.patch.object(odps_dataset.time, "sleep"):
+            self.assertTrue(odps_dataset._refresh_sessions(owner._sess_id_to_cli, {}))
         self.assertEqual(attempts, ["dt=empty", "dt=full", "dt=empty"])
         self.client.create_read_session.assert_not_called()
 
     def test_refresh_failure(self):
         owner = self.owner()
         expirations = {}
-        self.assertTrue(keeper._refresh(owner, expirations))
+        self.assertTrue(
+            odps_dataset._refresh_sessions(owner._sess_id_to_cli, expirations)
+        )
         self.client.get_read_session.side_effect = ConnectionError("temporary outage")
-        with mock.patch.object(keeper.time, "sleep"):
-            self.assertFalse(keeper._refresh(owner, expirations))
+        with mock.patch.object(odps_dataset.time, "sleep"):
+            self.assertFalse(
+                odps_dataset._refresh_sessions(owner._sess_id_to_cli, expirations)
+            )
             with self.assertRaisesRegex(RuntimeError, "without a known live session"):
-                keeper._refresh(owner, {})
+                odps_dataset._refresh_sessions(owner._sess_id_to_cli, {})
         self.client.create_read_session.assert_not_called()
+
+    def test_keep_alive_stops_at_deadline(self):
+        with (
+            mock.patch.object(
+                odps_dataset, "_refresh_sessions", return_value=True
+            ) as refresh,
+            mock.patch.object(odps_dataset.time, "sleep") as sleep,
+        ):
+            odps_dataset._keep_sessions_alive({}, time.monotonic() - 1)
+        refresh.assert_called_once()
+        sleep.assert_not_called()
 
 
 class KeeperMainTest(unittest.TestCase):
@@ -195,7 +255,7 @@ class KeeperMainTest(unittest.TestCase):
             train_input_path="odps://project/tables/table/dt=1",
         )
         self.reader = mock.Mock(spec=odps_dataset.OdpsReader)
-        self.reader.iter_sessions.return_value = []
+        self.reader._sess_id_to_cli = {"session": mock.Mock()}
         for patch in (
             mock.patch.object(
                 keeper.config_util, "load_pipeline_config", return_value=self.config
@@ -206,7 +266,6 @@ class KeeperMainTest(unittest.TestCase):
                 "OdpsDataset",
                 return_value=SimpleNamespace(_reader=self.reader),
             ),
-            mock.patch.object(keeper.time, "sleep", side_effect=SystemExit),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -220,8 +279,9 @@ class KeeperMainTest(unittest.TestCase):
     def test_main_create_and_resume(self):
         base = ["--pipeline_config_path", "pipeline.config"]
         with (
-            mock.patch.object(keeper, "_refresh", return_value=True),
+            mock.patch.object(keeper, "_refresh_sessions") as refresh,
             mock.patch.object(keeper, "_publish") as publish,
+            mock.patch.object(keeper, "_keep_sessions_alive", side_effect=SystemExit),
         ):
             self._run(*base, "--output_dir", str(self.output_dir))
             path = publish.call_args.args[0]
@@ -232,6 +292,7 @@ class KeeperMainTest(unittest.TestCase):
             self.assertEqual(
                 keeper.OdpsDataset.call_args.args[2], self.config.train_input_path
             )
+            refresh.assert_called_once_with(self.reader._sess_id_to_cli, {})
             publish.reset_mock()
             path.write_text("{}")
             self._run(*base, "--manifest", str(path))

@@ -77,7 +77,7 @@ nproc-per-node: 如果是cpu训练，则设置为固定值1
 
 多个训练任务需要读取相同的 MaxCompute 数据时，可以通过独立的 Keeper 任务创建并保活 Read Session，供多个 DLC 共享。
 
-Keeper 和训练任务需使用支持该功能的 tzrec 版本，相同的 ODPS endpoint、quota、输入路径、列配置和分区读取配置，并挂载同一个 NAS。NAS 需支持硬链接，且训练任务具有 Session Manifest 的读取权限。
+Keeper 和训练任务需使用支持该功能的 tzrec 版本，相同的 ODPS endpoint、quota、输入路径、列配置和分区读取配置，并挂载同一个 NAS。NAS 需支持硬链接，且训练任务具有 Session Manifest 的读取权限。Manifest 会记录这些配置，训练任务附件时自动校验，不一致会直接报错。
 
 #### 创建 Keeper 任务
 
@@ -91,6 +91,7 @@ python -u -m tzrec.tools.keep_odps_sessions \
 
 - `--pipeline_config_path`: 训练用的配置文件路径。
 - `--output_dir`: Session Manifest 的保存目录。
+- `--duration_hours`: Keeper 最长运行小时数，默认 720（30 天）。到时停止续期并正常退出，不删除 Manifest，也不主动使 Session 失效。
 
 Keeper 自动创建并续期 Session，启动成功后输出 Manifest 文件路径：
 
