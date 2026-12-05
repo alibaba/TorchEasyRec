@@ -18,7 +18,7 @@ import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import pyarrow as pa
 import urllib3
@@ -411,14 +411,6 @@ def _reader_iter(
                 )
 
         yield read_data
-
-
-class _SessionSet(NamedTuple):
-    """Read sessions owned by one reader process."""
-
-    input_to_sess: Dict[str, List[SessionRequest]]
-    sess_row_counts: Dict[str, int]
-    sess_id_to_cli: Dict[str, StorageApiArrowClient]
 
 
 def _expiration_time(response: TableBatchScanResponse) -> float:
@@ -853,9 +845,7 @@ class OdpsReader(BaseReader):
             return [[p] for p in partitions]
         return [partitions]
 
-    def _load_session_manifest(
-        self, path: str
-    ) -> Tuple[Dict[str, List[SessionRequest]], Dict[str, int]]:
+    def _load_session_manifest(self, path: str) -> Dict[str, List[Tuple[str, int]]]:
         """Load and validate a versioned manifest, then check every session."""
         with open(path, encoding="utf-8") as f:
             manifest = json.load(f)
@@ -874,7 +864,7 @@ class OdpsReader(BaseReader):
         if not isinstance(pinned, dict) or set(pinned) != set(paths):
             raise ValueError("ODPS session manifest has incorrect input paths")
         seen = set()
-        input_to_sess: Dict[str, List[SessionRequest]] = {}
+        ids_by_path: Dict[str, List[str]] = {}
         for p in paths:
             entries = pinned[p]
             groups = self._partition_groups(p)
@@ -883,7 +873,7 @@ class OdpsReader(BaseReader):
                     f"ODPS session manifest for {p} must have {len(groups)} "
                     f"session IDs: {entries!r}"
                 )
-            requests = []
+            ids = []
             for entry, group in zip(entries, groups):
                 if not isinstance(entry, dict):
                     raise ValueError(f"Invalid ODPS session entry: {entry!r}")
@@ -895,30 +885,30 @@ class OdpsReader(BaseReader):
                 seen.add(sid)
                 if entry.get("partitions") != group:
                     raise ValueError(f"ODPS session manifest partition mismatch: {p}")
-                requests.append(SessionRequest(sid))
-            input_to_sess[p] = requests
-        row_counts: Dict[str, int] = {}
+                ids.append(sid)
+            ids_by_path[p] = ids
+        sessions: Dict[str, List[Tuple[str, int]]] = {}
         with ThreadPoolExecutor(self._init_session_threads) as executor:
             for p in paths:
-                requests = input_to_sess[p]
+                ids = ids_by_path[p]
                 responses = list(
                     executor.map(
-                        partial(_check_read_session, self._input_to_cli[p]),
-                        [request.session_id for request in requests],
+                        partial(_check_read_session, self._input_to_cli[p]), ids
                     )
                 )
-                for request, resp in zip(requests, responses):
+                sessions[p] = []
+                for sid, resp in zip(ids, responses):
                     if resp.data_schema is not None:
                         columns = [c.name for c in resp.data_schema.data_columns]
                         if set(columns) != set(self._ordered_cols):
                             raise ValueError(
-                                f"ODPS session {request.session_id} column mismatch "
+                                f"ODPS session {sid} column mismatch "
                                 f"for {p}: {columns} != {self._ordered_cols}"
                             )
-                    row_counts[request.session_id] = resp.record_count
-        return input_to_sess, row_counts
+                    sessions[p].append((sid, resp.record_count))
+        return sessions
 
-    def _attach_sessions(self, path: str) -> _SessionSet:
+    def _attach_sessions(self, path: str) -> Dict[str, List[Tuple[str, int]]]:
         """Validate once on rank zero, then broadcast the sessions and row counts."""
         message: List[Any] = [None, None]
         if self._rank == 0:
@@ -932,25 +922,17 @@ class OdpsReader(BaseReader):
             dist.broadcast_object_list(message, src=0, group=self._pg)
         if message[1] is not None:
             raise RuntimeError(f"Cannot attach ODPS sessions from {path}: {message[1]}")
-        input_to_sess, row_counts = message[0]
-        id_to_cli: Dict[str, StorageApiArrowClient] = {}
-        for p in self._input_path.split(","):
-            requests = input_to_sess[p]
-            client = self._input_to_cli[p]
-            for request in requests:
-                id_to_cli[request.session_id] = client
-            if self._rank == 0:
+        sessions = message[0]
+        if self._rank == 0:
+            for p in self._input_path.split(","):
                 logger.info(
-                    f"Attached ODPS sessions for {p}: "
-                    f"{[request.session_id for request in requests]}"
+                    f"Attached ODPS sessions for {p}: {[sid for sid, _ in sessions[p]]}"
                 )
-        return _SessionSet(input_to_sess, row_counts, id_to_cli)
+        return sessions
 
-    def _create_sessions(self) -> _SessionSet:
+    def _create_sessions(self) -> Dict[str, List[Tuple[str, int]]]:
         """Create the read sessions owned by this reader process."""
-        input_to_sess: Dict[str, List[SessionRequest]] = {}
-        row_counts: Dict[str, int] = {}
-        id_to_cli: Dict[str, StorageApiArrowClient] = {}
+        created: Dict[str, List[Tuple[str, int]]] = {}
         for input_path in self._input_path.split(","):
             client = self._input_to_cli[input_path]
             groups = self._partition_groups(input_path)
@@ -972,22 +954,22 @@ class OdpsReader(BaseReader):
                     sessions_list[i % self._world_size][i // self._world_size]
                     for i in range(len(groups))
                 ]
-            input_to_sess[input_path] = [
-                SessionRequest(session_id=sid) for sid, _ in sessions
-            ]
-            row_counts.update(sessions)
-            id_to_cli.update((sid, client) for sid, _ in sessions)
-        return _SessionSet(input_to_sess, row_counts, id_to_cli)
+            created[input_path] = sessions
+        return created
 
     def _init_session(self) -> None:
         """Create or attach the read sessions and register their metadata."""
         if self._session_manifest is not None:
-            sessions = self._attach_sessions(self._session_manifest)
+            input_to_sessions = self._attach_sessions(self._session_manifest)
         else:
-            sessions = self._create_sessions()
-        self._input_to_sess = sessions.input_to_sess
-        self._sess_row_counts = sessions.sess_row_counts
-        self._sess_id_to_cli = sessions.sess_id_to_cli
+            input_to_sessions = self._create_sessions()
+        for input_path, sessions in input_to_sessions.items():
+            client = self._input_to_cli[input_path]
+            self._input_to_sess[input_path] = [
+                SessionRequest(session_id=sid) for sid, _ in sessions
+            ]
+            self._sess_row_counts.update(sessions)
+            self._sess_id_to_cli.update((sid, client) for sid, _ in sessions)
 
     def _restore_sessions(self, checkpoint_state: Dict[str, int]) -> None:
         """Restore ODPS sessions from checkpoint state.

@@ -253,6 +253,7 @@ class KeeperMainTest(unittest.TestCase):
             data_config=SimpleNamespace(dataset_type=data_pb2.OdpsDataset),
             feature_configs=[],
             train_input_path="odps://project/tables/table/dt=1",
+            eval_input_path="odps://project/tables/table_eval/dt=1",
         )
         self.reader = mock.Mock(spec=odps_dataset.OdpsReader)
         self.reader._sess_id_to_cli = {"session": mock.Mock()}
@@ -304,3 +305,29 @@ class KeeperMainTest(unittest.TestCase):
         exc = self._run(*base, "--manifest", str(self.output_dir / "missing.json"))
         self.assertEqual(exc.code, 2)
         keeper.OdpsDataset.assert_not_called()
+
+    def test_main_uses_input_override(self):
+        overrides = (
+            ("train", "--train_input_path", "odps://project/tables/override/dt=1"),
+            ("eval", "--eval_input_path", "odps://project/tables/eval_override/dt=1"),
+        )
+        for mode, flag, override in overrides:
+            with (
+                self.subTest(mode=mode),
+                mock.patch.object(keeper, "_refresh_sessions"),
+                mock.patch.object(keeper, "_publish"),
+                mock.patch.object(
+                    keeper, "_keep_sessions_alive", side_effect=SystemExit
+                ),
+            ):
+                self._run(
+                    "--pipeline_config_path",
+                    "pipeline.config",
+                    "--mode",
+                    mode,
+                    "--output_dir",
+                    str(self.output_dir),
+                    flag,
+                    override,
+                )
+            self.assertEqual(keeper.OdpsDataset.call_args.args[2], override)

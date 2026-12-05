@@ -64,6 +64,14 @@ def main() -> None:
     )
     parser.add_argument("--mode", choices=("train", "eval"), default="train")
     parser.add_argument(
+        "--train_input_path",
+        help="Override the pipeline train input path when --mode is train",
+    )
+    parser.add_argument(
+        "--eval_input_path",
+        help="Override the pipeline eval input path when --mode is eval",
+    )
+    parser.add_argument(
         "--duration_hours",
         type=float,
         default=720,
@@ -79,7 +87,9 @@ def main() -> None:
     if config.data_config.dataset_type != data_pb2.OdpsDataset:
         parser.error("The pipeline must use OdpsDataset (MaxCompute Storage API)")
     mode = Mode[args.mode.upper()]
-    input_path = getattr(config, f"{args.mode}_input_path")
+    input_path = getattr(args, f"{args.mode}_input_path") or getattr(
+        config, f"{args.mode}_input_path"
+    )
     paths = input_path.split(",")
     if not all(p.startswith("odps://") for p in paths) or len(paths) != len(set(paths)):
         parser.error("Expected distinct ODPS input paths for the selected mode")

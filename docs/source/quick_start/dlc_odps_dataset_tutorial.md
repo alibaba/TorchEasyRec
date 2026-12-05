@@ -91,6 +91,7 @@ python -u -m tzrec.tools.keep_odps_sessions \
 
 - `--pipeline_config_path`: 训练用的配置文件路径。
 - `--output_dir`: Session Manifest 的保存目录。
+- `--train_input_path` / `--eval_input_path`: 覆盖 pipeline 配置中对应 mode 的输入路径。
 - `--duration_hours`: Keeper 最长运行小时数，默认 720（30 天）。到时停止续期并正常退出，不删除 Manifest，也不主动使 Session 失效。
 
 Keeper 自动创建并续期 Session，启动成功后输出 Manifest 文件路径：
