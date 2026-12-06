@@ -76,11 +76,11 @@ def optimize_fx_graph(
     Returns:
         An isolated, non-trainable ``torch.fx.GraphModule`` preserving
         per-module training flags (or ``gm`` unchanged if
-        ``TZREC_DISABLE_EXPORT_GRAPH_OPT=1`` or ``gm`` is not a
+        ``TZREC_ENABLE_EXPORT_GRAPH_OPT != "1"`` or ``gm`` is not a
         ``torch.fx.GraphModule``).
     """
-    if os.environ.get("TZREC_DISABLE_EXPORT_GRAPH_OPT", "0") == "1":
-        logger.info("TZREC_DISABLE_EXPORT_GRAPH_OPT=1, skipping FX graph optimization.")
+    if os.environ.get("TZREC_ENABLE_EXPORT_GRAPH_OPT", "0") != "1":
+        logger.info("TZREC_ENABLE_EXPORT_GRAPH_OPT!=1, skipping FX graph optimization.")
         return gm
     if not isinstance(gm, torch.fx.GraphModule):
         return gm

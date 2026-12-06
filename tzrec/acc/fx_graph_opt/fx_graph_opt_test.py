@@ -151,6 +151,11 @@ class FxGraphOptTest(unittest.TestCase):
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, self.test_dir, ignore_errors=True)
+        env_patcher = mock.patch.dict(
+            os.environ, {"TZREC_ENABLE_EXPORT_GRAPH_OPT": "1"}
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
 
     def test_eliminate_eval_identities_and_regroup_preservation(self) -> None:
         class RegroupModule(nn.Module):
@@ -597,12 +602,17 @@ class FxGraphOptTest(unittest.TestCase):
                 scripted({"u": u, "it": it}), u.tile(exp_ts, 1) + it
             )
 
-    def test_disable_env_var_returns_original_gm(self) -> None:
+    def test_enable_env_var_default_off_returns_original_gm(self) -> None:
         mod = _DenseTower().eval()
         gm = symbolic_trace(mod)
-        with mock.patch.dict(os.environ, {"TZREC_DISABLE_EXPORT_GRAPH_OPT": "1"}):
-            opt_gm = optimize_fx_graph(gm)
-        self.assertIs(opt_gm, gm)
+        env_without = {
+            k: v for k, v in os.environ.items() if k != "TZREC_ENABLE_EXPORT_GRAPH_OPT"
+        }
+        with mock.patch.dict(os.environ, env_without, clear=True):
+            self.assertIs(optimize_fx_graph(gm), gm)
+        with mock.patch.dict(os.environ, {"TZREC_ENABLE_EXPORT_GRAPH_OPT": "0"}):
+            self.assertIs(optimize_fx_graph(gm), gm)
+        self.assertIsNot(optimize_fx_graph(gm), gm)
         self.assertIs(optimize_fx_graph(cast(Any, mod)), mod)
 
     def test_context_encapsulation_pass_counts_and_anchor_qualnames(self) -> None:
