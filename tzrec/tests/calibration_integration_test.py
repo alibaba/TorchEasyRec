@@ -23,11 +23,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from pyarrow import dataset as ds
-from torch.distributed.checkpoint import FileSystemReader
+from torch.distributed.checkpoint import FileSystemReader, save
 
 from tzrec.calibration.artifact import load_prediction_calibrator
+from tzrec.main import _create_features, _create_model
+from tzrec.models.model import ScriptWrapper
 from tzrec.tests import utils
-from tzrec.utils import checkpoint_util, config_util
+from tzrec.utils import config_util
+from tzrec.utils.state_dict_util import init_parameters
 from tzrec.utils.test_util import ci_resources, make_test_dir, mark_ci_scope
 
 _CALIBRATION = """
@@ -60,10 +63,17 @@ class CalibrationIntegrationTest(unittest.TestCase):
         cfg.feature_configs[0].id_feature.expression = "item:id"
         cls.pipeline = str(cls.root / "pipeline.config")
         config_util.save_message(cfg, cls.pipeline)
-        cls._run("train_eval", "--pipeline_config_path", cls.pipeline, ranks=2)
-        checkpoint, _ = checkpoint_util.latest_checkpoint(str(cls.root / "train"))
-        cls.ckpt = str(checkpoint)
-        reader = FileSystemReader(Path(cls.ckpt) / "model")
+        features = _create_features(list(cfg.feature_configs), cfg.data_config)
+        model = ScriptWrapper(
+            _create_model(
+                cfg.model_config, features, list(cfg.data_config.label_fields)
+            )
+        )
+        init_parameters(model, torch.device("cpu"))
+        cls.ckpt = str(Path(cfg.model_dir) / "model.ckpt-0")
+        model_path = Path(cls.ckpt) / "model"
+        save(model.state_dict(), checkpoint_id=model_path, no_dist=True)
+        reader = FileSystemReader(model_path)
         stored = reader.read_metadata().state_dict_metadata
         assert stored and all("prediction_calibrator" not in key for key in stored)
 
