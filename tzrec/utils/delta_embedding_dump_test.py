@@ -3090,13 +3090,13 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         torch.cuda.is_available() and _HAS_EVICTED_ITEM_MODE, "requires DynamicEmb CUDA"
     )
     @mark_ci_scope("gpu")
-    def test_final_dump_includes_evictions_from_checkpoint(self):
+    def test_final_dump_includes_evictions_before_checkpoint(self):
         from dynamicemb import DynamicEmbScoreStrategy, DynamicEmbTableOptions
         from dynamicemb.batched_dynamicemb_tables import (
             BatchedDynamicEmbeddingTablesV2,
             encode_checkpoint_file_path,
         )
-        from dynamicemb.key_value_table import _find_keys, store_to_flat
+        from dynamicemb.state.key_index_ops import _find_keys
         from fbgemm_gpu.split_embedding_configs import EmbOptimType
 
         device = torch.device("cuda", torch.cuda.current_device())
@@ -3134,14 +3134,13 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         module.pop_evicted_keys()
 
         fresh = torch.arange(10000, 10512, device=device)
+        fresh_tids = torch.zeros_like(fresh)
+        values = torch.full((512, 8), 3.0, device=device)
+        module.tables.set_score(3)
+        module.tables.insert(fresh, fresh_tids, values, torch.full_like(fresh, 3))
         module.cache.set_score(3)
-        slots = module.cache.insert_and_evict(fresh, torch.zeros_like(fresh))[0]
-        store_to_flat(
-            module.cache._state,
-            slots,
-            torch.zeros_like(fresh),
-            torch.full((512, 8), 3.0, device=device),
-        )
+        slots = module.cache.insert_and_evict(fresh, fresh_tids)[0]
+        module.cache._state.buffers.store_from_padded(slots, fresh_tids, values)
         output_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, output_dir)
         dumper = DeltaEmbeddingDumper(

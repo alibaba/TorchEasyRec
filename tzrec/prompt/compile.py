@@ -31,6 +31,7 @@ from tzrec.prompt.types import (
     ProjectionPlan,
     PromptPlan,
     ResolvedSidSpace,
+    ResponseType,
     Segment,
     SlotSeg,
     Static,
@@ -364,6 +365,35 @@ def _special_id(tok: Tokenizer, candidates: Sequence[str]) -> int:
     )
 
 
+def _resolve_response_type(cfg: PromptConfig) -> ResponseType:
+    """Resolve and validate the response token semantics.
+
+    ``response_max_length`` is the only ceiling a token response has, so it is
+    required under TOKEN_IDS and meaningless under SID_CODES, whose width the
+    codebook fixes.
+    """
+    if cfg.response_type == "TOKEN_IDS":
+        if cfg.response_max_length <= 0:
+            raise ValueError(
+                "prompt_config.response_type TOKEN_IDS requires "
+                "response_max_length > 0; it bounds the supervised span and is "
+                "the only ceiling a token response has."
+            )
+        return ResponseType.TOKEN_IDS
+    if cfg.response_type != "SID_CODES":
+        raise ValueError(
+            "prompt_config.response_type must be SID_CODES or TOKEN_IDS, got "
+            f"{cfg.response_type!r}."
+        )
+    if cfg.response_max_length > 0:
+        raise ValueError(
+            "prompt_config.response_max_length is only meaningful when "
+            "response_type is TOKEN_IDS; a SID_CODES response is exactly "
+            "sid_space.num_levels positions wide."
+        )
+    return ResponseType.SID_CODES
+
+
 def compile_prompt(
     cfg: PromptConfig,
     features: Sequence[BaseFeature],
@@ -384,6 +414,8 @@ def compile_prompt(
     """
     features_by_name = {feature.name: feature for feature in features}
     declared_slots_by_name = {slot.name: slot for slot in cfg.slots}
+
+    response_type = _resolve_response_type(cfg)
 
     body_runs, body_names = _split_template(cfg.prompt)
     resp_runs, resp_names = _split_template(cfg.response or "")
@@ -422,8 +454,8 @@ def compile_prompt(
         if name in response_slot_names and len(slot.feature_names) != 1:
             raise ValueError(
                 f"response slot [{name}] names {list(slot.feature_names)}; a "
-                f"response is one label field, because it compiles to one SID "
-                f"item and the loss window is sized from that."
+                f"response is one label field, because it compiles to one "
+                f"supervised span."
             )
         members[name] = (
             []
@@ -464,6 +496,16 @@ def compile_prompt(
         fill_mode = fill_modes_by_slot_name[name]
         if fill_mode is FillMode.INLINE and name not in response_slot_names:
             _check_inline_member(members[name][0], cfg, sid_space)
+        if name in response_slot_names:
+            if response_type is ResponseType.TOKEN_IDS:
+                width = Width(WidthKind.BOUNDED, int(cfg.response_max_length))
+                id_shift = 0
+            else:
+                width = Width(WidthKind.STATIC, sid_space.num_levels)
+                id_shift = sid_space.base_vocab_size
+        else:
+            width = _slot_width(members[name], group_type, fill_mode)
+            id_shift = _id_shift(members[name], fill_mode, sid_space.base_vocab_size)
         segs[name] = SlotSeg(
             slot_id=slot_ids[name],
             name=name,
@@ -473,12 +515,8 @@ def compile_prompt(
                 ".sequence" if group_type == FeatureGroupType.JAGGED_SEQUENCE else ""
             ),
             fill=fill_mode,
-            width=(
-                Width(WidthKind.STATIC, sid_space.num_levels)
-                if name in response_slot_names
-                else _slot_width(members[name], group_type, fill_mode)
-            ),
-            id_shift=_id_shift(members[name], fill_mode, sid_space.base_vocab_size),
+            width=width,
+            id_shift=id_shift,
         )
 
     body = _build_template_segments(body_runs, body_names, segs, tok)
@@ -497,9 +535,9 @@ def compile_prompt(
         max_length=int(cfg.max_length),
         max_total_length=_max_total_length(body + response),
         max_holes=_max_holes(projected),
-        logits_suffix_len=_suffix_keep(response),
         static_prefix_len=_static_prefix_len(body),
         projected_slots=projected,
+        response_type=response_type,
     )
     _validate(plan)
 
@@ -595,14 +633,6 @@ def _max_holes(projected: Sequence[SlotSeg]) -> int:
     return total
 
 
-def _suffix_keep(response: Sequence[Segment]) -> Optional[int]:
-    """Upper bound on the supervised window, or None when unbounded."""
-    total = _max_total_length(response)
-    # HF shifts logits by one, so the window opens one column before the first
-    # supervised label.
-    return None if total is None else total + 1
-
-
 def _static_prefix_len(segments: Sequence[Segment]) -> int:
     """Leading positions that are request-invariant: static runs only."""
     total = 0
@@ -645,10 +675,20 @@ def _validate(plan: PromptPlan) -> None:
     if not plan.response_segments:
         raise ValueError(
             "prompt_config.response is required: it defines the supervised "
-            "span, and without it the loss window collapses to one ignored "
-            "position and the loss is nan. Inference drops the response by "
-            "mode, so a predict-only run keeps it declared."
+            "span, and without it the batch has no supervised token. Inference "
+            "drops the response by mode, so a predict-only run keeps it "
+            "declared."
         )
+    if plan.response_type is ResponseType.SID_CODES:
+        single_slot = len(plan.response_segments) == 1 and isinstance(
+            plan.response_segments[0], SlotSeg
+        )
+        if not single_slot:
+            raise ValueError(
+                "a SID_CODES response must be exactly one label-slot "
+                "placeholder and no static text; set response_type TOKEN_IDS "
+                "to supervise a mixed response."
+            )
     if plan.static_prefix_len == 0:
         logger.warning(
             "static_prefix_len is 0: no leading run of the prompt is "

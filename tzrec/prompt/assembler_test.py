@@ -102,7 +102,6 @@ def _plan(segments, response=()) -> PromptPlan:
         max_length=0,
         max_total_length=None,
         max_holes=0,
-        logits_suffix_len=None,
         static_prefix_len=0,
         projected_slots=projected,
     )
@@ -233,7 +232,7 @@ class PromptAssemblerTest(unittest.TestCase):
 
         The row stays in the packed stream -- dropping it would desync the
         batch's features from its ids -- so the walk zeroes its response length
-        instead, which masks every column of its window downstream.
+        instead, which masks the row's response downstream.
         """
         asm = _asm(
             (_slot("hist", FillMode.INLINE),),

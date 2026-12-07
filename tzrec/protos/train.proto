@@ -207,6 +207,11 @@ message RocksDBConfig {
     // Data-block allowance in bytes for this rank's block cache. The planner
     // adds the estimated SST metadata capacity.
     optional uint64 block_cache_data_bytes_per_rank = 16 [default = 1073741824];
+    // Enable MILP-planned host DDR row caching for RocksDB-backed tables.
+    optional bool enable_row_cache = 17 [default = false];
+    // Probability of admitting a revisited cold key into a full row-cache
+    // bucket during training writeback. Must be in [0, 1].
+    optional double row_cache_admit_prob = 18 [default = 0.0625];
 }
 
 message TrainConfig {
@@ -222,7 +227,8 @@ message TrainConfig {
     optional uint32 save_checkpoints_steps = 5 [default = 1000];
     // checkpoint to restore parameters from
     optional string fine_tune_checkpoint = 6;
-    // checkpoint to restore parameters mapping, each line is {param name in current model}\\t{param name in old ckpt}
+    // Each line maps a current fully qualified key to a checkpoint key,
+    // separated by whitespace. Map weights, optimizer slots and gradients separately.
     optional string fine_tune_ckpt_param_map = 7;
     // the frequency the loss and lr will be logged during training
     optional uint32 log_step_count_steps = 8 [default = 100];

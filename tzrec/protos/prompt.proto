@@ -34,6 +34,16 @@ message PromptConfig {
     // Reserves a position filled by a projected slot. Materialized only when
     // at least one slot is PROJECTED.
     optional string sentinel_token = 7 [default = "<|pg_hole|>"];
+
+    // Response token semantics: "SID_CODES" or "TOKEN_IDS". SID_CODES trains
+    // one offset-SID answer item; TOKEN_IDS trains an arbitrary-length
+    // autoregressive token sequence.
+    optional string response_type = 8 [default = "SID_CODES"];
+
+    // Required when response_type == TOKEN_IDS (must be > 0); illegal when
+    // response_type == SID_CODES. Checked at compile time against max_length
+    // and again at collation time against each row.
+    optional uint32 response_max_length = 9 [default = 0];
 }
 
 message PromptSlot {
