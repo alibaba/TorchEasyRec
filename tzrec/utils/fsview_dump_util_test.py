@@ -447,6 +447,69 @@ def _run_distributed_oss_worker(
         dump_fsview(config_path, oss_model_uri, keep_versions=1)
 
 
+def _run_distributed_overlap_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    config_path: str,
+    model_dir: str,
+    tmpdir_path: str,
+) -> None:
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["TMPDIR"] = tmpdir_path
+    shards = {
+        0: [
+            _make_arrow_batch(
+                ["ebc.embedding_bags.stat_tbl", "ebc.embedding_bags.dyn_a"],
+                [1, 2],
+                np.array([[9.0, 9.0, 9.0, 9.0], [21.0, 21.0, 21.0, 21.0]], np.float32),
+                scores=[None, 210],
+            ),
+            _make_arrow_batch(
+                ["ec.embeddings.dyn_b"],
+                [100],
+                np.array([[0.0, 0.0]], np.float32),
+                scores=[0],
+            ),
+        ],
+        1: [
+            _make_arrow_batch(
+                ["ebc.embedding_bags.dyn_a", "ebc.embedding_bags.dyn_a"],
+                [2, 4],
+                np.array([[22.0, 22.0, 22.0, 22.0], [0.0, 0.0, 0.0, 0.0]], np.float32),
+                scores=[220, 0],
+            ),
+            _make_arrow_batch(
+                ["ec.embeddings.dyn_b"],
+                [200],
+                np.array([[200.0, 200.0]], np.float32),
+                scores=[20],
+            ),
+        ],
+        2: [
+            _make_arrow_batch(
+                ["ebc.embedding_bags.dyn_a"],
+                [9],
+                np.array([[99.0, 99.0, 99.0, 99.0]], np.float32),
+                scores=[990],
+            )
+        ],
+    }
+    view = _FakeDynamicEmbeddingView(
+        shards,
+        embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
+        additional_fields={"score": "INT64"},
+        server_now_ms=777_777,
+    )
+    with mock.patch.object(
+        fsview_dump_util, "_open_feature_view", return_value=(view, "score")
+    ):
+        dump_fsview(config_path, model_dir, keep_versions=0)
+
+
 def _run_distributed_worker(
     rank: int,
     world_size: int,
@@ -2380,6 +2443,82 @@ class FsviewDumpUtilTest(unittest.TestCase):
             )
         }
         self.assertEqual(by_key, {1: 10, 2: 220, 3: 30, 4: 40, 5: 50, 9: 990})
+
+    def test_multi_rank_baseline_merge_parity_and_mmap_cleanup(self) -> None:
+        single_dir = os.path.join(self.test_dir, "model_single_parity")
+        dist_dir = os.path.join(self.test_dir, "model_dist_parity")
+        _create_fp32_baseline(single_dir)
+        _create_fp32_baseline(dist_dir)
+        cfg_single = os.path.join(self.test_dir, "pipeline_single_parity.config")
+        cfg_dist = os.path.join(self.test_dir, "pipeline_dist_parity.config")
+        _write_pipeline_config(cfg_single)
+        _write_pipeline_config(cfg_dist)
+
+        custom_tmp = os.path.join(self.test_dir, "custom_tmp")
+        os.makedirs(custom_tmp, exist_ok=True)
+        port = _find_free_port()
+
+        # Run single-rank baseline merge on the exact same shard fixtures.
+        _run_distributed_overlap_worker(0, 1, port, cfg_single, single_dir, custom_tmp)
+        self.assertEqual(os.listdir(custom_tmp), [])
+
+        # Run 2-rank baseline merge with shared mmap delta_keys.
+        port2 = _find_free_port()
+        torch.multiprocessing.spawn(
+            _run_distributed_overlap_worker,
+            args=(2, port2, cfg_dist, dist_dir, custom_tmp),
+            nprocs=2,
+            join=True,
+        )
+        self.assertEqual(os.listdir(custom_tmp), [])
+
+        with open(os.path.join(single_dir, SPARSE_FS_DUMP_DIR, CURRENT_JSON)) as fs:
+            cur_s = json.load(fs)
+        with open(os.path.join(dist_dir, SPARSE_FS_DUMP_DIR, CURRENT_JSON)) as fd:
+            cur_d = json.load(fd)
+        v_s = os.path.join(
+            single_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, cur_s["version"]
+        )
+        v_d = os.path.join(dist_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, cur_d["version"])
+
+        dyn_s = _collect_dynamic_entries(v_s)
+        dyn_d = _collect_dynamic_entries(v_d)
+        self.assertEqual(set(dyn_s.keys()), set(dyn_d.keys()))
+        for table in dyn_s:
+            map_s = {
+                int(k): (v, int(sc))
+                for k, v, sc in zip(
+                    dyn_s[table]["keys"], dyn_s[table]["values"], dyn_s[table]["scores"]
+                )
+            }
+            map_d = {
+                int(k): (v, int(sc))
+                for k, v, sc in zip(
+                    dyn_d[table]["keys"], dyn_d[table]["values"], dyn_d[table]["scores"]
+                )
+            }
+            self.assertEqual(set(map_s.keys()), set(map_d.keys()))
+            for k in map_s:
+                np.testing.assert_allclose(map_s[k][0], map_d[k][0])
+                self.assertEqual(map_s[k][1], map_d[k][1])
+
+        # Key 2 updated in shards 0 and 1 across ranks -> shard 1 wins ([22..], 220).
+        dyn_a_map = {
+            int(k): int(sc)
+            for k, sc in zip(
+                dyn_d["ebc.embedding_bags.dyn_a"]["keys"],
+                dyn_d["ebc.embedding_bags.dyn_a"]["scores"],
+            )
+        }
+        self.assertEqual(dyn_a_map, {1: 10, 2: 220, 3: 30, 5: 50, 9: 990})
+        dyn_b_map = {
+            int(k): int(sc)
+            for k, sc in zip(
+                dyn_d["ec.embeddings.dyn_b"]["keys"],
+                dyn_d["ec.embeddings.dyn_b"]["scores"],
+            )
+        }
+        self.assertEqual(dyn_b_map, {200: 20})
 
 
 if __name__ == "__main__":

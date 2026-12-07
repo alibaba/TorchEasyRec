@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import tempfile
 import threading
 import time
@@ -97,10 +98,10 @@ class _TableSpec:
 
 @dataclass(frozen=True)
 class _DynamicShardStats:
-    """Per-shard, per-table surviving row count and touched keys."""
+    """Per-shard, per-table surviving and touched key counts."""
 
     live_rows: int
-    touched_keys: np.ndarray
+    touched_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -1268,7 +1269,7 @@ def _compact_dynamic_shard(
     raw_tombs_path = os.path.join(shard_dir, f"{spec.index}.tombs")
     raw_scores_path = os.path.join(shard_dir, f"{spec.index}.scores")
     if not os.path.exists(raw_keys_path) or os.path.getsize(raw_keys_path) == 0:
-        return _DynamicShardStats(live_rows=0, touched_keys=np.empty(0, dtype=np.int64))
+        return _DynamicShardStats(live_rows=0, touched_count=0)
 
     raw_keys = np.fromfile(raw_keys_path, dtype=np.int64)
     num_raw = len(raw_keys)
@@ -1279,7 +1280,12 @@ def _compact_dynamic_shard(
             f"{num_raw} rows, got {len(raw_tombs)}"
         )
     uniq_keys, dedup_pos = _dedup_last_positions(raw_keys)
-    touched_keys = uniq_keys if need_touched_keys else np.empty(0, dtype=np.int64)
+    touched_count = 0
+    if need_touched_keys and len(uniq_keys) > 0:
+        touched_path = os.path.join(shard_dir, f"{spec.index}.touched.keys")
+        np.ascontiguousarray(uniq_keys, dtype=np.int64).tofile(touched_path)
+        touched_count = int(len(uniq_keys))
+    del uniq_keys
     live_pos = dedup_pos[raw_tombs[dedup_pos] == 0]
 
     live_keys_path = os.path.join(shard_dir, f"{spec.index}.live.keys")
@@ -1340,7 +1346,7 @@ def _compact_dynamic_shard(
     for path in (raw_keys_path, raw_values_path, raw_tombs_path, raw_scores_path):
         if os.path.exists(path):
             os.remove(path)
-    return _DynamicShardStats(live_rows=live_rows, touched_keys=touched_keys)
+    return _DynamicShardStats(live_rows=live_rows, touched_count=touched_count)
 
 
 def _read_static_shard_updates(
@@ -1790,31 +1796,202 @@ def _merge_sorted_unique_int64(arrays: Sequence[np.ndarray]) -> np.ndarray:
     non_empty = [a for a in arrays if len(a) > 0]
     if not non_empty:
         return np.empty(0, dtype=np.int64)
-    if len(non_empty) == 1:
-        return np.unique(non_empty[0])
-    return np.unique(np.concatenate(non_empty))
+    buf = (
+        np.array(non_empty[0], dtype=np.int64, copy=True)
+        if len(non_empty) == 1
+        else np.ascontiguousarray(np.concatenate(non_empty), dtype=np.int64)
+    )
+    buf.sort(kind="stable")
+    if len(buf) > 1 and bool(np.any(buf[1:] == buf[:-1])):
+        keep = np.empty(len(buf), dtype=bool)
+        keep[0] = True
+        keep[1:] = buf[1:] != buf[:-1]
+        return np.ascontiguousarray(buf[keep], dtype=np.int64)
+    return buf
 
 
-def _gather_global_delta_keys(
-    local_keys: np.ndarray, world_size: int, rank: int
-) -> np.ndarray:
-    """Gather and deduplicate touched int64 keys across all ranks."""
+@contextlib.contextmanager
+def _shared_delta_keys_dir(
+    rank: int, world_size: int
+) -> Iterator[Tuple[str, bool, bool]]:
+    """Provide a host-shared mmap directory and cleanup for delta keys."""
     if world_size <= 1:
-        return local_keys
-    local_tensor = torch.from_numpy(np.ascontiguousarray(local_keys, dtype=np.int64))
-    local_len = torch.tensor([local_tensor.numel()], dtype=torch.int64)
-    all_lens = [torch.zeros(1, dtype=torch.int64) for _ in range(world_size)]
-    dist.all_gather(all_lens, local_len)
+        delta_dir = tempfile.mkdtemp(prefix="tzrec_dump_delta_")
+        try:
+            yield delta_dir, True, False
+        finally:
+            shutil.rmtree(delta_dir, ignore_errors=True)
+        return
 
-    parts: List[np.ndarray] = []
-    for src_rank in range(world_size):
-        n = int(all_lens[src_rank].item())
-        if n == 0:
+    host = socket.gethostname()
+    rank0_dir = tempfile.mkdtemp(prefix="tzrec_dump_delta_") if rank == 0 else ""
+    bcast: List[Any] = [host, rank0_dir]
+    dist.broadcast_object_list(bcast, src=0)
+    rank0_host, rank0_dir = str(bcast[0]), str(bcast[1])
+
+    peer_info: List[Any] = [None] * world_size
+    dist.all_gather_object(
+        peer_info, (rank, host, host == rank0_host and os.path.isdir(rank0_dir))
+    )
+    all_share_rank0 = all(bool(info[2]) for info in peer_info)
+    has_remote_nodes = not all_share_rank0
+
+    if all_share_rank0:
+        node_dir = rank0_dir
+        is_node_writer = rank == 0
+    else:
+        rank0_peers = {int(info[0]) for info in peer_info if info[2]}
+        remote_hosts = sorted(
+            {str(info[1]) for info in peer_info if int(info[0]) not in rank0_peers}
+        )
+        node_dirs: Dict[str, str] = {}
+        node_writers: Dict[str, int] = {}
+        for r_host in remote_hosts:
+            peers = sorted(
+                int(info[0])
+                for info in peer_info
+                if str(info[1]) == r_host and int(info[0]) not in rank0_peers
+            )
+            writer = peers[0]
+            node_writers[r_host] = writer
+            local_dir = (
+                tempfile.mkdtemp(prefix="tzrec_dump_delta_") if rank == writer else ""
+            )
+            w_bcast: List[Any] = [local_dir]
+            dist.broadcast_object_list(w_bcast, src=writer)
+            node_dirs[r_host] = str(w_bcast[0])
+        if rank in rank0_peers:
+            node_dir = rank0_dir
+            is_node_writer = rank == 0
+        else:
+            node_dir = node_dirs[host]
+            is_node_writer = rank == node_writers[host]
+
+    failed = False
+    try:
+        yield node_dir, is_node_writer, has_remote_nodes
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if not failed and dist.is_initialized():
+            dist.barrier()
+        if is_node_writer and node_dir:
+            shutil.rmtree(node_dir, ignore_errors=True)
+
+
+def _build_shared_delta_keys(
+    dynamic_specs: Sequence[_TableSpec],
+    shard_dyn_stats: Mapping[int, Mapping[str, _DynamicShardStats]],
+    tmp_root: str,
+    delta_dir: str,
+    is_node_writer: bool,
+    has_remote_nodes: bool,
+    world_size: int,
+    rank: int,
+) -> Dict[str, Tuple[str, int]]:
+    """Build deduplicated sorted delta-key mmap files one table at a time."""
+    counts: List[int] = []
+    sorted_shards = sorted(shard_dyn_stats)
+    for spec in dynamic_specs:
+        local_parts: List[np.ndarray] = []
+        for shard_id in sorted_shards:
+            if shard_dyn_stats[shard_id][spec.name].touched_count <= 0:
+                continue
+            touched_path = os.path.join(
+                tmp_root, f"shard_{shard_id}", f"{spec.index}.touched.keys"
+            )
+            if os.path.exists(touched_path):
+                arr = np.fromfile(touched_path, dtype=np.int64)
+                os.remove(touched_path)
+                if len(arr) > 0:
+                    local_parts.append(arr)
+        local_keys = _merge_sorted_unique_int64(local_parts)
+        del local_parts
+
+        if world_size <= 1:
+            cnt = int(len(local_keys))
+            if cnt > 0:
+                local_keys.tofile(os.path.join(delta_dir, f"{spec.index}.delta.keys"))
+            del local_keys
+            counts.append(cnt)
             continue
-        buf = local_tensor if rank == src_rank else torch.empty(n, dtype=torch.int64)
-        dist.broadcast(buf, src=src_rank)
-        parts.append(buf.numpy().copy())
-    return _merge_sorted_unique_int64(parts)
+
+        local_len = torch.tensor([len(local_keys)], dtype=torch.int64)
+        all_lens_t = [torch.zeros(1, dtype=torch.int64) for _ in range(world_size)]
+        dist.all_gather(all_lens_t, local_len)
+        all_lens = [int(t.item()) for t in all_lens_t]
+        total_len = sum(all_lens)
+        if total_len == 0:
+            del local_keys
+            if rank == 0:
+                counts.append(0)
+            continue
+
+        merged = np.empty(0, dtype=np.int64)
+        if rank == 0:
+            buf = np.empty(total_len, dtype=np.int64)
+            offset = all_lens[0]
+            if offset > 0:
+                buf[:offset] = local_keys
+            del local_keys
+            for src_rank in range(1, world_size):
+                remote_n = all_lens[src_rank]
+                if remote_n == 0:
+                    continue
+                dist.recv(
+                    torch.from_numpy(buf[offset : offset + remote_n]), src=src_rank
+                )
+                offset += remote_n
+            buf.sort(kind="stable")
+            if len(buf) > 1 and bool(np.any(buf[1:] == buf[:-1])):
+                keep = np.empty(len(buf), dtype=bool)
+                keep[0] = True
+                keep[1:] = buf[1:] != buf[:-1]
+                merged = np.ascontiguousarray(buf[keep], dtype=np.int64)
+                del keep
+            else:
+                merged = buf
+            del buf
+            merged.tofile(os.path.join(delta_dir, f"{spec.index}.delta.keys"))
+            merged_len = int(len(merged))
+            counts.append(merged_len)
+        else:
+            if len(local_keys) > 0:
+                dist.send(
+                    torch.from_numpy(np.ascontiguousarray(local_keys, dtype=np.int64)),
+                    dst=0,
+                )
+            del local_keys
+            merged_len = 0
+
+        if has_remote_nodes:
+            len_t = torch.tensor([merged_len], dtype=torch.int64)
+            dist.broadcast(len_t, src=0)
+            merged_len = int(len_t.item())
+            if rank != 0:
+                merged = np.empty(merged_len, dtype=np.int64)
+            dist.broadcast(torch.from_numpy(merged), src=0)
+            if rank != 0 and is_node_writer and merged_len > 0:
+                merged.tofile(os.path.join(delta_dir, f"{spec.index}.delta.keys"))
+
+        del merged
+
+    if world_size > 1:
+        if rank != 0:
+            counts = [0] * len(dynamic_specs)
+        bcast_counts: List[Any] = [counts]
+        dist.broadcast_object_list(bcast_counts, src=0)
+        counts = [int(c) for c in bcast_counts[0]]
+        dist.barrier()
+
+    return {
+        spec.name: (
+            os.path.join(delta_dir, f"{spec.index}.delta.keys") if cnt > 0 else "",
+            cnt,
+        )
+        for spec, cnt in zip(dynamic_specs, counts)
+    }
 
 
 def _gather_static_updates_to_rank0(
@@ -1958,6 +2135,7 @@ def _iter_filtered_base_and_live(
     chunk_rows: int,
     fill_when_missing: bool = False,
     missing_fill_value: int = 0,
+    unlink_live: bool = False,
 ) -> Iterator[np.ndarray]:
     """Yield filtered baseline chunks followed by live FeatureDB chunks."""
     row_cols = trailing_shape[0] if trailing_shape else 1
@@ -1979,21 +2157,25 @@ def _iter_filtered_base_and_live(
 
     if live_rows > 0:
         if live_file_path is not None and os.path.exists(live_file_path):
-            with open(live_file_path, "rb") as f:
-                remaining = live_rows
-                while remaining > 0:
-                    cur = min(chunk_rows, remaining)
-                    raw = f.read(cur * row_bytes)
-                    if len(raw) != cur * row_bytes:
-                        raise ValueError(
-                            f"Truncated live file {live_file_path}: expected "
-                            f"{cur * row_bytes} bytes, got {len(raw)}"
-                        )
-                    arr = np.frombuffer(raw, dtype=dtype)
-                    if trailing_shape:
-                        arr = arr.reshape((cur,) + trailing_shape)
-                    yield np.ascontiguousarray(arr)
-                    remaining -= cur
+            try:
+                with open(live_file_path, "rb") as f:
+                    remaining = live_rows
+                    while remaining > 0:
+                        cur = min(chunk_rows, remaining)
+                        raw = f.read(cur * row_bytes)
+                        if len(raw) != cur * row_bytes:
+                            raise ValueError(
+                                f"Truncated live file {live_file_path}: expected "
+                                f"{cur * row_bytes} bytes, got {len(raw)}"
+                            )
+                        arr = np.frombuffer(raw, dtype=dtype)
+                        if trailing_shape:
+                            arr = arr.reshape((cur,) + trailing_shape)
+                        yield np.ascontiguousarray(arr)
+                        remaining -= cur
+            finally:
+                if unlink_live and os.path.exists(live_file_path):
+                    os.remove(live_file_path)
         elif fill_when_missing:
             yield from _iter_fill_chunks(
                 live_rows, dtype, missing_fill_value, chunk_rows, trailing_shape
@@ -2002,6 +2184,133 @@ def _iter_filtered_base_and_live(
             raise FileNotFoundError(
                 f"Missing live shard data file {live_file_path} for {live_rows} rows"
             )
+    elif unlink_live and live_file_path is not None and os.path.exists(live_file_path):
+        os.remove(live_file_path)
+
+
+def _iter_merged_dynamic_part_entries(
+    part_idx: int,
+    base_zf: Optional[zipfile.ZipFile],
+    dynamic_specs: Sequence[_TableSpec],
+    delta_key_files: Mapping[str, Tuple[str, int]],
+    shard_stats: Mapping[str, _DynamicShardStats],
+    shard_dir: Optional[str],
+    has_score: bool,
+    default_live_scores: Mapping[str, int],
+    default_values: Mapping[str, np.ndarray],
+    read_chunk_bytes: int,
+    part_rows_out: Dict[str, int],
+) -> Iterator[Tuple[str, Any]]:
+    """Yield merged baseline and FeatureDB entries one table at a time."""
+    for spec in dynamic_specs:
+        chunk_rows = max(1, read_chunk_bytes // max(1, 8 + spec.row_bytes))
+        if base_zf is not None:
+            delta_path, delta_count = delta_key_files[spec.name]
+            delta_keys: np.ndarray = (
+                np.memmap(delta_path, dtype=np.int64, mode="r", shape=(delta_count,))
+                if delta_count > 0
+                else np.empty(0, dtype=np.int64)
+            )
+            try:
+                mask_chunks = [
+                    _compute_keep_mask(chunk, delta_keys)
+                    for chunk in npz_util.iter_npz_entry(
+                        base_zf, spec.key_name, chunk_rows
+                    )
+                ]
+            finally:
+                del delta_keys
+            if not mask_chunks:
+                keep_mask = np.empty(0, dtype=bool)
+            elif len(mask_chunks) == 1:
+                keep_mask = mask_chunks[0]
+            else:
+                keep_mask = np.concatenate(mask_chunks)
+            kept_base_rows = int(np.count_nonzero(keep_mask))
+            del mask_chunks
+        else:
+            keep_mask = np.empty(0, dtype=bool)
+            kept_base_rows = 0
+
+        live_rows = shard_stats[spec.name].live_rows if spec.name in shard_stats else 0
+        part_rows = kept_base_rows + live_rows
+        part_rows_out[spec.name] = part_rows
+
+        live_keys_path = (
+            os.path.join(shard_dir, f"{spec.index}.live.keys")
+            if shard_dir is not None
+            else None
+        )
+        live_values_path = (
+            os.path.join(shard_dir, f"{spec.index}.live.values")
+            if shard_dir is not None
+            else None
+        )
+        live_scores_path = (
+            os.path.join(shard_dir, f"{spec.index}.live.scores")
+            if shard_dir is not None and has_score
+            else None
+        )
+
+        yield (
+            spec.key_name,
+            npz_util.StreamingArray(
+                np.dtype(np.int64),
+                (part_rows,),
+                _iter_filtered_base_and_live(
+                    base_zf,
+                    spec.key_name,
+                    keep_mask,
+                    live_keys_path,
+                    live_rows,
+                    np.dtype(np.int64),
+                    (),
+                    chunk_rows,
+                    unlink_live=True,
+                ),
+            ),
+        )
+        yield (
+            spec.value_name,
+            npz_util.StreamingArray(
+                spec.storage_dtype,
+                (part_rows, spec.row_cols),
+                _iter_filtered_base_and_live(
+                    base_zf,
+                    spec.value_name,
+                    keep_mask,
+                    live_values_path,
+                    live_rows,
+                    spec.storage_dtype,
+                    (spec.row_cols,),
+                    chunk_rows,
+                    unlink_live=True,
+                ),
+            ),
+        )
+        yield (
+            spec.score_name,
+            npz_util.StreamingArray(
+                np.dtype(np.int64),
+                (part_rows,),
+                _iter_filtered_base_and_live(
+                    base_zf,
+                    spec.score_name,
+                    keep_mask,
+                    live_scores_path,
+                    live_rows,
+                    np.dtype(np.int64),
+                    (),
+                    chunk_rows,
+                    fill_when_missing=not has_score,
+                    missing_fill_value=default_live_scores.get(spec.name, 1),
+                    unlink_live=True,
+                ),
+            ),
+        )
+        if part_idx == 0 and spec.default_value_name:
+            yield spec.default_value_name, default_values[spec.default_value_name]
+        del keep_mask
 
 
 def _write_merged_dynamic_part(
@@ -2010,7 +2319,7 @@ def _write_merged_dynamic_part(
     version_dir: str,
     base_dynamic_path: Optional[str],
     dynamic_specs: Sequence[_TableSpec],
-    delta_keys_by_table: Mapping[str, np.ndarray],
+    delta_key_files: Mapping[str, Tuple[str, int]],
     shard_stats: Mapping[str, _DynamicShardStats],
     shard_dir: Optional[str],
     has_score: bool,
@@ -2031,101 +2340,23 @@ def _write_merged_dynamic_part(
         else None
     )
     try:
-        arrays: Dict[str, Any] = {}
-        for spec in dynamic_specs:
-            chunk_rows = max(1, read_chunk_bytes // max(1, 8 + spec.row_bytes))
-            if base_zf is not None:
-                delta_keys = delta_keys_by_table[spec.name]
-                mask_chunks = [
-                    _compute_keep_mask(chunk, delta_keys)
-                    for chunk in npz_util.iter_npz_entry(
-                        base_zf, spec.key_name, chunk_rows
-                    )
-                ]
-                if not mask_chunks:
-                    keep_mask = np.empty(0, dtype=bool)
-                elif len(mask_chunks) == 1:
-                    keep_mask = mask_chunks[0]
-                else:
-                    keep_mask = np.concatenate(mask_chunks)
-                kept_base_rows = int(np.count_nonzero(keep_mask))
-                del mask_chunks
-            else:
-                keep_mask = np.empty(0, dtype=bool)
-                kept_base_rows = 0
-
-            live_rows = (
-                shard_stats[spec.name].live_rows if spec.name in shard_stats else 0
-            )
-            part_rows = kept_base_rows + live_rows
-            part_rows_by_table[spec.name] = part_rows
-
-            live_keys_path = (
-                os.path.join(shard_dir, f"{spec.index}.live.keys")
-                if shard_dir is not None
-                else None
-            )
-            live_values_path = (
-                os.path.join(shard_dir, f"{spec.index}.live.values")
-                if shard_dir is not None
-                else None
-            )
-            live_scores_path = (
-                os.path.join(shard_dir, f"{spec.index}.live.scores")
-                if shard_dir is not None and has_score
-                else None
-            )
-
-            arrays[spec.key_name] = npz_util.StreamingArray(
-                np.dtype(np.int64),
-                (part_rows,),
-                _iter_filtered_base_and_live(
-                    base_zf,
-                    spec.key_name,
-                    keep_mask,
-                    live_keys_path,
-                    live_rows,
-                    np.dtype(np.int64),
-                    (),
-                    chunk_rows,
-                ),
-            )
-            arrays[spec.value_name] = npz_util.StreamingArray(
-                spec.storage_dtype,
-                (part_rows, spec.row_cols),
-                _iter_filtered_base_and_live(
-                    base_zf,
-                    spec.value_name,
-                    keep_mask,
-                    live_values_path,
-                    live_rows,
-                    spec.storage_dtype,
-                    (spec.row_cols,),
-                    chunk_rows,
-                ),
-            )
-            arrays[spec.score_name] = npz_util.StreamingArray(
-                np.dtype(np.int64),
-                (part_rows,),
-                _iter_filtered_base_and_live(
-                    base_zf,
-                    spec.score_name,
-                    keep_mask,
-                    live_scores_path,
-                    live_rows,
-                    np.dtype(np.int64),
-                    (),
-                    chunk_rows,
-                    fill_when_missing=not has_score,
-                    missing_fill_value=default_live_scores.get(spec.name, 1),
-                ),
-            )
-            if part_idx == 0 and spec.default_value_name:
-                arrays[spec.default_value_name] = default_values[
-                    spec.default_value_name
-                ]
-
-        npz_util.savez_streaming(out_path, arrays, atomic=False)
+        npz_util.savez_streaming(
+            out_path,
+            _iter_merged_dynamic_part_entries(
+                part_idx=part_idx,
+                base_zf=base_zf,
+                dynamic_specs=dynamic_specs,
+                delta_key_files=delta_key_files,
+                shard_stats=shard_stats,
+                shard_dir=shard_dir,
+                has_score=has_score,
+                default_live_scores=default_live_scores,
+                default_values=default_values,
+                read_chunk_bytes=read_chunk_bytes,
+                part_rows_out=part_rows_by_table,
+            ),
+            atomic=False,
+        )
     finally:
         if base_zf is not None:
             base_zf.close()
@@ -2781,22 +3012,6 @@ def dump_fsview(
                                         local_table_rows[name] += cnt
                                     static_updates_by_shard[shard_id] = static_upd
 
-                    # Sync touched dynamic keys globally only when filtering a
-                    # baseline NPZ snapshot; full-FS dumps stream dynamic NPZs
-                    # directly during shard pull.
-                    delta_keys_by_table: Dict[str, np.ndarray] = {}
-                    if has_baseline:
-                        for spec in dynamic_specs:
-                            local_keys = _merge_sorted_unique_int64(
-                                [
-                                    shard_dyn_stats[s][spec.name].touched_keys
-                                    for s in sorted(shard_dyn_stats)
-                                ]
-                            )
-                            delta_keys_by_table[spec.name] = _gather_global_delta_keys(
-                                local_keys, world_size, rank
-                            )
-
                     # Gather static updates onto rank 0 preserving shard order.
                     local_static_updates: Dict[str, _StaticShardUpdates] = {}
                     for spec in static_specs:
@@ -2825,43 +3040,62 @@ def dump_fsview(
                     gathered_static = _gather_static_updates_to_rank0(
                         local_static_updates, static_specs, world_size, rank
                     )
+                    del local_static_updates, static_updates_by_shard
 
-                    if has_baseline and my_parts and dynamic_specs:
-                        default_values = (
-                            _load_default_value_arrays(
-                                base_dynamic_files, dynamic_specs
+                    if has_baseline and dynamic_specs:
+                        with _shared_delta_keys_dir(rank, world_size) as (
+                            delta_dir,
+                            is_delta_writer,
+                            has_remote_delta_nodes,
+                        ):
+                            delta_key_files = _build_shared_delta_keys(
+                                dynamic_specs=dynamic_specs,
+                                shard_dyn_stats=shard_dyn_stats,
+                                tmp_root=tmp_root,
+                                delta_dir=delta_dir,
+                                is_node_writer=is_delta_writer,
+                                has_remote_nodes=has_remote_delta_nodes,
+                                world_size=world_size,
+                                rank=rank,
                             )
-                            if rank == 0 and 0 in my_parts
-                            else {}
-                        )
-                        part_pool_size = min(effective_workers, len(my_parts))
-                        with ThreadPoolExecutor(max_workers=part_pool_size) as pool:
-                            part_futures = [
-                                pool.submit(
-                                    _write_merged_dynamic_part,
-                                    part_idx,
-                                    num_output_parts,
-                                    version_dir,
-                                    base_dynamic_files[part_idx]
-                                    if part_idx < len(base_dynamic_files)
-                                    else None,
-                                    dynamic_specs,
-                                    delta_keys_by_table,
-                                    shard_dyn_stats.get(part_idx, {}),
-                                    os.path.join(tmp_root, f"shard_{part_idx}")
-                                    if part_idx in shard_dyn_stats
-                                    else None,
-                                    has_score,
-                                    default_live_scores,
-                                    default_values,
-                                    read_chunk_bytes,
+                            if my_parts:
+                                default_values = (
+                                    _load_default_value_arrays(
+                                        base_dynamic_files, dynamic_specs
+                                    )
+                                    if rank == 0 and 0 in my_parts
+                                    else {}
                                 )
-                                for part_idx in my_parts
-                            ]
-                            for fut in part_futures:
-                                part_rows = fut.result()
-                                for name, cnt in part_rows.items():
-                                    local_table_rows[name] += cnt
+                                part_pool_size = min(effective_workers, len(my_parts))
+                                with ThreadPoolExecutor(
+                                    max_workers=part_pool_size
+                                ) as pool:
+                                    part_futures = [
+                                        pool.submit(
+                                            _write_merged_dynamic_part,
+                                            part_idx,
+                                            num_output_parts,
+                                            version_dir,
+                                            base_dynamic_files[part_idx]
+                                            if part_idx < len(base_dynamic_files)
+                                            else None,
+                                            dynamic_specs,
+                                            delta_key_files,
+                                            shard_dyn_stats.get(part_idx, {}),
+                                            os.path.join(tmp_root, f"shard_{part_idx}")
+                                            if part_idx in shard_dyn_stats
+                                            else None,
+                                            has_score,
+                                            default_live_scores,
+                                            default_values,
+                                            read_chunk_bytes,
+                                        )
+                                        for part_idx in my_parts
+                                    ]
+                                    for fut in part_futures:
+                                        part_rows = fut.result()
+                                        for name, cnt in part_rows.items():
+                                            local_table_rows[name] += cnt
 
                     if rank == 0:
                         _write_merged_static_npz(
