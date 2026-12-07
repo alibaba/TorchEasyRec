@@ -351,6 +351,102 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+class _LocalBackedRemoteFS:
+    def _map(self, uri: str) -> str:
+        rel = uri[len(self.prefix) :]
+        return os.path.join(self.root, rel)
+
+    def __init__(
+        self, root: str, prefix: str, record_dir: Optional[str] = None
+    ) -> None:
+        self.root = root
+        self.prefix = prefix
+        self.record_dir = record_dir
+
+    def exists(self, uri: str) -> bool:
+        return os.path.exists(self._map(uri))
+
+    def ls(self, uri: str, detail: bool = False) -> List[str]:
+        p = self._map(uri)
+        return [f"{uri.rstrip('/')}/{name}" for name in sorted(os.listdir(p))]
+
+    def makedirs(self, uri: str, exist_ok: bool = False) -> None:
+        os.makedirs(self._map(uri), exist_ok=exist_ok)
+
+    def open(self, uri: str, mode: str = "rb") -> Any:
+        p = self._map(uri)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        if self.record_dir and "w" in mode:
+            rank = os.environ.get("RANK", "0")
+            rec_path = os.path.join(self.record_dir, f"rank_{rank}.log")
+            with open(rec_path, "a") as rf:
+                rf.write(os.path.basename(p) + "\n")
+        return open(p, mode)
+
+    def rm(self, uri: str, recursive: bool = False) -> None:
+        p = self._map(uri)
+        if recursive and os.path.isdir(p):
+            shutil.rmtree(p)
+        else:
+            os.remove(p)
+
+
+def _run_distributed_oss_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    config_path: str,
+    oss_root: str,
+    oss_model_uri: str,
+    record_dir: str,
+) -> None:
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["LOCAL_WORLD_SIZE"] = str(world_size)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    fake_fs = _LocalBackedRemoteFS(oss_root, "oss://par-bucket/", record_dir=record_dir)
+
+    def _fake_url_to_fs(path: str) -> Any:
+        if isinstance(path, str) and path.startswith("oss://par-bucket/"):
+            return fake_fs, path
+        return None, path
+
+    shards = {
+        0: [
+            _make_arrow_batch(
+                ["ebc.embedding_bags.stat_tbl", "ebc.embedding_bags.dyn_a"],
+                [1, 2],
+                np.array([[9.0, 9.0, 9.0, 9.0], [22.0, 22.0, 22.0, 22.0]], np.float32),
+                scores=[None, 220],
+            )
+        ],
+        1: [
+            _make_arrow_batch(
+                ["ebc.embedding_bags.dyn_a"],
+                [9],
+                np.array([[99.0, 99.0, 99.0, 99.0]], np.float32),
+                scores=[990],
+            )
+        ],
+    }
+    view = _FakeDynamicEmbeddingView(
+        shards,
+        embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
+        additional_fields={"score": "INT64"},
+        server_now_ms=654_000,
+    )
+    with (
+        mock.patch.object(
+            fsview_dump_util.filesystem_util, "url_to_fs", side_effect=_fake_url_to_fs
+        ),
+        mock.patch.object(
+            fsview_dump_util, "_open_feature_view", return_value=(view, "score")
+        ),
+    ):
+        dump_fsview(config_path, oss_model_uri, keep_versions=1)
+
+
 def _run_distributed_worker(
     rank: int,
     world_size: int,
@@ -2233,6 +2329,57 @@ class FsviewDumpUtilTest(unittest.TestCase):
             self.assertTrue(atomic_flags)
             self.assertTrue(all(flag is False for flag in atomic_flags))
             self.assertFalse(any(dst.endswith(".npz") for dst in replace_dsts))
+
+    def test_multi_rank_oss_parallel_publish(self) -> None:
+        oss_model_backing = os.path.join(self.test_dir, "par_oss_model")
+        _create_fp32_baseline(oss_model_backing)
+        cfg_dir = os.path.join(self.test_dir, "par_oss_cfg")
+        os.makedirs(cfg_dir, exist_ok=True)
+        config_path = os.path.join(cfg_dir, "pipeline.config")
+        _write_pipeline_config(config_path)
+        record_dir = os.path.join(self.test_dir, "oss_upload_records")
+        os.makedirs(record_dir, exist_ok=True)
+
+        port = _find_free_port()
+        torch.multiprocessing.spawn(
+            _run_distributed_oss_worker,
+            args=(
+                2,
+                port,
+                config_path,
+                self.test_dir,
+                "oss://par-bucket/par_oss_model",
+                record_dir,
+            ),
+            nprocs=2,
+            join=True,
+        )
+
+        # Both ranks must participate in uploading version artifacts before READY.
+        with open(os.path.join(record_dir, "rank_0.log")) as f0:
+            r0_files = [line.strip() for line in f0 if line.strip()]
+        with open(os.path.join(record_dir, "rank_1.log")) as f1:
+            r1_files = [line.strip() for line in f1 if line.strip()]
+        self.assertGreater(len(r1_files), 0)
+        self.assertIn(READY_FILE, r0_files)
+        self.assertIn(CURRENT_JSON, r0_files)
+        self.assertNotIn(READY_FILE, r1_files)
+
+        dump_root = os.path.join(oss_model_backing, SPARSE_FS_DUMP_DIR)
+        with open(os.path.join(dump_root, CURRENT_JSON)) as f:
+            cur = json.load(f)
+        self.assertEqual(cur["end_ts"], 654_000)
+        vdir = os.path.join(dump_root, VERSIONS_DIR, cur["version"])
+        self.assertTrue(os.path.isfile(os.path.join(vdir, READY_FILE)))
+        merged = _collect_dynamic_entries(vdir)
+        by_key = {
+            int(k): int(s)
+            for k, s in zip(
+                merged["ebc.embedding_bags.dyn_a"]["keys"],
+                merged["ebc.embedding_bags.dyn_a"]["scores"],
+            )
+        }
+        self.assertEqual(by_key, {1: 10, 2: 220, 3: 30, 4: 40, 5: 50, 9: 990})
 
 
 if __name__ == "__main__":

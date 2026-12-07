@@ -35,6 +35,8 @@ from typing import Any, BinaryIO, Iterable, Iterator, Mapping, Tuple, Union
 
 import numpy as np
 
+_DEFAULT_WRITE_BUFFER_BYTES = 8 * 1024 * 1024
+
 
 @dataclass
 class StreamingArray:
@@ -142,6 +144,7 @@ def savez_streaming(
     arrays: Union[Mapping[str, Any], Iterable[Tuple[str, Any]]],
     *,
     atomic: bool = True,
+    buffer_size: int = _DEFAULT_WRITE_BUFFER_BYTES,
 ) -> None:
     """Write *arrays* (name -> array-like) to *path* as an npz, fully streaming.
 
@@ -168,13 +171,17 @@ def savez_streaming(
             suffix, it is appended.
         atomic: If True (default), stage via ``<path>.part.<uuid>`` and
             ``os.replace``; if False, open and write *path* directly.
+        buffer_size: Output file write buffer size in bytes (defaults to 8 MiB
+            to coalesce writes across FUSE / OSS mounts).
     """
+    if buffer_size <= 0:
+        raise ValueError("buffer_size must be > 0")
     items = arrays.items() if isinstance(arrays, Mapping) else arrays
     target = f"{path}.part.{uuid.uuid4().hex}" if atomic else path
     # "xb" creates the target file exclusively, never over an existing path
     # or symlink, so it is always owned by this writer; only after it exists
     # may failure cleanup unlink it.
-    raw = open(target, "xb")
+    raw = open(target, "xb", buffering=buffer_size)
     try:
         with raw:
             fp = _Unseekable(raw)

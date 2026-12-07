@@ -301,6 +301,18 @@ class NpzUtilTest(unittest.TestCase):
         self.assertFalse(os.path.exists(fail_path))
         self.assertEqual(glob.glob(f"{fail_path}.part.*"), [])
 
+    def test_custom_buffer_size_and_validation(self):
+        arr = np.arange(20, dtype=np.float32).reshape(5, 4)
+        for buf_bytes in (1024, 16 * 1024 * 1024):
+            path = self._path(f"buf_{buf_bytes}.npz")
+            npz_util.savez_streaming(path, {"a": arr}, buffer_size=buf_bytes)
+            with np.load(path) as loaded:
+                np.testing.assert_allclose(loaded["a"], arr)
+        with self.assertRaisesRegex(ValueError, "buffer_size"):
+            npz_util.savez_streaming(
+                self._path("bad_buf.npz"), {"a": arr}, buffer_size=0
+            )
+
     def _central_directory_read(self, path):
         """Read every entry locating it through the central directory only.
 

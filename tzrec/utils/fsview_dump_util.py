@@ -62,6 +62,7 @@ FEATURE_STORE_SCORE_FIELDS = ("score", "scores")
 _DEFAULT_READ_TIMEOUT_SECS = 600
 _DEFAULT_READ_CHUNK_SIZE_MB = 64
 _BYTES_PER_MIB = 1024 * 1024
+_REMOTE_COPY_BUFFER_BYTES = 8 * _BYTES_PER_MIB
 _DEFAULT_KEEP_VERSIONS = 3
 _STALE_INCOMPLETE_VERSION_SECS = 3600
 _VERSION_TIME_FORMAT = "%Y%m%d%H%M%S"
@@ -2311,13 +2312,112 @@ def _load_pipeline_config_any(pipeline_config_path: str) -> Any:
         return config_util.load_pipeline_config(tf.name)
 
 
+@dataclass(frozen=True)
+class _RemotePublishContext:
+    """Remote storage state needed for parallel upload and publish."""
+
+    fs: Any
+    stage_dir: str
+    remote_versions: str
+    remote_current: str
+    keep_versions: int
+
+
+def _upload_remote_file(fs: Any, local_path: str, remote_path: str) -> None:
+    """Upload one local file to *remote_path* using a large copy buffer."""
+    with open(local_path, "rb", buffering=_REMOTE_COPY_BUFFER_BYTES) as lf:
+        with fs.open(remote_path, "wb") as rf:
+            shutil.copyfileobj(lf, rf, length=_REMOTE_COPY_BUFFER_BYTES)
+
+
+def _publish_remote_version(
+    remote_ctx: _RemotePublishContext,
+    dump_version: str,
+    result_payload: Optional[Mapping[str, Any]],
+    effective_workers: int,
+    world_size: int,
+    rank: int,
+) -> None:
+    """Upload staged version artifacts in parallel across ranks and publish."""
+    local_ver_dir = os.path.join(
+        remote_ctx.stage_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, dump_version
+    )
+    remote_ver_dir = f"{remote_ctx.remote_versions}/{dump_version}"
+
+    if rank == 0:
+        remote_ctx.fs.makedirs(remote_ver_dir, exist_ok=True)
+        payload_names = [
+            name
+            for name in sorted(os.listdir(local_ver_dir))
+            if name != READY_FILE and os.path.isfile(os.path.join(local_ver_dir, name))
+        ]
+    else:
+        payload_names = []
+
+    if world_size > 1:
+        bcast_names: List[Any] = [payload_names]
+        dist.broadcast_object_list(bcast_names, src=0)
+        payload_names = list(bcast_names[0])
+
+    # Upload NPZ and JSON payloads striped across ranks/threads before READY so
+    # all ranks share remote bandwidth while keeping readers gated on READY.
+    my_names = payload_names[rank::world_size]
+    if my_names:
+        upload_workers = min(effective_workers, len(my_names))
+        with ThreadPoolExecutor(max_workers=upload_workers) as pool:
+            futures = [
+                pool.submit(
+                    _upload_remote_file,
+                    remote_ctx.fs,
+                    os.path.join(local_ver_dir, name),
+                    f"{remote_ver_dir}/{name}",
+                )
+                for name in my_names
+            ]
+            for fut in futures:
+                fut.result()
+
+    if world_size > 1:
+        dist.barrier()
+
+    if rank != 0:
+        return
+
+    with remote_ctx.fs.open(f"{remote_ver_dir}/{READY_FILE}", "wb") as rf:
+        rf.write(b"")
+    if result_payload is not None:
+        with remote_ctx.fs.open(remote_ctx.remote_current, "wb") as cf:
+            cf.write((json.dumps(result_payload, indent=2) + "\n").encode("utf-8"))
+
+    if remote_ctx.keep_versions > 0 and remote_ctx.fs.exists(
+        remote_ctx.remote_versions
+    ):
+        ready_remote: List[str] = []
+        for entry in sorted(remote_ctx.fs.ls(remote_ctx.remote_versions, detail=False)):
+            vname = os.path.basename(entry.rstrip("/"))
+            if not vname or _is_temp_artifact_name(vname):
+                continue
+            if remote_ctx.fs.exists(
+                f"{remote_ctx.remote_versions}/{vname}/{READY_FILE}"
+            ):
+                ready_remote.append(vname)
+        if len(ready_remote) > remote_ctx.keep_versions:
+            for old_ver in ready_remote[: -remote_ctx.keep_versions]:
+                if old_ver == dump_version:
+                    continue
+                with contextlib.suppress(Exception):
+                    remote_ctx.fs.rm(
+                        f"{remote_ctx.remote_versions}/{old_ver}", recursive=True
+                    )
+
+
 @contextlib.contextmanager
 def _resolve_working_model_dir(
     model_dir: str,
     rank: int,
     world_size: int,
     keep_versions: int,
-) -> Iterator[Tuple[str, List[str], Any]]:
+) -> Iterator[Tuple[str, List[str], Optional[_RemotePublishContext]]]:
     """Provide a local POSIX working model_dir, staging oss:// URIs when needed."""
     fs, _ = filesystem_util.url_to_fs(model_dir)
     if fs is None:
@@ -2354,7 +2454,7 @@ def _resolve_working_model_dir(
                     found_any = True
                     with fs.open(remote_meta, "rb") as rf:
                         with open(os.path.join(stage_dir, meta_name), "wb") as wf:
-                            shutil.copyfileobj(rf, wf)
+                            shutil.copyfileobj(rf, wf, length=_REMOTE_COPY_BUFFER_BYTES)
             if not found_any:
                 raise FileNotFoundError(
                     f"Remote model_dir does not exist: {remote_root}"
@@ -2373,13 +2473,13 @@ def _resolve_working_model_dir(
                     )
                     with fs.open(src_uri, "rb") as rf:
                         with open(os.path.join(local_sparse, base_name), "wb") as wf:
-                            shutil.copyfileobj(rf, wf)
+                            shutil.copyfileobj(rf, wf, length=_REMOTE_COPY_BUFFER_BYTES)
             if fs.exists(remote_current):
                 local_dump_root = os.path.join(stage_dir, SPARSE_FS_DUMP_DIR)
                 os.makedirs(local_dump_root, exist_ok=True)
                 with fs.open(remote_current, "rb") as rf:
                     with open(os.path.join(local_dump_root, CURRENT_JSON), "wb") as wf:
-                        shutil.copyfileobj(rf, wf)
+                        shutil.copyfileobj(rf, wf, length=_REMOTE_COPY_BUFFER_BYTES)
             if fs.exists(remote_versions):
                 remote_existing = sorted(
                     os.path.basename(p.rstrip("/"))
@@ -2395,44 +2495,16 @@ def _resolve_working_model_dir(
         dist.broadcast_object_list(bcast, src=0)
         stage_dir = str(bcast[0])
 
-    def _publish_remote(dump_version: str, payload: Mapping[str, Any]) -> None:
-        """Upload staged version artifacts, READY, and current.json to remote FS."""
-        local_ver_dir = os.path.join(
-            stage_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, dump_version
-        )
-        remote_ver_dir = f"{remote_versions}/{dump_version}"
-        fs.makedirs(remote_ver_dir, exist_ok=True)
-        # Upload data and metadata before READY so remote readers never see READY
-        # ahead of the NPZ payloads.
-        entries = sorted(os.listdir(local_ver_dir))
-        ordered = [n for n in entries if n != READY_FILE] + [READY_FILE]
-        for name in ordered:
-            local_file = os.path.join(local_ver_dir, name)
-            if not os.path.isfile(local_file):
-                continue
-            with open(local_file, "rb") as lf:
-                with fs.open(f"{remote_ver_dir}/{name}", "wb") as rf:
-                    shutil.copyfileobj(lf, rf)
-        with fs.open(remote_current, "wb") as cf:
-            cf.write((json.dumps(payload, indent=2) + "\n").encode("utf-8"))
-        if keep_versions > 0 and fs.exists(remote_versions):
-            ready_remote: List[str] = []
-            for entry in sorted(fs.ls(remote_versions, detail=False)):
-                vname = os.path.basename(entry.rstrip("/"))
-                if not vname or _is_temp_artifact_name(vname):
-                    continue
-                if fs.exists(f"{remote_versions}/{vname}/{READY_FILE}"):
-                    ready_remote.append(vname)
-            if len(ready_remote) > keep_versions:
-                for old_ver in ready_remote[:-keep_versions]:
-                    if old_ver == dump_version:
-                        continue
-                    with contextlib.suppress(Exception):
-                        fs.rm(f"{remote_versions}/{old_ver}", recursive=True)
-
+    remote_ctx = _RemotePublishContext(
+        fs=fs,
+        stage_dir=stage_dir,
+        remote_versions=remote_versions,
+        remote_current=remote_current,
+        keep_versions=keep_versions,
+    )
     failed = False
     try:
-        yield stage_dir, remote_existing, _publish_remote
+        yield stage_dir, remote_existing, remote_ctx
     except BaseException:
         failed = True
         raise
@@ -2531,7 +2603,7 @@ def dump_fsview(
         with _resolve_working_model_dir(model_dir, rank, world_size, keep_versions) as (
             working_model_dir,
             remote_existing_versions,
-            remote_publisher,
+            remote_ctx,
         ):
             (
                 base_emb_meta,
@@ -2860,9 +2932,6 @@ def dump_fsview(
                         _atomic_write_json(
                             os.path.join(version_dir, META_JSON), dump_meta, indent=2
                         )
-                        _atomic_write_text(os.path.join(version_dir, READY_FILE), "")
-                        published_ready = True
-
                         result_payload = {
                             "version": dump_version,
                             "end_ts": int(end_ts),
@@ -2871,10 +2940,22 @@ def dump_fsview(
                             "has_score": bool(has_score),
                             "created_at": dumped_at,
                         }
+
+                    if remote_ctx is not None:
+                        _publish_remote_version(
+                            remote_ctx=remote_ctx,
+                            dump_version=dump_version,
+                            result_payload=result_payload,
+                            effective_workers=effective_workers,
+                            world_size=world_size,
+                            rank=rank,
+                        )
+                    if rank == 0:
+                        _atomic_write_text(os.path.join(version_dir, READY_FILE), "")
+                        published_ready = True
+                        assert result_payload is not None
                         _atomic_write_json(current_path, result_payload, indent=2)
-                        if remote_publisher is not None:
-                            remote_publisher(dump_version, result_payload)
-                        else:
+                        if remote_ctx is None:
                             _prune_old_versions(
                                 dump_root,
                                 versions_root,
