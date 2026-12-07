@@ -1219,6 +1219,304 @@ class RocksDBTableTest(unittest.TestCase):
         finally:
             session.close()
 
+    def test_harmonic_effective_bandwidth_three_tier_ordering(self):
+        try:
+            from tzrec_ext.rocksdb import BackendConfig
+            from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
+        except ModuleNotFoundError as e:
+            self.skipTest(f"tzrec_ext.rocksdb.storage needs {e.name}")
+
+        from types import SimpleNamespace
+
+        from dynamicemb import DynamicEmbTableOptions
+        from torchrec.distributed.planner.types import Shard, Storage, Topology
+
+        topology = Topology(
+            world_size=1,
+            compute_device="cuda",
+            hbm_mem_bw=1000.0,
+            hbm_to_ddr_mem_bw=40.0,
+            ssd_mem_bw=1.2,
+        )
+        rows = 100_000
+
+        def _make_option(
+            *, caching, ratio, row_cache_ratio=0.0, rocksdb=False, stats=None
+        ):
+            external_storage = (
+                RocksDBStorageFactory(BackendConfig(0, 0, 0, 0), "t")
+                if rocksdb
+                else None
+            )
+            dynamicemb_options = DynamicEmbTableOptions(
+                max_capacity=rows,
+                caching=caching,
+                external_storage=external_storage,
+            )
+            table_storage = DynamicEmbTableStorage(
+                resident_rows=int(rows * ratio),
+                backing_rows=rows,
+                local_hbm_for_values=0,
+                storage=Storage(0, 0, 0),
+                row_cache_bytes=int(row_cache_ratio * rows * 64),
+                row_cache_ratio=row_cache_ratio,
+            )
+            return SimpleNamespace(
+                dynamicemb_options=dynamicemb_options,
+                cache_params=SimpleNamespace(stats=stats) if stats else None,
+                cache_load_factor=ratio,
+                dynamicemb_storage=table_storage,
+                shards=[Shard(size=[rows, 8], offset=[0, 0])],
+            )
+
+        hbm_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            _make_option(caching=False, ratio=1.0), topology
+        )
+        host_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            _make_option(caching=False, ratio=0.0), topology
+        )
+        hybrid_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            _make_option(caching=False, ratio=0.5), topology
+        )
+        ddr_cache_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            _make_option(caching=True, ratio=0.1), topology
+        )
+        rocksdb_row_cache_0_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            _make_option(caching=True, ratio=0.1, row_cache_ratio=0.0, rocksdb=True),
+            topology,
+        )
+        rocksdb_row_cache_20_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            _make_option(caching=True, ratio=0.1, row_cache_ratio=0.2, rocksdb=True),
+            topology,
+        )
+        rocksdb_row_cache_60_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            _make_option(caching=True, ratio=0.1, row_cache_ratio=0.6, rocksdb=True),
+            topology,
+        )
+
+        hybrid_low_ratio_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            _make_option(caching=False, ratio=0.1), topology
+        )
+        ddr_cache_deduplicated_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            SimpleNamespace(
+                **_make_option(caching=True, ratio=0.1).__dict__,
+                dynamicemb_lookup_scale=0.5,
+            ),
+            topology,
+        )
+        rocksdb_deduplicated_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            SimpleNamespace(
+                **_make_option(
+                    caching=True, ratio=0.1, row_cache_ratio=0.2, rocksdb=True
+                ).__dict__,
+                dynamicemb_lookup_scale=0.5,
+            ),
+            topology,
+        )
+        rocksdb_default_prior_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            _make_option(caching=True, ratio=0.1, row_cache_ratio=0.1, rocksdb=True),
+            topology,
+        )
+        rocksdb_explicit_prior_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            SimpleNamespace(
+                **_make_option(
+                    caching=True, ratio=0.1, row_cache_ratio=0.1, rocksdb=True
+                ).__dict__,
+                rocksdb_capacity_prior=1.0,
+            ),
+            topology,
+        )
+        rocksdb_high_gpu_cache_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            SimpleNamespace(
+                **_make_option(
+                    caching=True, ratio=0.5, row_cache_ratio=0.1, rocksdb=True
+                ).__dict__,
+                rocksdb_capacity_prior=2.0,
+            ),
+            topology,
+        )
+        rocksdb_low_gpu_cache_bw = dynamicemb_util._dynamicemb_effective_bandwidth(
+            SimpleNamespace(
+                **_make_option(
+                    caching=True, ratio=0.1, row_cache_ratio=0.1, rocksdb=True
+                ).__dict__,
+                rocksdb_capacity_prior=2.0,
+            ),
+            topology,
+        )
+
+        self.assertAlmostEqual(hbm_bw, 100.0)
+        self.assertAlmostEqual(host_bw, 12.0)
+        self.assertGreater(hbm_bw, ddr_cache_deduplicated_bw)
+        self.assertGreater(ddr_cache_deduplicated_bw, ddr_cache_bw)
+        self.assertGreater(rocksdb_deduplicated_bw, rocksdb_row_cache_20_bw)
+        self.assertAlmostEqual(rocksdb_default_prior_bw, rocksdb_explicit_prior_bw)
+        self.assertGreater(hybrid_bw, host_bw)
+        self.assertLess(hybrid_low_ratio_bw, host_bw)
+        self.assertGreater(ddr_cache_bw, rocksdb_row_cache_60_bw)
+        self.assertGreater(rocksdb_row_cache_60_bw, rocksdb_row_cache_20_bw)
+        self.assertGreater(rocksdb_row_cache_20_bw, rocksdb_row_cache_0_bw)
+        # Compaction cost scales smoothly with combined GPU cache + row cache.
+        self.assertGreater(rocksdb_high_gpu_cache_bw, rocksdb_low_gpu_cache_bw)
+        # Diminishing marginal latency reduction per unit row cache ratio.
+        latency_0 = 1.0 / rocksdb_row_cache_0_bw
+        latency_20 = 1.0 / rocksdb_row_cache_20_bw
+        latency_60 = 1.0 / rocksdb_row_cache_60_bw
+        self.assertGreater(
+            (latency_0 - latency_20) / 0.2, (latency_20 - latency_60) / 0.4
+        )
+
+    def test_populate_dynamicemb_perf_scales(self):
+        from types import SimpleNamespace
+
+        from torchrec.distributed.planner.types import (
+            ParameterConstraints,
+            Shard,
+            Storage,
+        )
+        from tzrec_ext.rocksdb import value_record_bytes
+        from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
+
+        def _make_rocksdb_option(
+            table_fqn,
+            name,
+            rows,
+            embedding_dim,
+            pooling_factor,
+            row_cache_bytes,
+            row_cache_ratio,
+            optimizer_class=None,
+        ):
+            tensor = torch.empty(rows, embedding_dim, device="meta")
+            if optimizer_class is not None:
+                tensor._optimizer_classes = [optimizer_class]
+            return SimpleNamespace(
+                fqn=table_fqn,
+                name=name,
+                tensor=tensor,
+                input_lengths=[pooling_factor],
+                shards=[Shard(size=[rows, embedding_dim], offset=[0, 0])],
+                dynamicemb_options=SimpleNamespace(
+                    caching=True,
+                    max_capacity=rows,
+                    external_storage=RocksDBStorageFactory(
+                        None, table_fqn, row_cache_bytes=row_cache_bytes
+                    ),
+                ),
+                dynamicemb_storage=DynamicEmbTableStorage(
+                    resident_rows=10,
+                    backing_rows=rows,
+                    local_hbm_for_values=1,
+                    storage=Storage(hbm=1, ddr=1 + row_cache_bytes, ssd=1),
+                    row_cache_bytes=row_cache_bytes,
+                    row_cache_ratio=row_cache_ratio,
+                ),
+            )
+
+        # Without unique ID factor: attaches traffic-conserving capacity prior
+        # (table_value_bytes / weighted_mean_capacity) including optimizer
+        # state bytes, and leaves dynamicemb_lookup_scale unset.
+        options_without_unique_id_factor = [
+            _make_rocksdb_option("m.large", "large", 1000, 16, 1.0, 0, 0.0, FTRL),
+            _make_rocksdb_option("m.large", "large", 1000, 16, 1.0, 1000, 0.25, FTRL),
+            _make_rocksdb_option("m.small", "small", 100, 16, 10.0, 0, 0.0),
+            _make_rocksdb_option("m.small", "small", 100, 16, 10.0, 100, 0.25),
+        ]
+        dynamicemb_util._populate_dynamicemb_perf_scales(
+            options_without_unique_id_factor
+        )
+        self.assertFalse(
+            hasattr(options_without_unique_id_factor[0], "dynamicemb_lookup_scale")
+        )
+        large_table_prior = options_without_unique_id_factor[0].rocksdb_capacity_prior
+        small_table_prior = options_without_unique_id_factor[2].rocksdb_capacity_prior
+        expected_ratio = (1000 * value_record_bytes(16, 32, 4)) / (
+            100 * value_record_bytes(16, 0, 4)
+        )
+        self.assertAlmostEqual(large_table_prior / small_table_prior, expected_ratio)
+        self.assertAlmostEqual(
+            1.0 * large_table_prior + 10.0 * small_table_prior, 1.0 + 10.0
+        )
+
+        # With unique ID factor on all participating RocksDB tables (even when
+        # a built-in DDR caching table lacks unique ID factor), sets
+        # dynamicemb_lookup_scale (including unique_id_factor > pooling_factor
+        # clamped to 1.0 and measured unique_id_factor == 0.0) and leaves
+        # rocksdb_capacity_prior unset (defaults to 1.0).
+        builtin_ddr_option = SimpleNamespace(
+            fqn="m.ddr_only",
+            name="ddr_only",
+            tensor=torch.empty(100, 16, device="meta"),
+            input_lengths=[2.0],
+            shards=[Shard(size=[100, 16], offset=[0, 0])],
+            dynamicemb_options=SimpleNamespace(caching=True, external_storage=None),
+        )
+        options_with_unique_id_factor = [
+            _make_rocksdb_option("m.large", "large", 1000, 16, 10.0, 0, 0.0),
+            _make_rocksdb_option("m.large", "large", 1000, 16, 10.0, 1000, 0.25),
+            _make_rocksdb_option("m.small", "small", 100, 16, 5.0, 0, 0.0),
+            _make_rocksdb_option("m.small", "small", 100, 16, 5.0, 100, 0.25),
+            _make_rocksdb_option("m.empty", "empty", 100, 16, 1.0, 0, 0.0),
+            _make_rocksdb_option("m.empty", "empty", 100, 16, 1.0, 100, 0.25),
+            builtin_ddr_option,
+        ]
+        large_table_constraints = ParameterConstraints()
+        large_table_constraints.unique_id_factor = 4.0
+        small_table_constraints = ParameterConstraints()
+        small_table_constraints.unique_id_factor = 8.0
+        empty_table_constraints = ParameterConstraints()
+        empty_table_constraints.unique_id_factor = 0.0
+        dynamicemb_util._populate_dynamicemb_perf_scales(
+            options_with_unique_id_factor,
+            constraints={
+                "m.large": large_table_constraints,
+                "m.small": small_table_constraints,
+                "m.empty": empty_table_constraints,
+            },
+        )
+        self.assertAlmostEqual(
+            options_with_unique_id_factor[0].dynamicemb_lookup_scale, 0.4
+        )
+        self.assertAlmostEqual(
+            options_with_unique_id_factor[2].dynamicemb_lookup_scale, 1.0
+        )
+        self.assertAlmostEqual(
+            options_with_unique_id_factor[4].dynamicemb_lookup_scale, 0.0
+        )
+        self.assertFalse(hasattr(builtin_ddr_option, "dynamicemb_lookup_scale"))
+        for option in options_with_unique_id_factor:
+            self.assertFalse(hasattr(option, "rocksdb_capacity_prior"))
+
+        # Partial unique ID factor across participating RocksDB tables triggers
+        # the fallback capacity prior while retaining measured lookup scales.
+        options_with_partial_unique_id_factor = [
+            _make_rocksdb_option("m.large", "large", 1000, 16, 10.0, 0, 0.0),
+            _make_rocksdb_option("m.large", "large", 1000, 16, 10.0, 1000, 0.25),
+            _make_rocksdb_option("m.small", "small", 100, 16, 4.0, 0, 0.0),
+            _make_rocksdb_option("m.small", "small", 100, 16, 4.0, 100, 0.25),
+        ]
+        dynamicemb_util._populate_dynamicemb_perf_scales(
+            options_with_partial_unique_id_factor,
+            constraints={"m.large": large_table_constraints},
+        )
+        self.assertAlmostEqual(
+            options_with_partial_unique_id_factor[0].dynamicemb_lookup_scale, 0.4
+        )
+        self.assertFalse(
+            hasattr(options_with_partial_unique_id_factor[2], "dynamicemb_lookup_scale")
+        )
+        partial_large_prior = options_with_partial_unique_id_factor[
+            0
+        ].rocksdb_capacity_prior
+        partial_small_prior = options_with_partial_unique_id_factor[
+            2
+        ].rocksdb_capacity_prior
+        self.assertAlmostEqual(partial_large_prior / partial_small_prior, 10.0)
+        # Effective lookup traffic is 0.4 * 10.0 = 4.0 for large and 4.0 for small.
+        self.assertAlmostEqual(
+            4.0 * partial_large_prior + 4.0 * partial_small_prior, 8.0
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
