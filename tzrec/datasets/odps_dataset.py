@@ -17,6 +17,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import partial
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -475,6 +476,7 @@ def _refresh_sessions(
 def _keep_sessions_alive(
     sess_id_to_cli: Dict[str, StorageApiArrowClient],
     deadline: Optional[float] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> None:
     """Refresh all sessions periodically until the process or deadline ends.
 
@@ -486,9 +488,10 @@ def _keep_sessions_alive(
     Args:
         sess_id_to_cli: session id to storage client mapping.
         deadline: optional monotonic deadline for the keeper.
+        stop_event: event signalled when a finite reader is closed.
     """
     expirations: Dict[str, float] = {}
-    while True:
+    while stop_event is None or not stop_event.is_set():
         try:
             healthy = _refresh_sessions(sess_id_to_cli, expirations)
         except Exception as exc:
@@ -507,7 +510,10 @@ def _keep_sessions_alive(
                 logger.info("ODPS session keeper reached its duration limit")
                 return
             interval = min(interval, remaining)
-        time.sleep(interval)
+        if stop_event is None:
+            time.sleep(interval)
+        elif stop_event.wait(interval):
+            return
 
 
 class OdpsDataset(BaseDataset):
@@ -640,6 +646,7 @@ class OdpsReader(BaseReader):
             fetch their record counts.
         session_manifest (str): shared NAS path containing the pinned session IDs.
         auto_keep_alive (bool): run a daemon for locally created sessions.
+        keep_alive_stop_event: event that stops refreshing finite reader sessions.
         min_batch_size (int): drop a final batch with fewer rows, 0 disables.
         equalize_rank_steps (bool): make every rank yield the same number of batches.
     """
@@ -660,6 +667,7 @@ class OdpsReader(BaseReader):
         init_session_threads: int = 1,
         session_manifest: Optional[str] = None,
         auto_keep_alive: bool = True,
+        keep_alive_stop_event: Optional[threading.Event] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -681,36 +689,45 @@ class OdpsReader(BaseReader):
         self._compression = _get_compression_type(compression)
         os.environ["STORAGE_API_QUOTA_NAME"] = quota_name
 
-        self._account, self._odps_endpoint = _create_odps_account()
-        self._proj_to_o = {}
-        self._input_to_cli = {}
-        self._input_to_sess = {}
-        self._sess_row_counts: Dict[str, int] = {}
-        # sessions kept alive by the rank-0 keep-alive thread
-        self._sess_id_to_cli: Dict[str, StorageApiArrowClient] = {}
-        self._init_client()
+        with (
+            dist_util.rank_errors("Open ODPS input", self._pg)
+            if self._pg is not None
+            else nullcontext()
+        ):
+            self._account, self._odps_endpoint = _create_odps_account()
+            self._proj_to_o = {}
+            self._input_to_cli = {}
+            self._input_to_sess = {}
+            self._sess_row_counts: Dict[str, int] = {}
+            # sessions kept alive by the rank-0 keep-alive thread
+            self._sess_id_to_cli: Dict[str, StorageApiArrowClient] = {}
+            self._init_client()
 
-        fields = []
-        self._ordered_cols = []
-        table = self._input_to_cli[self._input_path.split(",")[0]].table
-        for column in table.schema.simple_columns:
-            if not self._selected_cols or column.name in self._selected_cols:
-                column_type = str(column.type).upper()
-                if column_type not in TYPE_TABLE_TO_PA:
-                    raise ValueError(
-                        f"column [{column.name}] with dtype {column.type} "
-                        "is not supported now."
+            fields = []
+            self._ordered_cols = []
+            table = self._input_to_cli[self._input_path.split(",")[0]].table
+            for column in table.schema.simple_columns:
+                if not self._selected_cols or column.name in self._selected_cols:
+                    column_type = str(column.type).upper()
+                    if column_type not in TYPE_TABLE_TO_PA:
+                        raise ValueError(
+                            f"column [{column.name}] with dtype {column.type} "
+                            "is not supported now."
+                        )
+                    fields.append(
+                        pa.field(
+                            column.name, TYPE_TABLE_TO_PA[str(column.type).upper()]
+                        )
                     )
-                fields.append(
-                    pa.field(column.name, TYPE_TABLE_TO_PA[str(column.type).upper()])
-                )
-                self._ordered_cols.append(column.name)
-        self._schema = pa.schema(fields)
+                    self._ordered_cols.append(column.name)
+            self._schema = pa.schema(fields)
+
         self._init_session()
         if self._rank == 0 and auto_keep_alive and self._session_manifest is None:
             threading.Thread(
                 target=_keep_sessions_alive,
                 args=(self._sess_id_to_cli,),
+                kwargs={"stop_event": keep_alive_stop_event},
                 daemon=True,
             ).start()
 
@@ -934,19 +951,27 @@ class OdpsReader(BaseReader):
         """Create the read sessions owned by this reader process."""
         created: Dict[str, List[Tuple[str, int]]] = {}
         for input_path in self._input_path.split(","):
-            client = self._input_to_cli[input_path]
-            groups = self._partition_groups(input_path)
-            # every rank creates a strided slice of the sessions, then all gather
-            rank_groups = groups[self._rank :: self._world_size]
-            with ThreadPoolExecutor(max_workers=self._init_session_threads) as executor:
-                sessions = list(
-                    executor.map(
-                        _create_read_session,
-                        [client] * len(rank_groups),
-                        [self._ordered_cols] * len(rank_groups),
-                        rank_groups,
+            with (
+                dist_util.rank_errors("Create ODPS read sessions", self._pg)
+                if self._pg is not None
+                else nullcontext()
+            ):
+                client = self._input_to_cli[input_path]
+                groups = self._partition_groups(input_path)
+                # every rank creates a strided slice of the sessions, then all gather
+                rank_groups = groups[self._rank :: self._world_size]
+                with ThreadPoolExecutor(
+                    max_workers=self._init_session_threads
+                ) as executor:
+                    sessions = list(
+                        executor.map(
+                            _create_read_session,
+                            [client] * len(rank_groups),
+                            [self._ordered_cols] * len(rank_groups),
+                            rank_groups,
+                        )
                     )
-                )
+
             if self._pg is not None:
                 sessions_list: List[Any] = [None] * self._world_size
                 dist.all_gather_object(sessions_list, sessions, group=self._pg)

@@ -25,6 +25,7 @@ from torchrec.modules.embedding_modules import (
 )
 
 from tzrec.acc import utils as acc_utils
+from tzrec.calibration.prediction_calibrator import PredictionCalibrator
 from tzrec.constant import TARGET_REPEAT_INTERLEAVE_KEY
 from tzrec.datasets.data_parser import DataParser
 from tzrec.datasets.utils import Batch
@@ -338,6 +339,28 @@ class TrainWrapper(BaseModule):
         return total_loss, (losses, predictions, batch)
 
 
+@torch.fx.wrap
+def _prepare_prediction_output(
+    predictions: Dict[str, torch.Tensor],
+    output_cols: Optional[List[str]],
+    copy_to_cpu: bool,
+) -> Dict[str, torch.Tensor]:
+    """Filter and transfer the prediction dictionary outside sparse FX tracing."""
+    if output_cols is not None:
+        result = dict()
+        for c in output_cols:
+            result[c] = predictions[c]
+        if TARGET_REPEAT_INTERLEAVE_KEY in predictions:
+            result[TARGET_REPEAT_INTERLEAVE_KEY] = predictions[
+                TARGET_REPEAT_INTERLEAVE_KEY
+            ]
+    else:
+        result = predictions
+    if copy_to_cpu:
+        result = {k: v.to("cpu", non_blocking=True) for k, v in result.items()}
+    return result
+
+
 class PredictWrapper(BaseModule):
     """Model predict wrapper for pipeline."""
 
@@ -346,7 +369,7 @@ class PredictWrapper(BaseModule):
         module: nn.Module,
         device: Optional[torch.device] = None,
         mixed_precision: Optional[str] = None,
-        output_cols: Optional[str] = None,
+        output_cols: Optional[List[str]] = None,
     ) -> None:
         super().__init__()
         self.model = module
@@ -356,6 +379,7 @@ class PredictWrapper(BaseModule):
             self._device_type = device.type
         self._mixed_dtype = acc_utils.mixed_precision_to_dtype(mixed_precision)
         self._output_cols = output_cols
+        self.prediction_calibrator: Optional[PredictionCalibrator] = None
 
     def forward(
         self, batch: Batch
@@ -375,18 +399,11 @@ class PredictWrapper(BaseModule):
             enabled=self._mixed_dtype is not None,
         ):
             predictions = self.model.predict(batch)
-            if self._output_cols is not None:
-                result = dict()
-                for c in self._output_cols:
-                    result[c] = predictions[c]
-                if TARGET_REPEAT_INTERLEAVE_KEY in predictions:
-                    result[TARGET_REPEAT_INTERLEAVE_KEY] = predictions[
-                        TARGET_REPEAT_INTERLEAVE_KEY
-                    ]
-            else:
-                result = predictions
-            if self._device_type == "cuda":
-                result = {k: v.to("cpu", non_blocking=True) for k, v in result.items()}
+        if self.prediction_calibrator is not None:
+            predictions = self.prediction_calibrator(predictions)
+        result = _prepare_prediction_output(
+            predictions, self._output_cols, self._device_type == "cuda"
+        )
         return None, (result, batch)
 
 

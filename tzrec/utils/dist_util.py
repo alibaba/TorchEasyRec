@@ -11,6 +11,7 @@
 
 import copy
 import os
+from contextlib import contextmanager
 from datetime import timedelta
 from queue import Queue
 from typing import Callable, Dict, Iterator, List, Optional, Tuple, Type, Union, cast
@@ -78,6 +79,31 @@ def init_process_group() -> Tuple[torch.device, str]:
     get_dataset_process_group()
 
     return device, backend
+
+
+@contextmanager
+def rank_errors(
+    stage: str, group: Optional[dist.ProcessGroup] = None
+) -> Iterator[None]:
+    """Propagate local failures before ranks enter their next collective."""
+    if not dist.is_initialized() or dist.get_world_size(group) == 1:
+        yield
+        return
+
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    errors: List[Optional[str]] = [None] * dist.get_world_size(group)
+    dist.all_gather_object(
+        errors,
+        f"{type(error).__name__}: {error}" if error is not None else None,
+        group=group,
+    )
+    for rank, message in enumerate(errors):
+        if message is not None:
+            raise RuntimeError(f"{stage} failed on rank {rank}: {message}") from error
 
 
 def get_dataset_process_group(

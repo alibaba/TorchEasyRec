@@ -11,6 +11,7 @@
 
 import glob
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -25,6 +26,7 @@ from torchrec.streamable import Pipelineable
 
 from tzrec.protos import data_pb2
 from tzrec.protos.data_pb2 import FieldType
+from tzrec.utils.dist_util import rank_errors
 from tzrec.utils.logging_util import logger
 
 BASE_DATA_GROUP = "__BASE__"
@@ -58,9 +60,13 @@ def list_input_files(
         input files, in an order identical on every rank.
     """
     input_files = []
-    for pattern in input_path.split(","):
-        # NOTE: sort as glob returns filesystem order, which may differ by rank.
-        input_files.extend(sorted(glob.glob(pattern)))
+    with (
+        rank_errors("List reader input files", pg) if pg is not None else nullcontext()
+    ):
+        for pattern in input_path.split(","):
+            # NOTE: sort as glob returns filesystem order, which may differ by rank.
+            input_files.extend(sorted(glob.glob(pattern)))
+
     if pg is not None:
         object_list = [input_files]
         dist.broadcast_object_list(object_list, group=pg)

@@ -34,6 +34,10 @@ from tzrec.acc.utils import (
     is_portable_cpu_aot,
     is_unified_aot_predict,
 )
+from tzrec.calibration.prediction_calibrator import (
+    PredictionCalibrator,
+    append_calibration,
+)
 from tzrec.features.feature import BaseFeature, get_hard_search_input_tile_features
 from tzrec.models.model import (
     CombinedModelWrapper,
@@ -651,6 +655,7 @@ def export_unified_model_aot(
     data: Dict[str, torch.Tensor],
     save_dir: str,
     mixed_precision: Optional[str] = None,
+    calibrator: Optional[PredictionCalibrator] = None,
 ) -> str:
     """Export a unified AOTInductor model (sparse+dense fused).
 
@@ -659,6 +664,7 @@ def export_unified_model_aot(
         data (Dict[str, torch.Tensor]): sample input data.
         save_dir (str): model save dir.
         mixed_precision (Optional[str]): "BF16", "FP16", or None.
+        calibrator: Optional calibrated output transform on the export device.
     """
     if not torch.cuda.is_available():
         raise RuntimeError("AOTI export requires a CUDA device.")
@@ -676,6 +682,8 @@ def export_unified_model_aot(
 
     logger.info("tracing full model for unified AOTI export...")
     full_gm = symbolic_trace(trace_root)
+    if calibrator is not None:
+        append_calibration(full_gm, calibrator)
 
     with open(os.path.join(save_dir, "gm.code"), "w") as f:
         f.write(full_gm.code)
