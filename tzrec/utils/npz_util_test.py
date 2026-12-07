@@ -83,6 +83,31 @@ class NpzUtilTest(unittest.TestCase):
         for k in stream_loaded:
             np.testing.assert_array_equal(stream_loaded[k], savez_loaded[k])
 
+    def test_iterable_entry_pairs_consumed_lazily(self):
+        events = []
+
+        def entries():
+            events.append("yield_a")
+            yield (
+                "a",
+                npz_util.StreamingArray(
+                    np.dtype(np.int64),
+                    (3,),
+                    iter([np.array([1, 2, 3], dtype=np.int64)]),
+                ),
+            )
+            events.append("after_a")
+            events.append("yield_b")
+            yield "b", np.array([4.0, 5.0], dtype=np.float32)
+            events.append("after_b")
+
+        path = self._path("lazy.npz")
+        npz_util.savez_streaming(path, entries())
+        self.assertEqual(events, ["yield_a", "after_a", "yield_b", "after_b"])
+        with np.load(path) as loaded:
+            np.testing.assert_array_equal(loaded["a"], [1, 2, 3])
+            np.testing.assert_allclose(loaded["b"], [4.0, 5.0])
+
     @parameterized.expand(
         [
             ("float32", np.arange(20, dtype=np.float32).reshape(5, 4)),

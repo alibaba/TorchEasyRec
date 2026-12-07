@@ -31,7 +31,7 @@ import os
 import uuid
 import zipfile
 from dataclasses import dataclass
-from typing import Any, BinaryIO, Iterable, Iterator, Mapping, Tuple
+from typing import Any, BinaryIO, Iterable, Iterator, Mapping, Tuple, Union
 
 import numpy as np
 
@@ -137,7 +137,9 @@ class _Unseekable:
         self._fp.close()
 
 
-def savez_streaming(path: str, arrays: Mapping[str, Any]) -> None:
+def savez_streaming(
+    path: str, arrays: Union[Mapping[str, Any], Iterable[Tuple[str, Any]]]
+) -> None:
     """Write *arrays* (name -> array-like) to *path* as an npz, fully streaming.
 
     Entry naming and payload match ``np.savez``: each value is written as entry
@@ -159,10 +161,12 @@ def savez_streaming(path: str, arrays: Mapping[str, Any]) -> None:
 
     Args:
         path: Destination ``.npz`` path on the (possibly seek-broken) DFS mount.
-        arrays: Mapping of entry name to an array-like value (numpy or torch
-            tensor) or a ``StreamingArray`` for bounded-memory row writes;
-            names must not carry a ``.npy`` suffix, it is appended.
+        arrays: Mapping or iterable of ``(name, value)`` pairs where each value
+            is an array-like (numpy or torch tensor) or a ``StreamingArray``
+            for bounded-memory row writes; names must not carry a ``.npy``
+            suffix, it is appended.
     """
+    items = arrays.items() if isinstance(arrays, Mapping) else arrays
     part = f"{path}.part.{uuid.uuid4().hex}"
     # "xb" creates the staging file exclusively, never over an existing path
     # or symlink, so it is always owned by this writer; only after it exists
@@ -172,7 +176,7 @@ def savez_streaming(path: str, arrays: Mapping[str, Any]) -> None:
         with raw:
             fp = _Unseekable(raw)
             with zipfile.ZipFile(fp, "w", allowZip64=True) as zf:
-                for name, arr in arrays.items():
+                for name, arr in items:
                     # force_zip64 keeps entries > ZIP64_LIMIT from raising and
                     # matches np.savez, which forces zip64 on every entry.
                     with zf.open(f"{name}.npy", "w", force_zip64=True) as ent:

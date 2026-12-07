@@ -2058,6 +2058,107 @@ class FsviewDumpUtilTest(unittest.TestCase):
         finally:
             fsview_dump_util._close_view_session(base_view)
 
+    def test_direct_dump_streams_without_live_spill_and_checks_truncation(self) -> None:
+        model_dir = os.path.join(self.test_dir, "model_direct_stream")
+        os.makedirs(model_dir, exist_ok=True)
+        config_path = os.path.join(self.test_dir, "pipeline_stream.config")
+        self._write_full_model_pipeline_config(config_path)
+
+        dyn_a_fqn = "model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.dyn_a"
+        dyn_seq_fqn = (
+            "model.embedding_group.seq_emb_impls.__BASE__.ec_dict.2.embeddings.dyn_seq"
+        )
+        # Span multiple 64-byte chunks with interleaved overwrites and tombstones.
+        shards = {
+            0: [
+                _make_arrow_batch(
+                    [dyn_a_fqn] * 6,
+                    [1, 2, 3, 2, 3, 4],
+                    np.array(
+                        [
+                            [1.0, 1.0, 1.0, 1.0],
+                            [2.0, 2.0, 2.0, 2.0],
+                            [3.0, 3.0, 3.0, 3.0],
+                            [22.0, 22.0, 22.0, 22.0],
+                            [0.0, 0.0, 0.0, 0.0],
+                            [44.0, 44.0, 44.0, 44.0],
+                        ],
+                        dtype=np.float32,
+                    ),
+                ),
+                _make_arrow_batch(
+                    [dyn_seq_fqn, dyn_seq_fqn],
+                    [7, 7],
+                    np.array([[7.0, 7.0], [0.0, 0.0]], dtype=np.float32),
+                ),
+            ],
+        }
+        view = _FakeDynamicEmbeddingView(
+            shards,
+            embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
+            additional_fields={},
+            server_now_ms=444_000,
+        )
+        with (
+            mock.patch.object(fsview_dump_util, "_BYTES_PER_MIB", 64),
+            mock.patch.object(
+                fsview_dump_util,
+                "_compact_dynamic_shard",
+                side_effect=AssertionError("should not compact into live spill files"),
+            ),
+            mock.patch.object(
+                fsview_dump_util, "_open_feature_view", return_value=(view, None)
+            ),
+        ):
+            payload = dump_fsview(config_path, model_dir, read_chunk_size_mb=1)
+
+        assert payload is not None
+        vdir = os.path.join(
+            model_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR, payload["version"]
+        )
+        merged = _collect_dynamic_entries(vdir)
+        by_key = {
+            int(k): (v, int(s))
+            for k, v, s in zip(
+                merged[dyn_a_fqn]["keys"],
+                merged[dyn_a_fqn]["values"],
+                merged[dyn_a_fqn]["scores"],
+            )
+        }
+        self.assertEqual(set(by_key.keys()), {1, 2, 4})
+        np.testing.assert_allclose(by_key[2][0], [22.0, 22.0, 22.0, 22.0])
+        self.assertEqual(by_key[2][1], 1)
+        self.assertEqual(len(merged[dyn_seq_fqn]["keys"]), 0)
+
+        # Truncated raw values file must raise before finalizing the NPZ.
+        trunc_dir = os.path.join(self.test_dir, "trunc_direct_dyn")
+        os.makedirs(trunc_dir, exist_ok=True)
+        np.array([10, 11], dtype=np.int64).tofile(os.path.join(trunc_dir, "0.keys"))
+        np.array([0, 0], dtype=np.uint8).tofile(os.path.join(trunc_dir, "0.tombs"))
+        with open(os.path.join(trunc_dir, "0.values"), "wb") as f:
+            f.write(b"\x00" * 8)
+        dyn_spec = fsview_dump_util._TableSpec(
+            index=0,
+            name="dyn",
+            is_dynamic=True,
+            dimension=4,
+            row_cols=4,
+            row_bytes=16,
+            storage_dtype=np.dtype(np.float32),
+            num_embeddings=0,
+            key_name="dyn.keys",
+            value_name="dyn.values",
+            score_name="dyn.scores",
+            default_value_name="",
+            quantized=False,
+        )
+        with self.assertRaisesRegex(ValueError, "Truncated raw values"):
+            list(
+                fsview_dump_util._iter_direct_dynamic_shard_entries(
+                    trunc_dir, [dyn_spec], False, {}, 64, {}
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

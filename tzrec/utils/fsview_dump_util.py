@@ -1401,7 +1401,7 @@ def _read_static_shard_updates(
     return _StaticShardUpdates(keys=keys, values=values)
 
 
-def _pull_and_compact_shard(
+def _pull_shard_to_dir(
     shard_id: int,
     view_pool: _WorkerViewPool,
     version: str,
@@ -1411,15 +1411,12 @@ def _pull_and_compact_shard(
     table_specs: Mapping[str, _TableSpec],
     expected_value_dtype: np.dtype,
     tmp_root: str,
-    read_chunk_bytes: int,
-    need_touched_keys: bool = True,
-) -> Tuple[int, Dict[str, _DynamicShardStats], Dict[str, _StaticShardUpdates]]:
-    """Pull one FeatureDB shard, compact dynamic rows, and collect static updates."""
+) -> str:
+    """Pull one FeatureDB shard and spill raw per-table files to temp dir."""
     shard_dir = os.path.join(tmp_root, f"shard_{shard_id}")
     os.makedirs(shard_dir, exist_ok=True)
     worker_view = view_pool.get()
     open_files: Dict[Tuple[int, str], Any] = {}
-    has_score = score_field is not None
     try:
         with worker_view.iterate_features(
             ts=0,
@@ -1447,6 +1444,35 @@ def _pull_and_compact_shard(
     finally:
         for fp in open_files.values():
             fp.close()
+    return shard_dir
+
+
+def _pull_and_compact_shard(
+    shard_id: int,
+    view_pool: _WorkerViewPool,
+    version: str,
+    end_ts: int,
+    output_fields: List[str],
+    score_field: Optional[str],
+    table_specs: Mapping[str, _TableSpec],
+    expected_value_dtype: np.dtype,
+    tmp_root: str,
+    read_chunk_bytes: int,
+    need_touched_keys: bool = True,
+) -> Tuple[int, Dict[str, _DynamicShardStats], Dict[str, _StaticShardUpdates]]:
+    """Pull one FeatureDB shard, compact dynamic rows, and collect static updates."""
+    shard_dir = _pull_shard_to_dir(
+        shard_id=shard_id,
+        view_pool=view_pool,
+        version=version,
+        end_ts=end_ts,
+        output_fields=output_fields,
+        score_field=score_field,
+        table_specs=table_specs,
+        expected_value_dtype=expected_value_dtype,
+        tmp_root=tmp_root,
+    )
+    has_score = score_field is not None
 
     dyn_stats: Dict[str, _DynamicShardStats] = {}
     static_updates: Dict[str, _StaticShardUpdates] = {}
@@ -1465,6 +1491,296 @@ def _pull_and_compact_shard(
                 shard_dir, spec, chunk_rows
             )
     return shard_id, dyn_stats, static_updates
+
+
+def _iter_array_chunks(arr: np.ndarray, chunk_rows: int) -> Iterator[np.ndarray]:
+    """Yield consecutive contiguous slices of *arr* bounded by *chunk_rows*."""
+    for start in range(0, len(arr), chunk_rows):
+        yield np.ascontiguousarray(arr[start : start + chunk_rows])
+
+
+def _iter_fill_chunks(
+    total_rows: int,
+    dtype: np.dtype,
+    fill_value: int,
+    chunk_rows: int,
+    trailing_shape: Tuple[int, ...] = (),
+) -> Iterator[np.ndarray]:
+    """Yield constant-filled chunks whose leading dimension sums to *total_rows*."""
+    remaining = total_rows
+    while remaining > 0:
+        cur = min(chunk_rows, remaining)
+        shape = (cur,) + trailing_shape if trailing_shape else (cur,)
+        yield np.full(shape, fill_value, dtype=dtype)
+        remaining -= cur
+
+
+def _validate_raw_file_size(path: str, expected_bytes: int, label: str) -> None:
+    """Validate that a raw spill file exists with the exact expected byte size."""
+    actual_bytes = os.path.getsize(path) if os.path.exists(path) else 0
+    if actual_bytes != expected_bytes:
+        raise ValueError(
+            f"Truncated raw {label} file {path}: expected "
+            f"{expected_bytes} bytes, got {actual_bytes}"
+        )
+
+
+def _iter_raw_selected_rows(
+    raw_path: str,
+    num_raw: int,
+    live_pos: np.ndarray,
+    dtype: np.dtype,
+    trailing_shape: Tuple[int, ...],
+    row_bytes: int,
+    chunk_rows: int,
+    label: str,
+) -> Iterator[np.ndarray]:
+    """Stream selected rows at sorted *live_pos* from raw spill file, then delete it."""
+    _validate_raw_file_size(raw_path, num_raw * row_bytes, label)
+    try:
+        if len(live_pos) == 0:
+            return
+        pos_cursor = 0
+        with open(raw_path, "rb") as rf:
+            for chunk_start in range(0, num_raw, chunk_rows):
+                rows = min(chunk_rows, num_raw - chunk_start)
+                chunk_end = chunk_start + rows
+                raw_bytes = rf.read(rows * row_bytes)
+                if len(raw_bytes) != rows * row_bytes:
+                    raise ValueError(
+                        f"Truncated raw {label} file {raw_path}: expected "
+                        f"{rows * row_bytes} bytes, got {len(raw_bytes)}"
+                    )
+                next_cursor = int(np.searchsorted(live_pos, chunk_end, side="left"))
+                if next_cursor == pos_cursor:
+                    continue
+                raw_arr = np.frombuffer(raw_bytes, dtype=dtype)
+                if trailing_shape:
+                    raw_arr = raw_arr.reshape((rows,) + trailing_shape)
+                kept_idx = live_pos[pos_cursor:next_cursor] - chunk_start
+                pos_cursor = next_cursor
+                yield np.ascontiguousarray(raw_arr[kept_idx])
+    finally:
+        if os.path.exists(raw_path):
+            os.remove(raw_path)
+
+
+def _iter_direct_dynamic_shard_entries(
+    shard_dir: str,
+    dynamic_specs: Sequence[_TableSpec],
+    has_score: bool,
+    default_live_scores: Mapping[str, int],
+    read_chunk_bytes: int,
+    part_rows_out: Dict[str, int],
+) -> Iterator[Tuple[str, Any]]:
+    """Yield dynamic NPZ entries by filtering raw spill files without live copies."""
+    for spec in dynamic_specs:
+        raw_keys_path = os.path.join(shard_dir, f"{spec.index}.keys")
+        raw_values_path = os.path.join(shard_dir, f"{spec.index}.values")
+        raw_tombs_path = os.path.join(shard_dir, f"{spec.index}.tombs")
+        raw_scores_path = os.path.join(shard_dir, f"{spec.index}.scores")
+
+        if not os.path.exists(raw_keys_path) or os.path.getsize(raw_keys_path) == 0:
+            for path in (
+                raw_keys_path,
+                raw_values_path,
+                raw_tombs_path,
+                raw_scores_path,
+            ):
+                if os.path.exists(path):
+                    os.remove(path)
+            part_rows_out[spec.name] = 0
+            yield (
+                spec.key_name,
+                npz_util.StreamingArray(np.dtype(np.int64), (0,), iter(())),
+            )
+            yield (
+                spec.value_name,
+                npz_util.StreamingArray(
+                    spec.storage_dtype, (0, spec.row_cols), iter(())
+                ),
+            )
+            yield (
+                spec.score_name,
+                npz_util.StreamingArray(np.dtype(np.int64), (0,), iter(())),
+            )
+            continue
+
+        raw_keys = np.fromfile(raw_keys_path, dtype=np.int64)
+        num_raw = len(raw_keys)
+        raw_tombs = np.fromfile(raw_tombs_path, dtype=np.uint8)
+        if len(raw_tombs) != num_raw:
+            raise ValueError(
+                f"Truncated raw tombstones file {raw_tombs_path}: expected "
+                f"{num_raw} rows, got {len(raw_tombs)}"
+            )
+        _, dedup_pos = _dedup_last_positions(raw_keys)
+        live_pos = dedup_pos[raw_tombs[dedup_pos] == 0]
+        live_rows = int(len(live_pos))
+
+        _validate_raw_file_size(raw_values_path, num_raw * spec.row_bytes, "values")
+        if has_score:
+            _validate_raw_file_size(raw_scores_path, num_raw * 8, "scores")
+
+        part_rows_out[spec.name] = live_rows
+        if live_rows == 0:
+            del raw_keys, raw_tombs, dedup_pos, live_pos
+            for path in (
+                raw_keys_path,
+                raw_values_path,
+                raw_tombs_path,
+                raw_scores_path,
+            ):
+                if os.path.exists(path):
+                    os.remove(path)
+            yield (
+                spec.key_name,
+                npz_util.StreamingArray(np.dtype(np.int64), (0,), iter(())),
+            )
+            yield (
+                spec.value_name,
+                npz_util.StreamingArray(
+                    spec.storage_dtype, (0, spec.row_cols), iter(())
+                ),
+            )
+            yield (
+                spec.score_name,
+                npz_util.StreamingArray(np.dtype(np.int64), (0,), iter(())),
+            )
+            continue
+
+        kept_keys = np.ascontiguousarray(raw_keys[live_pos], dtype=np.int64)
+        del raw_keys, raw_tombs, dedup_pos
+        for path in (raw_keys_path, raw_tombs_path):
+            if os.path.exists(path):
+                os.remove(path)
+
+        chunk_rows = max(1, read_chunk_bytes // max(1, 8 + spec.row_bytes))
+        yield (
+            spec.key_name,
+            npz_util.StreamingArray(
+                np.dtype(np.int64),
+                (live_rows,),
+                _iter_array_chunks(kept_keys, chunk_rows),
+            ),
+        )
+        # Drop kept_keys immediately after StreamingArray finishes streaming it.
+        del kept_keys
+
+        yield (
+            spec.value_name,
+            npz_util.StreamingArray(
+                spec.storage_dtype,
+                (live_rows, spec.row_cols),
+                _iter_raw_selected_rows(
+                    raw_values_path,
+                    num_raw,
+                    live_pos,
+                    spec.storage_dtype,
+                    (spec.row_cols,),
+                    spec.row_bytes,
+                    chunk_rows,
+                    "values",
+                ),
+            ),
+        )
+
+        if has_score:
+            yield (
+                spec.score_name,
+                npz_util.StreamingArray(
+                    np.dtype(np.int64),
+                    (live_rows,),
+                    _iter_raw_selected_rows(
+                        raw_scores_path,
+                        num_raw,
+                        live_pos,
+                        np.dtype(np.int64),
+                        (),
+                        8,
+                        chunk_rows,
+                        "scores",
+                    ),
+                ),
+            )
+        else:
+            if os.path.exists(raw_scores_path):
+                os.remove(raw_scores_path)
+            fill_val = default_live_scores.get(spec.name, 1)
+            yield (
+                spec.score_name,
+                npz_util.StreamingArray(
+                    np.dtype(np.int64),
+                    (live_rows,),
+                    _iter_fill_chunks(
+                        live_rows, np.dtype(np.int64), fill_val, chunk_rows
+                    ),
+                ),
+            )
+        del live_pos
+
+
+def _pull_and_write_direct_shard(
+    shard_id: int,
+    view_pool: _WorkerViewPool,
+    version: str,
+    end_ts: int,
+    output_fields: List[str],
+    score_field: Optional[str],
+    table_specs: Mapping[str, _TableSpec],
+    dynamic_specs: Sequence[_TableSpec],
+    expected_value_dtype: np.dtype,
+    tmp_root: str,
+    version_dir: str,
+    num_output_parts: int,
+    default_live_scores: Mapping[str, int],
+    read_chunk_bytes: int,
+) -> Tuple[int, Dict[str, int], Dict[str, _StaticShardUpdates]]:
+    """Pull one FeatureDB shard and stream its dynamic NPZ without baseline."""
+    shard_dir = os.path.join(tmp_root, f"shard_{shard_id}")
+    has_score = score_field is not None
+    try:
+        shard_dir = _pull_shard_to_dir(
+            shard_id=shard_id,
+            view_pool=view_pool,
+            version=version,
+            end_ts=end_ts,
+            output_fields=output_fields,
+            score_field=score_field,
+            table_specs=table_specs,
+            expected_value_dtype=expected_value_dtype,
+            tmp_root=tmp_root,
+        )
+        static_updates: Dict[str, _StaticShardUpdates] = {}
+        for spec in table_specs.values():
+            if not spec.is_dynamic:
+                chunk_rows = max(1, read_chunk_bytes // max(1, 8 + spec.row_bytes))
+                static_updates[spec.name] = _read_static_shard_updates(
+                    shard_dir, spec, chunk_rows
+                )
+
+        part_rows_by_table: Dict[str, int] = {}
+        if dynamic_specs:
+            width = max(2, len(str(num_output_parts)))
+            out_path = os.path.join(
+                version_dir,
+                f"sparse_dynamic_embedding-{shard_id:0{width}d}-of-"
+                f"{num_output_parts:0{width}d}.npz",
+            )
+            npz_util.savez_streaming(
+                out_path,
+                _iter_direct_dynamic_shard_entries(
+                    shard_dir=shard_dir,
+                    dynamic_specs=dynamic_specs,
+                    has_score=has_score,
+                    default_live_scores=default_live_scores,
+                    read_chunk_bytes=read_chunk_bytes,
+                    part_rows_out=part_rows_by_table,
+                ),
+            )
+        return shard_id, part_rows_by_table, static_updates
+    finally:
+        shutil.rmtree(shard_dir, ignore_errors=True)
 
 
 def _merge_sorted_unique_int64(arrays: Sequence[np.ndarray]) -> np.ndarray:
@@ -1677,12 +1993,9 @@ def _iter_filtered_base_and_live(
                     yield np.ascontiguousarray(arr)
                     remaining -= cur
         elif fill_when_missing:
-            remaining = live_rows
-            while remaining > 0:
-                cur = min(chunk_rows, remaining)
-                shape = (cur,) + trailing_shape if trailing_shape else (cur,)
-                yield np.full(shape, missing_fill_value, dtype=dtype)
-                remaining -= cur
+            yield from _iter_fill_chunks(
+                live_rows, dtype, missing_fill_value, chunk_rows, trailing_shape
+            )
         else:
             raise FileNotFoundError(
                 f"Missing live shard data file {live_file_path} for {live_rows} rows"
@@ -2340,33 +2653,64 @@ def dump_fsview(
                     static_updates_by_shard: Dict[
                         int, Dict[str, _StaticShardUpdates]
                     ] = {}
+                    local_table_rows: Dict[str, int] = {
+                        spec.name: 0 for spec in dynamic_specs
+                    }
                     if my_shards:
                         pool_size = min(effective_workers, len(my_shards))
                         with ThreadPoolExecutor(max_workers=pool_size) as pool:
-                            futures = [
-                                pool.submit(
-                                    _pull_and_compact_shard,
-                                    shard_id,
-                                    view_pool,
-                                    fs_settings.version,
-                                    end_ts,
-                                    output_fields,
-                                    score_field,
-                                    table_specs,
-                                    expected_value_dtype,
-                                    tmp_root,
-                                    read_chunk_bytes,
-                                    has_baseline,
-                                )
-                                for shard_id in my_shards
-                            ]
-                            for fut in futures:
-                                shard_id, dyn_stats, static_upd = fut.result()
-                                shard_dyn_stats[shard_id] = dyn_stats
-                                static_updates_by_shard[shard_id] = static_upd
+                            if has_baseline:
+                                futures = [
+                                    pool.submit(
+                                        _pull_and_compact_shard,
+                                        shard_id,
+                                        view_pool,
+                                        fs_settings.version,
+                                        end_ts,
+                                        output_fields,
+                                        score_field,
+                                        table_specs,
+                                        expected_value_dtype,
+                                        tmp_root,
+                                        read_chunk_bytes,
+                                        True,
+                                    )
+                                    for shard_id in my_shards
+                                ]
+                                for fut in futures:
+                                    shard_id, dyn_stats, static_upd = fut.result()
+                                    shard_dyn_stats[shard_id] = dyn_stats
+                                    static_updates_by_shard[shard_id] = static_upd
+                            else:
+                                direct_futures = [
+                                    pool.submit(
+                                        _pull_and_write_direct_shard,
+                                        shard_id,
+                                        view_pool,
+                                        fs_settings.version,
+                                        end_ts,
+                                        output_fields,
+                                        score_field,
+                                        table_specs,
+                                        dynamic_specs,
+                                        expected_value_dtype,
+                                        tmp_root,
+                                        version_dir,
+                                        num_output_parts,
+                                        default_live_scores,
+                                        read_chunk_bytes,
+                                    )
+                                    for shard_id in my_shards
+                                ]
+                                for fut in direct_futures:
+                                    shard_id, part_rows, static_upd = fut.result()
+                                    for name, cnt in part_rows.items():
+                                        local_table_rows[name] += cnt
+                                    static_updates_by_shard[shard_id] = static_upd
 
                     # Sync touched dynamic keys globally only when filtering a
-                    # baseline NPZ snapshot; full-FS dumps skip this completely.
+                    # baseline NPZ snapshot; full-FS dumps stream dynamic NPZs
+                    # directly during shard pull.
                     delta_keys_by_table: Dict[str, np.ndarray] = {}
                     if has_baseline:
                         for spec in dynamic_specs:
@@ -2409,16 +2753,14 @@ def dump_fsview(
                         local_static_updates, static_specs, world_size, rank
                     )
 
-                    default_values = (
-                        _load_default_value_arrays(base_dynamic_files, dynamic_specs)
-                        if rank == 0 and 0 in my_parts
-                        else {}
-                    )
-
-                    local_table_rows: Dict[str, int] = {
-                        spec.name: 0 for spec in dynamic_specs
-                    }
-                    if my_parts and dynamic_specs:
+                    if has_baseline and my_parts and dynamic_specs:
+                        default_values = (
+                            _load_default_value_arrays(
+                                base_dynamic_files, dynamic_specs
+                            )
+                            if rank == 0 and 0 in my_parts
+                            else {}
+                        )
                         part_pool_size = min(effective_workers, len(my_parts))
                         with ThreadPoolExecutor(max_workers=part_pool_size) as pool:
                             part_futures = [
