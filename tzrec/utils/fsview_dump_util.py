@@ -1777,6 +1777,7 @@ def _pull_and_write_direct_shard(
                     read_chunk_bytes=read_chunk_bytes,
                     part_rows_out=part_rows_by_table,
                 ),
+                atomic=False,
             )
         return shard_id, part_rows_by_table, static_updates
     finally:
@@ -2123,7 +2124,7 @@ def _write_merged_dynamic_part(
                     spec.default_value_name
                 ]
 
-        npz_util.savez_streaming(out_path, arrays)
+        npz_util.savez_streaming(out_path, arrays, atomic=False)
     finally:
         if base_zf is not None:
             base_zf.close()
@@ -2235,7 +2236,7 @@ def _write_merged_static_npz(
     """Merge baseline static tables with FeatureDB updates and stream to NPZ."""
     out_path = os.path.join(version_dir, "sparse_embeddings-00-of-01.npz")
     if not static_specs:
-        npz_util.savez_streaming(out_path, {})
+        npz_util.savez_streaming(out_path, {}, atomic=False)
         return
 
     static_arrays: Dict[str, Any] = {}
@@ -2251,7 +2252,7 @@ def _write_merged_static_npz(
                 spec, base_static_files, upd_keys, upd_values, chunk_rows
             ),
         )
-    npz_util.savez_streaming(out_path, static_arrays)
+    npz_util.savez_streaming(out_path, static_arrays, atomic=False)
 
 
 def _build_updated_embedding_meta(

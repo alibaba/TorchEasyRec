@@ -2159,6 +2159,81 @@ class FsviewDumpUtilTest(unittest.TestCase):
                 )
             )
 
+    def test_dump_npz_skips_part_rename_for_both_modes(self) -> None:
+        dyn_a_fqn = "model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.dyn_a"
+
+        # Case 1: direct mode (no baseline sparse/).
+        direct_dir = os.path.join(self.test_dir, "model_no_rename_direct")
+        os.makedirs(direct_dir, exist_ok=True)
+        direct_cfg = os.path.join(self.test_dir, "pipeline_no_rename_direct.config")
+        self._write_full_model_pipeline_config(direct_cfg)
+        direct_view = _FakeDynamicEmbeddingView(
+            {
+                0: [
+                    _make_arrow_batch(
+                        [dyn_a_fqn],
+                        [1],
+                        np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32),
+                        scores=[10],
+                    )
+                ]
+            },
+            additional_fields={"score": "INT64"},
+            server_now_ms=101_000,
+        )
+
+        # Case 2: baseline merge mode.
+        merge_dir = os.path.join(self.test_dir, "model_no_rename_merge")
+        merge_cfg = os.path.join(self.test_dir, "pipeline_no_rename_merge.config")
+        _create_fp32_baseline(merge_dir)
+        _write_pipeline_config(merge_cfg)
+        merge_view = _FakeDynamicEmbeddingView(
+            {
+                0: [
+                    _make_arrow_batch(
+                        ["ebc.embedding_bags.dyn_a"],
+                        [9],
+                        np.array([[9.0, 9.0, 9.0, 9.0]], dtype=np.float32),
+                        scores=[90],
+                    )
+                ]
+            },
+            additional_fields={"score": "INT64"},
+            server_now_ms=102_000,
+        )
+
+        atomic_flags: List[Any] = []
+        replace_dsts: List[str] = []
+        orig_savez = npz_util.savez_streaming
+        orig_replace = os.replace
+
+        def spy_savez(path: str, arrays: Any, **kwargs: Any) -> None:
+            atomic_flags.append(kwargs.get("atomic"))
+            return orig_savez(path, arrays, **kwargs)
+
+        def spy_replace(src: Any, dst: Any) -> None:
+            replace_dsts.append(os.fspath(dst))
+            return orig_replace(src, dst)
+
+        for cfg, mdir, view in (
+            (direct_cfg, direct_dir, direct_view),
+            (merge_cfg, merge_dir, merge_view),
+        ):
+            atomic_flags.clear()
+            replace_dsts.clear()
+            with (
+                mock.patch.object(npz_util, "savez_streaming", side_effect=spy_savez),
+                mock.patch("os.replace", side_effect=spy_replace),
+                mock.patch.object(
+                    fsview_dump_util, "_open_feature_view", return_value=(view, "score")
+                ),
+            ):
+                dump_fsview(cfg, mdir)
+
+            self.assertTrue(atomic_flags)
+            self.assertTrue(all(flag is False for flag in atomic_flags))
+            self.assertFalse(any(dst.endswith(".npz") for dst in replace_dsts))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -138,7 +138,10 @@ class _Unseekable:
 
 
 def savez_streaming(
-    path: str, arrays: Union[Mapping[str, Any], Iterable[Tuple[str, Any]]]
+    path: str,
+    arrays: Union[Mapping[str, Any], Iterable[Tuple[str, Any]]],
+    *,
+    atomic: bool = True,
 ) -> None:
     """Write *arrays* (name -> array-like) to *path* as an npz, fully streaming.
 
@@ -150,14 +153,12 @@ def savez_streaming(
     file, making it safe on OSS-mounted filesystems and immune to local-disk
     overflow on large shards.
 
-    A unique ``<path>.part.<uuid>`` sibling is streamed first and renamed into
-    place only after it is complete and closed, so neither an in-flight nor a
-    crashed export is visible to the serving shard-discovery regex (anchored
-    on ``.npz$``); the staging file is unlinked if writing or renaming fails.
-    The publish assumes rename is atomic and cheap (a hierarchical-namespace
-    OSS bucket or a POSIX DFS); on a non-HNS OSS mount rename degrades to a
-    server-side copy-and-delete, which is slower and briefly doubles the
-    shard's DFS usage but still never stages the payload on local disk.
+    When *atomic* is True, a unique ``<path>.part.<uuid>`` sibling is streamed
+    first and renamed into place only after completion so readers never see
+    in-flight ``.npz`` files. Pass ``atomic=False`` inside newly created
+    directories gated by a separate readiness marker (e.g., ``READY``) to
+    write directly to *path* and avoid slow copy-and-delete renames on
+    non-HNS OSS mounts.
 
     Args:
         path: Destination ``.npz`` path on the (possibly seek-broken) DFS mount.
@@ -165,13 +166,15 @@ def savez_streaming(
             is an array-like (numpy or torch tensor) or a ``StreamingArray``
             for bounded-memory row writes; names must not carry a ``.npy``
             suffix, it is appended.
+        atomic: If True (default), stage via ``<path>.part.<uuid>`` and
+            ``os.replace``; if False, open and write *path* directly.
     """
     items = arrays.items() if isinstance(arrays, Mapping) else arrays
-    part = f"{path}.part.{uuid.uuid4().hex}"
-    # "xb" creates the staging file exclusively, never over an existing path
+    target = f"{path}.part.{uuid.uuid4().hex}" if atomic else path
+    # "xb" creates the target file exclusively, never over an existing path
     # or symlink, so it is always owned by this writer; only after it exists
     # may failure cleanup unlink it.
-    raw = open(part, "xb")
+    raw = open(target, "xb")
     try:
         with raw:
             fp = _Unseekable(raw)
@@ -184,10 +187,11 @@ def savez_streaming(
                             _write_array_stream(ent, arr)
                         else:
                             np.save(ent, arr)
-        os.replace(part, path)
+        if atomic:
+            os.replace(target, path)
     except BaseException:
         with contextlib.suppress(OSError):
-            os.unlink(part)
+            os.unlink(target)
         raise
 
 

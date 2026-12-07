@@ -266,6 +266,41 @@ class NpzUtilTest(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
         self.assertEqual(glob.glob(f"{path}.part.*"), [])
 
+    def test_direct_non_atomic_write(self):
+        path = self._path("direct.npz")
+        arr = np.arange(8, dtype=np.float32).reshape(2, 4)
+        with mock.patch(
+            "os.replace", side_effect=AssertionError("os.replace should not run")
+        ):
+            npz_util.savez_streaming(path, {"a": arr}, atomic=False)
+        self.assertEqual(glob.glob(f"{path}.part.*"), [])
+        with np.load(path) as loaded:
+            np.testing.assert_allclose(loaded["a"], arr)
+
+        with self.assertRaises(FileExistsError):
+            npz_util.savez_streaming(path, {"a": arr}, atomic=False)
+        with np.load(path) as loaded:
+            np.testing.assert_allclose(loaded["a"], arr)
+
+        fail_path = self._path("direct_fail.npz")
+
+        def broken_chunks():
+            yield np.zeros((1, 4), dtype=np.float32)
+            raise RuntimeError("mid-stream failure")
+
+        with self.assertRaisesRegex(RuntimeError, "mid-stream failure"):
+            npz_util.savez_streaming(
+                fail_path,
+                {
+                    "a": npz_util.StreamingArray(
+                        np.dtype(np.float32), (2, 4), broken_chunks()
+                    )
+                },
+                atomic=False,
+            )
+        self.assertFalse(os.path.exists(fail_path))
+        self.assertEqual(glob.glob(f"{fail_path}.part.*"), [])
+
     def _central_directory_read(self, path):
         """Read every entry locating it through the central directory only.
 
