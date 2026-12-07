@@ -15,7 +15,9 @@ export_config {
 - best_exporter_metric: 当exporter_type为best的时候，确定最优导出模型的metric，注意该metric要在对应任务的metrics设置了才行。对于多任务模型则需要设置 {metric_name}\_{tower_name}。
 - metric_larger_is_better: 确定最优导出模型的metric是越大越好，还是越小越好，默认是越大越好
 - use_dense_ema: 是否使用稠密EMA参数导出模型。未配置时默认跟随`train_config.dense_optimizer.ema`是否启用；可显式配置为`true`或`false`覆盖默认行为，在线Dense导出同样使用该配置
-- dynamic_embedding: 分布式 embedding 导出时的 dynemb 读取块大小和可选 FeatureDB 全量上传配置，详见下文 [dynemb 流式导出与 FeatureDB 全量上传](#dynamic-embedding-full-export)
+- dynamic_embedding: 分布式 embedding 导出时的 dynemb 读取块大小和可选 dynemb FeatureDB 上传配置，详见下文 [dynemb 流式导出与 FeatureDB 全量上传](#dynamic-embedding-full-export)
+- export_sparse_to_feature_store: 是否将全部 sparse embedding（普通静态表与 dynemb 表）全量上传到 FeatureDB，导出目录中的本地 `sparse/` 目录不再创建，默认 `false`，详见下文 [全量 sparse embedding 上传 FeatureDB](#full-sparse-feature-store-export)
+- feature_store_config: 当 `export_sparse_to_feature_store: true` 时使用的目标 FeatureStore / FeatureDB 配置
 
 ## 导出命令
 
@@ -115,6 +117,46 @@ torchrun --standalone --nnodes=1 --nproc-per-node=1 \
 ```
 
 未设置 `DIST_QUANT` 时，NPZ 和 FeatureDB 使用 FP32 values，FeatureView 类型必须为 `ARRAY<FLOAT>`。在命令前增加 `DIST_QUANT=INT8` 后，两处使用同一份 UINT8 行量化结果，包含每行 4 字节的 scale/offset；FeatureView 类型必须为 `ARRAY<UINT8>`，导出时会校验已存在的表类型。量化维度必须为偶数。
+
+(full-sparse-feature-store-export)=
+
+## 全量 sparse embedding 上传 FeatureDB
+
+将 `export_config.export_sparse_to_feature_store` 设为 `true` 并配置 `export_config.feature_store_config` 后，导出任务会自动启用分布式 embedding 导出模式（`USE_DISTRIBUTED_EMBEDDING=1`），将模型中的**全部普通静态 sparse 表和 dynemb 表**全量流式上传到 FeatureDB，同时**导出目录（本地或远端 `oss://`）下的 `sparse/` 目录不再创建**。除 `sparse/` 以外的模型文件（`scripted_model.pt` 或 AOTI `.pt2`、`dense_meta.json`、`graph/*`、`pipeline.config`、`model_acc.json`、`fg.json` 及额外 `assets`）仍照常保存到导出目录，后续由全量 FeatureView 快照导出任务生成稀疏快照供服务启动加载。
+
+### 配置示例
+
+```protobuf
+export_config {
+  export_sparse_to_feature_store: true
+  feature_store_config {
+    region: "cn-beijing"
+    project_name: "recommendation"
+    feature_view_name: "model_embeddings"
+    version: "ol_20261207"
+  }
+}
+```
+
+也可以在 `pipeline.config` 中预置 `export_config.feature_store_config`（当 `export_sparse_to_feature_store` 为默认的 `false` 时该配置不会生效），在导出命令行通过 `--edit_config_json` 按需开启并指定版本：
+
+```bash
+PYTHONPATH=. \
+torchrun --standalone --nnodes=1 --nproc-per-node=1 \
+    -m tzrec.export \
+    --pipeline_config_path /mnt/model/pipeline.config \
+    --checkpoint_path /mnt/model/model.ckpt-100000 \
+    --export_dir /mnt/model/export/ol_20261207 \
+    --edit_config_json '{"export_config.export_sparse_to_feature_store":true,"export_config.feature_store_config.version":"ol_20261207"}'
+```
+
+### 行为与使用限制
+
+- 先完成 dense 图导出与校验，再上传全部 sparse 表；若 dense 建图或编译失败，不会向 FeatureDB 写入数据。
+- 普通静态表按行号 `0 .. num_embeddings - 1` 上传（FP16/BF16 静态表在未开启 `DIST_QUANT` 时自动转为 FP32 写入 `ARRAY<FLOAT>`）；设置 `DIST_QUANT=INT8` 时，静态表和原生 dynemb 表统一按 `QUint8RowwiseF16` 量化后写入 `ARRAY<UINT8>`（要求所有 sparse 表维度均为偶数）。
+- 分块读取大小与上传飞行窗口默认复用 `export_config.dynamic_embedding` 的 `read_chunk_size_mb`（默认 64 MiB）与 `upload_max_in_flight_batches`（默认 16），但不能同时配置 `export_config.dynamic_embedding.feature_store_config`。
+- 不支持 RTP 导出（`USE_RTP=1`）或显式关闭分布式 embedding（`USE_DISTRIBUTED_EMBEDDING=0`）。
+- 不支持包含 ZCH（零冲突 Hash）表的模型：ZCH 表的训练 `default_value` 行需要保存在本地 `sparse/` NPZ 中，开启该开关遇到 ZCH 表会直接报错。
 
 ## 在线学习 dense 模型热导出
 

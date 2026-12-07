@@ -1191,10 +1191,10 @@ class FeatureStoreFullUploader:
         self._last_progress_time = time.monotonic()
 
     def start(self, total_records: int) -> None:
-        """Prepare the remote view and report the number of dynemb rows to upload.
+        """Prepare the remote view and report the number of sparse rows to upload.
 
         Args:
-            total_records: Total native dynemb rows in the checkpoint export.
+            total_records: Total sparse embedding rows in the checkpoint export.
 
         Raises:
             RuntimeError: The uploader is closed or the remote schema is invalid.

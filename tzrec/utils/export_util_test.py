@@ -4140,6 +4140,406 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
             dist_export.assert_not_called()
             normal_export.assert_not_called()
 
+    @parameterized.expand(
+        [
+            ("mixed_fp32", True, "", "", False, False),
+            ("mixed_int8", True, "INT8", "", False, False),
+            ("static_only_fp16", False, "", "", True, True),
+            ("write_failure", True, "", "write", False, False),
+            ("dense_failure", True, "", "dense", False, False),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_export_sparse_to_feature_store_omits_local_sparse(
+        self, _name, has_dynamic, quant, failure, static_fp16, via_export_model
+    ):
+        os.environ["DIST_QUANT"] = quant
+        if not has_dynamic:
+            feature = self.pipeline_config.feature_configs[0].id_feature
+            feature.ClearField("dynamicemb")
+            feature.num_buckets = 8
+        if static_fp16:
+            self.pipeline_config.feature_configs[1].id_feature.data_type = "FP16"
+
+        model = self._build_model(dynamic=has_dynamic)
+        table_infos, _ = export_util._get_sparse_table_to_embedding_info(model)
+        dynamic_names = {
+            name
+            for name, info in table_infos.items()
+            if getattr(info, "use_dynamicemb", False)
+        }
+        expected_dynamic = self._write_dynamic_shards(table_infos)
+        checkpoint_model = self._build_model(dynamic=False)
+        init_parameters(checkpoint_model, torch.device("cpu"))
+        checkpoint_state = checkpoint_model.state_dict()
+        dist.init_process_group("gloo", store=dist.HashStore(), world_size=1, rank=0)
+        self.addCleanup(dist.destroy_process_group)
+        with mock.patch("tzrec.utils.checkpoint_util.has_dynamicemb", False):
+            checkpoint_util.save_model(self.checkpoint_dir, checkpoint_model)
+
+        export_cfg = self.pipeline_config.export_config
+        export_cfg.export_sparse_to_feature_store = True
+        export_cfg.dynamic_embedding.read_chunk_size_mb = 1
+        export_cfg.dynamic_embedding.upload_max_in_flight_batches = 2
+        export_cfg.feature_store_config.region = "cn-beijing"
+        export_cfg.feature_store_config.project_name = "test_project"
+        export_cfg.feature_store_config.feature_view_name = "test_embeddings"
+        export_cfg.feature_store_config.version = "full_sparse_1"
+
+        batch = Batch(
+            dense_features={
+                BASE_DATA_GROUP: KeyedTensor.from_tensor_list(
+                    keys=["int_a"], tensors=[torch.tensor([[0.2], [0.3]])]
+                )
+            },
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["cat_a", "cat_b"],
+                    values=torch.tensor([2**60 + 1, -7, 3, 4]),
+                    lengths=torch.tensor([1, 1, 1, 1]),
+                )
+            },
+            labels={},
+        )
+        uploaded: Dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+
+        def capture_upload(name, keys, values):
+            if failure == "write":
+                raise RuntimeError("upload failed")
+            uploaded.setdefault(name, []).append((keys.copy(), values.copy()))
+
+        uploader = mock.Mock()
+        uploader.write.side_effect = capture_upload
+        real_dense_export = export_util.export_dense_model
+
+        def guarded_dense_export(*args, **kwargs):
+            self.assertFalse(os.path.exists(os.path.join(self.export_dir, "sparse")))
+            uploader.start.assert_not_called()
+            if failure == "dense":
+                raise RuntimeError("dense export failed")
+            real_dense_export(*args, **kwargs)
+
+        def start_upload(*args, **kwargs):
+            self.assertTrue(
+                os.path.exists(os.path.join(self.export_dir, "scripted_model.pt"))
+            )
+            self.assertFalse(os.path.exists(os.path.join(self.export_dir, "sparse")))
+
+        uploader.start.side_effect = start_upload
+
+        if via_export_model:
+            os.environ.pop("USE_DISTRIBUTED_EMBEDDING", None)
+            os.environ.pop("INPUT_TILE", None)
+
+        with (
+            mock.patch.object(
+                export_util, "FeatureStoreFullUploader", return_value=uploader
+            ) as uploader_class,
+            mock.patch.object(
+                export_util, "create_dataloader", return_value=iter([batch])
+            ),
+            mock.patch.object(
+                export_util,
+                "export_dense_model",
+                side_effect=guarded_dense_export,
+            ),
+        ):
+            call_fn = (
+                export_util.export_model
+                if via_export_model
+                else export_distributed_embedding
+            )
+            if failure:
+                expected_err = (
+                    "dense export failed" if failure == "dense" else "upload failed"
+                )
+                with self.assertRaisesRegex(RuntimeError, expected_err):
+                    call_fn(
+                        self.pipeline_config,
+                        model,
+                        self.checkpoint_dir,
+                        self.export_dir,
+                    )
+            else:
+                call_fn(
+                    self.pipeline_config,
+                    model,
+                    self.checkpoint_dir,
+                    self.export_dir,
+                )
+
+        self.assertFalse(os.path.exists(os.path.join(self.export_dir, "sparse")))
+        if failure == "dense":
+            uploader.start.assert_not_called()
+            uploader.close.assert_not_called()
+            return
+        if failure == "write":
+            uploader.close.assert_called_once_with(raise_on_error=False)
+            return
+
+        expected_dims = {
+            checkpoint_util.remap_input_tile_user_key(name): info.embedding_dim
+            for name, info in table_infos.items()
+        }
+        uploader_class.assert_called_once_with(
+            export_cfg.feature_store_config,
+            expected_dims,
+            embedding_field_type="ARRAY<UINT8>" if quant else "ARRAY<FLOAT>",
+            max_in_flight_batches=2,
+        )
+        static_names = set(expected_dims) - dynamic_names
+        expected_total_records = sum(
+            len(expected_dynamic[name][0]) for name in dynamic_names
+        ) + sum(checkpoint_state[f"{name}.weight"].shape[0] for name in static_names)
+        uploader.start.assert_called_once_with(total_records=expected_total_records)
+        uploader.close.assert_called_once_with()
+        self.assertEqual(set(uploaded), set(expected_dims))
+
+        for name in static_names:
+            expected_weight = (
+                checkpoint_state[f"{name}.weight"].to(torch.float32).numpy()
+            )
+            actual_keys = np.concatenate([chunk[0] for chunk in uploaded[name]])
+            actual_vals = np.concatenate([chunk[1] for chunk in uploaded[name]], axis=0)
+            np.testing.assert_array_equal(
+                actual_keys, np.arange(expected_weight.shape[0], dtype=np.int64)
+            )
+            if quant:
+                self.assertEqual(actual_vals.dtype, np.uint8)
+                np.testing.assert_allclose(
+                    _dequant_quint8_rowwise_f16(actual_vals, expected_weight.shape[1]),
+                    expected_weight,
+                    atol=0.02,
+                )
+            else:
+                self.assertEqual(actual_vals.dtype, np.float32)
+                np.testing.assert_array_equal(actual_vals, expected_weight)
+
+        for name in dynamic_names:
+            keys, values, _ = expected_dynamic[name]
+            actual_keys = np.concatenate([chunk[0] for chunk in uploaded[name]])
+            actual_vals = np.concatenate([chunk[1] for chunk in uploaded[name]], axis=0)
+            np.testing.assert_array_equal(actual_keys, keys)
+            if quant:
+                self.assertEqual(actual_vals.dtype, np.uint8)
+                np.testing.assert_allclose(
+                    _dequant_quint8_rowwise_f16(actual_vals, values.shape[1]),
+                    values,
+                    atol=0.02,
+                )
+            else:
+                np.testing.assert_array_equal(actual_vals, values)
+
+        for filename in (
+            "scripted_model.pt",
+            "dense_meta.json",
+            "pipeline.config",
+            "model_acc.json",
+            "fg.json",
+        ):
+            self.assertTrue(
+                os.path.isfile(os.path.join(self.export_dir, filename)),
+                f"missing expected non-sparse export file: {filename}",
+            )
+        if via_export_model:
+            with open(os.path.join(self.export_dir, "model_acc.json")) as f:
+                self.assertEqual(json.load(f)["INPUT_TILE"], "3")
+        scripted = torch.jit.load(
+            os.path.join(self.export_dir, "scripted_model.pt"), map_location="cpu"
+        )
+        for name, value in scripted.state_dict().items():
+            torch.testing.assert_close(value, checkpoint_state[name])
+
+    def test_collect_static_sparse_specs_dedups_input_tile_user_twins(self):
+        class TwinModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                cfg = EmbeddingBagConfig(
+                    name="u_emb",
+                    embedding_dim=4,
+                    num_embeddings=6,
+                    feature_names=["u_id"],
+                )
+                self.ebc_user = EmbeddingBagCollection(
+                    [cfg], device=torch.device("cpu")
+                )
+                self.ebc = EmbeddingBagCollection([cfg], device=torch.device("cpu"))
+
+        twin_model = TwinModel()
+        canonical = "ebc.embedding_bags.u_emb"
+        specs = export_util._collect_static_sparse_specs(
+            twin_model,
+            dimensions={canonical: 4},
+            dynamic_names=set(),
+            read_chunk_bytes=1024,
+            quant_format="",
+        )
+        self.assertEqual(
+            specs,
+            {canonical: (f"{canonical}.weight", (6, 4), torch.float32)},
+        )
+
+    def test_export_sparse_to_feature_store_remote_upload_omits_sparse(self):
+        self.pipeline_config.feature_configs[0].id_feature.ClearField("dynamicemb")
+        self.pipeline_config.feature_configs[0].id_feature.num_buckets = 8
+        model = self._build_model(dynamic=False)
+        checkpoint_model = self._build_model(dynamic=False)
+        init_parameters(checkpoint_model, torch.device("cpu"))
+        dist.init_process_group("gloo", store=dist.HashStore(), world_size=1, rank=0)
+        self.addCleanup(dist.destroy_process_group)
+        with mock.patch("tzrec.utils.checkpoint_util.has_dynamicemb", False):
+            checkpoint_util.save_model(self.checkpoint_dir, checkpoint_model)
+
+        export_cfg = self.pipeline_config.export_config
+        export_cfg.export_sparse_to_feature_store = True
+        export_cfg.feature_store_config.region = "cn-beijing"
+        export_cfg.feature_store_config.project_name = "test_project"
+        export_cfg.feature_store_config.feature_view_name = "test_embeddings"
+        export_cfg.feature_store_config.version = "remote_full_1"
+
+        batch = Batch(
+            dense_features={
+                BASE_DATA_GROUP: KeyedTensor.from_tensor_list(
+                    keys=["int_a"], tensors=[torch.tensor([[0.2], [0.3]])]
+                )
+            },
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["cat_a", "cat_b"],
+                    values=torch.tensor([1, 2, 3, 4]),
+                    lengths=torch.tensor([1, 1, 1, 1]),
+                )
+            },
+            labels={},
+        )
+        remote_captured = os.path.join(self.test_dir, "remote_captured")
+        fake_fs = mock.Mock()
+        fake_fs.upload.side_effect = lambda local_path, _remote, **_kw: shutil.copytree(
+            local_path, remote_captured
+        )
+        uploader = mock.Mock()
+        with (
+            mock.patch.object(
+                export_util, "url_to_fs", return_value=(fake_fs, "bucket/export")
+            ),
+            mock.patch.object(
+                export_util, "FeatureStoreFullUploader", return_value=uploader
+            ),
+            mock.patch.object(
+                export_util, "create_dataloader", return_value=iter([batch])
+            ),
+        ):
+            export_util.export_model(
+                self.pipeline_config,
+                model,
+                self.checkpoint_dir,
+                "oss://bucket/export",
+            )
+        fake_fs.upload.assert_called_once()
+        self.assertFalse(os.path.exists(os.path.join(remote_captured, "sparse")))
+        self.assertTrue(
+            os.path.isfile(os.path.join(remote_captured, "scripted_model.pt"))
+        )
+        self.assertTrue(
+            os.path.isfile(os.path.join(remote_captured, "pipeline.config"))
+        )
+
+    @parameterized.expand(
+        [
+            ("missing_fs_config", "export_config.feature_store_config"),
+            ("conflicting_fs_config", "Conflicting feature_store_config"),
+            ("zch_table", "does not support ZCH tables"),
+            ("odd_static_int8", "even"),
+            ("rtp_mode", "USE_DISTRIBUTED_EMBEDDING=1 and a non-RTP export"),
+            ("explicit_no_dist", "USE_DISTRIBUTED_EMBEDDING=1 and a non-RTP export"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_export_sparse_to_feature_store_validation(self, case, expected_error):
+        export_cfg = self.pipeline_config.export_config
+        export_cfg.export_sparse_to_feature_store = True
+        if case != "missing_fs_config":
+            export_cfg.feature_store_config.region = "cn-beijing"
+            export_cfg.feature_store_config.project_name = "test_project"
+            export_cfg.feature_store_config.feature_view_name = "test_embeddings"
+            export_cfg.feature_store_config.version = "v1"
+        if case == "conflicting_fs_config":
+            export_cfg.dynamic_embedding.feature_store_config.CopyFrom(
+                export_cfg.feature_store_config
+            )
+        elif case == "zch_table":
+            self.pipeline_config.feature_configs[1].id_feature.zch.CopyFrom(
+                feature_pb2.ZeroCollisionHash(
+                    zch_size=8,
+                    eviction_interval=5,
+                    lfu=feature_pb2.LFU_EvictionPolicy(),
+                )
+            )
+        elif case == "odd_static_int8":
+            os.environ["DIST_QUANT"] = "INT8"
+            self.pipeline_config.feature_configs[0].id_feature.ClearField("dynamicemb")
+            self.pipeline_config.feature_configs[0].id_feature.num_buckets = 8
+            self.pipeline_config.feature_configs[0].id_feature.embedding_dim = 15
+            self.pipeline_config.feature_configs[1].id_feature.embedding_dim = 15
+        elif case == "rtp_mode":
+            os.environ["USE_RTP"] = "1"
+        elif case == "explicit_no_dist":
+            os.environ["USE_DISTRIBUTED_EMBEDDING"] = "0"
+
+        model = self._build_model()
+        table_infos, _ = export_util._get_sparse_table_to_embedding_info(model)
+        self._write_dynamic_shards(table_infos)
+        with (
+            mock.patch.object(export_util, "FeatureStoreFullUploader"),
+            mock.patch.object(export_util, "export_dense_model") as dense_export,
+            self.assertRaisesRegex(ValueError, expected_error),
+        ):
+            export_util.export_model(
+                self.pipeline_config,
+                model,
+                self.checkpoint_dir,
+                self.export_dir,
+            )
+        dense_export.assert_not_called()
+        self.assertFalse(os.path.exists(self.export_dir))
+
+    def test_inactive_top_level_feature_store_config_is_ignored(self):
+        export_cfg = self.pipeline_config.export_config
+        export_cfg.export_sparse_to_feature_store = False
+        export_cfg.feature_store_config.region = "cn-beijing"
+        export_cfg.feature_store_config.project_name = "test_project"
+        export_cfg.feature_store_config.feature_view_name = "test_embeddings"
+        export_cfg.feature_store_config.version = "preset_v1"
+
+        model = self._build_model()
+        table_infos, _ = export_util._get_sparse_table_to_embedding_info(model)
+        self._write_dynamic_shards(table_infos)
+        with (
+            mock.patch.object(
+                export_util, "FeatureStoreFullUploader"
+            ) as uploader_class,
+            mock.patch.object(export_util, "_restore_export_sparse_state"),
+            mock.patch.object(
+                export_util,
+                "_get_sparse_embedding_tensor",
+                return_value=({}, {}, {}, {}),
+            ),
+            mock.patch.object(export_util, "export_dense_model"),
+            mock.patch.object(export_util.logger, "info") as info_log,
+        ):
+            export_distributed_embedding(
+                self.pipeline_config,
+                model,
+                self.checkpoint_dir,
+                self.export_dir,
+            )
+        uploader_class.assert_not_called()
+        info_log.assert_any_call(
+            "Ignoring export_config.feature_store_config because "
+            "export_config.export_sparse_to_feature_store is false."
+        )
+        self.assertTrue(os.path.isdir(os.path.join(self.export_dir, "sparse")))
+
 
 class ExportScopeAndRemoteCacheTest(unittest.TestCase):
     def setUp(self):
