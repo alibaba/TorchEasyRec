@@ -45,6 +45,7 @@ FEATURE_STORE_WRITE_MODE = "MERGE"
 FEATURE_STORE_SDK_BATCH_SIZE = 1000
 FEATURE_STORE_UPLOAD_FORMAT_DEFAULT = "ARROW"
 FEATURE_STORE_UPLOAD_FORMATS = ("ARROW", "JSON")
+FEATURE_STORE_SHARD_HASH_MODES = ("pk", "pk_sk")
 FEATURE_STORE_EMBEDDING_TYPE_FLOAT = "ARRAY<FLOAT>"
 FEATURE_STORE_EMBEDDING_TYPE_UINT8 = "ARRAY<UINT8>"
 FEATURE_STORE_EMBEDDING_TYPES = (
@@ -99,6 +100,7 @@ class FeatureStoreUploadSettings:
     feature_view_ttl_secs: int
     feature_view_shard_count: int
     feature_view_replication_count: int
+    feature_view_shard_hash_mode: str
     version: str
     upload_batch_size: int
     max_workers: int
@@ -161,6 +163,15 @@ class FeatureStoreUploadSettings:
             raise ValueError(
                 "feature_store_config.feature_view_replication_count must be in [1, 3]"
             )
+        feature_view_shard_hash_mode = (
+            config.feature_view_shard_hash_mode.strip().lower()
+        )
+        if feature_view_shard_hash_mode not in FEATURE_STORE_SHARD_HASH_MODES:
+            raise ValueError(
+                "feature_store_config.feature_view_shard_hash_mode must be one of "
+                f"{FEATURE_STORE_SHARD_HASH_MODES}, got "
+                f"{feature_view_shard_hash_mode!r}"
+            )
         if positive_values["upload_batch_size"] > FEATURE_STORE_SDK_BATCH_SIZE:
             raise ValueError(
                 "feature_store_config.upload_batch_size must be <= "
@@ -186,6 +197,7 @@ class FeatureStoreUploadSettings:
             feature_view_ttl_secs=positive_values["feature_view_ttl_secs"],
             feature_view_shard_count=feature_view_shard_count,
             feature_view_replication_count=feature_view_replication_count,
+            feature_view_shard_hash_mode=feature_view_shard_hash_mode,
             version=version,
             upload_batch_size=positive_values["upload_batch_size"],
             max_workers=positive_values["max_workers"],
@@ -462,9 +474,9 @@ class FeatureStoreWriter:
         except TypeError as exc:
             raise RuntimeError(
                 "failed to open or create configured DynamicEmbedding FeatureView: "
-                "ensure feature_store_py supports max_workers and "
-                "embedding_field_type; use feature_store_py >= 2.2.11 "
-                "as pinned in requirements/runtime.txt"
+                "ensure feature_store_py supports max_workers, "
+                "embedding_field_type, and shard_hash_mode; use "
+                "feature_store_py >= 2.2.12 as pinned in requirements/runtime.txt"
             ) from exc
         self._view = view
         actual_fields = (view.pk_field, view.sk_field, view.embedding_field)
@@ -489,7 +501,7 @@ class FeatureStoreWriter:
                     "feature_store_py without typed-embedding support), but the "
                     f"current upload requires {self._embedding_field_type!r}; "
                     "use FLOAT embeddings, or "
-                    "recreate the feature view with feature_store_py >= 2.2.11"
+                    "recreate the feature view with feature_store_py >= 2.2.12"
                 )
         elif actual_field_type != self._embedding_field_type:
             raise RuntimeError(
@@ -520,8 +532,9 @@ class FeatureStoreWriter:
         Only the primary (rank-zero) uploader creates the view; other ranks open
         a handle to the view that the primary published before they started.
         Schema compatibility is checked once on the data-plane writer in
-        ``open``; creation-time provisioning (TTL/shard/replication) does
-        not affect upload compatibility and is not re-validated here.
+        ``open``; creation-time provisioning (TTL/shard/replication/
+        shard-hash-mode) does not affect upload compatibility and is not
+        re-validated here.
         """
         if not self._manage_remote_view:
             view = project.get_dynamic_embedding_feature_view(
@@ -560,6 +573,7 @@ class FeatureStoreWriter:
                     replication_count=self.settings.feature_view_replication_count,
                     max_workers=self.settings.max_workers,
                     embedding_field_type=self._embedding_field_type,
+                    shard_hash_mode=self.settings.feature_view_shard_hash_mode,
                 )
                 provisioned = True
             except TypeError:
@@ -578,11 +592,12 @@ class FeatureStoreWriter:
         if provisioned:
             logger.info(
                 "Created DynamicEmbedding FeatureView: project=%s entity=%s "
-                "view=%s embedding_field_type=%s",
+                "view=%s embedding_field_type=%s shard_hash_mode=%s",
                 self.settings.project_name,
                 FEATURE_STORE_DEFAULT_ENTITY_NAME,
                 self.settings.feature_view_name,
                 self._embedding_field_type,
+                self.settings.feature_view_shard_hash_mode,
             )
         return view
 

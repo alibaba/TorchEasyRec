@@ -100,6 +100,9 @@ message FeatureStoreConfig {
     optional bool test_mode = 19 [default = false];
     // Maximum concurrent SDK upload workers per rank.
     optional uint32 max_workers = 20 [default = 4];
+    // Shard hash mode used when creating the FeatureView ("pk" or "pk_sk").
+    // Creation-only setting; ignored when feature_view_name already exists.
+    optional string feature_view_shard_hash_mode = 21 [default = "pk_sk"];
 }
 
 enum DeltaEmbeddingQuantType {
@@ -227,7 +230,8 @@ message TrainConfig {
     optional uint32 save_checkpoints_steps = 5 [default = 1000];
     // checkpoint to restore parameters from
     optional string fine_tune_checkpoint = 6;
-    // checkpoint to restore parameters mapping, each line is {param name in current model}\\t{param name in old ckpt}
+    // Each line maps a current fully qualified key to a checkpoint key,
+    // separated by whitespace. Map weights, optimizer slots and gradients separately.
     optional string fine_tune_ckpt_param_map = 7;
     // the frequency the loss and lr will be logged during training
     optional uint32 log_step_count_steps = 8 [default = 100];
