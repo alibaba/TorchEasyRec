@@ -181,29 +181,18 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 ### genrec_causal_lm_model
 
-| 参数                               | 说明                                                                                                                                                                                                         |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `hf_model_name_or_path`            | 可选，预训练骨干模型的 HuggingFace 模型 ID 或本地目录，默认 `Qwen/Qwen2.5-0.5B`                                                                                                                              |
-| `common.lm_parameter_dtype`        | 可选，LM 参数精度，`FP32`、`BF16` 或 `FP16`，默认 `FP32`；计算的混合精度由 `train_config.mixed_precision` 控制                                                                                               |
-| `common.attn_kernel`               | 可选，默认 `"sdpa"`；`HUGGING_FACE` 支持 `"sdpa"`、`"flash_attention_2"`；`MEGATRON_CORE` 必须选择 `"flash_attention_2"` 或 `"flash_attention_3"`（FA3 需安装 `flash_attn_3` 且 `attention_dropout` 为 `0`） |
-| `common.lm_backend`                | 可选，训练计算后端，默认 `HUGGING_FACE`；设为 `MEGATRON_CORE` 时通过 Megatron Core 进行数据并行训练，需选择 FA2/FA3、关闭滑动窗口注意力，并安装对应 MCore/Bridge 依赖                                        |
-| `common.mcore.apply_rope_fusion`   | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，开启融合旋转位置编码                                                                                                                                            |
-| `common.mcore.bias_dropout_fusion` | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，融合残差连接中的偏置、dropout 和加法                                                                                                                            |
-| `common.beam_widths`               | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选                                                                                                  |
-| `common.generated_sids_key`        | 可选，预测输出列名，默认 `"generated_sids"`                                                                                                                                                                  |
+| 参数                               | 说明                                                                                                                                                                                  |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hf_model_name_or_path`            | 可选，预训练骨干模型的 HuggingFace 模型 ID 或本地目录，默认 `Qwen/Qwen2.5-0.5B`                                                                                                       |
+| `common.lm_parameter_dtype`        | 可选，LM 参数精度，`FP32`、`BF16` 或 `FP16`，默认 `FP32`；计算的混合精度由 `train_config.mixed_precision` 控制                                                                        |
+| `common.attn_kernel`               | 可选，默认 `"sdpa"`；`HUGGING_FACE` 支持 `"sdpa"`、`"flash_attention_2"`；`MEGATRON_CORE` 支持 `"flash_attention_2"`、`"flash_attention_3"`，使用 FA3 时 `attention_dropout` 须为 `0` |
+| `common.lm_backend`                | 可选，训练计算后端，默认 `HUGGING_FACE`；设为 `MEGATRON_CORE` 时使用 Megatron Core 进行数据并行训练                                                                                   |
+| `common.mcore.apply_rope_fusion`   | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，开启融合旋转位置编码                                                                                                                     |
+| `common.mcore.bias_dropout_fusion` | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，融合残差连接中的偏置、dropout 和加法                                                                                                     |
+| `common.beam_widths`               | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选                                                                           |
+| `common.generated_sids_key`        | 可选，预测输出列名，默认 `"generated_sids"`                                                                                                                                           |
 
 `hf_model_name_or_path` 指定模型 ID 时，所需配置和预训练权重会自动下载并缓存。
-
-使用 `flash_attention_2` 或 `flash_attention_3` 时，需安装匹配的 FlashAttention 依赖，使用 NVIDIA GPU，并将 `train_config.mixed_precision` 设为 `"BF16"` 或 `"FP16"`。
-
-`MEGATRON_CORE` 后端使用 Python 3.12、PyTorch 2.14.0 和 CUDA 13.0（Linux x86_64）。在匹配的环境中，从仓库根目录执行 `pip install -r requirements-cu130.txt`（`requirements-gpu.txt` 使用同一组依赖）。现有 Docker 构建和 `tzrec[cu130]` / `tzrec[gpu]` 也使用这些依赖声明：
-
-- `requirements/runtime.txt` 固定 `transformers==5.17.0`，三个 Python 版本一致；从 PyPI 安装 `megatron-core==0.20.1`，从 addons 安装 `megatron-bridge==0.7.1+tzrec`。Core 要求 Python >=3.12，Bridge 要求 Python 3.12，因此 Python 3.10/3.11 会跳过这两个包，仍可使用 HF 后端。
-- Bridge 的 addons 包保留模型构建和权重转换代码，裁剪 FlashInfer 等额外依赖；其余声明的依赖由 pip 自动安装。
-- `requirements/cu130.txt` 安装 addons 的 Transformer Engine 2.21.0，按 Python 3.10/3.11/3.12 选择对应 wheel。cu126 未提供 Transformer Engine：当前版本与该环境的 cuDNN 和 CUDA PTX 不兼容，因此 cu126 暂不支持此 MCore 后端。
-- `requirements/cu126.txt` 和 `requirements/cu130.txt` 均安装对应 CUDA 版本的 FA3；同一个 `cp310-abi3` wheel 可用于 Python 3.10/3.11/3.12。该构建仅支持 Hopper（如 H100/H20）、head dimension 64/128；选择 FA3 时还需将 `attention_dropout` 设为 `0`。FA2 保持原有安装方式。
-
-HF 与 MCore 之间可直接加载 checkpoint。切换后端会重置 LM 优化器状态和训练态 EMA；MCore 权重导出及跨后端加载需在 CUDA 可用的 GPU 环境中执行。
 
 模型自动计算交叉熵损失 `ce_loss`，并在评估时输出同名指标，无需额外声明 `model_config.losses` 或 `metrics`。召回的 HitRate、Recall 等指标需将预测 SID 映射为物品后，与真实物品另行计算。
 
