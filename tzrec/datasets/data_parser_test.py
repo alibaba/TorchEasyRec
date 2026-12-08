@@ -1285,6 +1285,173 @@ class DataParserTest(unittest.TestCase):
             kjt_is_equal(batch.sparse_features["__BASE__"], expected_sparse_feat)
         )
 
+    def test_fg_seq_non_sequence_inputs_input_tile_3_online(self):
+        os.environ["INPUT_TILE"] = "3"
+        os.environ["INPUT_TILE_3_ONLINE"] = "1"
+        feature_cfgs = [
+            feature_pb2.FeatureConfig(
+                id_feature=feature_pb2.IdFeature(
+                    feature_name="tgt_cate_feat",
+                    expression="item:tgt_cate",
+                    embedding_dim=8,
+                    num_buckets=100,
+                )
+            ),
+            feature_pb2.FeatureConfig(
+                sequence_feature=feature_pb2.SequenceFeature(
+                    sequence_name="click_seq",
+                    sequence_length=10,
+                    sequence_delim=";",
+                    features=[
+                        feature_pb2.SeqFeatureConfig(
+                            expr_feature=feature_pb2.ExprFeature(
+                                feature_name="ts_diff",
+                                expression="sample_time - event_time",
+                                variables=["user:sample_time", "user:event_time"],
+                                sequence_fields=["event_time"],
+                            )
+                        ),
+                        feature_pb2.SeqFeatureConfig(
+                            expr_feature=feature_pb2.ExprFeature(
+                                feature_name="is_same_cate",
+                                expression="cate == tgt_cate",
+                                variables=["item:cate", "item:tgt_cate"],
+                                sequence_fields=["cate"],
+                                fg_value_type="int64",
+                                stub_type=True,
+                            )
+                        ),
+                        feature_pb2.SeqFeatureConfig(
+                            bool_mask_feature=feature_pb2.BoolMaskFeature(
+                                feature_name="masked_iid",
+                                expression=[
+                                    "item:iid",
+                                    "feature:click_seq__is_same_cate",
+                                ],
+                                embedding_dim=16,
+                                num_buckets=1000,
+                            )
+                        ),
+                    ],
+                )
+            ),
+        ]
+        features = create_features(feature_cfgs, fg_mode=FgMode.FG_DAG)
+        data_parser = DataParser(features=features)
+        self.assertEqual(
+            data_parser.user_inputs & data_parser.feature_input_names,
+            {
+                "sample_time",
+                "click_seq__event_time",
+                "click_seq__cate",
+                "click_seq__iid",
+            },
+        )
+        self.assertNotIn("tgt_cate", data_parser.user_inputs)
+        self.assertEqual(data_parser.user_feats, {"click_seq__ts_diff"})
+
+        input_data = {
+            "sample_time": pa.array([1000, 1000, 1000], type=pa.int64()),
+            "click_seq__event_time": pa.array(["900;950;990"] * 3),
+            "click_seq__cate": pa.array(["1;2;3;2"] * 3),
+            "click_seq__iid": pa.array(["11;12;13;14"] * 3),
+            "tgt_cate": pa.array([2, 1, 3], type=pa.int64()),
+        }
+        data = data_parser.parse(input_data=input_data)
+        batch = data_parser.to_batch(data)
+
+        # User-side sequence feature is kept at bs=1 under INPUT_TILE_3_ONLINE=1.
+        self.assertTrue(
+            jt_is_equal(
+                batch.sequence_dense_features["click_seq__ts_diff"],
+                JaggedTensor(
+                    values=torch.tensor([[100.0], [50.0], [10.0]]),
+                    lengths=torch.tensor([3], dtype=torch.int32),
+                ),
+            )
+        )
+        # Candidate-dependent sequence feature and shared candidate item feature
+        # preserve per-candidate bs=3 values instead of truncating to candidate 0.
+        expected_sparse_feat = KeyedJaggedTensor.from_lengths_sync(
+            keys=["tgt_cate_feat", "click_seq__masked_iid"],
+            values=torch.tensor([2, 1, 3, 12, 14, 11, 13]),
+            lengths=torch.tensor([1, 1, 1, 2, 1, 1], dtype=torch.int32),
+        )
+        self.assertTrue(
+            kjt_is_equal(batch.sparse_features["__BASE__"], expected_sparse_feat)
+        )
+
+    def test_fg_match_feature_wildcard_all_input_tile(self):
+        os.environ["INPUT_TILE"] = "3"
+        os.environ["INPUT_TILE_3_ONLINE"] = "1"
+        feature_cfgs = [
+            feature_pb2.FeatureConfig(
+                match_feature=feature_pb2.MatchFeature(
+                    feature_name="top_match",
+                    nested_map="user:top_kv",
+                    pkey="ALL",
+                    skey="item:top_item",
+                    default_value="0",
+                    num_buckets=10,
+                    embedding_dim=8,
+                )
+            ),
+            feature_pb2.FeatureConfig(
+                sequence_feature=feature_pb2.SequenceFeature(
+                    sequence_name="click_seq",
+                    sequence_length=10,
+                    sequence_delim=";",
+                    features=[
+                        feature_pb2.SeqFeatureConfig(
+                            match_feature=feature_pb2.MatchFeature(
+                                feature_name="seq_match",
+                                nested_map="user:u_kv",
+                                pkey="ALL",
+                                skey="item:m_item",
+                                default_value="0",
+                                num_buckets=10,
+                                embedding_dim=8,
+                            )
+                        )
+                    ],
+                )
+            ),
+        ]
+        features = create_features(feature_cfgs, fg_mode=FgMode.FG_DAG)
+        data_parser = DataParser(features=features)
+        self.assertNotIn("ALL", data_parser.feature_input_names)
+        self.assertEqual(
+            data_parser.feature_input_names,
+            {"top_kv", "top_item", "u_kv", "click_seq__m_item"},
+        )
+        self.assertEqual(
+            data_parser.user_inputs & data_parser.feature_input_names,
+            {"top_kv", "u_kv", "click_seq__m_item"},
+        )
+        self.assertEqual(data_parser.user_feats, {"click_seq__seq_match"})
+
+        input_data = {
+            "top_kv": pa.array(["c1^a:1,b:2"] * 2),
+            "top_item": pa.array(["a", "b"]),
+            "u_kv": pa.array(["c1^i1:3"] * 2),
+            "click_seq__m_item": pa.array(["i1;i2"] * 2),
+        }
+        data = data_parser.parse(input_data=input_data)
+        batch = data_parser.to_batch(data)
+        batch_dict = batch.to_dict()
+
+        torch.testing.assert_close(batch_dict["top_match.values"], torch.tensor([1, 2]))
+        torch.testing.assert_close(
+            batch_dict["top_match.lengths"], torch.tensor([1, 1], dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            batch_dict["click_seq__seq_match.values"], torch.tensor([3, 0])
+        )
+        torch.testing.assert_close(
+            batch_dict["click_seq__seq_match.lengths"],
+            torch.tensor([2], dtype=torch.int32),
+        )
+
     def test_fg_bucketize_only(self):
         feature_cfgs = self._create_test_fg_feature_cfgs(tag_b_seq=True)
         features = create_features(feature_cfgs, fg_mode=FgMode.FG_BUCKETIZE)

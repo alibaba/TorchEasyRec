@@ -1383,7 +1383,9 @@ def create_predict_data(
     user_inputs = []
     for feature in features:
         for side, name in feature.side_inputs:
-            if feature.is_grouped_sequence or side == "user":
+            if side == "user" or (
+                feature.is_grouped_sequence and feature._is_sequence_input(side, name)
+            ):
                 user_inputs.append(name)
 
     reader = create_reader(
