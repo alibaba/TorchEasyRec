@@ -515,7 +515,7 @@ def _populate_dynamicemb_perf_scales(
         if value_bytes <= 0.0:
             continue
         table_value_bytes[table_fqn] = value_bytes
-        element_size = representative.tensor.element_size() or 4
+        element_size = representative.tensor.element_size()
         lookup_bytes_by_table[table_fqn] = (
             max(table_lookup_scales[table_fqn], 1e-6)
             * max(table_pooling_factors[table_fqn], 1e-6)
@@ -567,11 +567,13 @@ def _dynamicemb_effective_bandwidth(
     ``1.0``, batch deduplication ratio
     ``min(1, unique_id_factor / pooling_factor)``). GPU miss rates come from
     ``cache_params.stats.expected_miss_rate`` when available, otherwise from
-    the deduplicated Zipf curve. For RocksDB-backed candidates with a host row
-    cache, misses covered by ``gpu_cache_ratio + row_cache_ratio`` pay
-    host-link latency at ``0.5 * pcie_bw`` while remaining lookups
-    ``ssd_lookup_fraction`` pay ``topology.ssd_mem_bw`` for read, writeback,
-    and extra LSM compaction write amplification
+    the deduplicated Zipf curve. For RocksDB-backed candidates with a
+    write-back host row cache, misses covered by
+    ``gpu_cache_ratio + row_cache_ratio`` pay host-link latency at
+    ``0.5 * pcie_bw`` for both read and writeback (absorbing updates in host
+    memory), while remaining lookups ``ssd_lookup_fraction`` pay
+    ``topology.ssd_mem_bw`` for read, writeback, and extra LSM compaction
+    write amplification
     ``_ROCKSDB_COMPACTION_WRITE_AMP_FACTOR * capacity_prior * lookup_scale *
     ssd_lookup_fraction / ssd_bw`` (``capacity_prior`` defaults to ``1.0``).
     Scaling by ``10 / 3`` keeps HBM-only at ``hbm_mem_bw / 10`` to match
