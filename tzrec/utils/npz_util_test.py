@@ -83,6 +83,31 @@ class NpzUtilTest(unittest.TestCase):
         for k in stream_loaded:
             np.testing.assert_array_equal(stream_loaded[k], savez_loaded[k])
 
+    def test_iterable_entry_pairs_consumed_lazily(self):
+        events = []
+
+        def entries():
+            events.append("yield_a")
+            yield (
+                "a",
+                npz_util.StreamingArray(
+                    np.dtype(np.int64),
+                    (3,),
+                    iter([np.array([1, 2, 3], dtype=np.int64)]),
+                ),
+            )
+            events.append("after_a")
+            events.append("yield_b")
+            yield "b", np.array([4.0, 5.0], dtype=np.float32)
+            events.append("after_b")
+
+        path = self._path("lazy.npz")
+        npz_util.savez_streaming(path, entries())
+        self.assertEqual(events, ["yield_a", "after_a", "yield_b", "after_b"])
+        with np.load(path) as loaded:
+            np.testing.assert_array_equal(loaded["a"], [1, 2, 3])
+            np.testing.assert_allclose(loaded["b"], [4.0, 5.0])
+
     @parameterized.expand(
         [
             ("float32", np.arange(20, dtype=np.float32).reshape(5, 4)),
@@ -240,6 +265,53 @@ class NpzUtilTest(unittest.TestCase):
                 npz_util.savez_streaming(path, {"a": np.zeros(2, dtype=np.float32)})
         self.assertFalse(os.path.exists(path))
         self.assertEqual(glob.glob(f"{path}.part.*"), [])
+
+    def test_direct_non_atomic_write(self):
+        path = self._path("direct.npz")
+        arr = np.arange(8, dtype=np.float32).reshape(2, 4)
+        with mock.patch(
+            "os.replace", side_effect=AssertionError("os.replace should not run")
+        ):
+            npz_util.savez_streaming(path, {"a": arr}, atomic=False)
+        self.assertEqual(glob.glob(f"{path}.part.*"), [])
+        with np.load(path) as loaded:
+            np.testing.assert_allclose(loaded["a"], arr)
+
+        with self.assertRaises(FileExistsError):
+            npz_util.savez_streaming(path, {"a": arr}, atomic=False)
+        with np.load(path) as loaded:
+            np.testing.assert_allclose(loaded["a"], arr)
+
+        fail_path = self._path("direct_fail.npz")
+
+        def broken_chunks():
+            yield np.zeros((1, 4), dtype=np.float32)
+            raise RuntimeError("mid-stream failure")
+
+        with self.assertRaisesRegex(RuntimeError, "mid-stream failure"):
+            npz_util.savez_streaming(
+                fail_path,
+                {
+                    "a": npz_util.StreamingArray(
+                        np.dtype(np.float32), (2, 4), broken_chunks()
+                    )
+                },
+                atomic=False,
+            )
+        self.assertFalse(os.path.exists(fail_path))
+        self.assertEqual(glob.glob(f"{fail_path}.part.*"), [])
+
+    def test_custom_buffer_size_and_validation(self):
+        arr = np.arange(20, dtype=np.float32).reshape(5, 4)
+        for buf_bytes in (1024, 16 * 1024 * 1024):
+            path = self._path(f"buf_{buf_bytes}.npz")
+            npz_util.savez_streaming(path, {"a": arr}, buffer_size=buf_bytes)
+            with np.load(path) as loaded:
+                np.testing.assert_allclose(loaded["a"], arr)
+        with self.assertRaisesRegex(ValueError, "buffer_size"):
+            npz_util.savez_streaming(
+                self._path("bad_buf.npz"), {"a": arr}, buffer_size=0
+            )
 
     def _central_directory_read(self, path):
         """Read every entry locating it through the central directory only.
