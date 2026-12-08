@@ -1265,48 +1265,36 @@ class BaseFeature(object, metaclass=_meta_cls):
 def _set_user_features(
     features: List[BaseFeature], fg_handler: pyfg.FgArrowHandler
 ) -> None:
-    """Set ``is_user_feat`` across a feature DAG.
-
-    Grouped sequence sub-features are user-side only when all of their direct
-    and transitive raw inputs come from ``user_inputs`` or true sequence inputs
-    (not candidate-side non-sequence ``item:`` / ``context:`` inputs).
-    """
+    """Set ``is_user_feat`` across a feature DAG."""
     user_raw_inputs = fg_handler.user_inputs() | set(
         fg_handler.sequence_input_to_name().keys()
     )
-    user_feats = set(fg_handler.user_features())
-    seq_feats = set(fg_handler.sequence_feature_to_name().keys())
+    user_feats = fg_handler.user_features() | set(
+        fg_handler.sequence_feature_to_name().keys()
+    )
+    by_name = {f.name: f for f in features}
+    memo: Dict[str, bool] = {}
 
-    non_user_feats: Set[str] = set()
-    dependencies: Dict[str, Set[str]] = {}
+    def _is_user(name: str) -> bool:
+        if name not in memo:
+            if name not in user_feats or name not in by_name:
+                memo[name] = False
+            else:
+                try:
+                    side_inputs = by_name[name].side_inputs
+                except InvalidFgInputError:
+                    memo[name] = True
+                else:
+                    memo[name] = all(
+                        _is_user(inp)
+                        if side == "feature"
+                        else (side == "const" or inp in user_raw_inputs)
+                        for side, inp in side_inputs
+                    )
+        return memo[name]
+
     for feature in features:
-        name = feature.name
-        if name not in user_feats and name not in seq_feats:
-            non_user_feats.add(name)
-        try:
-            side_inputs = feature.side_inputs
-        except InvalidFgInputError:
-            dependencies[name] = set()
-            continue
-        deps: Set[str] = set()
-        for side, inp_name in side_inputs:
-            if side == "feature":
-                deps.add(inp_name)
-            elif side != "const" and inp_name not in user_raw_inputs:
-                non_user_feats.add(name)
-        dependencies[name] = deps
-
-    while True:
-        derived = {
-            name for name, deps in dependencies.items() if deps & non_user_feats
-        } - non_user_feats
-        if not derived:
-            break
-        non_user_feats.update(derived)
-
-    resolved_user_feats = (user_feats | seq_feats) - non_user_feats
-    for feature in features:
-        feature.is_user_feat = feature.name in resolved_user_feats
+        feature.is_user_feat = _is_user(feature.name)
 
 
 def get_hard_search_inputs(
