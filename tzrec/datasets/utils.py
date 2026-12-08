@@ -410,14 +410,9 @@ class GroupBatchBuffer:
             Homogeneous batches with exactly batch_size rows and combined chunks.
 
         Raises:
-            ValueError: If the grouping column contains nulls or a new group
-                would exceed max_groups.
+            ValueError: If a new group would exceed max_groups.
         """
         batch = pa.record_batch(input_data)
-        if batch[self._group_field].null_count:
-            raise ValueError(
-                f"batch_group_field {self._group_field!r} must not contain null values."
-            )
         encoded = pc.dictionary_encode(batch[self._group_field])
         keys = encoded.dictionary.to_pylist()
         if len(keys) <= 1:
@@ -447,14 +442,7 @@ class GroupBatchBuffer:
             if self._counts[key] >= self._batch_size:
                 table = pa.Table.from_batches(self._buckets[key])
                 full_rows = self._counts[key] // self._batch_size * self._batch_size
-                # NOTE: Table.combine_chunks() does not copy single-chunk slices.
-                self._buckets[key] = pa.Table.from_arrays(
-                    [
-                        column.combine_chunks()
-                        for column in table.slice(full_rows).columns
-                    ],
-                    schema=table.schema,
-                ).to_batches()
+                self._buckets[key] = table.slice(full_rows).to_batches()
                 self._counts[key] -= full_rows
                 for start in range(0, full_rows, self._batch_size):
                     full_batch = table.slice(start, self._batch_size)

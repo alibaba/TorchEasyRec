@@ -368,7 +368,7 @@ pipeline.global-job-parameters: |
 
 ### batch_group_field
 
-- 分组字段名；开启`enable_batch_group`时必须非空，并声明在`label_fields`中，数据中该列不能包含null值
+- 分组字段名；开启`enable_batch_group`时必须非空，并声明在`label_fields`中
 
 ### max_batch_groups
 

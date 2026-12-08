@@ -69,24 +69,12 @@ class DatasetUtilsTest(unittest.TestCase):
             self.assertTrue(pa.record_batch(batch).equals(source.take(pa.array(rows))))
             self.assertEqual(len(set(batch["group"].to_pylist())), 1)
         self.assertEqual(buffer._counts, {10: 0, 20: 1})
-        remainder = buffer._buckets[20][0]
-        self.assertEqual(remainder["value"].to_pylist(), [8])
-        self.assertEqual(remainder["value"].get_total_buffer_size(), 8)
-        self.assertEqual(remainder["list"].get_total_buffer_size(), 24)
         chunk = source.take(pa.array([0] * 4))
         self.assertEqual(
             len(list(buffer.add(dict(zip(chunk.schema.names, chunk.columns))))), 1
         )
         with self.assertRaisesRegex(ValueError, "max_batch_groups=2"):
             list(buffer.add({"group": pa.array([30])}))
-        for values in ([10, None], [None, None]):
-            with (
-                self.subTest(values=values),
-                self.assertRaisesRegex(
-                    ValueError, "batch_group_field 'group' must not contain null values"
-                ),
-            ):
-                list(buffer.add({"group": pa.array(values, type=pa.int64())}))
 
     def test_expand_tdm_sample_batch_group(self):
         data = {

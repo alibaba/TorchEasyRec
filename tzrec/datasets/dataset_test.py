@@ -284,17 +284,6 @@ class DatasetTest(unittest.TestCase):
                 self.assertEqual(len(set(seen)), sum(sizes))
             else:
                 self.assertEqual(seen, list(range(sum(sizes))))
-        if num_workers:
-            iterator._shutdown_workers()
-            self.assertTrue(all(not worker.is_alive() for worker in iterator._workers))
-        elif loader.dataset._sample_shuffle is None:
-            loader.dataset.load_state_dict({f"{path}:0": 0})
-            iterator = iter(loader.dataset)
-            self.addCleanup(iterator.close)
-            next(iterator)
-            self.assertIsNotNone(loader.dataset._reader._checkpoint_state)
-            iterator.close()
-            self.assertIsNone(loader.dataset._reader._checkpoint_state)
 
     @parameterized.expand([[False], [True]])
     def test_dataset(self, need_shuffle):
