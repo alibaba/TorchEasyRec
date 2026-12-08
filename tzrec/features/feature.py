@@ -576,12 +576,10 @@ class BaseFeature(object, metaclass=_meta_cls):
                     side_inputs = self.side_inputs
                 except InvalidFgInputError:
                     return True
-                for side, name in side_inputs:
-                    if side not in ("user", "const") and not self._is_sequence_input(
-                        side, name
-                    ):
-                        return False
-                return True
+                return all(
+                    side in ("user", "const") or self._is_sequence_input(side, name)
+                    for side, name in side_inputs
+                )
             for side, _ in self.side_inputs:
                 if side != "user":
                     return False
@@ -1264,20 +1262,6 @@ class BaseFeature(object, metaclass=_meta_cls):
             self._fg_op.reset_executor()
 
 
-def get_sequence_inputs(fg_handler: pyfg.FgArrowHandler) -> Set[str]:
-    """Return true grouped-sequence raw inputs from an FG handler.
-
-    Filters by ``<seq_name>__`` prefix for backward compatibility with older
-    ``pyfg`` releases that also included non-sequence or feature inputs in
-    ``sequence_input_to_name()``.
-    """
-    return {
-        input_name
-        for input_name, seq_name in fg_handler.sequence_input_to_name().items()
-        if input_name.startswith(f"{seq_name}__")
-    }
-
-
 def _set_user_features(
     features: List[BaseFeature], fg_handler: pyfg.FgArrowHandler
 ) -> None:
@@ -1287,7 +1271,9 @@ def _set_user_features(
     and transitive raw inputs come from ``user_inputs`` or true sequence inputs
     (not candidate-side non-sequence ``item:`` / ``context:`` inputs).
     """
-    user_raw_inputs = fg_handler.user_inputs() | get_sequence_inputs(fg_handler)
+    user_raw_inputs = fg_handler.user_inputs() | set(
+        fg_handler.sequence_input_to_name().keys()
+    )
     user_feats = set(fg_handler.user_features())
     seq_feats = set(fg_handler.sequence_feature_to_name().keys())
 
@@ -1306,12 +1292,8 @@ def _set_user_features(
         for side, inp_name in side_inputs:
             if side == "feature":
                 deps.add(inp_name)
-            elif side != "const":
-                if inp_name not in user_raw_inputs and not (
-                    feature.is_grouped_sequence
-                    and feature._is_sequence_input(side, inp_name)
-                ):
-                    non_user_feats.add(name)
+            elif side != "const" and inp_name not in user_raw_inputs:
+                non_user_feats.add(name)
         dependencies[name] = deps
 
     while True:
