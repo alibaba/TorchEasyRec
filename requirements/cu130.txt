@@ -13,10 +13,14 @@ fbgemm_gpu_hstu @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/hstu/cu1
 flash_attn @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/flash_attn/cu130/flash_attn-2.8.3%2B20261010.cu130.torch214.sm80.90.100.120.g060c9188beec-cp310-cp310-linux_x86_64.whl ; python_version=="3.10"
 flash_attn @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/flash_attn/cu130/flash_attn-2.8.3%2B20261010.cu130.torch214.sm80.90.100.120.g060c9188beec-cp311-cp311-linux_x86_64.whl ; python_version=="3.11"
 flash_attn @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/flash_attn/cu130/flash_attn-2.8.3%2B20261010.cu130.torch214.sm80.90.100.120.g060c9188beec-cp312-cp312-linux_x86_64.whl ; python_version=="3.12"
+flash_attn_3 @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/flash_attn_3/cu130/flash_attn_3-3.0.0%2B20261207.cu130.torch214.sm90.ge9cf2c1651d2-cp310-abi3-linux_x86_64.whl
 pynve @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/pynve/cu130/pynve-26.11.0%2B20261118.2e9b954.cu130-cp310-cp310-linux_x86_64.whl ; python_version=="3.10"
 pynve @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/pynve/cu130/pynve-26.11.0%2B20261118.2e9b954.cu130-cp311-cp311-linux_x86_64.whl ; python_version=="3.11"
 pynve @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/pynve/cu130/pynve-26.11.0%2B20261118.2e9b954.cu130-cp312-cp312-linux_x86_64.whl ; python_version=="3.12"
 torch==2.14.0
 torch-tensorrt==2.14.0
 torchrec @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/torchrec/torchrec-1.9.0%2Btzrec-py3-none-any.whl
+transformer_engine @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/transformer_engine/cu130/transformer_engine-2.21.0%2B20261207.cu130.torch214.sm80.90.100.120.g7457e47d26d9-cp310-cp310-linux_x86_64.whl ; python_version=="3.10"
+transformer_engine @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/transformer_engine/cu130/transformer_engine-2.21.0%2B20261207.cu130.torch214.sm80.90.100.120.g7457e47d26d9-cp311-cp311-linux_x86_64.whl ; python_version=="3.11"
+transformer_engine @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/transformer_engine/cu130/transformer_engine-2.21.0%2B20261207.cu130.torch214.sm80.90.100.120.g7457e47d26d9-cp312-cp312-linux_x86_64.whl ; python_version=="3.12"
 triton==3.8.0
