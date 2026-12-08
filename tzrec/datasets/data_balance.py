@@ -11,17 +11,14 @@
 
 """Online sample-cost balancing of raw batches across training ranks."""
 
-import atexit
 import heapq
 import multiprocessing as mp
 import queue
-import random
 import threading
+import traceback
 from collections import deque
-from contextlib import closing
 from dataclasses import dataclass
-from itertools import cycle
-from typing import Any, Dict, Generator, Iterator, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
 
 import numpy as np
 import pyarrow as pa
@@ -29,49 +26,27 @@ import pyarrow.compute as pc
 import torch
 from torch import distributed as dist
 
-from tzrec.datasets.reader_pool import (
-    ReaderPool,
-    ReadPlan,
-    _concat_batches,
-    build_pass_plans,
-)
-from tzrec.datasets.sample_shuffle import SamplePool, validate_sample_shuffle_config
 from tzrec.protos import data_pb2
 from tzrec.utils.logging_util import logger
 
 
-class RowBuffer:
-    """FIFO slices preserving source order for exact checkpoint watermarks."""
+def _serialize(batch: pa.RecordBatch) -> bytes:
+    """Encode the batch with its schema, including transient reader columns."""
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+    return sink.getvalue().to_pybytes()
 
-    def __init__(self) -> None:
-        self._chunks: deque[pa.RecordBatch] = deque()
-        self.total_rows = 0
 
-    def add(self, batch: pa.RecordBatch) -> None:
-        """Append reader rows without copying."""
-        self._chunks.append(batch)
-        self.total_rows += batch.num_rows
-
-    def emit(self, num_rows: int, drain: bool = False) -> Optional[pa.RecordBatch]:
-        """Return exactly num_rows in FIFO order when available."""
-        if self.total_rows < num_rows:
-            return None
-        self.total_rows -= num_rows
-        parts = []
-        while num_rows:
-            head = self._chunks.popleft()
-            parts.append(head.slice(0, num_rows))
-            if head.num_rows > num_rows:
-                self._chunks.appendleft(head.slice(num_rows))
-            num_rows -= parts[-1].num_rows
-        return parts[0] if len(parts) == 1 else _concat_batches(parts)
+def _deserialize(payload: Any) -> pa.RecordBatch:
+    """Decode a self-describing Arrow IPC stream."""
+    return pa.ipc.open_stream(payload).read_next_batch()
 
 
 @dataclass
 class CrossRankExchanger:
     """Gloo row counts signal data (>0), EOF (0), or failure (-1) on every rank."""
 
-    _schema: pa.Schema
     _sample_cost_field: str
     _pg: dist.ProcessGroup
 
@@ -84,10 +59,6 @@ class CrossRankExchanger:
             column = pc.list_value_length(column)
         elif pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
             column = pc.utf8_length(column)
-        elif not (
-            pa.types.is_integer(column.type) or pa.types.is_floating(column.type)
-        ):
-            raise ValueError(f"Unsupported sample_cost_field type: {column.type}")
         costs = pc.fill_null(pc.cast(column, pa.float64(), safe=False), 0).to_numpy()
         if not np.isfinite(costs).all() or (costs < 0).any():
             raise ValueError(
@@ -100,7 +71,6 @@ class CrossRankExchanger:
         """Fill the lightest rank first; break cost/load ties by row index/rank."""
         buckets: List[List[int]] = [[] for _ in capacities]
         heap = [(0.0, rank) for rank, capacity in enumerate(capacities) if capacity]
-        heapq.heapify(heap)
         for index in np.argsort(-costs, kind="stable").tolist():
             load, rank = heapq.heappop(heap)
             buckets[rank].append(index)
@@ -147,7 +117,7 @@ class CrossRankExchanger:
             if rank == local_rank:
                 parts.append(selected)
             else:
-                payloads[rank] = selected.serialize().to_pybytes()
+                payloads[rank] = _serialize(selected)
         send_sizes = torch.tensor([len(payload) for payload in payloads])
         recv_sizes = torch.empty_like(send_sizes)
         dist.all_to_all_single(recv_sizes, send_sizes, group=self._pg)
@@ -163,15 +133,22 @@ class CrossRankExchanger:
             group=self._pg,
         )
         parts.extend(
-            pa.ipc.read_record_batch(pa.py_buffer(payload.numpy()), self._schema)
+            _deserialize(payload.numpy())
             for payload in recv_buffer.split(recv_sizes.tolist())
             if payload.numel()
         )
-        return parts[0] if len(parts) == 1 else _concat_batches(parts)
+        if len(parts) == 1:
+            return parts[0]
+        names = parts[0].schema.names
+        parts = [
+            part if part.schema.names == names else part.select(names) for part in parts
+        ]
+        table = pa.Table.from_batches(parts).combine_chunks()
+        return table.to_batches(max_chunksize=table.num_rows)[0]
 
 
 class DataBalanceHandle:
-    """Route step t to consumer t % num_consumers, with a fresh reader pool per pass."""
+    """Exchange existing worker batches in DataLoader's in-order step sequence."""
 
     def __init__(
         self,
@@ -179,163 +156,132 @@ class DataBalanceHandle:
         config: data_pb2.DataConfig,
         num_workers: int,
         rank: int,
-        world_size: int,
         balance_pg: dist.ProcessGroup,
     ) -> None:
         if config.batch_cost_size > 0 or not config.in_order:
             raise ValueError(
                 "is_rank_cost_balance requires in_order=true and no batch_cost_size"
             )
-        # TODO(fangtinglin): support comma-separated explicit multi-column
-        # sample_cost_field.
         if reader.schema.get_field_index(config.sample_cost_field) < 0:
             raise ValueError("sample_cost_field must be set and present in schema")
-        if config.shuffle and config.shuffle_mode != "BATCH":
-            validate_sample_shuffle_config(config)
-        self._config, self._rank = config, rank
-        self._min_batch_size = reader._min_batch_size
-        num_consumers = max(num_workers, 1)
-        self._first_plan, self._full_plan = build_pass_plans(
-            reader, rank, world_size, num_consumers
-        )
-        self._schema = self._first_plan.schema
-        self._exchanger = CrossRankExchanger(
-            self._schema, config.sample_cost_field, balance_pg
-        )
+        dtype = reader.schema.field(config.sample_cost_field).type
+        if not (
+            pa.types.is_integer(dtype)
+            or pa.types.is_floating(dtype)
+            or pa.types.is_list(dtype)
+            or pa.types.is_large_list(dtype)
+            or pa.types.is_string(dtype)
+            or pa.types.is_large_string(dtype)
+        ):
+            raise ValueError(f"Unsupported sample_cost_field type: {dtype}")
+        self._rank = rank
+        self._exchanger = CrossRankExchanger(config.sample_cost_field, balance_pg)
         ctx = mp.get_context("spawn")
-        self._response_queues = [
-            ctx.Queue(maxsize=max(config.prefetch_factor, 1))
-            for _ in range(num_consumers)
+        self._raw_queues, self._out_queues = [
+            [
+                ctx.Queue(maxsize=max(config.prefetch_factor, 1))
+                for _ in range(max(num_workers, 1))
+            ]
+            for _ in range(2)
         ]
-        self._pass_start_q, self._stop_event = ctx.Queue(), ctx.Event()
+        self._stop_event = ctx.Event()
         self._thread: Optional[threading.Thread] = None
 
-    def start(self) -> None:
-        """Start after DataLoader workers fork and inherit the queues."""
-        if self._thread is None and not self._stop_event.is_set():
-            self._thread = threading.Thread(
-                target=self._run_loop, name="tzrec-data-balance", daemon=True
-            )
-            self._thread.start()
-            atexit.register(self.stop)
+    def _queue(self, operation: Any, *args: object) -> Any:
+        """Read or write a queue with cancellable backpressure; False means stopped."""
+        while not self._stop_event.is_set():
+            try:
+                return operation(*args, timeout=0.1)
+            except (queue.Empty, queue.Full):
+                pass
+        return False
 
-    def batches(self, consumer_id: int) -> Iterator[Dict[str, pa.Array]]:
-        """Yield one consumer's pass; abandoning it cancels the service."""
-        self._pass_start_q.put(consumer_id)
+    def balance(
+        self, consumer_id: int, raw_iter: Iterator[Dict[str, pa.Array]]
+    ) -> Iterator[Dict[str, pa.Array]]:
+        """Exchange each reader batch and close the pass, including on peer EOF."""
+        raw_queue = self._raw_queues[consumer_id]
+        self._queue(raw_queue.put, True)
+        closing = True
         try:
             while not self._stop_event.is_set():
                 try:
-                    item = self._response_queues[consumer_id].get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    return
-                if isinstance(item, RuntimeError):
-                    raise item
-                batch = pa.ipc.read_record_batch(item, self._schema)
+                    message = _serialize(pa.RecordBatch.from_pydict(next(raw_iter)))
+                except StopIteration:
+                    break
+                except Exception:
+                    message = RuntimeError(traceback.format_exc())
+                self._queue(raw_queue.put, message)
+                reply = self._queue(self._out_queues[consumer_id].get)
+                if reply is None or reply is False:
+                    break
+                if isinstance(reply, Exception):
+                    closing = False
+                    raise reply
+                batch = _deserialize(reply)
                 yield dict(zip(batch.schema.names, batch.columns))
-        except BaseException:
-            self._stop_event.set()
-            self._pass_start_q.put(None)
-            raise
+        finally:
+            if closing:
+                self._queue(raw_queue.put, None)
+            raw_queue.cancel_join_thread()
 
-    def _put_response(self, response_q: Any, item: object) -> None:
-        """Queue a response with cancellable backpressure."""
-        while not self._stop_event.is_set():
-            try:
-                response_q.put(item, timeout=0.1)
-                return
-            except queue.Full:
-                continue
+    def start(self) -> None:
+        """Start after DataLoader workers fork and inherit the queues."""
+        self._thread = threading.Thread(
+            target=self._run_loop, name="tzrec-data-balance", daemon=True
+        )
+        self._thread.start()
 
     def _run_loop(self) -> None:
-        """Wait for all consumers, balance a pass, then accept the next epoch."""
-        plan = self._first_plan
+        """Round-robin active workers; drain closing markers before the next pass."""
         try:
             while not self._stop_event.is_set():
-                for _ in self._response_queues:
-                    if self._pass_start_q.get() is None:
+                for raw_queue in self._raw_queues:
+                    if self._queue(raw_queue.get) is False:
                         return
-                with closing(self._iter_batches(plan)) as batches:
-                    for response_q in cycle(self._response_queues):
-                        balanced = self._exchanger.exchange(next(batches, None))
-                        if balanced is None:
-                            break
-                        self._put_response(
-                            response_q, balanced.serialize().to_pybytes()
-                        )
-                for response_q in self._response_queues:
-                    self._put_response(response_q, None)
-                plan = self._full_plan
+                active = deque(range(len(self._raw_queues)))
+                while active:
+                    worker = active.popleft()
+                    message = self._queue(self._raw_queues[worker].get)
+                    if message is None:
+                        continue
+                    if message is False:
+                        message = RuntimeError("cross-rank cost balance stopped")
+                    if isinstance(message, bytes):
+                        message = _deserialize(message)
+                    balanced = self._exchanger.exchange(message)
+                    if balanced is None:
+                        self._queue(self._out_queues[worker].put, None)
+                        self._queue(self._raw_queues[worker].get)
+                        for worker in active:
+                            if self._queue(self._raw_queues[worker].get) is not None:
+                                self._queue(self._out_queues[worker].put, None)
+                                self._queue(self._raw_queues[worker].get)
+                        break
+                    self._queue(self._out_queues[worker].put, _serialize(balanced))
+                    active.append(worker)
+                else:
+                    self._exchanger.exchange(None)
         except Exception as error:
             if not self._stop_event.is_set():
                 logger.exception(f"[rank={self._rank}] cross-rank cost balance failed")
-                err = RuntimeError(str(error))
-                for response_q in self._response_queues:
-                    while not self._stop_event.is_set():
-                        try:
-                            response_q.put_nowait(err)
-                            break
-                        except queue.Full:
-                            try:
-                                response_q.get_nowait()
-                            except queue.Empty:
-                                pass
-        finally:
-            for response_q in self._response_queues:
-                response_q.cancel_join_thread()
-
-    def _iter_batches(
-        self, plan: ReadPlan
-    ) -> Generator[Union[pa.RecordBatch, Exception], None, None]:
-        """Group FIFO or shuffled rows; yield reader failures for peer propagation."""
-        config = self._config
-        capacity = config.batch_size * config.shuffle_buffer_size
-        pool = (
-            SamplePool(capacity, config.shuffle_mode, batch_size=config.batch_size)
-            if config.shuffle and config.shuffle_mode != "BATCH"
-            else RowBuffer()
-        )
-        readers = ReaderPool(plan.num_readers, self._rank, self._stop_event)
-        shuffle_buffer = []
-        try:
-            readers._start_readers()
-            readers.start_pass(plan)
-            while not self._stop_event.is_set():
-                if readers.error is not None:
-                    raise RuntimeError(readers.error)
-                num_rows = config.batch_size
-                if readers.verified:
-                    num_rows = min(num_rows, pool.total_rows)
-                    if num_rows < max(1, self._min_batch_size):
-                        break
-                batch = pool.emit(num_rows, readers.verified)
-                if batch is None:
-                    incoming = readers.poll()
-                    if incoming is not None:
-                        pool.add(incoming)
-                    continue
-                if config.shuffle and config.shuffle_mode == "BATCH":
-                    shuffle_buffer.append(batch)
-                    if len(shuffle_buffer) < config.shuffle_buffer_size:
-                        continue
-                    batch = shuffle_buffer.pop(random.randrange(len(shuffle_buffer)))
-                yield batch
-            if self._stop_event.is_set():
-                raise RuntimeError("cross-rank cost balance stopped")
-            random.shuffle(shuffle_buffer)
-            yield from shuffle_buffer
-        except Exception as error:
-            yield error
-        finally:
-            readers.stop()
+            for out_queue in self._out_queues:
+                self._queue(out_queue.put, RuntimeError(str(error)))
 
     def stop(self) -> None:
-        """Cancel backpressure and join the service and its readers."""
+        """Cancel queue waits and join the exchange thread."""
         self._stop_event.set()
-        self._pass_start_q.put(None)
         if self._thread is not None:
             self._thread.join()
             self._thread = None
-        self._pass_start_q.cancel_join_thread()
-        atexit.unregister(self.stop)
+        for channel in self._out_queues:
+            while True:
+                try:
+                    channel.get_nowait()
+                except queue.Empty:
+                    break
+            channel.close()
+            channel.join_thread()
+        for channel in self._raw_queues:
+            channel.cancel_join_thread()
+            channel.close()

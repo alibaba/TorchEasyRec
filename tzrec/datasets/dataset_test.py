@@ -191,9 +191,10 @@ class DatasetTest(unittest.TestCase):
         del utils.STATS_DICT
         utils.STATS_DICT = []
 
-    def test_create_read_plan_requires_reader_support(self):
-        with self.assertRaisesRegex(NotImplementedError, "does not support read plans"):
-            BaseReader("", 4).create_read_plan(0, 2, 1)
+    def test_sample_shuffle_requires_reader_support(self):
+        reader = _TestReader("", 4)
+        with self.assertRaisesRegex(NotImplementedError, "_TestReader"):
+            reader.create_read_plan(0, 1, 1)
 
     @parameterized.expand(
         [("batch", "BATCH", False), ("rolling", "SAMPLE_ROLLING", True)],
@@ -219,12 +220,8 @@ class DatasetTest(unittest.TestCase):
             balance.assert_not_called()
         iterator = loader.get_iterator()
         try:
-            service = loader.dataset._batch_service
-            if shuffle:
-                self.assertIsNotNone(service)
-                self.assertIs(service, loader.dataset._sample_shuffle)
-            else:
-                self.assertIsNone(service)
+            self.assertIsNone(loader.dataset._data_balance)
+            self.assertEqual(loader.dataset._sample_shuffle is not None, shuffle)
             sizes, values, _ = drain_sample(iterator)
             self.assertEqual(sizes, [8, 1])
             self.assertEqual(sorted(values), list(range(9)))

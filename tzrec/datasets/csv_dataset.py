@@ -99,7 +99,6 @@ class CsvDataset(BaseDataset):
             column_types=column_types,
             sample_cost_field=self._data_config.sample_cost_field,
             batch_cost_size=self._data_config.batch_cost_size,
-            is_rank_cost_balance=self._data_config.is_rank_cost_balance,
         )
 
 
@@ -117,7 +116,6 @@ class CsvReader(BaseReader):
         delimiter (str): csv delimiter.
         sample_cost_field (str): sample cost field name.
         batch_cost_size (int): batch cost limit size.
-        is_rank_cost_balance (bool): allow rank-strided read plans for balancing.
         min_batch_size (int): drop a final batch with fewer rows, 0 disables.
     """
 
@@ -134,7 +132,6 @@ class CsvReader(BaseReader):
         column_types: Optional[Dict[str, pa.DataType]] = None,
         sample_cost_field: Optional[str] = None,
         batch_cost_size: Optional[int] = None,
-        is_rank_cost_balance: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -148,7 +145,6 @@ class CsvReader(BaseReader):
             batch_cost_size=batch_cost_size,
             **kwargs,
         )
-        self._is_rank_cost_balance = is_rank_cost_balance
         self._csv_fmt = ds.CsvFileFormat(
             parse_options=pa.csv.ParseOptions(delimiter=delimiter),
             convert_options=pa.csv.ConvertOptions(column_types=column_types),
@@ -183,24 +179,24 @@ class CsvReader(BaseReader):
     def create_read_plan(
         self, rank: int, world_size: int, num_readers: int
     ) -> ReadPlan:
-        """Build a CSV read plan, allowing multiple ranks with cost balancing.
+        """Build the single-rank CSV read plan.
 
         Files are assigned to the actual reader slots with a stride, like
         the BATCH path. Their row count is unknown before reading, so the
         coordinator drains the pool after EOF instead of enforcing a quota.
 
         Args:
-            rank: this process's rank.
-            world_size: number of ranks.
+            rank: this process's rank; must be 0.
+            world_size: number of ranks; CSV only supports one.
             num_readers: number of reader processes on this rank.
 
         Returns:
             a finite read plan without a planned row count.
 
         Raises:
-            ValueError: when multiple ranks are used without cost balancing.
+            ValueError: when more than one rank is used.
         """
-        if world_size != 1 and not self._is_rank_cost_balance:
+        if world_size != 1:
             raise ValueError(
                 "sample-level shuffle supports CsvDataset only on a single "
                 f"rank, got rank {rank} of {world_size}"
@@ -208,11 +204,7 @@ class CsvReader(BaseReader):
 
         tasks = []
         for reader_id in range(num_readers):
-            input_files = self._input_files[
-                rank * num_readers + reader_id :: world_size * num_readers
-            ]
-            if not input_files:
-                continue
+            input_files = self._input_files[reader_id::num_readers]
             tasks.append(
                 ReadTask(
                     fn=_reader_iter,

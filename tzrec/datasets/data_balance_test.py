@@ -10,7 +10,6 @@
 # limitations under the License.
 
 import json
-import multiprocessing as mp
 import os
 import shutil
 import time
@@ -21,12 +20,13 @@ from unittest import mock
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+import torch.multiprocessing as mp
 from parameterized import parameterized
+from pyarrow import csv
 from torch import distributed as dist
 
-from tzrec.datasets.data_balance import CrossRankExchanger, DataBalanceHandle, RowBuffer
+from tzrec.datasets.data_balance import CrossRankExchanger, DataBalanceHandle
 from tzrec.datasets.dataset import create_dataloader
-from tzrec.datasets.parquet_dataset import _reader_iter
 from tzrec.protos import data_pb2
 from tzrec.tests.utils import raw_c_features, sample_data_config, stop_sample
 from tzrec.utils import checkpoint_util
@@ -34,35 +34,22 @@ from tzrec.utils.test_util import make_test_dir, parameterized_name_func
 
 
 class DataBalanceTest(unittest.TestCase):
-    def test_row_buffer(self):
-        source = pa.record_batch({"id": range(9)})
-        pool = RowBuffer()
-        pool.add(source.slice(0, 3))
-        self.assertIsNone(pool.emit(4))
-        first = pool.emit(2)
-        self.assertTrue(first.equals(source.slice(0, 2)))
-        self.assertEqual(
-            first.column(0).buffers()[1].address,
-            source.column(0).buffers()[1].address,
-        )
-        pool.add(source.slice(3))
-        self.assertTrue(pool.emit(7, drain=True).equals(source.slice(2)))
-        self.assertEqual(pool.total_rows, 0)
-        self.assertIsNone(pool.emit(1))
-
     @parameterized.expand(
         [
             ("batch_cost_size", {"batch_cost_size": 10}),
             ("in_order", {"in_order": False}),
             ("sample_cost_field", {"sample_cost_field": "missing"}),
+            ("Unsupported", {"sample_cost_field": "unsupported"}),
         ],
         name_func=parameterized_name_func,
     )
     def test_config(self, error, overrides):
         config = data_pb2.DataConfig(**({"sample_cost_field": "cost"} | overrides))
-        reader = mock.Mock(schema=pa.schema([("cost", pa.float64())]))
+        reader = mock.Mock(
+            schema=pa.schema([("cost", pa.float64()), ("unsupported", pa.bool_())])
+        )
         with self.assertRaisesRegex(ValueError, error):
-            DataBalanceHandle(reader, config, 1, 0, 2, None)
+            DataBalanceHandle(reader, config, 1, 0, None)
 
     @parameterized.expand(
         [
@@ -73,17 +60,14 @@ class DataBalanceTest(unittest.TestCase):
             ("negative", [-1.0], None),
             ("nan", [float("nan")], None),
             ("infinite", [float("inf")], None),
-            ("unsupported", [True], None),
         ],
         name_func=parameterized_name_func,
     )
     def test_costs(self, _name, values, expected):
         batch = pa.record_batch({"cost": values})
-        exchanger = CrossRankExchanger(batch.schema, "cost", None)
+        exchanger = CrossRankExchanger("cost", None)
         if expected is None:
-            with self.assertRaisesRegex(
-                ValueError, "Non-finite or negative|Unsupported"
-            ):
+            with self.assertRaisesRegex(ValueError, "Non-finite or negative"):
                 exchanger._get_sample_costs(batch)
         else:
             np.testing.assert_array_equal(exchanger._get_sample_costs(batch), expected)
@@ -103,7 +87,7 @@ class DataBalanceTest(unittest.TestCase):
         self.assertEqual([bucket.tolist() for bucket in result], expected)
 
 
-def _fail_reader(**kwargs):
+def _fail_reader(*args, **kwargs):
     raise ValueError("injected reader failure")
 
 
@@ -120,7 +104,7 @@ def _balance_rank(rank, world_size, root, scenario, workers, epochs):
         timeout=timedelta(seconds=30),
     )
     config = sample_data_config(
-        data_pb2.ParquetDataset,
+        data_pb2.CsvDataset if scenario == "csv" else data_pb2.ParquetDataset,
         "SAMPLE_ROLLING" if scenario == "rolling" else "BATCH",
         workers,
         batch_size=4,
@@ -128,7 +112,9 @@ def _balance_rank(rank, world_size, root, scenario, workers, epochs):
         sample_cost_field="cost",
         is_rank_cost_balance=True,
         pin_memory=False,
+        prefetch_factor=1 if scenario.endswith("error") else 2,
         drop_remainder=scenario == "drop",
+        with_header=True,
     )
     checkpoint_dir = os.path.join(root, "checkpoint")
     original_exchange = CrossRankExchanger.exchange
@@ -140,21 +126,15 @@ def _balance_rank(rank, world_size, root, scenario, workers, epochs):
             inputs.append(batch.column("raw_c").to_pylist())
         return balanced
 
+    if scenario == "reader_error" and rank == 0:
+        mock.patch("tzrec.datasets.parquet_dataset._reader_iter", _fail_reader).start()
     loader = iterator = None
     try:
-        with (
-            mock.patch.object(CrossRankExchanger, "exchange", exchange),
-            mock.patch(
-                "tzrec.datasets.parquet_dataset._reader_iter",
-                _fail_reader
-                if scenario == "reader_error" and rank == 0
-                else _reader_iter,
-            ),
-        ):
+        with mock.patch.object(CrossRankExchanger, "exchange", exchange):
             loader = create_dataloader(
                 config,
                 raw_c_features(),
-                os.path.join(root, "*.parquet"),
+                os.path.join(root, "*.csv" if scenario == "csv" else "*.parquet"),
                 checkpoint_state=checkpoint_util.restore_dataloader_state(
                     checkpoint_dir
                 )
@@ -175,14 +155,19 @@ def _balance_rank(rank, world_size, root, scenario, workers, epochs):
                 result["epochs"].append((inputs[: len(outputs)], outputs))
                 del inputs[: len(outputs)]
     except RuntimeError as error:
-        if scenario not in ("cost_error", "reader_error"):
-            raise
+        assert scenario.endswith("error") and "Peer rank failed" in str(error), str(
+            error
+        )
         result["error"] = str(error)
     finally:
         if loader is not None:
-            thread = loader.dataset._batch_service._thread
+            thread = loader.dataset._data_balance._thread
             stop_sample(loader, iterator)
             assert not thread.is_alive(), "balance thread leaked"
+            assert all(
+                not q._thread.is_alive()
+                for q in loader.dataset._data_balance._out_queues
+            )
         assert not mp.active_children(), "reader or dataloader process leaked"
         dist.destroy_process_group()
     with open(os.path.join(root, f"{scenario}.{rank}.json"), "w") as output:
@@ -194,39 +179,40 @@ class DataBalanceIntegrationTest(unittest.TestCase):
         self.test_dir = os.path.abspath(make_test_dir())
         self.addCleanup(shutil.rmtree, self.test_dir)
 
-    def _write_data(self, rows=64, invalid=False):
+    def _write_data(self, rows=64, invalid=False, as_csv=False, large_cost=False):
         self.costs = np.where(np.arange(rows) < rows // 2, 100.0, 1.0)
         costs = self.costs.copy()
         if invalid:
             costs[0] = float("nan")
-        pq.write_table(
-            pa.table({"raw_c": range(rows), "label": range(rows), "cost": costs}),
-            os.path.join(self.test_dir, "data.parquet"),
-            row_group_size=5,
-        )
+        if large_cost:
+            costs = ["x" * 65536] * rows
+        table = pa.table({"raw_c": range(rows), "label": range(rows), "cost": costs})
+        if as_csv:
+            for index, (start, count) in enumerate(
+                [(0, 8), (8, 12), (20, 16), (36, 28)]
+            ):
+                csv.write_csv(
+                    table.slice(start, count),
+                    os.path.join(self.test_dir, f"{index}.csv"),
+                )
+        else:
+            pq.write_table(
+                table, os.path.join(self.test_dir, "data.parquet"), row_group_size=5
+            )
 
     def _run(self, scenario, workers=2, world_size=2, epochs=1):
-        ctx = mp.get_context("spawn")
-        processes = [
-            ctx.Process(
-                target=_balance_rank,
-                args=(rank, world_size, self.test_dir, scenario, workers, epochs),
-            )
-            for rank in range(world_size)
-        ]
+        context = mp.spawn(
+            _balance_rank,
+            args=(world_size, self.test_dir, scenario, workers, epochs),
+            nprocs=world_size,
+            join=False,
+        )
         try:
-            for process in processes:
-                process.start()
             deadline = time.monotonic() + 100
-            for process in processes:
-                process.join(max(0, deadline - time.monotonic()))
-            self.assertEqual(
-                [process.exitcode for process in processes],
-                [0] * world_size,
-                "distributed test failed or deadlocked",
-            )
+            while not context.join(timeout=1):
+                self.assertLess(time.monotonic(), deadline, "cost balance deadlocked")
         finally:
-            for process in processes:
+            for process in context.processes:
                 if process.is_alive():
                     process.terminate()
                 process.join(timeout=5)
@@ -259,16 +245,18 @@ class DataBalanceIntegrationTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("fifo", 64, 64),
-            ("rolling", 64, 64),
-            ("tail", 37, 37),
-            ("drop", 37, 32),
+            ("fifo", 64, 64, 2),
+            ("fifo", 64, 64, 0),
+            ("rolling", 64, 64, 2),
+            ("tail", 37, 37, 2),
+            ("drop", 37, 32, 2),
+            ("csv", 64, 40, 2),
         ],
         name_func=parameterized_name_func,
     )
-    def test_epochs(self, scenario, rows, expected):
-        self._write_data(rows)
-        epochs = self._run(scenario, epochs=2)
+    def test_epochs(self, scenario, rows, expected, workers):
+        self._write_data(rows, as_csv=scenario == "csv")
+        epochs = self._run(scenario, workers=workers, epochs=2)
         for ids in epochs:
             self.assertEqual(len(ids), expected)
             self.assertEqual(len(set(ids)), expected)
@@ -284,7 +272,7 @@ class DataBalanceIntegrationTest(unittest.TestCase):
         self._run(scenario)
 
     def test_checkpoint_elastic_resume(self):
-        self._write_data(rows=192)
+        self._write_data(rows=192, large_cost=True)
         consumed = self._run("checkpoint")[0]
         self.assertEqual(len(consumed), 24)
         remaining, full = self._run("resume", world_size=3, workers=0, epochs=2)

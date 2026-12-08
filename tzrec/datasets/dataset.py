@@ -13,6 +13,7 @@ import copy
 import random
 import weakref
 from collections import OrderedDict
+from contextlib import ExitStack
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
@@ -240,10 +241,8 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._sampler_inited = False
 
         self._reader = None
-        self._batch_service: Optional[Union[SampleShuffleHandle, DataBalanceHandle]] = (
-            None
-        )
         self._sample_shuffle: Optional[SampleShuffleHandle] = None
+        self._data_balance: Optional[DataBalanceHandle] = None
 
     def launch_sampler_cluster(
         self,
@@ -352,17 +351,18 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         if self._sampler is not None and not self._sampler_inited:
             self._sampler.init()
             self._sampler_inited = True
-        if self._batch_service is not None:
-            worker_info = get_worker_info()
-            consumer_id = 0 if worker_info is None else worker_info.id
-            for input_data in self._batch_service.batches(consumer_id):
-                yield self._build_batch(input_data)
-            return
-        worker_id, num_workers, world_size = self.get_worker_info()
-        for input_data in self._reader.to_batches(worker_id, num_workers, world_size):
+        worker_info = get_worker_info()
+        consumer_id = 0 if worker_info is None else worker_info.id
+        if self._sample_shuffle is not None:
+            raw_iter = self._sample_shuffle.batches(consumer_id)
+        else:
+            raw_iter = self._reader.to_batches(*self.get_worker_info())
+        if self._data_balance is not None:
+            raw_iter = self._data_balance.balance(consumer_id, raw_iter)
+        for input_data in raw_iter:
             yield self._build_batch(input_data)
-        # pass complete: clear the resume state so later epochs do full passes
-        self._reader.load_state_dict(None)
+        if self._sample_shuffle is None:
+            self._reader.load_state_dict(None)
 
     def _build_batch(self, input_data: Dict[str, pa.Array]) -> Batch:
         """Process input data and build batch.
@@ -668,7 +668,7 @@ class BaseReader(metaclass=_reader_meta_cls):
     def create_read_plan(
         self, rank: int, world_size: int, num_readers: int
     ) -> ReadPlan:
-        """Build this rank's raw-batch read plan.
+        """Build this rank's sample-level shuffle read plan.
 
         ``planned_rows`` must already reflect rank-step alignment and tail
         trimming; the coordinator allocates exactly those rows.
@@ -682,10 +682,11 @@ class BaseReader(metaclass=_reader_meta_cls):
             the rank-local read plan.
 
         Raises:
-            NotImplementedError: when the reader does not support read plans.
+            NotImplementedError: when the reader does not support sample-level
+                shuffle.
         """
         raise NotImplementedError(
-            f"{self.__class__.__name__} does not support read plans"
+            f"{self.__class__.__name__} does not support sample-level shuffle"
         )
 
     def to_batches(
@@ -971,24 +972,24 @@ def create_dataloader(
         kwargs["persistent_workers"] = True
         kwargs["prefetch_factor"] = data_config.prefetch_factor
 
-    batch_service = None
+    sample_shuffle = data_balance = None
     rank, world_size = (
         (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
     )
+    if sample_shuffle_enabled(data_config, mode):
+        sample_shuffle = SampleShuffleHandle(
+            dataset._reader, data_config, num_workers, rank, world_size
+        )
+        dataset._sample_shuffle = sample_shuffle
     if mode == Mode.TRAIN and data_config.is_rank_cost_balance:
         if world_size > 1:
             balance_pg = dist_util.get_dataset_process_group(world_size, tag="balance")
-            batch_service = DataBalanceHandle(
-                dataset._reader, data_config, num_workers, rank, world_size, balance_pg
+            data_balance = DataBalanceHandle(
+                dataset._reader, data_config, num_workers, rank, balance_pg
             )
+            dataset._data_balance = data_balance
         else:
             logger.info("is_rank_cost_balance ignored when world_size <= 1")
-    if batch_service is None and sample_shuffle_enabled(data_config, mode):
-        batch_service = SampleShuffleHandle(
-            dataset._reader, data_config, num_workers, rank, world_size
-        )
-        dataset._sample_shuffle = batch_service
-    dataset._batch_service = batch_service
 
     if mode == Mode.TRAIN:
         # When in train_and_eval mode, use 2x worker in gl cluster
@@ -1013,24 +1014,25 @@ def create_dataloader(
         in_order=data_config.in_order,
         **kwargs,
     )
+    services = [service for service in (sample_shuffle, data_balance) if service]
+    cleanup = ExitStack()
+    for service in services:
+        cleanup.callback(service.stop)
     try:
         # For PyTorch versions 2.6 and above, we initialize the data iterator
         # before beginning the training process to avoid potential CUDA-related
         # issues following model saving.
         first_iterator = iter(dataloader)
         # Start after workers fork so they inherit no live service state.
-        if batch_service is not None:
-            batch_service.start()
+        for service in services:
+            service.start()
     except Exception:
-        if batch_service is not None:
-            batch_service.stop()
+        cleanup.close()
         raise
 
     # Bind cleanup to the dataset so a live iterator keeps the service alive.
-    if batch_service is not None:
-        dataloader.close = weakref.finalize(
-            dataset, batch_service.stop
-        )  # pyre-ignore[16]
+    if services:
+        dataloader.close = weakref.finalize(dataset, cleanup.close)  # pyre-ignore[16]
     # Avoid a loader -> closure -> loader cycle that delays cleanup.
     dataloader_ref = weakref.ref(dataloader)
 

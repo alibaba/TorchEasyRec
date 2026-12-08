@@ -15,13 +15,11 @@ import os
 import shutil
 import tempfile
 import unittest
-from datetime import timedelta
 
 import numpy as np
 import pyarrow as pa
 from parameterized import parameterized
 from pyarrow import csv
-from torch import distributed as dist
 from torch.utils.data import DataLoader
 
 from tzrec.constant import Mode
@@ -36,53 +34,6 @@ from tzrec.tests.utils import (
     stop_sample,
 )
 from tzrec.utils.test_util import make_test_dir, parameterized_name_func
-
-
-def _rank_cost_balance_worker(rank, root):
-    mp.set_start_method("fork", force=True)
-    os.environ.update(
-        RANK=str(rank), WORLD_SIZE="2", PROCESS_GROUP_TIMEOUT_SECONDS="30"
-    )
-    dist.init_process_group(
-        "gloo",
-        init_method=f"file://{root}/balance.store",
-        rank=rank,
-        world_size=2,
-        timeout=timedelta(seconds=30),
-    )
-    case = unittest.TestCase()
-    loader = iterator = None
-    try:
-        loader = create_dataloader(
-            sample_data_config(
-                data_pb2.CsvDataset,
-                "BATCH",
-                1,
-                batch_size=4,
-                shuffle=False,
-                sample_cost_field="raw_c",
-                is_rank_cost_balance=True,
-                pin_memory=False,
-                with_header=True,
-            ),
-            raw_c_features(),
-            f"{root}/*.csv",
-            mode=Mode.TRAIN,
-        )
-        thread = loader.dataset._batch_service._thread
-        for _ in range(2):
-            iterator = loader.get_iterator()
-            sizes, values, _ = drain_sample(iterator)
-            results = [None, None]
-            dist.all_gather_object(results, (sizes, values))
-            case.assertEqual([item[0] for item in results], [[4, 4, 2], [4, 4, 4]])
-            case.assertEqual(sorted(results[0][1] + results[1][1]), list(range(22)))
-    finally:
-        if loader is not None:
-            stop_sample(loader, iterator)
-            case.assertFalse(thread.is_alive())
-        case.assertFalse(mp.active_children())
-        dist.destroy_process_group()
 
 
 class CsvDatasetTest(unittest.TestCase):
@@ -339,62 +290,6 @@ class CsvDatasetTest(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "single rank"):
                 dataset._reader.create_read_plan(0, 2, 1)
-
-    @parameterized.expand(
-        [("rank_zero", 0, [[0, 4], [1]]), ("rank_one", 1, [[2], [3]])],
-        name_func=parameterized_name_func,
-    )
-    def test_rank_cost_balance_read_plan(self, _name, rank, expected):
-        test_dir = make_test_dir()
-        self.addCleanup(shutil.rmtree, test_dir)
-        self._write_csv(test_dir, 20, num_files=5)
-        dataset = CsvDataset(
-            sample_data_config(
-                data_pb2.CsvDataset,
-                "BATCH",
-                2,
-                shuffle=False,
-                is_rank_cost_balance=True,
-                sample_cost_field="raw_c",
-                with_header=True,
-            ),
-            raw_c_features(),
-            f"{test_dir}/*.csv",
-            mode=Mode.TRAIN,
-        )
-        plan = dataset._reader.create_read_plan(rank, 2, 2)
-        self.assertEqual([task.reader_id for task in plan.tasks], [0, 1])
-        self.assertEqual(
-            [task.kwargs["input_files"] for task in plan.tasks],
-            [[f"{test_dir}/part-{index}.csv" for index in files] for files in expected],
-        )
-        self.assertIsNone(plan.planned_rows)
-
-    def test_rank_cost_balance_unequal_eof(self):
-        test_dir = os.path.abspath(make_test_dir())
-        self.addCleanup(shutil.rmtree, test_dir)
-        for index, (start, end) in enumerate(((0, 10), (10, 33))):
-            csv.write_csv(
-                pa.table({"raw_c": range(start, end), "label": range(start, end)}),
-                f"{test_dir}/part-{index}.csv",
-            )
-        processes = [
-            mp.get_context("spawn").Process(
-                target=_rank_cost_balance_worker, args=(rank, test_dir)
-            )
-            for rank in range(2)
-        ]
-        try:
-            for process in processes:
-                process.start()
-            for process in processes:
-                process.join(timeout=60)
-                self.assertEqual(process.exitcode, 0, "CSV balancing failed or hung")
-        finally:
-            for process in processes:
-                if process.is_alive():
-                    process.terminate()
-                process.join(timeout=5)
 
 
 class CsvWriterTest(unittest.TestCase):

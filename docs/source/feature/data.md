@@ -363,7 +363,7 @@ pipeline.global-job-parameters: |
 
 - 默认关闭，仅多rank训练生效。按`sample_cost_field`跨rank均衡每步计算量，保持全局样本集合和各rank行数，尾批遵循`drop_remainder`和`min_batch_size`
 - 要求`in_order=true`，不能与`batch_cost_size`同时使用。`sample_cost_field`指定单列：数值取原值，List取元素数，String取字符数；null为0，负值、NaN和无穷大报错
-- 支持Parquet、Odps、CSV、Kafka及三种打散模式。任一rank读完即结束本轮，CSV分片不均时会丢弃其他rank剩余样本
+- 复用各数据源原有读取和打散逻辑；多rank CSV仅支持`BATCH`打散。任一rank读完即结束本轮，分片不均时会丢弃其他rank剩余样本
 - 关闭打散时，可续训数据源支持逐步无损恢复及调整rank/worker数；开启打散时沿用打散续训语义。CSV不支持续训
 - 同卡样本组合会改变，使用batch内负采样时需验证效果
 
@@ -417,7 +417,7 @@ in_order: true
   - `SAMPLE_ROLLING`：样本级打散。共享池填满后，每次随机抽取`batch_size`条样本输出并移出池，补满后再抽下一批
 - 仅训练（`Mode.TRAIN`）且`shuffle=true`时生效；评估、预测不生效
 - 支持的训练数据源：`KafkaDataset`、`ParquetDataset`、`OdpsDataset`，以及单rank的`CsvDataset`
-- 每个rank独立维护一个样本池；启用`is_rank_cost_balance`后，组批时还会跨rank交换样本，并支持多rank的`CsvDataset`
+- 每个rank独立维护一个样本池；仅启用`is_rank_cost_balance`时，组批后还会跨rank交换样本
 
 样本级打散配置示例：
 
