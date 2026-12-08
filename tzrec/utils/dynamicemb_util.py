@@ -53,15 +53,12 @@ from tzrec.protos import feature_pb2
 from tzrec.utils import rocksdb_util
 from tzrec.utils.logging_util import logger
 
-_DYNAMICEMB_CACHING_X_EFF_BASE = 0.28
-_DYNAMICEMB_HYBRID_X_EFF_BASE = 0.11
-_DYNAMICEMB_X_EFF_TIEBREAK = 0.01
-# Concave Michaelis-Menten saturation curve modeling conditional host row-cache
-# hit rate on GPU cache misses as a function of the table's row-cache byte ratio.
-# Capped strictly below 1.0 so built-in DDR CACHING remains preferred when HBM
-# and DDR accommodate the full table.
-_DYNAMICEMB_ROW_CACHE_MAX_HIT_RATE = 0.85
-_DYNAMICEMB_ROW_CACHE_HALF_SATURATION = 0.05
+# Effective Zipf (s=1) scale after batch deduplication: log1p(K * r) / log1p(K).
+_DYNAMICEMB_ZIPF_SCALE = 5000.0
+# DynamicEmb hash lookup reaches ~1/3 of peak HBM streaming bandwidth.
+_DYNAMICEMB_HBM_BW_DIVISOR = 3.0
+# Extra LSM compaction write amplification factor on top of 1x read + 1x writeback.
+_ROCKSDB_COMPACTION_WRITE_AMP_FACTOR = 4.0
 
 DYNAMICEMB_CACHE_BUCKET_CAPACITY = 1024
 _DYNAMICEMB_CACHE_OVERFLOW_BUCKETS = 3
@@ -174,10 +171,7 @@ class DynamicEmbTableStorage(NamedTuple):
         shard_rows = options.max_capacity
         assert shard_rows is not None
         dim = tensor.shape[1]
-        multiplier = _get_optimizer_multipler(
-            getattr(tensor, "_optimizer_classes", [None])[0], tensor.shape, tensor.dtype
-        )
-        optimizer_state_dim = round(dim * multiplier)
+        optimizer_state_dim = _get_optimizer_state_dim(tensor)
         row_bytes = (dim + optimizer_state_dim) * tensor.element_size()
         width = options.bucket_capacity
         strategy = options.score_strategy
@@ -385,30 +379,205 @@ def _validate_eval_initializer_for_tombstones(
         )
 
 
+def _dynamicemb_default_hit_rate(ratio: float) -> float:
+    """Estimate deduplicated Zipf (s=1) cache hit rate from a capacity fraction.
+
+    Args:
+        ratio: Fraction of table capacity resident in the cache tier(s).
+
+    Returns:
+        Estimated hit rate in ``[0, 1]``.
+    """
+    if ratio <= 0.0:
+        return 0.0
+    if ratio >= 1.0:
+        return 1.0
+    return math.log1p(_DYNAMICEMB_ZIPF_SCALE * ratio) / math.log1p(
+        _DYNAMICEMB_ZIPF_SCALE
+    )
+
+
+def _get_optimizer_state_dim(tensor: torch.Tensor) -> int:
+    """Return the per-row optimizer state width in elements for a table tensor."""
+    embedding_dim = tensor.shape[1]
+    optimizer_classes = getattr(tensor, "_optimizer_classes", None)
+    optimizer_class = optimizer_classes[0] if optimizer_classes else None
+    multiplier = _get_optimizer_multipler(optimizer_class, tensor.shape, tensor.dtype)
+    return round(embedding_dim * multiplier)
+
+
+def _get_rocksdb_table_value_bytes(option: ShardingOption) -> int:
+    """Return full logical table compact value bytes for a RocksDB option."""
+    from tzrec_ext.rocksdb import value_record_bytes
+
+    tensor = option.tensor
+    table_rows = tensor.shape[0]
+    embedding_dim = tensor.shape[1]
+    optimizer_state_dim = _get_optimizer_state_dim(tensor)
+    value_record_size = value_record_bytes(
+        embedding_dim, optimizer_state_dim, tensor.element_size()
+    )
+    return table_rows * value_record_size
+
+
+def _populate_dynamicemb_perf_scales(
+    sharding_options: List[ShardingOption],
+    constraints: Optional[Dict[str, ParameterConstraints]] = None,
+) -> None:
+    """Attach lookup scales and fallback RocksDB capacity priors per table.
+
+    1. For every caching DynamicEmb table whose constraint provides a finite
+       non-negative ``unique_id_factor``, sets
+       ``option.dynamicemb_lookup_scale = min(1.0, unique_id_factor / pooling_factor)``
+       so the cache miss path reflects deduplicated backend lookups rather than
+       raw pooled indices.
+    2. For RocksDB tables with multiple distinct host row cache budgets, when
+       any participating table lacks a measured ``unique_id_factor`` (for
+       example, default ``pooling_factor = 1.0`` configs), sets
+       ``option.rocksdb_capacity_prior = table_value_bytes / weighted_mean_capacity``
+       weighted by effective lookup bytes so large tables are not starved by
+       uniform default pooling factors. When all participating tables provide
+       ``unique_id_factor``, leaves ``rocksdb_capacity_prior`` at its default
+       ``1.0``.
+
+    Args:
+        sharding_options: Candidate sharding options prior to perf estimation.
+        constraints: Optional parameter constraints keyed by FQN or table name.
+    """
+    caching_options_by_table: Dict[str, List[ShardingOption]] = {}
+    for option in sharding_options:
+        dynamicemb_options = getattr(option, "dynamicemb_options", None)
+        if dynamicemb_options is None or not dynamicemb_options.caching:
+            continue
+        caching_options_by_table.setdefault(option.fqn, []).append(option)
+    if not caching_options_by_table:
+        return
+
+    rocksdb_options_by_table: Dict[str, List[ShardingOption]] = {}
+    table_pooling_factors: Dict[str, float] = {}
+    table_lookup_scales: Dict[str, float] = {}
+    all_have_unique_id_factor = True
+
+    for table_fqn, table_options in caching_options_by_table.items():
+        first_option = table_options[0]
+        constraint = (
+            constraints.get(table_fqn) or constraints.get(first_option.name)
+            if constraints
+            else None
+        )
+        raw_unique_id_factor = (
+            getattr(constraint, "unique_id_factor", None) if constraint else None
+        )
+        unique_id_factor = (
+            float(raw_unique_id_factor)
+            if raw_unique_id_factor is not None
+            and math.isfinite(raw_unique_id_factor)
+            and raw_unique_id_factor >= 0.0
+            else None
+        )
+        pooling_factor = (
+            sum(first_option.input_lengths) if first_option.input_lengths else 1.0
+        )
+        if unique_id_factor is not None:
+            lookup_scale = max(
+                0.0, min(1.0, unique_id_factor / max(pooling_factor, 1e-6))
+            )
+            for option in table_options:
+                # pyre-ignore [16]
+                option.dynamicemb_lookup_scale = lookup_scale
+        else:
+            lookup_scale = 1.0
+
+        rocksdb_options = [
+            option
+            for option in table_options
+            if rocksdb_util.is_rocksdb_options(option.dynamicemb_options)
+        ]
+        row_cache_sizes = {
+            getattr(getattr(option, "dynamicemb_storage", None), "row_cache_bytes", 0)
+            for option in rocksdb_options
+        }
+        if len(row_cache_sizes) >= 2:
+            rocksdb_options_by_table[table_fqn] = rocksdb_options
+            table_pooling_factors[table_fqn] = pooling_factor
+            table_lookup_scales[table_fqn] = lookup_scale
+            if unique_id_factor is None:
+                all_have_unique_id_factor = False
+
+    if not rocksdb_options_by_table or all_have_unique_id_factor:
+        return
+
+    table_value_bytes: Dict[str, float] = {}
+    lookup_bytes_by_table: Dict[str, float] = {}
+    for table_fqn, rocksdb_options in rocksdb_options_by_table.items():
+        representative = rocksdb_options[0]
+        value_bytes = float(_get_rocksdb_table_value_bytes(representative))
+        if value_bytes <= 0.0:
+            continue
+        table_value_bytes[table_fqn] = value_bytes
+        element_size = representative.tensor.element_size()
+        lookup_bytes_by_table[table_fqn] = (
+            max(table_lookup_scales[table_fqn], 1e-6)
+            * max(table_pooling_factors[table_fqn], 1e-6)
+            * representative.tensor.shape[1]
+            * element_size
+        )
+
+    total_lookup_bytes = sum(lookup_bytes_by_table.values())
+    if total_lookup_bytes <= 0.0:
+        return
+    weighted_mean_capacity = (
+        sum(
+            table_value_bytes[table_fqn] * lookup_bytes
+            for table_fqn, lookup_bytes in lookup_bytes_by_table.items()
+        )
+        / total_lookup_bytes
+    )
+    if weighted_mean_capacity <= 0.0:
+        return
+    for table_fqn, value_bytes in table_value_bytes.items():
+        capacity_prior = value_bytes / weighted_mean_capacity
+        for option in rocksdb_options_by_table[table_fqn]:
+            # pyre-ignore [16]
+            option.rocksdb_capacity_prior = capacity_prior
+
+
 def _dynamicemb_effective_bandwidth(
     sharding_option: ShardingOption,
     topology: Topology,
 ) -> float:
-    """Estimate DynamicEmb bandwidth without changing its allocated cache share.
+    """Estimate DynamicEmb effective bandwidth from additive per-byte tier latencies.
 
-    The bandwidth weight is fitted from an A10 sweep (power-law access,
-    alpha=1.05): partial CACHING uses a 0.28 base (3.3x slower than HBM-only),
-    partial HYBRID a 0.11 base (6.8x slower). The 0.01 * ratio term breaks
-    ties between otherwise similar partial placements. These weights are
-    calibration values, not measured cache hit rates.
+    TorchRec's performance estimator computes latency as ``bytes / device_bw``.
+    Because per-byte latencies (``1 / bw_k``) are additive across storage tiers
+    whereas bandwidths are not, this model accumulates weighted reciprocal
+    bandwidths ``inverse_bandwidth = sum(c_k / bw_k)`` and inverts the sum to
+    ``1 / inverse_bandwidth`` (a weighted harmonic combination of tier
+    bandwidths) so slow PCIe/SSD bottlenecks are not masked by HBM bandwidth
+    under an arithmetic average.
 
-    CACHING statistics override the fitted weight with one minus the expected
-    miss rate, clamped to [0, 1]. Otherwise the full endpoint uses HBM
-    bandwidth and the zero non-caching endpoint uses the host link. The
-    weight jump from partial HYBRID to full budget models the HBM-only
-    transition; the runtime takes that path only when the entire fused group
-    fits, so this remains a per-table approximation. All cases scale the
-    weighted bandwidth by 0.1. Bandwidth units follow the topology.
+    DynamicEmb hash lookups achieve roughly ``hbm_mem_bw / 3`` effective HBM
+    bandwidth. Non-caching placements use ``1 / effective_hbm_bw`` for HBM-only
+    (``gpu_cache_ratio >= 1``), ``1 / pcie_bw`` for host-only
+    (``gpu_cache_ratio <= 0``), and a fixed dual-tier overhead
+    ``3 / effective_hbm_bw + (1 - gpu_cache_ratio) / pcie_bw`` for HYBRID.
 
-    RocksDB-backed candidates blend SSD and host-link bandwidth on the backing
-    link according to a concave saturation curve over the table's host
-    row-cache byte ratio (strictly below 1.0, so built-in DDR CACHING remains
-    preferred when capacity allows); zero row cache uses SSD bandwidth alone.
+    CACHING placements combine an unscaled ``2.5 / effective_hbm_bw`` GPU cache
+    cost with miss-path latency scaled by ``dynamicemb_lookup_scale`` (default
+    ``1.0``, batch deduplication ratio
+    ``min(1, unique_id_factor / pooling_factor)``). GPU miss rates come from
+    ``cache_params.stats.expected_miss_rate`` when available, otherwise from
+    the deduplicated Zipf curve. For RocksDB-backed candidates with a
+    write-back host row cache, misses covered by
+    ``gpu_cache_ratio + row_cache_ratio`` pay host-link latency at
+    ``0.5 * pcie_bw`` for both read and writeback (absorbing updates in host
+    memory), while remaining lookups ``ssd_lookup_fraction`` pay
+    ``topology.ssd_mem_bw`` for read, writeback, and extra LSM compaction
+    write amplification
+    ``_ROCKSDB_COMPACTION_WRITE_AMP_FACTOR * capacity_prior * lookup_scale *
+    ssd_lookup_fraction / ssd_bw`` (``capacity_prior`` defaults to ``1.0``).
+    Scaling by ``10 / 3`` keeps HBM-only at ``hbm_mem_bw / 10`` to match
+    TorchRec's fused kernel convention.
 
     Args:
         sharding_option: Candidate carrying DynamicEmb options and cache stats.
@@ -417,44 +586,87 @@ def _dynamicemb_effective_bandwidth(
     Returns:
         Effective bandwidth for the candidate's shard contexts.
     """
-    options = sharding_option.dynamicemb_options
-    params = sharding_option.cache_params
-    ratio = sharding_option.cache_load_factor
-    stats = params.stats if params is not None else None
-    x = float(ratio) if ratio is not None else 0.0
-    x = max(0.0, min(1.0, x))
-    if options.caching and stats is not None:
-        weight = max(0.0, min(1.0, 1.0 - float(stats.expected_miss_rate(x))))
-    elif x >= 1.0:
-        weight = 1.0
-    elif not options.caching and ratio == 0.0:
-        weight = 0.0
-    else:
-        base = (
-            _DYNAMICEMB_CACHING_X_EFF_BASE
-            if options.caching
-            else _DYNAMICEMB_HYBRID_X_EFF_BASE
+    dynamicemb_options = sharding_option.dynamicemb_options
+    cache_params = sharding_option.cache_params
+    cache_load_factor = sharding_option.cache_load_factor
+    cache_stats = cache_params.stats if cache_params is not None else None
+    gpu_cache_ratio = max(
+        0.0,
+        min(1.0, float(cache_load_factor) if cache_load_factor is not None else 0.0),
+    )
+    effective_hbm_bw = topology.hbm_mem_bw / _DYNAMICEMB_HBM_BW_DIVISOR
+    pcie_bw = topology.hbm_to_ddr_mem_bw
+    ssd_bw = topology.ssd_mem_bw
+    bandwidth_scale_divisor = 10.0 / _DYNAMICEMB_HBM_BW_DIVISOR
+    table_storage = getattr(sharding_option, "dynamicemb_storage", None)
+
+    if not dynamicemb_options.caching:
+        if gpu_cache_ratio >= 1.0:
+            inverse_bandwidth = 1.0 / effective_hbm_bw
+        elif gpu_cache_ratio <= 0.0:
+            inverse_bandwidth = 1.0 / pcie_bw
+        else:
+            inverse_bandwidth = (
+                3.0 / effective_hbm_bw + (1.0 - gpu_cache_ratio) / pcie_bw
+            )
+        return (1.0 / inverse_bandwidth) / bandwidth_scale_divisor
+
+    if cache_stats is not None:
+        gpu_miss_rate = max(
+            0.0, min(1.0, float(cache_stats.expected_miss_rate(gpu_cache_ratio)))
         )
-        weight = base + _DYNAMICEMB_X_EFF_TIEBREAK * x
-    if rocksdb_util.is_rocksdb_options(options):
-        table_storage = getattr(sharding_option, "dynamicemb_storage", None)
+    else:
+        gpu_miss_rate = 1.0 - _dynamicemb_default_hit_rate(gpu_cache_ratio)
+    lookup_scale = max(
+        0.0, min(1.0, float(getattr(sharding_option, "dynamicemb_lookup_scale", 1.0)))
+    )
+
+    if rocksdb_util.is_rocksdb_options(dynamicemb_options):
         row_cache_ratio = (
             table_storage.row_cache_ratio if table_storage is not None else 0.0
         )
-        host_hit_rate = (
-            _DYNAMICEMB_ROW_CACHE_MAX_HIT_RATE
-            * row_cache_ratio
-            / (row_cache_ratio + _DYNAMICEMB_ROW_CACHE_HALF_SATURATION)
-            if row_cache_ratio > 0.0
-            else 0.0
+        if row_cache_ratio > 0.0:
+            combined_cache_ratio = min(1.0, gpu_cache_ratio + row_cache_ratio)
+            if cache_stats is not None:
+                ssd_lookup_fraction = max(
+                    0.0,
+                    min(
+                        gpu_miss_rate,
+                        float(cache_stats.expected_miss_rate(combined_cache_ratio)),
+                    ),
+                )
+            else:
+                ssd_lookup_fraction = max(
+                    0.0,
+                    min(
+                        gpu_miss_rate,
+                        1.0 - _dynamicemb_default_hit_rate(combined_cache_ratio),
+                    ),
+                )
+            row_cache_hit_fraction = max(0.0, gpu_miss_rate - ssd_lookup_fraction)
+        else:
+            row_cache_hit_fraction = 0.0
+            ssd_lookup_fraction = gpu_miss_rate
+        hbm_cost = 2.5 / effective_hbm_bw
+        read_cost = lookup_scale * (
+            row_cache_hit_fraction / (0.5 * pcie_bw) + ssd_lookup_fraction / ssd_bw
         )
-        backing_bw = (
-            host_hit_rate * topology.hbm_to_ddr_mem_bw
-            + (1.0 - host_hit_rate) * topology.ssd_mem_bw
+        writeback_cost = read_cost
+        capacity_prior = float(getattr(sharding_option, "rocksdb_capacity_prior", 1.0))
+        compaction_cost = (
+            _ROCKSDB_COMPACTION_WRITE_AMP_FACTOR
+            * capacity_prior
+            * lookup_scale
+            * ssd_lookup_fraction
+            / ssd_bw
         )
+        inverse_bandwidth = hbm_cost + read_cost + writeback_cost + compaction_cost
     else:
-        backing_bw = topology.hbm_to_ddr_mem_bw
-    return (weight * topology.hbm_mem_bw + (1 - weight) * backing_bw) / 10
+        inverse_bandwidth = (
+            2.5 / effective_hbm_bw + 2.0 * lookup_scale * gpu_miss_rate / pcie_bw
+        )
+
+    return (1.0 / inverse_bandwidth) / bandwidth_scale_divisor
 
 
 def _log_dynamicemb_table_plan(

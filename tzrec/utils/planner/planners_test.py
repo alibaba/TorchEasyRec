@@ -103,7 +103,7 @@ class MILPEmbeddingShardingPlannerTest(unittest.TestCase):
             _solve_milp_placement(space, _topology(), 0)
         self.assertEqual(cm.exception.error_type, PlannerErrorType.STRICT_CONSTRAINTS)
         plan = _solve_milp_placement(
-            [_option("uniform", kind, [[4, 0], [4, 0]], kernel=kernel)] + space[:2],
+            [_option("uniform", kind, [[3, 0], [3, 0]], kernel=kernel)] + space[:2],
             _topology(),
             0,
         )
@@ -113,10 +113,10 @@ class MILPEmbeddingShardingPlannerTest(unittest.TestCase):
     @parameterized.expand(
         [
             ("ddr_uneven", 1, 18, True),
-            ("ddr_exact_capacity", 1, 20, True),
+            ("ddr_near_capacity", 1, 19, True),
             ("ddr_exceeds_node", 1, 21, False),
             ("ssd_uneven", 2, 18, True),
-            ("ssd_exact_capacity", 2, 20, True),
+            ("ssd_near_capacity", 2, 19, True),
             ("ssd_exceeds_node", 2, 21, False),
         ],
         name_func=parameterized_name_func,
@@ -262,7 +262,7 @@ class MILPEmbeddingShardingPlannerTest(unittest.TestCase):
                             shard.storage.ssd,
                         ]
                         perfs[rank] += shard.perf.total
-                if np.all(used[:, 0] <= 14) and np.all(used[:, 1:].sum(axis=0) <= 28):
+                if np.all(used[:, 0] < 14) and np.all(used[:, 1:].sum(axis=0) < 28):
                     best = min(best, max(perfs))
         plan = _solve_milp_placement(
             [o for group in groups for o in group], _topology(capacity=14), 0
@@ -278,8 +278,8 @@ class MILPEmbeddingShardingPlannerTest(unittest.TestCase):
                     shard.storage.ssd,
                 ]
                 perfs[shard.rank] += shard.perf.total
-        self.assertTrue(np.all(used[:, 0] <= 14))
-        self.assertTrue(np.all(used[:, 1:].sum(axis=0) <= 28))
+        self.assertTrue(np.all(used[:, 0] < 14))
+        self.assertTrue(np.all(used[:, 1:].sum(axis=0) < 28))
         self.assertEqual(max(perfs), best)
 
     def test_timeout_without_solution_is_not_infeasibility(self):
@@ -352,9 +352,9 @@ class MILPEmbeddingShardingPlannerTest(unittest.TestCase):
 
         def rounded_timeout(*args, **kwargs):
             constraints = kwargs["constraints"]
-            # Model solver feasibility tolerance without assuming variable indices.
+            # Model solver feasibility tolerance exceeding the 2e-6 safety margin.
             kwargs["constraints"] = LinearConstraint(
-                constraints.A, constraints.lb, constraints.ub + 1e-6
+                constraints.A, constraints.lb, constraints.ub + 3e-6
             )
             result = solve(*args, **kwargs)
             self.assertEqual(result.status, 0)
