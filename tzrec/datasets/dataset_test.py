@@ -229,14 +229,15 @@ class DatasetTest(unittest.TestCase):
             (Mode.TRAIN, False, "BATCH", [4, 4]),
             (Mode.EVAL, True, "BATCH", [4, 4, 1]),
             (Mode.PREDICT, True, "BATCH", [4, 4, 1]),
+            (Mode.TRAIN, True, "BATCH", [4, 4, 4], 2),
         ],
         name_func=parameterized_name_func,
     )
-    def test_batch_group(self, mode, enabled, shuffle_mode, sizes):
+    def test_batch_group(self, mode, enabled, shuffle_mode, sizes, num_workers=0):
         test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, test_dir)
-        group_ids = [10, 20, 10, 20, 10, 20, 20, 20, 10]
-        data = {"raw_c": list(range(9))}
+        group_ids = [10, 20, 10, 20, 10, 20, 20, 20, 10] * max(num_workers, 1)
+        data = {"raw_c": list(range(len(group_ids)))}
         if mode != Mode.PREDICT:
             data["label"] = group_ids
         path = os.path.join(test_dir, "data.parquet")
@@ -244,7 +245,7 @@ class DatasetTest(unittest.TestCase):
         config = sample_data_config(
             data_pb2.ParquetDataset,
             shuffle_mode,
-            0,
+            num_workers,
             batch_size=4,
             enable_batch_group=enabled,
             batch_group_field="label",
@@ -261,7 +262,11 @@ class DatasetTest(unittest.TestCase):
             self.addCleanup(loader.close)
         for _ in range(2):
             seen = []
-            batches = list(loader.get_iterator())
+            iterator = loader.get_iterator()
+            if num_workers:
+                self.assertEqual(loader.num_workers, num_workers)
+                self.addCleanup(iterator._shutdown_workers)
+            batches = list(iterator)
             for batch in batches:
                 rows = batch.to_dict()["raw_c.values"].flatten().int().tolist()
                 seen.extend(rows)
@@ -276,9 +281,20 @@ class DatasetTest(unittest.TestCase):
             self.assertEqual([len(b.to_dict()["raw_c.values"]) for b in batches], sizes)
             if active:
                 self.assertIn(8, seen)
-                self.assertEqual(len(set(seen)), 8)
+                self.assertEqual(len(set(seen)), sum(sizes))
             else:
                 self.assertEqual(seen, list(range(sum(sizes))))
+        if num_workers:
+            iterator._shutdown_workers()
+            self.assertTrue(all(not worker.is_alive() for worker in iterator._workers))
+        elif loader.dataset._sample_shuffle is None:
+            loader.dataset.load_state_dict({f"{path}:0": 0})
+            iterator = iter(loader.dataset)
+            self.addCleanup(iterator.close)
+            next(iterator)
+            self.assertIsNotNone(loader.dataset._reader._checkpoint_state)
+            iterator.close()
+            self.assertIsNone(loader.dataset._reader._checkpoint_state)
 
     @parameterized.expand([[False], [True]])
     def test_dataset(self, need_shuffle):

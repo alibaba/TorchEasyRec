@@ -32,6 +32,7 @@ from tzrec.datasets.utils import (
     calc_remaining_intervals,
     calc_slice_intervals,
     combine_negs_to_candidate_sequence,
+    expand_tdm_sample,
     get_input_fields_proto,
     plan_rank_worker_intervals,
 )
@@ -68,12 +69,43 @@ class DatasetUtilsTest(unittest.TestCase):
             self.assertTrue(pa.record_batch(batch).equals(source.take(pa.array(rows))))
             self.assertEqual(len(set(batch["group"].to_pylist())), 1)
         self.assertEqual(buffer._counts, {10: 0, 20: 1})
+        remainder = buffer._buckets[20][0]
+        self.assertEqual(remainder["value"].to_pylist(), [8])
+        self.assertEqual(remainder["value"].get_total_buffer_size(), 8)
+        self.assertEqual(remainder["list"].get_total_buffer_size(), 24)
         chunk = source.take(pa.array([0] * 4))
         self.assertEqual(
             len(list(buffer.add(dict(zip(chunk.schema.names, chunk.columns))))), 1
         )
         with self.assertRaisesRegex(ValueError, "max_batch_groups=2"):
             list(buffer.add({"group": pa.array([30])}))
+        for values in ([10, None], [None, None]):
+            with (
+                self.subTest(values=values),
+                self.assertRaisesRegex(
+                    ValueError, "batch_group_field 'group' must not contain null values"
+                ),
+            ):
+                list(buffer.add({"group": pa.array(values, type=pa.int64())}))
+
+    def test_expand_tdm_sample_batch_group(self):
+        data = {
+            name: pa.array(values)
+            for name, values in dict(
+                item=[1, 2], user=[3, 4], group=[10, 20], label=[1, 0]
+            ).items()
+        }
+        result = expand_tdm_sample(
+            data,
+            {"item": pa.array([5, 6, 7, 8])},
+            {"item": pa.array([9, 10])},
+            data_pb2.DataConfig(
+                label_fields=["label", "group"], batch_group_field="group"
+            ),
+        )
+        self.assertEqual(result["group"].to_pylist(), [10, 20, 10, 10, 20, 20, 10, 20])
+        self.assertEqual(result["user"].to_pylist(), [3, 4, 3, 3, 4, 4, 3, 4])
+        self.assertEqual(result["label"].to_pylist(), [1, 0, 1, 1, 1, 1, 0, 0])
 
     @staticmethod
     def _rank_batches(

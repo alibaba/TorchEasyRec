@@ -410,9 +410,14 @@ class GroupBatchBuffer:
             Homogeneous batches with exactly batch_size rows and combined chunks.
 
         Raises:
-            ValueError: If a new group would exceed max_groups.
+            ValueError: If the grouping column contains nulls or a new group
+                would exceed max_groups.
         """
         batch = pa.record_batch(input_data)
+        if batch[self._group_field].null_count:
+            raise ValueError(
+                f"batch_group_field {self._group_field!r} must not contain null values."
+            )
         encoded = pc.dictionary_encode(batch[self._group_field])
         keys = encoded.dictionary.to_pylist()
         if len(keys) <= 1:
@@ -442,7 +447,14 @@ class GroupBatchBuffer:
             if self._counts[key] >= self._batch_size:
                 table = pa.Table.from_batches(self._buckets[key])
                 full_rows = self._counts[key] // self._batch_size * self._batch_size
-                self._buckets[key] = table.slice(full_rows).to_batches()
+                # NOTE: Table.combine_chunks() does not copy single-chunk slices.
+                self._buckets[key] = pa.Table.from_arrays(
+                    [
+                        column.combine_chunks()
+                        for column in table.slice(full_rows).columns
+                    ],
+                    schema=table.schema,
+                ).to_batches()
                 self._counts[key] -= full_rows
                 for start in range(0, full_rows, self._batch_size):
                     full_batch = table.slice(start, self._batch_size)
@@ -702,9 +714,12 @@ def expand_tdm_sample(
 
     Mutates ``input_data`` in place and returns it.
     """
+    batch_size = len(next(iter(input_data.values())))
     item_fea_names = pos_sampled.keys()
     all_fea_names = input_data.keys()
-    label_fields = set(data_config.label_fields)
+    label_fields = set(data_config.label_fields) - (
+        {data_config.batch_group_field} if data_config.batch_group_field else set()
+    )
     user_fea_names = all_fea_names - item_fea_names - label_fields
 
     for item_fea_name in item_fea_names:
@@ -717,7 +732,6 @@ def expand_tdm_sample(
         )
 
     # In the sampling results, the sampled outcomes for each item are contiguous.
-    batch_size = len(input_data[list(label_fields)[0]])
     num_pos_sampled = len(pos_sampled[list(item_fea_names)[0]])
     num_neg_sampled = len(neg_sampled[list(item_fea_names)[0]])
     user_pos_index = np.repeat(np.arange(batch_size), num_pos_sampled // batch_size)

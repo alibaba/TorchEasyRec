@@ -223,7 +223,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             self._batch_size = config_util.get_inference_batch_size(data_config)
         else:
             self._batch_size = data_config.batch_size
-        # only training drops tail batches; eval and predict keep every row
+        # NOTE: Only ungrouped training applies reader tail limits.
         self._enable_batch_group = (
             self._mode == Mode.TRAIN and data_config.enable_batch_group
         )
@@ -370,11 +370,13 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 for raw_batch in raw_batches
                 for grouped_batch in group_buffer.add(raw_batch)
             )
-        for input_data in raw_batches:
-            yield self._build_batch(input_data)
-        # pass complete: clear the resume state so later epochs do full passes
-        if self._sample_shuffle is None:
-            self._reader.load_state_dict(None)
+        try:
+            for input_data in raw_batches:
+                yield self._build_batch(input_data)
+        finally:
+            # NOTE: Clear resume state even when another rank ends the pass early.
+            if self._sample_shuffle is None:
+                self._reader.load_state_dict(None)
 
     def _build_batch(self, input_data: Dict[str, pa.Array]) -> Batch:
         """Process input data and build batch.
