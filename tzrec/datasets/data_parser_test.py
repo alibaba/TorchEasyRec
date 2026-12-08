@@ -1381,6 +1381,77 @@ class DataParserTest(unittest.TestCase):
             kjt_is_equal(batch.sparse_features["__BASE__"], expected_sparse_feat)
         )
 
+    def test_fg_match_feature_wildcard_all_input_tile(self):
+        os.environ["INPUT_TILE"] = "3"
+        os.environ["INPUT_TILE_3_ONLINE"] = "1"
+        feature_cfgs = [
+            feature_pb2.FeatureConfig(
+                match_feature=feature_pb2.MatchFeature(
+                    feature_name="top_match",
+                    nested_map="user:top_kv",
+                    pkey="ALL",
+                    skey="item:top_item",
+                    default_value="0",
+                    num_buckets=10,
+                    embedding_dim=8,
+                )
+            ),
+            feature_pb2.FeatureConfig(
+                sequence_feature=feature_pb2.SequenceFeature(
+                    sequence_name="click_seq",
+                    sequence_length=10,
+                    sequence_delim=";",
+                    features=[
+                        feature_pb2.SeqFeatureConfig(
+                            match_feature=feature_pb2.MatchFeature(
+                                feature_name="seq_match",
+                                nested_map="user:u_kv",
+                                pkey="ALL",
+                                skey="item:m_item",
+                                default_value="0",
+                                num_buckets=10,
+                                embedding_dim=8,
+                            )
+                        )
+                    ],
+                )
+            ),
+        ]
+        features = create_features(feature_cfgs, fg_mode=FgMode.FG_DAG)
+        data_parser = DataParser(features=features)
+        self.assertNotIn("ALL", data_parser.feature_input_names)
+        self.assertEqual(
+            data_parser.feature_input_names,
+            {"top_kv", "top_item", "u_kv", "click_seq__m_item"},
+        )
+        self.assertEqual(
+            data_parser.user_inputs & data_parser.feature_input_names,
+            {"top_kv", "u_kv", "click_seq__m_item"},
+        )
+        self.assertEqual(data_parser.user_feats, {"click_seq__seq_match"})
+
+        input_data = {
+            "top_kv": pa.array(["c1^a:1,b:2"] * 2),
+            "top_item": pa.array(["a", "b"]),
+            "u_kv": pa.array(["c1^i1:3"] * 2),
+            "click_seq__m_item": pa.array(["i1;i2"] * 2),
+        }
+        data = data_parser.parse(input_data=input_data)
+        batch = data_parser.to_batch(data)
+        batch_dict = batch.to_dict()
+
+        torch.testing.assert_close(batch_dict["top_match.values"], torch.tensor([1, 2]))
+        torch.testing.assert_close(
+            batch_dict["top_match.lengths"], torch.tensor([1, 1], dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            batch_dict["click_seq__seq_match.values"], torch.tensor([3, 0])
+        )
+        torch.testing.assert_close(
+            batch_dict["click_seq__seq_match.lengths"],
+            torch.tensor([2], dtype=torch.int32),
+        )
+
     def test_fg_bucketize_only(self):
         feature_cfgs = self._create_test_fg_feature_cfgs(tag_b_seq=True)
         features = create_features(feature_cfgs, fg_mode=FgMode.FG_BUCKETIZE)

@@ -915,6 +915,47 @@ class FeatureTest(unittest.TestCase):
             self.assertTrue(by_name["click_seq__user_mask"].is_user_feat)
             self.assertTrue(by_name["click_seq__user_masked_iid"].is_user_feat)
 
+    def test_hard_search_match_feature_wildcard_all(self):
+        configs = [
+            feature_pb2.FeatureConfig(
+                sequence_feature=feature_pb2.SequenceFeature(
+                    sequence_name="click_seq",
+                    sequence_length=10,
+                    sequence_delim=";",
+                    sequence_pk="user:click_seq_pk",
+                    hard_search_key="item:cate",
+                    features=[
+                        feature_pb2.SeqFeatureConfig(
+                            match_feature=feature_pb2.MatchFeature(
+                                feature_name="matched",
+                                nested_map="item:kv",
+                                pkey="ALL",
+                                skey="item:iid",
+                                default_value="0",
+                            )
+                        )
+                    ],
+                )
+            )
+        ]
+        features = feature_lib.create_features(configs, fg_mode=FgMode.FG_DAG)
+        self.assertEqual(len(features), 1)
+        self.assertTrue(features[0].is_hard_search_feat)
+        self.assertFalse(features[0].is_user_feat)
+        handler = pyfg.FgArrowHandler(feature_lib.create_fg_json(features), 1)
+        try:
+            self.assertNotIn("ALL", handler.context_inputs())
+            self.assertEqual(
+                handler.get_inputs("click_seq__matched"),
+                {"item__click_seq__kv", "item__click_seq__iid"},
+            )
+            self.assertEqual(
+                feature_lib.get_hard_search_inputs(features, handler),
+                {"click_seq__kv", "click_seq__iid"},
+            )
+        finally:
+            handler.reset_executor()
+
     @parameterized.expand([[False], [True]])
     def test_create_fg_json(self, with_asset_dir=False):
         asset_dir = None
