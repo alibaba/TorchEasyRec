@@ -1111,8 +1111,11 @@ def train_and_evaluate(
         try:
             if delta_embedding_dumper is not None:
                 delta_embedding_dumper.start()
-            # when slice batch by sample cost, data on all workers may not be balanced
-            check_all_workers_data_status = data_config.HasField("batch_cost_size")
+            # NOTE: Cost-based or grouped batches can leave ranks with unequal steps.
+            check_all_workers_data_status = (
+                data_config.HasField("batch_cost_size")
+                or data_config.enable_batch_group
+            )
             _train_and_evaluate(
                 model,
                 optimizer,

@@ -12,6 +12,7 @@
 
 import math
 import os
+import shutil
 import tempfile
 import unittest
 from collections import OrderedDict
@@ -21,6 +22,7 @@ import numpy as np
 import pyarrow as pa
 from graphlearn.python.nn.pytorch.data import utils
 from parameterized import param, parameterized
+from pyarrow import parquet
 from torch.utils.data import DataLoader
 
 from tzrec.constant import Mode
@@ -35,6 +37,7 @@ from tzrec.datasets.utils import (
 from tzrec.features.feature import BaseFeature, create_features
 from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
+from tzrec.tests.utils import raw_c_features, sample_data_config
 from tzrec.utils.test_util import (
     ci_resources,
     create_genrec_test_prompt,
@@ -201,6 +204,81 @@ class DatasetTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, error):
             create_dataloader(data_config, [], "", mode=Mode.TRAIN)
+
+    @parameterized.expand(
+        [
+            ("batch_group_field", ""),
+            ("batch_group_field", "raw_c"),
+            ("max_batch_groups", 0),
+            ("batch_cost_size", 8),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_batch_group_config_validation(self, field, value):
+        config = data_pb2.DataConfig(
+            enable_batch_group=True, batch_group_field="label", label_fields=["label"]
+        )
+        setattr(config, field, value)
+        with self.assertRaisesRegex(ValueError, field):
+            create_dataloader(config, [], "", mode=Mode.TRAIN)
+
+    @parameterized.expand(
+        [
+            (Mode.TRAIN, True, "BATCH", [4, 4]),
+            (Mode.TRAIN, True, "SAMPLE_WINDOW", [4, 4]),
+            (Mode.TRAIN, False, "BATCH", [4, 4]),
+            (Mode.EVAL, True, "BATCH", [4, 4, 1]),
+            (Mode.PREDICT, True, "BATCH", [4, 4, 1]),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_batch_group(self, mode, enabled, shuffle_mode, sizes):
+        test_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, test_dir)
+        group_ids = [10, 20, 10, 20, 10, 20, 20, 20, 10]
+        data = {"raw_c": list(range(9))}
+        if mode != Mode.PREDICT:
+            data["label"] = group_ids
+        path = os.path.join(test_dir, "data.parquet")
+        parquet.write_table(pa.table(data), path)
+        config = sample_data_config(
+            data_pb2.ParquetDataset,
+            shuffle_mode,
+            0,
+            batch_size=4,
+            enable_batch_group=enabled,
+            batch_group_field="label",
+            drop_remainder=True,
+            min_batch_size=4,
+            shuffle=shuffle_mode != "BATCH",
+        )
+        loader = create_dataloader(config, raw_c_features(), path, mode=mode)
+        active = mode == Mode.TRAIN and enabled
+        if active:
+            self.assertFalse(loader.dataset._reader._drop_remainder)
+            self.assertEqual(loader.dataset._reader._min_batch_size, 0)
+        if loader.dataset._sample_shuffle is not None:
+            self.addCleanup(loader.close)
+        for _ in range(2):
+            seen = []
+            batches = list(loader.get_iterator())
+            for batch in batches:
+                rows = batch.to_dict()["raw_c.values"].flatten().int().tolist()
+                seen.extend(rows)
+                if mode == Mode.PREDICT:
+                    self.assertEqual(batch.labels, {})
+                else:
+                    self.assertEqual(
+                        batch.labels["label"].tolist(), [group_ids[i] for i in rows]
+                    )
+                    if active:
+                        self.assertEqual(len(set(batch.labels["label"].tolist())), 1)
+            self.assertEqual([len(b.to_dict()["raw_c.values"]) for b in batches], sizes)
+            if active:
+                self.assertIn(8, seen)
+                self.assertEqual(len(set(seen)), 8)
+            else:
+                self.assertEqual(seen, list(range(sum(sizes))))
 
     @parameterized.expand([[False], [True]])
     def test_dataset(self, need_shuffle):

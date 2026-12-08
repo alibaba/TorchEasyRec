@@ -13,7 +13,18 @@ import copy
 import os
 from datetime import timedelta
 from queue import Queue
-from typing import Callable, Dict, Iterator, List, Optional, Tuple, Type, Union, cast
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    Type,
+    Union,
+    cast,
+)
 
 import torch
 from torch import distributed as dist
@@ -244,6 +255,32 @@ def _pipeline_backward(losses: torch.Tensor, optimizer: torch.optim.Optimizer) -
 class TrainPipelineBase(_TrainPipelineBase):
     """TorchEasyRec's TrainPipelineBase, make backward support grad scaler."""
 
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        optimizer: torch.optim.Optimizer,
+        device: torch.device,
+        check_all_workers_data_status: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(model, optimizer, device, **kwargs)
+        self._check_all_workers_data_status = check_all_workers_data_status
+
+    def _next_batch(self, dataloader_iter: Iterator[In]) -> Optional[In]:
+        """Fetch the next batch, stopping every rank when any rank exhausts input."""
+        batch = super()._next_batch(dataloader_iter)
+        if (
+            self._check_all_workers_data_status
+            and dist.is_initialized()
+            and dist.get_world_size() > 1
+        ):
+            has_batch = torch.tensor(int(batch is not None), device=self._device)
+            dist.all_reduce(has_batch, dist.ReduceOp.MIN)
+            if has_batch.item() == 0:
+                self._data_iter_stopped = True
+                batch = None
+        return batch
+
     @property
     def input_drained(self) -> bool:
         """Whether the input is exhausted and its last batch has been processed."""
@@ -405,7 +442,12 @@ def create_train_pipeline(
     if not has_sparse_module:
         # use TrainPipelineBase when model do not have sparse parameters.
         # pyre-ignore [6]
-        return TrainPipelineBase(model, optimizer, model.device)
+        return TrainPipelineBase(
+            model,
+            optimizer,
+            model.device,
+            check_all_workers_data_status=check_all_workers_data_status,
+        )
     else:
         return TrainPipelineSparseDist(
             model,

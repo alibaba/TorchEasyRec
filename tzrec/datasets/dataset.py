@@ -39,6 +39,7 @@ from tzrec.datasets.utils import (
     DATA_TIMESTAMP,
     HARD_NEG_INDICES,
     Batch,
+    GroupBatchBuffer,
     RecordBatchTensor,
     build_sampler_input,
     calc_slice_intervals,
@@ -223,7 +224,10 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         else:
             self._batch_size = data_config.batch_size
         # only training drops tail batches; eval and predict keep every row
-        if mode == Mode.TRAIN:
+        self._enable_batch_group = (
+            self._mode == Mode.TRAIN and data_config.enable_batch_group
+        )
+        if mode == Mode.TRAIN and not self._enable_batch_group:
             self._drop_remainder = data_config.drop_remainder
             self._min_batch_size = data_config.min_batch_size
             if self._min_batch_size > self._batch_size:
@@ -351,14 +355,26 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         if self._sample_shuffle is not None:
             worker_info = get_worker_info()
             consumer_id = 0 if worker_info is None else worker_info.id
-            for input_data in self._sample_shuffle.batches(consumer_id):
-                yield self._build_batch(input_data)
-            return
-        worker_id, num_workers, world_size = self.get_worker_info()
-        for input_data in self._reader.to_batches(worker_id, num_workers, world_size):
+            raw_batches = self._sample_shuffle.batches(consumer_id)
+        else:
+            worker_id, num_workers, world_size = self.get_worker_info()
+            raw_batches = self._reader.to_batches(worker_id, num_workers, world_size)
+        if self._enable_batch_group:
+            group_buffer = GroupBatchBuffer(
+                self._batch_size,
+                self._data_config.batch_group_field,
+                self._data_config.max_batch_groups,
+            )
+            raw_batches = (
+                grouped_batch
+                for raw_batch in raw_batches
+                for grouped_batch in group_buffer.add(raw_batch)
+            )
+        for input_data in raw_batches:
             yield self._build_batch(input_data)
         # pass complete: clear the resume state so later epochs do full passes
-        self._reader.load_state_dict(None)
+        if self._sample_shuffle is None:
+            self._reader.load_state_dict(None)
 
     def _build_batch(self, input_data: Dict[str, pa.Array]) -> Batch:
         """Process input data and build batch.
@@ -913,6 +929,20 @@ def create_dataloader(
     Return:
         dataloader (dataloader): a DataLoader.
     """
+    if mode == Mode.TRAIN and data_config.enable_batch_group:
+        if (
+            not data_config.batch_group_field
+            or data_config.batch_group_field not in data_config.label_fields
+        ):
+            raise ValueError(
+                "batch_group_field must be non-empty and declared in label_fields."
+            )
+        if data_config.max_batch_groups <= 0:
+            raise ValueError("max_batch_groups must be greater than 0.")
+        if data_config.batch_cost_size != 0:
+            raise ValueError(
+                "enable_batch_group cannot be combined with batch_cost_size."
+            )
     if data_config.shuffle_mode not in ("BATCH", "SAMPLE_WINDOW", "SAMPLE_ROLLING"):
         raise ValueError(
             "shuffle_mode must be one of BATCH, SAMPLE_WINDOW or SAMPLE_ROLLING, "
