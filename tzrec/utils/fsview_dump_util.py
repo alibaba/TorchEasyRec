@@ -196,13 +196,14 @@ def _prune_old_versions(
 ) -> None:
     """Sweep stale temp artifacts and prune READY versions beyond *keep_versions*."""
     now_ts = time.time()
+    own_tmp_suffix = f".tmp.{os.getpid()}"
     for base in (dump_root, versions_root):
         try:
             entries = os.listdir(base)
         except FileNotFoundError:
             continue
         for name in entries:
-            if not _is_temp_artifact_name(name):
+            if not _is_temp_artifact_name(name) or name.endswith(own_tmp_suffix):
                 continue
             path = os.path.join(base, name)
             try:
@@ -234,7 +235,13 @@ def _prune_old_versions(
         if name == active_version:
             continue
         try:
-            age_secs = max(0.0, now_ts - os.path.getmtime(path))
+            latest_mtime = os.path.getmtime(path)
+            for child in os.listdir(path):
+                with contextlib.suppress(OSError):
+                    latest_mtime = max(
+                        latest_mtime, os.path.getmtime(os.path.join(path, child))
+                    )
+            age_secs = max(0.0, now_ts - latest_mtime)
             if age_secs >= stale_incomplete_secs:
                 shutil.rmtree(path)
                 logger.info("Removed stale incomplete dump directory: %s", path)
@@ -2471,20 +2478,24 @@ def _write_merged_static_npz(
         npz_util.savez_streaming(out_path, {}, atomic=False)
         return
 
-    static_arrays: Dict[str, Any] = {}
-    for spec in static_specs:
-        chunk_rows = max(1, read_chunk_bytes // max(1, spec.row_bytes))
-        upd_keys, upd_values = _coalesce_sorted_static_updates(
-            updates_by_table.get(spec.name, ()), spec
-        )
-        static_arrays[spec.name] = npz_util.StreamingArray(
-            spec.storage_dtype,
-            (spec.num_embeddings, spec.row_cols),
-            _iter_merged_static_table(
-                spec, base_static_files, upd_keys, upd_values, chunk_rows
-            ),
-        )
-    npz_util.savez_streaming(out_path, static_arrays, atomic=False)
+    def _iter_entries() -> Iterator[Tuple[str, Any]]:
+        for spec in static_specs:
+            chunk_rows = max(1, read_chunk_bytes // max(1, spec.row_bytes))
+            upd_keys, upd_values = _coalesce_sorted_static_updates(
+                updates_by_table.get(spec.name, ()), spec
+            )
+            yield (
+                spec.name,
+                npz_util.StreamingArray(
+                    spec.storage_dtype,
+                    (spec.num_embeddings, spec.row_cols),
+                    _iter_merged_static_table(
+                        spec, base_static_files, upd_keys, upd_values, chunk_rows
+                    ),
+                ),
+            )
+
+    npz_util.savez_streaming(out_path, _iter_entries(), atomic=False)
 
 
 def _build_updated_embedding_meta(

@@ -1059,17 +1059,26 @@ class FsviewDumpUtilTest(unittest.TestCase):
             dmeta = json.load(f)["ebc.embedding_bags.dyn_fp16"]
         self.assertEqual(dmeta["memory"], 2 * 4)
 
-        # Plant two incomplete newer directories without READY plus fresh/stale
-        # temp files; pruning must keep READY v1 and fresh temps, and drop stale temps.
+        # Plant incomplete directories (one actively written, one truly stale) plus
+        # fresh/stale/own-PID temp files; pruning must keep READY v1, active dir,
+        # fresh temps, and own-PID temps, while dropping stale artifacts.
         versions_root = os.path.join(model_dir, SPARSE_FS_DUMP_DIR, VERSIONS_DIR)
-        for broken in ("20990101000001", "20990101000002"):
-            os.makedirs(os.path.join(versions_root, broken), exist_ok=True)
+        active_incomplete = os.path.join(versions_root, "20990101000001")
+        stale_incomplete = os.path.join(versions_root, "20990101000002")
+        for dpath in (active_incomplete, stale_incomplete):
+            os.makedirs(dpath, exist_ok=True)
+        with open(os.path.join(active_incomplete, "inflight.npz"), "w") as f:
+            f.write("writing")
+        os.utime(active_incomplete, (1_000_000, 1_000_000))
+        os.utime(stale_incomplete, (1_000_000, 1_000_000))
         fresh_tmp = os.path.join(versions_root, "inflight.part.123")
-        stale_tmp = os.path.join(versions_root, "old.tmp.999")
-        for path in (fresh_tmp, stale_tmp):
+        stale_tmp = os.path.join(versions_root, "old.tmp.99999999")
+        own_tmp = os.path.join(versions_root, f"own.tmp.{os.getpid()}")
+        for path in (fresh_tmp, stale_tmp, own_tmp):
             with open(path, "w") as f:
                 f.write("tmp")
         os.utime(stale_tmp, (1_000_000, 1_000_000))
+        os.utime(own_tmp, (1_000_000, 1_000_000))
         fsview_dump_util._prune_old_versions(
             os.path.join(model_dir, SPARSE_FS_DUMP_DIR),
             versions_root,
@@ -1078,7 +1087,10 @@ class FsviewDumpUtilTest(unittest.TestCase):
             stale_incomplete_secs=3600,
         )
         self.assertTrue(os.path.isdir(v1_dir))
+        self.assertTrue(os.path.isdir(active_incomplete))
+        self.assertFalse(os.path.exists(stale_incomplete))
         self.assertTrue(os.path.exists(fresh_tmp))
+        self.assertTrue(os.path.exists(own_tmp))
         self.assertFalse(os.path.exists(stale_tmp))
 
     @parameterized.expand(
