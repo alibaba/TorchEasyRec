@@ -29,55 +29,57 @@ import os
 import queue
 import threading
 import time
-import traceback
 from collections import deque
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
 
 from tzrec.constant import Mode
-from tzrec.datasets.utils import CKPT_ROW_IDX, CKPT_SOURCE_ID, DATA_TIMESTAMP
+from tzrec.datasets.reader_pool import (
+    _DATA as _DATA,
+)
+from tzrec.datasets.reader_pool import (
+    _EOF as _EOF,
+)
+from tzrec.datasets.reader_pool import (
+    _ERROR as _ERROR,
+)
+from tzrec.datasets.reader_pool import (
+    _INPUT_QUEUE_BATCHES_PER_READER as _INPUT_QUEUE_BATCHES_PER_READER,
+)
+from tzrec.datasets.reader_pool import (
+    ReaderPool,
+    _concat_batches,
+    build_pass_plans,
+)
+from tzrec.datasets.reader_pool import (
+    ReadPlan as ReadPlan,
+)
+from tzrec.datasets.reader_pool import (
+    ReadTask as ReadTask,
+)
+from tzrec.datasets.reader_pool import (
+    _reader_process_main as _reader_process_main,
+)
+from tzrec.datasets.reader_pool import (
+    make_sample_table_schema as make_sample_table_schema,
+)
 from tzrec.protos import data_pb2
 from tzrec.utils.logging_util import logger
 
-_INPUT_QUEUE_BATCHES_PER_READER = 2
 # Allow one pending GET and one CANCEL per consumer.
 _REQUEST_QUEUE_PER_CONSUMER = 2
 _LOOP_TICK_SECS = 0.1
 _INPUT_TICK_SECS = 0.01
 _WATCHDOG_TICK_SECS = 5.0
-# Keep the handle's stop timeout above the combined reader deadlines.
-_READER_GRACEFUL_STOP_SECS = 6.0
-_READER_FORCED_STOP_SECS = 2.0
 _STATS_LOG_INTERVAL_SECS = 60.0
 _MERGE_BATCHES_PER_CHUNK = 2
 
-_DATA = "DATA"
-_EOF = "EOF"
-_ERROR = "ERROR"
 _GET = "GET"
 _CANCEL = "CANCEL"
 _BATCH = "BATCH"
 _END = "END"
-
-
-def make_sample_table_schema(
-    reader_schema: pa.Schema, with_timestamp: bool = False
-) -> pa.Schema:
-    """Schema of a raw batch travelling through the sample pool.
-
-    Sources without event time only carry position metadata; sources that
-    declare event time add ``DATA_TIMESTAMP`` explicitly.
-    """
-    fields = list(reader_schema) + [
-        pa.field(CKPT_SOURCE_ID, pa.string()),
-        pa.field(CKPT_ROW_IDX, pa.int64()),
-    ]
-    if with_timestamp:
-        fields.append(pa.field(DATA_TIMESTAMP, pa.float64()))
-    return pa.schema(fields)
 
 
 def sample_shuffle_enabled(data_config: data_pb2.DataConfig, mode: Mode) -> bool:
@@ -109,74 +111,6 @@ def validate_sample_shuffle_config(data_config: data_pb2.DataConfig) -> None:
             "sample-level shuffle always groups by batch_size and does not "
             "support batch_cost_size"
         )
-
-
-@dataclass
-class ReadTask:
-    """One module-level read function and its picklable parameters.
-
-    The reader process calls ``fn(**kwargs)``; ``fn`` must be a module-level
-    generator function so that the plan can be pickled to the spawned
-    coordinator. It yields ``pa.RecordBatch`` objects and ends normally when
-    its data is exhausted.
-
-    Args:
-        fn: module-level read generator.
-        kwargs: serializable arguments of ``fn``.
-        reader_id: reader process slot that runs this task.
-    """
-
-    fn: Callable[..., Iterator[pa.RecordBatch]]
-    kwargs: Dict[str, Any] = field(default_factory=dict)
-    reader_id: int = 0
-
-
-@dataclass
-class ReadPlan:
-    """The rank-local read plan handed to the coordinator.
-
-    Args:
-        tasks: read tasks, each assigned to one reader slot.
-        schema: exact schema of the raw batches the tasks yield.
-        is_finite: whether every task ends after a bounded amount of data.
-        planned_rows: exact row count this plan allocates, already rank-aligned
-            and tail-trimmed by the reader, or None when the source cannot
-            know it before reading (e.g. csv).
-        num_readers: number of reader processes to fork.
-    """
-
-    tasks: List[ReadTask]
-    schema: pa.Schema
-    is_finite: bool
-    planned_rows: Optional[int]
-    num_readers: int
-
-    def tasks_by_reader(self) -> List[List[ReadTask]]:
-        """Group tasks by their reader slot."""
-        grouped: List[List[ReadTask]] = [[] for _ in range(self.num_readers)]
-        for task in self.tasks:
-            grouped[task.reader_id].append(task)
-        return grouped
-
-
-def _conform_batch(batch: pa.RecordBatch, schema: pa.Schema) -> pa.RecordBatch:
-    """Reorder and cast a raw batch to the plan schema.
-
-    Sources may expose the same columns in another order or with different
-    nested nullability; the coordinator decodes with the plan schema, so the
-    serialized batch must match it exactly.
-    """
-    if batch.schema.names != schema.names:
-        batch = batch.select(schema.names)
-    if [f.type for f in batch.schema] != [f.type for f in schema]:
-        batch = batch.cast(pa.schema([pa.field(f.name, f.type) for f in schema]))
-    return batch
-
-
-def _concat_batches(batches: List[pa.RecordBatch]) -> pa.RecordBatch:
-    """Concatenate same-schema record batches into one batch."""
-    table = pa.Table.from_batches(batches).combine_chunks()
-    return table.to_batches(max_chunksize=table.num_rows)[0]
 
 
 class SamplePool:
@@ -446,80 +380,7 @@ class SamplePool:
         self.num_compactions += 1
 
 
-def _reader_process_main(
-    reader_id: int,
-    rank: int,
-    task_q: Any,
-    input_q: Any,
-    stop_event: Any,
-    cancel_event: Any,
-    reader_stop: Any,
-    coordinator_pid: int,
-) -> None:
-    """Run one reader slot for the whole lifetime of the service.
-
-    Waits for a (tasks, schema) delivery on its capacity-1 task queue,
-    streams the tasks' batches to the coordinator and ends each delivery
-    with one EOF marker, then waits for the next one. A task failure
-    flushes an ERROR marker and ends the process: it is fatal for the
-    whole service. Only stop/cancel or a dead coordinator may drop data.
-    """
-
-    def _stopped() -> bool:
-        return (
-            stop_event.is_set()
-            or cancel_event.is_set()
-            or reader_stop.is_set()
-            or os.getppid() != coordinator_pid
-        )
-
-    def _put(item: Tuple) -> bool:
-        while not _stopped():
-            try:
-                input_q.put(item, timeout=0.5)
-                return True
-            except queue.Full:
-                continue
-        return False
-
-    error_flushed = False
-    try:
-        while True:
-            while True:
-                if _stopped():
-                    return
-                try:
-                    tasks, schema = task_q.get(timeout=0.5)
-                    break
-                except queue.Empty:
-                    continue
-            for task in tasks:
-                if _stopped():
-                    return
-                for batch in task.fn(**task.kwargs):
-                    if _stopped():
-                        return
-                    if batch.num_rows == 0:
-                        continue
-                    batch = _conform_batch(batch, schema)
-                    if not _put((_DATA, reader_id, batch.serialize().to_pybytes())):
-                        return
-            if not _put((_EOF, reader_id)):
-                return
-    except BaseException:
-        logger.error(
-            f"[rank={rank}] sample-shuffle reader {reader_id} failed", exc_info=True
-        )
-        error_flushed = _put((_ERROR, reader_id, traceback.format_exc()))
-    finally:
-        if error_flushed:
-            input_q.close()
-            input_q.join_thread()
-        else:
-            input_q.cancel_join_thread()
-
-
-class Coordinator:
+class Coordinator(ReaderPool):
     """Per-rank sample pool and request-serving event loop.
 
     Starts once per dataloader and serves every training pass: the first
@@ -562,58 +423,27 @@ class Coordinator:
         rank: int,
         trainer_pid: int,
     ) -> None:
+        super().__init__(
+            first_plan.num_readers,
+            rank,
+            stop_event,
+            cancel_event,
+            input_batches_per_reader=_INPUT_QUEUE_BATCHES_PER_READER,
+        )
         self._first_plan = first_plan
         self._full_plan = full_plan
         self._request_q = request_q
         self._response_queues = response_queues
-        self._stop_event = stop_event
-        self._cancel_event = cancel_event
         self._batch_size = batch_size
         self._min_batch_size = min_batch_size
         self._num_consumers = num_consumers
-        self._rank = rank
         self._trainer_pid = trainer_pid
         self._capacity_rows = capacity_rows
         self._pool = SamplePool(capacity_rows, mode, batch_size=batch_size)
         self._plan = first_plan
         self._remaining: Optional[int] = None
-        self._rows_read = 0
-        self._eof_readers = set()
-        self._verified = False
         self._request_order: deque[int] = deque()
         self._closed = [False] * num_consumers
-        self._error: Optional[str] = None
-        self._readers: List[Any] = []
-        self._ctx = mp.get_context("fork")
-        self._reader_stop = self._ctx.Event()
-        num_readers = first_plan.num_readers
-        self._input_q = self._ctx.Queue(
-            maxsize=_INPUT_QUEUE_BATCHES_PER_READER * num_readers
-        )
-        self._task_queues = [self._ctx.Queue(maxsize=1) for _ in range(num_readers)]
-
-    def _start_readers(self) -> None:
-        """Fork the reader processes."""
-        # Fork before any queue puts can start feeder threads.
-        pid = os.getpid()
-        for i, task_q in enumerate(self._task_queues):
-            p = self._ctx.Process(
-                target=_reader_process_main,
-                args=(
-                    i,
-                    self._rank,
-                    task_q,
-                    self._input_q,
-                    self._stop_event,
-                    self._cancel_event,
-                    self._reader_stop,
-                    pid,
-                ),
-                daemon=True,
-                name=f"tzrec-sample-reader-{i}",
-            )
-            p.start()
-            self._readers.append(p)
 
     def _start_pass(self, plan: ReadPlan) -> None:
         """Begin one training pass: reset its state, deliver reader tasks.
@@ -621,16 +451,10 @@ class Coordinator:
         Called before the first request of the pass is served, so the
         triggering GET is registered only afterwards.
         """
-        self._plan = plan
+        self.start_pass(plan)
         self._remaining = plan.planned_rows
-        self._rows_read = 0
-        self._eof_readers = set()
-        self._verified = False
         self._request_order = deque()
         self._closed = [False] * self._num_consumers
-        grouped = plan.tasks_by_reader()
-        for i, task_q in enumerate(self._task_queues):
-            task_q.put((grouped[i], plan.schema))
 
     def _fail(self, message: str) -> None:
         """Record a fatal failure and make every consumer see it."""
@@ -665,21 +489,6 @@ class Coordinator:
                 self._start_pass(self._full_plan)
             self._request_order.append(consumer_id)
 
-    def _check_eof(self) -> None:
-        """Fail on any EOF for infinite sources; verify finite row counts."""
-        if not self._plan.is_finite:
-            self._fail("readers ended for a non-finite sample shuffle source")
-            return
-        if len(self._eof_readers) < self._plan.num_readers:
-            return
-        expected = self._plan.planned_rows
-        if expected is not None and self._rows_read != expected:
-            self._fail(
-                f"read {self._rows_read} rows but the read plan expected {expected}"
-            )
-            return
-        self._verified = True
-
     def _service_input(self, timeout: float) -> int:
         """Take one reader message and add its rows to the pool.
 
@@ -689,36 +498,11 @@ class Coordinator:
         Returns:
             Number of rows added to the pool (0 if none).
         """
-        # NOTE: Reading a dead reader's truncated frame can block forever.
-        self._check_readers()
-        if self._error is not None:
+        batch = self.poll(timeout)
+        if batch is None:
             return 0
-        try:
-            if timeout > 0:
-                msg = self._input_q.get(timeout=timeout)
-            else:
-                msg = self._input_q.get_nowait()
-        except queue.Empty:
-            return 0
-        kind = msg[0]
-        if kind == _DATA:
-            rb = pa.ipc.read_record_batch(msg[2], self._plan.schema)
-            self._rows_read += rb.num_rows
-            expected = self._plan.planned_rows
-            if expected is not None and self._rows_read > expected:
-                self._fail(
-                    f"read more than the planned {expected} rows; "
-                    "the input changed during the run"
-                )
-                return 0
-            self._pool.add(rb)
-            return rb.num_rows
-        elif kind == _EOF:
-            self._eof_readers.add(msg[1])
-            self._check_eof()
-        elif kind == _ERROR:
-            self._fail(f"reader {msg[1]} failed: {msg[2]}")
-        return 0
+        self._pool.add(batch)
+        return batch.num_rows
 
     def _refill_pool(self, target_rows: int) -> None:
         """Refill the pool from ready reader messages without waiting.
@@ -794,34 +578,15 @@ class Coordinator:
                 if self._error is not None:
                     return
 
-    @property
-    def _input_done(self) -> bool:
-        """Whether every reader has reported EOF."""
-        return len(self._eof_readers) >= self._plan.num_readers
-
     def _is_complete(self) -> bool:
         """Whether a finite pass served END to every consumer."""
         return self._verified and all(self._closed)
 
     def _pool_has_room(self) -> bool:
         """Whether the coordinator should keep pulling reader data."""
-        if self._input_done:
+        if self.input_done:
             return False
         return self._pool.total_rows < self._capacity_rows
-
-    def _check_readers(self) -> None:
-        """Fail when a reader died; the error propagates to the consumers.
-
-        Readers wait for their next delivery after a pass instead of
-        exiting, so a dead reader is always abnormal: one killed mid-write
-        can even leave a truncated frame behind, whose input must never
-        be read again. The service fails instead.
-        """
-        for p in self._readers:
-            if p.is_alive():
-                continue
-            self._fail(f"sample-shuffle reader exited unexpectedly (code {p.exitcode})")
-            return
 
     def _log_stats(self) -> None:
         """Log pool counters."""
@@ -866,38 +631,12 @@ class Coordinator:
                     last_stats = now
         finally:
             self._log_stats()
-            self._reader_stop.set()
             for response_q in self._response_queues:
                 # A feeder blocked on an abandoned consumer must not delay exit.
                 response_q.cancel_join_thread()
-            self._input_q.cancel_join_thread()
-            for task_q in self._task_queues:
-                task_q.cancel_join_thread()
-            self._shutdown_readers()
+            self.stop()
         if self._error is not None:
             raise RuntimeError(self._error)
-
-    def _shutdown_readers(self) -> None:
-        """Reap all readers: one shared graceful deadline, then a forced one.
-
-        Readers watch the stop/cancel/reader-stop events (clean shutdown) or
-        their parent pid (coordinator death), so nothing needs signaling here.
-        """
-        deadline = time.monotonic() + _READER_GRACEFUL_STOP_SECS
-        for p in self._readers:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            p.join(timeout=remaining)
-        deadline = time.monotonic() + _READER_FORCED_STOP_SECS
-        for p in self._readers:
-            if p.is_alive():
-                p.terminate()
-        for p in self._readers:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            p.join(timeout=remaining)
 
 
 def _coordinator_entry(**kwargs: Any) -> None:
@@ -939,16 +678,9 @@ class SampleShuffleHandle:
         self._mode = data_config.shuffle_mode
         self._capacity_rows = data_config.batch_size * data_config.shuffle_buffer_size
 
-        self._first_plan = reader.create_read_plan(
-            rank, world_size, self._num_consumers
+        self._first_plan, self._full_plan = build_pass_plans(
+            reader, rank, world_size, self._num_consumers
         )
-        if self._first_plan.is_finite and reader._checkpoint_state:
-            reader.load_state_dict(None)
-            self._full_plan = reader.create_read_plan(
-                rank, world_size, self._num_consumers
-            )
-        else:
-            self._full_plan = self._first_plan
         self._schema = self._first_plan.schema
 
         self._ctx = mp.get_context("spawn")

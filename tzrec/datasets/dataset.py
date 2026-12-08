@@ -23,6 +23,7 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from tzrec.acc import utils as acc_utils
 from tzrec.constant import Mode
+from tzrec.datasets.data_balance import DataBalanceHandle
 from tzrec.datasets.data_parser import DataParser
 from tzrec.datasets.sample_shuffle import (
     ReadPlan,
@@ -54,7 +55,7 @@ from tzrec.prompt.assembler import (
 )
 from tzrec.prompt.types import CompiledPrompt
 from tzrec.protos import data_pb2
-from tzrec.utils import config_util
+from tzrec.utils import config_util, dist_util
 from tzrec.utils.load_class import get_register_class_meta
 from tzrec.utils.logging_util import logger
 
@@ -239,6 +240,9 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._sampler_inited = False
 
         self._reader = None
+        self._batch_service: Optional[Union[SampleShuffleHandle, DataBalanceHandle]] = (
+            None
+        )
         self._sample_shuffle: Optional[SampleShuffleHandle] = None
 
     def launch_sampler_cluster(
@@ -348,10 +352,10 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         if self._sampler is not None and not self._sampler_inited:
             self._sampler.init()
             self._sampler_inited = True
-        if self._sample_shuffle is not None:
+        if self._batch_service is not None:
             worker_info = get_worker_info()
             consumer_id = 0 if worker_info is None else worker_info.id
-            for input_data in self._sample_shuffle.batches(consumer_id):
+            for input_data in self._batch_service.batches(consumer_id):
                 yield self._build_batch(input_data)
             return
         worker_id, num_workers, world_size = self.get_worker_info()
@@ -664,7 +668,7 @@ class BaseReader(metaclass=_reader_meta_cls):
     def create_read_plan(
         self, rank: int, world_size: int, num_readers: int
     ) -> ReadPlan:
-        """Build this rank's sample-level shuffle read plan.
+        """Build this rank's raw-batch read plan.
 
         ``planned_rows`` must already reflect rank-step alignment and tail
         trimming; the coordinator allocates exactly those rows.
@@ -678,11 +682,10 @@ class BaseReader(metaclass=_reader_meta_cls):
             the rank-local read plan.
 
         Raises:
-            NotImplementedError: when the reader does not support sample-level
-                shuffle.
+            NotImplementedError: when the reader does not support read plans.
         """
         raise NotImplementedError(
-            f"{self.__class__.__name__} does not support sample-level shuffle"
+            f"{self.__class__.__name__} does not support read plans"
         )
 
     def to_batches(
@@ -968,17 +971,24 @@ def create_dataloader(
         kwargs["persistent_workers"] = True
         kwargs["prefetch_factor"] = data_config.prefetch_factor
 
-    sample_shuffle = None
-    if sample_shuffle_enabled(data_config, mode):
-        rank, world_size = (
-            (dist.get_rank(), dist.get_world_size())
-            if dist.is_initialized()
-            else (0, 1)
-        )
-        sample_shuffle = SampleShuffleHandle(
+    batch_service = None
+    rank, world_size = (
+        (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
+    )
+    if mode == Mode.TRAIN and data_config.is_rank_cost_balance:
+        if world_size > 1:
+            balance_pg = dist_util.get_dataset_process_group(world_size, tag="balance")
+            batch_service = DataBalanceHandle(
+                dataset._reader, data_config, num_workers, rank, world_size, balance_pg
+            )
+        else:
+            logger.info("is_rank_cost_balance ignored when world_size <= 1")
+    if batch_service is None and sample_shuffle_enabled(data_config, mode):
+        batch_service = SampleShuffleHandle(
             dataset._reader, data_config, num_workers, rank, world_size
         )
-        dataset._sample_shuffle = sample_shuffle
+        dataset._sample_shuffle = batch_service
+    dataset._batch_service = batch_service
 
     if mode == Mode.TRAIN:
         # When in train_and_eval mode, use 2x worker in gl cluster
@@ -1009,17 +1019,17 @@ def create_dataloader(
         # issues following model saving.
         first_iterator = iter(dataloader)
         # Start after workers fork so they inherit no live service state.
-        if sample_shuffle is not None:
-            sample_shuffle.start()
+        if batch_service is not None:
+            batch_service.start()
     except Exception:
-        if sample_shuffle is not None:
-            sample_shuffle.stop()
+        if batch_service is not None:
+            batch_service.stop()
         raise
 
     # Bind cleanup to the dataset so a live iterator keeps the service alive.
-    if sample_shuffle is not None:
+    if batch_service is not None:
         dataloader.close = weakref.finalize(
-            dataset, sample_shuffle.stop
+            dataset, batch_service.stop
         )  # pyre-ignore[16]
     # Avoid a loader -> closure -> loader cycle that delays cleanup.
     dataloader_ref = weakref.ref(dataloader)

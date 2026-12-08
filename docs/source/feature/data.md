@@ -359,6 +359,25 @@ pipeline.global-job-parameters: |
   - 对于DlrmHSTU模型，cost列一般可以考虑设置为进入模型的token数 (contextual feature num + uih seq length + cand seq length)
 - 注：需将data_config.batch_size设置得较大一些，来保证有足够的数据裁切够batch_cost_size
 
+### is_rank_cost_balance
+
+- 训练时按`sample_cost_field`估计样本开销，在每步内跨rank重新分配样本，减少各rank计算量差异；每步全局样本集合和每个rank的batch行数保持不变，尾批仍遵循`drop_remainder`和`min_batch_size`
+- 默认关闭，仅多rank训练生效，单rank、评估和预测自动忽略；要求`in_order=true`，不能与`batch_cost_size`同时使用
+- `sample_cost_field`必须指定一个已有列：数值列直接作为开销，List列取元素个数，String列取字符数；null按0处理，负值、NaN和无穷大报错。暂不支持逗号分隔的多列
+- 支持`ParquetDataset`、`OdpsDataset`、`CsvDataset`和`KafkaDataset`，可与`BATCH`、`SAMPLE_WINDOW`、`SAMPLE_ROLLING`打散组合使用；自定义数据源需支持读取计划
+- 任一rank读完后，所有rank同时结束本轮。CSV文件行数不均可能导致其他rank尚未消费的样本被丢弃，建议尽量均匀分片
+- 关闭打散时，支持可续训数据源的逐步无损恢复，并可调整rank数和worker数；开启打散时沿用原有打散续训语义。CSV仍不支持断点续训
+- 同卡样本组合会改变，使用batch内负采样的模型需验证对负样本分布的影响
+
+```protobuf
+data_config {
+    batch_size: 80
+    sample_cost_field: "sequence_length"
+    is_rank_cost_balance: true
+    in_order: true
+}
+```
+
 ### num_workers
 
 - 每个`proc`上的读数据并发度，`nproc-per-node * num_workers`建议小于单机CPU核数
@@ -403,7 +422,7 @@ pipeline.global-job-parameters: |
   - `SAMPLE_ROLLING`：样本级打散。共享池填满后，每次随机抽取`batch_size`条样本输出并移出池，补满后再抽下一批
 - 仅训练（`Mode.TRAIN`）且`shuffle=true`时生效；评估、预测不生效
 - 支持的训练数据源：`KafkaDataset`、`ParquetDataset`、`OdpsDataset`，以及单rank的`CsvDataset`
-- 每个rank独立维护一个样本池，样本只在本rank内混洗；不同rank之间不交换样本
+- 每个rank独立维护一个样本池；启用`is_rank_cost_balance`后，组批时还会跨rank交换样本，并支持多rank的`CsvDataset`
 
 样本级打散配置示例：
 

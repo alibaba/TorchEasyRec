@@ -54,7 +54,9 @@ from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 from tzrec.acc import utils as acc_utils
 from tzrec.utils.logging_util import logger
 
-_DATASET_PROCESS_GROUPS: Dict[Tuple[dist.ProcessGroup, int], dist.ProcessGroup] = {}
+_DATASET_PROCESS_GROUPS: Dict[
+    Tuple[dist.ProcessGroup, int, str], dist.ProcessGroup
+] = {}
 
 
 def init_process_group() -> Tuple[torch.device, str]:
@@ -82,6 +84,7 @@ def init_process_group() -> Tuple[torch.device, str]:
 
 def get_dataset_process_group(
     world_size: Optional[int] = None,
+    tag: str = "default",
 ) -> Optional[dist.ProcessGroup]:
     """Get a dedicated Gloo group for dataset metadata communication.
 
@@ -94,6 +97,7 @@ def get_dataset_process_group(
     Args:
         world_size: Group size spanning ranks 0 through world_size - 1.
             Defaults to WORLD_SIZE; a value of 1 disables communication.
+        tag: Isolate communication for different dataset services.
 
     Returns:
         A Gloo group, or None for local reading without collectives.
@@ -102,7 +106,7 @@ def get_dataset_process_group(
         world_size = acc_utils.get_world_size()
     if world_size <= 1 or not dist.is_initialized():
         return None
-    key = (cast(dist.ProcessGroup, dist.group.WORLD), world_size)
+    key = (cast(dist.ProcessGroup, dist.group.WORLD), world_size, tag)
     if key not in _DATASET_PROCESS_GROUPS:
         pg_timeout = None
         if "PROCESS_GROUP_TIMEOUT_SECONDS" in os.environ:
