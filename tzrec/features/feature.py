@@ -572,6 +572,15 @@ class BaseFeature(object, metaclass=_meta_cls):
         if self._is_user_feat is None:
             # legacy without dag, we may not set is_user_feat
             if self.is_grouped_sequence:
+                try:
+                    side_inputs = self.side_inputs
+                except InvalidFgInputError:
+                    return True
+                for side, name in side_inputs:
+                    if side not in ("user", "const") and not self._is_sequence_input(
+                        side, name
+                    ):
+                        return False
                 return True
             for side, _ in self.side_inputs:
                 if side != "user":
@@ -1255,6 +1264,69 @@ class BaseFeature(object, metaclass=_meta_cls):
             self._fg_op.reset_executor()
 
 
+def get_sequence_inputs(fg_handler: pyfg.FgArrowHandler) -> Set[str]:
+    """Return true grouped-sequence raw inputs from an FG handler.
+
+    Filters by ``<seq_name>__`` prefix for backward compatibility with older
+    ``pyfg`` releases that also included non-sequence or feature inputs in
+    ``sequence_input_to_name()``.
+    """
+    return {
+        input_name
+        for input_name, seq_name in fg_handler.sequence_input_to_name().items()
+        if input_name.startswith(f"{seq_name}__")
+    }
+
+
+def _set_user_features(
+    features: List[BaseFeature], fg_handler: pyfg.FgArrowHandler
+) -> None:
+    """Set ``is_user_feat`` across a feature DAG.
+
+    Grouped sequence sub-features are user-side only when all of their direct
+    and transitive raw inputs come from ``user_inputs`` or true sequence inputs
+    (not candidate-side non-sequence ``item:`` / ``context:`` inputs).
+    """
+    user_raw_inputs = fg_handler.user_inputs() | get_sequence_inputs(fg_handler)
+    user_feats = set(fg_handler.user_features())
+    seq_feats = set(fg_handler.sequence_feature_to_name().keys())
+
+    non_user_feats: Set[str] = set()
+    dependencies: Dict[str, Set[str]] = {}
+    for feature in features:
+        name = feature.name
+        if name not in user_feats and name not in seq_feats:
+            non_user_feats.add(name)
+        try:
+            side_inputs = feature.side_inputs
+        except InvalidFgInputError:
+            dependencies[name] = set()
+            continue
+        deps: Set[str] = set()
+        for side, inp_name in side_inputs:
+            if side == "feature":
+                deps.add(inp_name)
+            elif side != "const":
+                if inp_name not in user_raw_inputs and not (
+                    feature.is_grouped_sequence
+                    and feature._is_sequence_input(side, inp_name)
+                ):
+                    non_user_feats.add(name)
+        dependencies[name] = deps
+
+    while True:
+        derived = {
+            name for name, deps in dependencies.items() if deps & non_user_feats
+        } - non_user_feats
+        if not derived:
+            break
+        non_user_feats.update(derived)
+
+    resolved_user_feats = (user_feats | seq_feats) - non_user_feats
+    for feature in features:
+        feature.is_user_feat = feature.name in resolved_user_feats
+
+
 def get_hard_search_inputs(
     features: List[BaseFeature], fg_handler: pyfg.FgArrowHandler
 ) -> Set[str]:
@@ -1514,11 +1586,7 @@ def create_features(
         # pyre-ignore [16]
         fg_handler = pyfg.FgArrowHandler(fg_json, 1)
         if has_dag:
-            user_feats = fg_handler.user_features() | set(
-                fg_handler.sequence_feature_to_name().keys()
-            )
-            for feature in features:
-                feature.is_user_feat = feature.name in user_feats
+            _set_user_features(features, fg_handler)
         if has_hard_search:
             _set_hard_search_features(features, fg_handler)
 

@@ -46,6 +46,7 @@ from tzrec.features.feature import (
     create_fg_json,
     get_hard_search_input_tile_features,
     get_hard_search_inputs,
+    get_sequence_inputs,
 )
 from tzrec.utils import env_util
 from tzrec.utils.logging_util import logger
@@ -242,7 +243,7 @@ class DataParser:
             self.user_inputs = {
                 self._to_real_input_name(x)
                 for x in self._fg_handler.user_inputs()
-                | set(self._fg_handler.sequence_input_to_name().keys())
+                | get_sequence_inputs(self._fg_handler)
             } - {self._to_real_input_name(x) for x in hs_inputs}
             self.user_feats = set([x.name for x in self._features if x.is_user_feat])
             if is_unified_aot():
