@@ -479,10 +479,6 @@ class FeatureStoreDeltaUploaderTest(unittest.TestCase):
         self.assertEqual(factory.project.entity_create_calls, [])
         self.assertEqual(created_view.closed, [True])
 
-    def test_default_feature_view_shard_hash_mode_is_pk_sk(self):
-        settings = FeatureStoreUploadSettings.from_proto(_feature_store_config())
-        self.assertEqual(settings.feature_view_shard_hash_mode, "pk_sk")
-
     @parameterized.expand(
         [
             ("pk", "pk"),
@@ -608,7 +604,10 @@ class FeatureStoreDeltaUploaderTest(unittest.TestCase):
                     embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_UINT8,
                 )
 
-                with self.assertRaisesRegex(RuntimeError, "embedding type mismatch"):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"embedding type mismatch.*feature_store_py >= 2\.2\.12",
+                ):
                     uploader.start()
 
                 self.assertEqual(factory.project.create_calls, [])

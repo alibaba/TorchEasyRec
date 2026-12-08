@@ -45,7 +45,6 @@ FEATURE_STORE_WRITE_MODE = "MERGE"
 FEATURE_STORE_SDK_BATCH_SIZE = 1000
 FEATURE_STORE_UPLOAD_FORMAT_DEFAULT = "ARROW"
 FEATURE_STORE_UPLOAD_FORMATS = ("ARROW", "JSON")
-FEATURE_STORE_SHARD_HASH_MODE_DEFAULT = "pk_sk"
 FEATURE_STORE_SHARD_HASH_MODES = ("pk", "pk_sk")
 FEATURE_STORE_EMBEDDING_TYPE_FLOAT = "ARRAY<FLOAT>"
 FEATURE_STORE_EMBEDDING_TYPE_UINT8 = "ARRAY<UINT8>"
@@ -533,8 +532,9 @@ class FeatureStoreWriter:
         Only the primary (rank-zero) uploader creates the view; other ranks open
         a handle to the view that the primary published before they started.
         Schema compatibility is checked once on the data-plane writer in
-        ``open``; creation-time provisioning (TTL/shard/replication) does
-        not affect upload compatibility and is not re-validated here.
+        ``open``; creation-time provisioning (TTL/shard/replication/
+        shard-hash-mode) does not affect upload compatibility and is not
+        re-validated here.
         """
         if not self._manage_remote_view:
             view = project.get_dynamic_embedding_feature_view(
