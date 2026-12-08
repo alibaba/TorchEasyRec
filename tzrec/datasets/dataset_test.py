@@ -12,13 +12,17 @@
 
 import math
 import os
+import shutil
 import tempfile
 import unittest
 from collections import OrderedDict
 from typing import Any, Dict, Iterator, List, Optional
+from unittest import mock
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
+import torch
 from graphlearn.python.nn.pytorch.data import utils
 from parameterized import param, parameterized
 from torch.utils.data import DataLoader
@@ -35,6 +39,12 @@ from tzrec.datasets.utils import (
 from tzrec.features.feature import BaseFeature, create_features
 from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
+from tzrec.tests.utils import (
+    drain_sample,
+    raw_c_features,
+    sample_data_config,
+    stop_sample,
+)
 from tzrec.utils.test_util import (
     ci_resources,
     create_genrec_test_prompt,
@@ -181,10 +191,46 @@ class DatasetTest(unittest.TestCase):
         del utils.STATS_DICT
         utils.STATS_DICT = []
 
-    def test_sample_shuffle_requires_reader_support(self):
-        reader = _TestReader("", 4)
-        with self.assertRaisesRegex(NotImplementedError, "_TestReader"):
-            reader.create_read_plan(0, 1, 1)
+    def test_create_read_plan_requires_reader_support(self):
+        with self.assertRaisesRegex(NotImplementedError, "does not support read plans"):
+            BaseReader("", 4).create_read_plan(0, 2, 1)
+
+    @parameterized.expand(
+        [("batch", "BATCH", False), ("rolling", "SAMPLE_ROLLING", True)],
+        name_func=parameterized_name_func,
+    )
+    def test_rank_cost_balance_single_rank_passthrough(self, _name, mode, shuffle):
+        self.addCleanup(torch.set_rng_state, torch.get_rng_state())
+        test_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, test_dir)
+        path = os.path.join(test_dir, "data.parquet")
+        pq.write_table(pa.table({"raw_c": range(9), "label": range(9)}), path)
+        config = sample_data_config(
+            data_pb2.ParquetDataset,
+            mode,
+            0,
+            shuffle=shuffle,
+            is_rank_cost_balance=True,
+            in_order=False,
+            pin_memory=False,
+        )
+        with mock.patch("tzrec.datasets.dataset.DataBalanceHandle") as balance:
+            loader = create_dataloader(config, raw_c_features(), path, mode=Mode.TRAIN)
+            balance.assert_not_called()
+        iterator = loader.get_iterator()
+        try:
+            service = loader.dataset._batch_service
+            if shuffle:
+                self.assertIsNotNone(service)
+                self.assertIs(service, loader.dataset._sample_shuffle)
+            else:
+                self.assertIsNone(service)
+            sizes, values, _ = drain_sample(iterator)
+            self.assertEqual(sizes, [8, 1])
+            self.assertEqual(sorted(values), list(range(9)))
+        finally:
+            if shuffle:
+                stop_sample(loader, iterator)
 
     @parameterized.expand(
         [

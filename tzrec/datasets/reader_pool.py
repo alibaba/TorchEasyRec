@@ -51,18 +51,7 @@ def make_sample_table_schema(
 
 @dataclass
 class ReadTask:
-    """One module-level read function and its picklable parameters.
-
-    The reader process calls ``fn(**kwargs)``; ``fn`` must be a module-level
-    generator function so that the plan can be pickled to the spawned
-    coordinator. It yields ``pa.RecordBatch`` objects and ends normally when
-    its data is exhausted.
-
-    Args:
-        fn: module-level read generator.
-        kwargs: serializable arguments of ``fn``.
-        reader_id: reader process slot that runs this task.
-    """
+    """A module-level RecordBatch generator, picklable kwargs and reader slot."""
 
     fn: Callable[..., Iterator[pa.RecordBatch]]
     kwargs: Dict[str, Any] = field(default_factory=dict)
@@ -131,18 +120,7 @@ def build_pass_plans(
 
 
 class ReaderPool:
-    """Own reader processes, pass dispatch, row verification and shutdown.
-
-    Readers preserve each task's row order and report EOF once per pass.
-    Callers poll batches until input_done, checking error before consuming.
-
-    Args:
-        num_readers: number of reader processes on this rank.
-        rank: trainer rank, used in error logs.
-        stop_event: shared shutdown signal.
-        cancel_event: optional signal for an abandoned consumer.
-        input_batches_per_reader: bounded queue capacity per reader.
-    """
+    """Run read plans in source order; callers poll until EOF or error."""
 
     def __init__(
         self,
@@ -164,10 +142,6 @@ class ReaderPool:
         self._eof_readers: set[int] = set()
         self._verified = False
         self._error: Optional[str] = None
-
-    def start(self) -> None:
-        """Start all reader slots before dispatching any tasks."""
-        self._start_readers()
 
     def start_pass(self, plan: ReadPlan) -> None:
         """Reset counters and dispatch one pass to the persistent readers."""
@@ -205,7 +179,14 @@ class ReaderPool:
         self._input_q.cancel_join_thread()
         for task_q in self._task_queues:
             task_q.cancel_join_thread()
-        self._shutdown_readers()
+        deadline = time.monotonic() + _READER_GRACEFUL_STOP_SECS
+        for reader in self._readers:
+            reader.join(timeout=max(0, deadline - time.monotonic()))
+            if reader.is_alive():
+                reader.terminate()
+        deadline = time.monotonic() + _READER_FORCED_STOP_SECS
+        for reader in self._readers:
+            reader.join(timeout=max(0, deadline - time.monotonic()))
 
     def _start_readers(self) -> None:
         """Fork the reader processes."""
@@ -259,10 +240,7 @@ class ReaderPool:
         if self._error is not None:
             return None
         try:
-            if timeout > 0:
-                msg = self._input_q.get(timeout=timeout)
-            else:
-                msg = self._input_q.get_nowait()
+            msg = self._input_q.get(timeout=timeout)
         except queue.Empty:
             return None
         kind = msg[0]
@@ -285,40 +263,12 @@ class ReaderPool:
         return None
 
     def _check_readers(self) -> None:
-        """Fail when a reader died; the error propagates to the consumers.
-
-        Readers wait for their next delivery after a pass instead of
-        exiting, so a dead reader is always abnormal: one killed mid-write
-        can even leave a truncated frame behind, whose input must never
-        be read again. The service fails instead.
-        """
+        """Fail on reader death before reading a possibly truncated queue frame."""
         for p in self._readers:
             if p.is_alive():
                 continue
             self._fail(f"sample-shuffle reader exited unexpectedly (code {p.exitcode})")
             return
-
-    def _shutdown_readers(self) -> None:
-        """Reap all readers: one shared graceful deadline, then a forced one.
-
-        Readers watch the stop/cancel/reader-stop events (clean shutdown) or
-        their parent pid (coordinator death), so nothing needs signaling here.
-        """
-        deadline = time.monotonic() + _READER_GRACEFUL_STOP_SECS
-        for p in self._readers:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            p.join(timeout=remaining)
-        deadline = time.monotonic() + _READER_FORCED_STOP_SECS
-        for p in self._readers:
-            if p.is_alive():
-                p.terminate()
-        for p in self._readers:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            p.join(timeout=remaining)
 
 
 def _reader_process_main(
@@ -331,14 +281,7 @@ def _reader_process_main(
     reader_stop: Any,
     coordinator_pid: int,
 ) -> None:
-    """Run one reader slot for the whole lifetime of the service.
-
-    Waits for a (tasks, schema) delivery on its capacity-1 task queue,
-    streams the tasks' batches to the coordinator and ends each delivery
-    with one EOF marker, then waits for the next one. A task failure
-    flushes an ERROR marker and ends the process: it is fatal for the
-    whole service. Only stop/cancel or a dead coordinator may drop data.
-    """
+    """Stream tasks then EOF for each pass; flush errors before exiting."""
 
     def _stopped() -> bool:
         return (
@@ -359,15 +302,11 @@ def _reader_process_main(
 
     error_flushed = False
     try:
-        while True:
-            while True:
-                if _stopped():
-                    return
-                try:
-                    tasks, schema = task_q.get(timeout=0.5)
-                    break
-                except queue.Empty:
-                    continue
+        while not _stopped():
+            try:
+                tasks, schema = task_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
             for task in tasks:
                 if _stopped():
                     return

@@ -361,21 +361,16 @@ pipeline.global-job-parameters: |
 
 ### is_rank_cost_balance
 
-- 训练时按`sample_cost_field`估计样本开销，在每步内跨rank重新分配样本，减少各rank计算量差异；每步全局样本集合和每个rank的batch行数保持不变，尾批仍遵循`drop_remainder`和`min_batch_size`
-- 默认关闭，仅多rank训练生效，单rank、评估和预测自动忽略；要求`in_order=true`，不能与`batch_cost_size`同时使用
-- `sample_cost_field`必须指定一个已有列：数值列直接作为开销，List列取元素个数，String列取字符数；null按0处理，负值、NaN和无穷大报错。暂不支持逗号分隔的多列
-- 支持`ParquetDataset`、`OdpsDataset`、`CsvDataset`和`KafkaDataset`，可与`BATCH`、`SAMPLE_WINDOW`、`SAMPLE_ROLLING`打散组合使用；自定义数据源需支持读取计划
-- 任一rank读完后，所有rank同时结束本轮。CSV文件行数不均可能导致其他rank尚未消费的样本被丢弃，建议尽量均匀分片
-- 关闭打散时，支持可续训数据源的逐步无损恢复，并可调整rank数和worker数；开启打散时沿用原有打散续训语义。CSV仍不支持断点续训
-- 同卡样本组合会改变，使用batch内负采样的模型需验证对负样本分布的影响
+- 默认关闭，仅多rank训练生效。按`sample_cost_field`跨rank均衡每步计算量，保持全局样本集合和各rank行数，尾批遵循`drop_remainder`和`min_batch_size`
+- 要求`in_order=true`，不能与`batch_cost_size`同时使用。`sample_cost_field`指定单列：数值取原值，List取元素数，String取字符数；null为0，负值、NaN和无穷大报错
+- 支持Parquet、Odps、CSV、Kafka及三种打散模式。任一rank读完即结束本轮，CSV分片不均时会丢弃其他rank剩余样本
+- 关闭打散时，可续训数据源支持逐步无损恢复及调整rank/worker数；开启打散时沿用打散续训语义。CSV不支持续训
+- 同卡样本组合会改变，使用batch内负采样时需验证效果
 
 ```protobuf
-data_config {
-    batch_size: 80
-    sample_cost_field: "sequence_length"
-    is_rank_cost_balance: true
-    in_order: true
-}
+is_rank_cost_balance: true
+sample_cost_field: "sequence_length"
+in_order: true
 ```
 
 ### num_workers
