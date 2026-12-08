@@ -100,6 +100,9 @@ message FeatureStoreConfig {
     optional bool test_mode = 19 [default = false];
     // Maximum concurrent SDK upload workers per rank.
     optional uint32 max_workers = 20 [default = 4];
+    // Shard hash mode used when creating the FeatureView ("pk" or "pk_sk").
+    // Creation-only setting; ignored when feature_view_name already exists.
+    optional string feature_view_shard_hash_mode = 21 [default = "pk_sk"];
 }
 
 enum DeltaEmbeddingQuantType {

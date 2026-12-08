@@ -336,6 +336,7 @@ class FeatureStoreDeltaUploaderTest(unittest.TestCase):
             "upload_format",
             "test_mode",
             "max_workers",
+            "feature_view_shard_hash_mode",
         ]
         fields = list(FeatureStoreConfig.DESCRIPTOR.fields)
 
@@ -356,7 +357,7 @@ class FeatureStoreDeltaUploaderTest(unittest.TestCase):
         )
         self.assertEqual(
             [field.number for field in fields],
-            [1, 2, 3] + list(range(5, 16)) + [18, 19, 20],
+            [1, 2, 3] + list(range(5, 16)) + [18, 19, 20, 21],
         )
         for field_name in required_fields:
             with self.subTest(field_name=field_name):
@@ -387,6 +388,7 @@ class FeatureStoreDeltaUploaderTest(unittest.TestCase):
             settings = FeatureStoreUploadSettings.from_proto(config)
         self.assertEqual(settings.region, "cn-env")
         self.assertEqual(settings.max_workers, 4)
+        self.assertEqual(settings.feature_view_shard_hash_mode, "pk_sk")
 
         with self.assertRaisesRegex(ValueError, "max_workers must be > 0"):
             FeatureStoreUploadSettings.from_proto(_feature_store_config(max_workers=0))
@@ -470,11 +472,49 @@ class FeatureStoreDeltaUploaderTest(unittest.TestCase):
                     "replication_count": 1,
                     "max_workers": 8,
                     "embedding_field_type": FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
+                    "shard_hash_mode": "pk_sk",
                 }
             ],
         )
         self.assertEqual(factory.project.entity_create_calls, [])
         self.assertEqual(created_view.closed, [True])
+
+    @parameterized.expand(
+        [
+            ("pk", "pk"),
+            ("PK", "pk"),
+            (" pk_sk ", "pk_sk"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_normalizes_feature_view_shard_hash_mode(
+        self, configured_mode, expected_mode
+    ):
+        config = _feature_store_config(feature_view_shard_hash_mode=configured_mode)
+        settings = FeatureStoreUploadSettings.from_proto(config)
+        self.assertEqual(settings.feature_view_shard_hash_mode, expected_mode)
+
+        created_view = _FakeView()
+        factory = _FakeClientFactory(None, created_view=created_view)
+        uploader = self._uploader(config, client_factory=factory)
+        uploader.start()
+        uploader.close()
+
+        self.assertEqual(
+            factory.project.create_calls[0]["shard_hash_mode"], expected_mode
+        )
+        self.assertEqual(created_view.closed, [True])
+
+    @parameterized.expand(
+        [("",), ("   ",), ("sk",), ("invalid",)],
+        name_func=parameterized_name_func,
+    )
+    def test_rejects_invalid_feature_view_shard_hash_mode(self, invalid_mode):
+        config = _feature_store_config(feature_view_shard_hash_mode=invalid_mode)
+        with self.assertRaisesRegex(
+            ValueError, "feature_view_shard_hash_mode must be one of"
+        ):
+            FeatureStoreUploadSettings.from_proto(config)
 
     def test_start_creates_quantized_view_with_uint8_embedding_type(self):
         created_view = _FakeView()
@@ -564,7 +604,10 @@ class FeatureStoreDeltaUploaderTest(unittest.TestCase):
                     embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_UINT8,
                 )
 
-                with self.assertRaisesRegex(RuntimeError, "embedding type mismatch"):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"embedding type mismatch.*feature_store_py >= 2\.2\.12",
+                ):
                     uploader.start()
 
                 self.assertEqual(factory.project.create_calls, [])
@@ -646,7 +689,7 @@ class FeatureStoreDeltaUploaderTest(unittest.TestCase):
         self.assertEqual(factory.project.entity_create_calls, [])
 
     @parameterized.expand(
-        [("embedding_field_type",), ("max_workers",)],
+        [("embedding_field_type",), ("max_workers",), ("shard_hash_mode",)],
         name_func=parameterized_name_func,
     )
     def test_create_type_error_reports_feature_store_py_version(self, keyword):
@@ -659,7 +702,7 @@ class FeatureStoreDeltaUploaderTest(unittest.TestCase):
         )
         uploader = self._uploader(client_factory=factory)
 
-        with self.assertRaisesRegex(RuntimeError, r"feature_store_py.*2\.2\.11") as ctx:
+        with self.assertRaisesRegex(RuntimeError, r"feature_store_py.*2\.2\.12") as ctx:
             uploader.start()
 
         self.assertIn(keyword, str(ctx.exception))
@@ -693,7 +736,7 @@ class FeatureStoreDeltaUploaderTest(unittest.TestCase):
             mock.patch("tzrec.utils.feature_store_uploader.time.sleep") as sleep,
         ):
             with self.assertRaisesRegex(
-                RuntimeError, r"feature_store_py.*2\.2\.11"
+                RuntimeError, r"feature_store_py.*2\.2\.12"
             ) as ctx:
                 uploader.start()
 
@@ -2021,6 +2064,35 @@ class FeatureStoreFullUploaderTest(unittest.TestCase):
         self.assertEqual(sleep.call_args_list, [mock.call(1), mock.call(2)])
         self.assertEqual(uploader._uploaded_records, 1)
         self.assertEqual(uploader._writer._create_client.call_count, 3)
+
+    @parameterized.expand(
+        [("default", None, "pk_sk"), ("explicit_pk", "pk", "pk")],
+        name_func=parameterized_name_func,
+    )
+    def test_start_creates_missing_view_with_shard_hash_mode(
+        self, _name, configured_mode, expected_mode
+    ):
+        created_view = _FakeView()
+        factory = _FakeClientFactory(None, created_view=created_view)
+        config = FeatureStoreConfig(
+            region="cn-test",
+            project_name="project_a",
+            feature_view_name="embeddings",
+            version="export_1",
+        )
+        if configured_mode is not None:
+            config.feature_view_shard_hash_mode = configured_mode
+        uploader = FeatureStoreFullUploader(config, {_TABLE_NAME: 2})
+        uploader._writer._create_client = lambda *a, **k: factory()
+        self.addCleanup(uploader.close, raise_on_error=False)
+
+        uploader.start(total_records=1)
+        uploader.close()
+
+        self.assertEqual(
+            factory.project.create_calls[0]["shard_hash_mode"], expected_mode
+        )
+        self.assertEqual(created_view.closed, [True])
 
 
 if __name__ == "__main__":
