@@ -55,7 +55,7 @@ torchrun --master_addr=localhost --master_port=32555 \
 - INPUT_TILE_3_ONLINE: 配合INPUT_TILE=3使用，对User侧序列特征使用在线推理模式，序列特征在线模型服务中推理性能更好，离线预测仅支持 `batch_size=1`（`tzrec.predict` 在 `batch_size > 1` 时会直接报错）
   - **INPUT_TILE_3_ONLINE=1**：启用序列特征的在线推理模式
 - USE_DISTRIBUTED_EMBEDDING: 开启分布式 embedding 导出模式，导出 dense graph 与分片 sparse embedding 参数；默认启用 `INPUT_TILE=3`（GenRec 模型与不含候选非 user 特征的纯 user 塔，如 `MatchModel` 的 `user_tower`，会自动使用 `INPUT_TILE=0`）
-  - **USE_DISTRIBUTED_EMBEDDING=1**：启用分布式 embedding 导出；配置了 `dynamicemb` 的特征会在非 RTP 导出时自动开启该模式
+  - **USE_DISTRIBUTED_EMBEDDING=1**：启用分布式 embedding 导出；配置了 `dynamicemb` 的特征或开启了 `export_config.export_sparse_to_feature_store` 时，会在非 RTP 导出下自动开启该模式
   - 普通 sparse、ZCH 和原生 dynemb 模型使用统一导出流程；`dynamic_embedding` 仅调整 dynemb 读取和上传参数
   - 配置了 zch 的特征会自动转换为动态表导出，详见 [零冲突Hash Embedding](../feature/zch.md) 的分布式 Embedding 导出章节
 - DIST_QUANT: 分布式 embedding 导出模式下的 sparse embedding 参数量化开关，默认关闭；当前仅支持 INT8，与普通导出的 `QUANT_EMB` / `QUANT_EC_EMB` 不同
@@ -122,7 +122,7 @@ torchrun --standalone --nnodes=1 --nproc-per-node=1 \
 
 ## 全量 sparse embedding 上传 FeatureDB
 
-将 `export_config.export_sparse_to_feature_store` 设为 `true` 并配置 `export_config.feature_store_config` 后，导出任务会自动启用分布式 embedding 导出模式（`USE_DISTRIBUTED_EMBEDDING=1`），将模型中的**全部普通静态 sparse 表和 dynemb 表**全量流式上传到 FeatureDB，同时**导出目录（本地或远端 `oss://`）下的 `sparse/` 目录不再创建**。除 `sparse/` 以外的模型文件（`scripted_model.pt` 或 AOTI `.pt2`、`dense_meta.json`、`graph/*`、`pipeline.config`、`model_acc.json`、`fg.json` 及额外 `assets`）仍照常保存到导出目录，后续由全量 FeatureView 快照导出任务生成稀疏快照供服务启动加载。
+将 `export_config.export_sparse_to_feature_store` 设为 `true` 并配置 `export_config.feature_store_config` 后，导出任务会自动启用分布式 embedding 导出模式（`USE_DISTRIBUTED_EMBEDDING=1`），将模型中的**全部普通静态 sparse 表和 dynemb 表**全量上传到 FeatureDB（其中原生 dynemb 表按 `read_chunk_size_mb` 分块从 checkpoint 分片流式读取；普通静态表逐表恢复到主机内存后再按块上传，单张静态表的恢复内存不受 `read_chunk_size_mb` 限制），同时**导出目录（本地或远端 `oss://`）下的 `sparse/` 目录不再创建**。除 `sparse/` 以外的模型文件（`scripted_model.pt` 或 AOTI `.pt2`、`dense_meta.json`、`graph/*`、`pipeline.config`、`model_acc.json`、`fg.json` 及额外 `assets`）仍照常保存到导出目录，后续由全量 FeatureView 快照导出任务生成稀疏快照供服务启动加载。
 
 ### 配置示例
 

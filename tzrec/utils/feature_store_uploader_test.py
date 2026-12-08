@@ -1801,13 +1801,13 @@ class FeatureStoreFullUploaderTest(unittest.TestCase):
         self.assertEqual(
             messages,
             [
-                "Dynemb upload to FeatureStore started: "
+                "Sparse embedding upload to FeatureStore started: "
                 "version=export_1 total_records=5",
-                "Dynemb upload to FeatureStore progress: "
+                "Sparse embedding upload to FeatureStore progress: "
                 "version=export_1 records=2/5 progress=40.00%",
-                "Dynemb upload to FeatureStore progress: "
+                "Sparse embedding upload to FeatureStore progress: "
                 "version=export_1 records=5/5 progress=100.00%",
-                "Dynemb upload to FeatureStore completed: "
+                "Sparse embedding upload to FeatureStore completed: "
                 "version=export_1 records=5/5 progress=100.00%",
             ],
         )

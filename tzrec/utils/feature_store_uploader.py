@@ -1212,7 +1212,8 @@ class FeatureStoreFullUploader:
         self._total_records = total_records
         self._last_progress_time = time.monotonic()
         logger.info(
-            "Dynemb upload to FeatureStore started: version=%s total_records=%s",
+            "Sparse embedding upload to FeatureStore started: "
+            "version=%s total_records=%s",
             self._writer.settings.version,
             self._total_records,
         )
@@ -1315,7 +1316,7 @@ class FeatureStoreFullUploader:
                 now = time.monotonic()
                 if now - self._last_progress_time >= 30:
                     logger.info(
-                        "Dynemb upload to FeatureStore progress: "
+                        "Sparse embedding upload to FeatureStore progress: "
                         "version=%s records=%s/%s progress=%.2f%%",
                         settings.version,
                         self._uploaded_records,
@@ -1347,8 +1348,8 @@ class FeatureStoreFullUploader:
                     )
                     raise self._error from exc
                 logger.warning(
-                    "Dynemb upload to FeatureStore window attempt %s/%s failed (%s); "
-                    "retrying after backoff",
+                    "Sparse embedding upload to FeatureStore window attempt "
+                    "%s/%s failed (%s); retrying after backoff",
                     attempt,
                     settings.max_retries,
                     type(exc).__name__,
@@ -1375,7 +1376,7 @@ class FeatureStoreFullUploader:
             self._close_writer(suppress_errors=flush_failed or not raise_on_error)
         if raise_on_error and self._started:
             logger.info(
-                "Dynemb upload to FeatureStore completed: "
+                "Sparse embedding upload to FeatureStore completed: "
                 "version=%s records=%s/%s progress=%.2f%%",
                 self._writer.settings.version,
                 self._uploaded_records,

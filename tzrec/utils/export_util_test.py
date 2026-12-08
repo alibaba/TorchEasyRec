@@ -4160,6 +4160,7 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
             feature.num_buckets = 8
         if static_fp16:
             self.pipeline_config.feature_configs[1].id_feature.data_type = "FP16"
+            self.pipeline_config.feature_configs[1].id_feature.num_buckets = 30000
 
         model = self._build_model(dynamic=has_dynamic)
         table_infos, _ = export_util._get_sparse_table_to_embedding_info(model)
@@ -4299,6 +4300,10 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
             expected_weight = (
                 checkpoint_state[f"{name}.weight"].to(torch.float32).numpy()
             )
+            if static_fp16 and expected_weight.shape == (30000, 16):
+                self.assertEqual(
+                    [len(chunk[0]) for chunk in uploaded[name]], [14563, 14563, 874]
+                )
             actual_keys = np.concatenate([chunk[0] for chunk in uploaded[name]])
             actual_vals = np.concatenate([chunk[1] for chunk in uploaded[name]], axis=0)
             np.testing.assert_array_equal(
@@ -4436,6 +4441,8 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
                 "oss://bucket/export",
             )
         fake_fs.upload.assert_called_once()
+        uploader.start.assert_called_once_with(total_records=32)
+        uploader.close.assert_called_once_with()
         self.assertFalse(os.path.exists(os.path.join(remote_captured, "sparse")))
         self.assertTrue(
             os.path.isfile(os.path.join(remote_captured, "scripted_model.pt"))
@@ -4450,6 +4457,8 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
             ("conflicting_fs_config", "Conflicting feature_store_config"),
             ("zch_table", "does not support ZCH tables"),
             ("odd_static_int8", "even"),
+            ("missing_dynamic_table", "dynamic embedding checkpoint is missing tables"),
+            ("missing_static_spec", "static sparse export is missing tables"),
             ("rtp_mode", "USE_DISTRIBUTED_EMBEDDING=1 and a non-RTP export"),
             ("explicit_no_dist", "USE_DISTRIBUTED_EMBEDDING=1 and a non-RTP export"),
         ],
@@ -4488,7 +4497,17 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
 
         model = self._build_model()
         table_infos, _ = export_util._get_sparse_table_to_embedding_info(model)
-        self._write_dynamic_shards(table_infos)
+        if case != "missing_dynamic_table":
+            self._write_dynamic_shards(table_infos)
+        if case == "missing_static_spec":
+            for module in model.modules():
+                if (
+                    isinstance(module, EmbeddingBagCollection)
+                    and "cat_b_emb" in module.embedding_bags
+                ):
+                    module.embedding_bags["cat_b_emb"].weight = torch.nn.Parameter(
+                        torch.zeros(8), requires_grad=False
+                    )
         with (
             mock.patch.object(export_util, "FeatureStoreFullUploader"),
             mock.patch.object(export_util, "export_dense_model") as dense_export,
@@ -4502,6 +4521,47 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
             )
         dense_export.assert_not_called()
         self.assertFalse(os.path.exists(self.export_dir))
+
+    def test_export_sparse_to_feature_store_missing_static_checkpoint_state(self):
+        self.pipeline_config.feature_configs[0].id_feature.ClearField("dynamicemb")
+        self.pipeline_config.feature_configs[0].id_feature.num_buckets = 8
+        model = self._build_model(dynamic=False)
+        checkpoint_model = self._build_model(dynamic=False)
+        init_parameters(checkpoint_model, torch.device("cpu"))
+        incomplete_state = {
+            k: v
+            for k, v in checkpoint_model.state_dict().items()
+            if not k.endswith("cat_b_emb.weight")
+        }
+        checkpoint_util.save(
+            incomplete_state,
+            checkpoint_id=os.path.join(self.checkpoint_dir, "model"),
+        )
+
+        export_cfg = self.pipeline_config.export_config
+        export_cfg.export_sparse_to_feature_store = True
+        export_cfg.feature_store_config.region = "cn-beijing"
+        export_cfg.feature_store_config.project_name = "test_project"
+        export_cfg.feature_store_config.feature_view_name = "test_embeddings"
+        export_cfg.feature_store_config.version = "missing_static_1"
+        uploader = mock.Mock()
+        with (
+            mock.patch.object(
+                export_util, "FeatureStoreFullUploader", return_value=uploader
+            ),
+            mock.patch.object(export_util, "export_dense_model"),
+            self.assertRaisesRegex(
+                RuntimeError, "sparse export checkpoint is missing states"
+            ),
+        ):
+            export_distributed_embedding(
+                self.pipeline_config,
+                model,
+                self.checkpoint_dir,
+                self.export_dir,
+            )
+        uploader.start.assert_not_called()
+        uploader.write.assert_not_called()
 
     def test_inactive_top_level_feature_store_config_is_ignored(self):
         export_cfg = self.pipeline_config.export_config

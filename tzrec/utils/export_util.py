@@ -97,6 +97,7 @@ from tzrec.utils.dynamic_embedding_export import (
     get_dynamic_embedding_export,
     get_sharded_dynamic_embedding_export,
     prepare_dynamic_embedding_upload,
+    sparse_export_chunk_rows,
 )
 from tzrec.utils.feature_store_uploader import FeatureStoreFullUploader
 from tzrec.utils.filesystem_util import url_to_fs
@@ -198,6 +199,12 @@ def _should_disable_input_tile(
     return _has_candidate_non_user_features(features) is False
 
 
+_EXPORT_SPARSE_FS_MODE_ERR = (
+    "export_sparse_to_feature_store requires "
+    "USE_DISTRIBUTED_EMBEDDING=1 and a non-RTP export"
+)
+
+
 def ensure_input_tile_for_distributed_embedding(
     pipeline_config: Optional[EasyRecConfig] = None,
     model: Optional[nn.Module] = None,
@@ -246,10 +253,7 @@ def ensure_input_tile_for_distributed_embedding(
         and pipeline_config.export_config.export_sparse_to_feature_store
     ):
         if use_rtp or (raw_dist_emb is not None and not resolved_dist_emb):
-            raise ValueError(
-                "export_sparse_to_feature_store requires "
-                "USE_DISTRIBUTED_EMBEDDING=1 and a non-RTP export"
-            )
+            raise ValueError(_EXPORT_SPARSE_FS_MODE_ERR)
         if not resolved_dist_emb:
             logger.info(
                 "export_sparse_to_feature_store is enabled; "
@@ -395,12 +399,6 @@ def export_model(
             input_tile=input_tile,
         )
     )
-    if pipeline_config.export_config.export_sparse_to_feature_store:
-        if use_rtp or not use_dist_embedding:
-            raise ValueError(
-                "export_sparse_to_feature_store requires "
-                "USE_DISTRIBUTED_EMBEDDING=1 and a non-RTP export"
-            )
     if pipeline_config.export_config.HasField("dynamic_embedding"):
         if use_rtp or not use_dist_embedding:
             raise ValueError(
@@ -2066,7 +2064,22 @@ def _collect_static_sparse_specs(
     read_chunk_bytes: int,
     quant_format: str,
 ) -> Dict[str, Tuple[str, Tuple[int, int], torch.dtype]]:
-    """Collect checkpoint keys, shapes, and dtypes for static sparse tables."""
+    """Collect checkpoint keys, shapes, and dtypes for static sparse tables.
+
+    Args:
+        model: Export model before sparse table shrinking.
+        dimensions: Export table FQN to logical embedding dimension.
+        dynamic_names: Export table FQNs handled by dynamic embedding shards.
+        read_chunk_bytes: Per-chunk byte budget for key/value reads.
+        quant_format: Distributed quantization format, or empty for FP32.
+
+    Returns:
+        Mapping ``{export_table_fqn: (state_dict_key, (num_rows, emb_dim), dtype)}``.
+
+    Raises:
+        ValueError: On unsupported tensor types, insufficient chunk budget, or
+            incompatible quantization dimensions.
+    """
     specs: Dict[str, Tuple[str, Tuple[int, int], torch.dtype]] = {}
     for name, value in model.state_dict().items():
         if not name.endswith(".weight"):
@@ -2082,18 +2095,16 @@ def _collect_static_sparse_specs(
         emb_dim = dimensions[export_name]
         if value.dim() != 2 or int(value.shape[1]) != emb_dim:
             continue
-        if read_chunk_bytes // (8 + emb_dim * 4) == 0:
-            raise ValueError(
-                f"read_chunk_bytes={read_chunk_bytes} cannot fit one key/value "
-                f"row of {export_name} (requires {8 + emb_dim * 4} bytes)"
-            )
+        sparse_export_chunk_rows(read_chunk_bytes, emb_dim, export_name)
         if quant_format:
+            # NOTE: Dry-run on 0 rows validates even embedding_dim before dense export.
             quant_util.distributed_quantize_embeddings(
                 np.empty((0, emb_dim), dtype=np.float32),
                 emb_dim,
                 export_name,
                 quant_format,
             )
+        # NOTE: Prefer canonical non-user key over INPUT_TILE=3 user twin.
         if export_name not in specs or raw_fqn == export_name:
             specs[export_name] = (
                 name,
@@ -2103,43 +2114,56 @@ def _collect_static_sparse_specs(
     return specs
 
 
-def _load_static_sparse_state(
+def _prepare_static_sparse_reader(
     checkpoint_path: str,
     static_specs: Mapping[str, Tuple[str, Tuple[int, int], torch.dtype]],
-) -> Dict[str, torch.Tensor]:
-    """Restore ordinary sparse table weights onto CPU from ``checkpoint_path``."""
+) -> Optional[checkpoint_util.FileSystemReader]:
+    """Validate static checkpoint keys upfront without materializing host weights."""
     if not static_specs:
-        return {}
-    static_state = {
-        state_key: torch.empty(shape, dtype=dtype, device="cpu")
+        return None
+    reader = checkpoint_util.FileSystemReader(os.path.join(checkpoint_path, "model"))
+    # NOTE: 0-stride CPU views avoid meta-tensor PG lookups without allocating rows.
+    placeholder_state = {
+        state_key: torch.empty((), dtype=dtype, device="cpu").expand(shape)
         for state_key, shape, dtype in static_specs.values()
     }
     planner = checkpoint_util.PartialLoadPlanner()
-    checkpoint_util.load(
-        static_state,
-        checkpoint_id=os.path.join(checkpoint_path, "model"),
-        planner=planner,
+    planner.set_up_planner(
+        placeholder_state, reader.read_metadata(), is_coordinator=True
     )
+    planner.create_local_plan()
     if planner.skipped_keys:
         raise RuntimeError(
             "sparse export checkpoint is missing states: "
             + ", ".join(sorted(planner.skipped_keys))
         )
-    return static_state
+    return reader
 
 
-def _stream_static_sparse_state(
+def _stream_static_sparse_tables(
+    reader: Optional[checkpoint_util.FileSystemReader],
     static_specs: Mapping[str, Tuple[str, Tuple[int, int], torch.dtype]],
-    static_state: Dict[str, torch.Tensor],
     read_chunk_bytes: int,
     quant_format: str,
     on_values: Callable[[str, np.ndarray, np.ndarray], None],
 ) -> None:
-    """Stream restored static sparse tables in bounded chunks to ``on_values``."""
-    for export_name in list(static_specs):
-        state_key, (num_rows, emb_dim), _ = static_specs[export_name]
-        weight = static_state.pop(state_key)
-        chunk_rows = read_chunk_bytes // (8 + emb_dim * 4)
+    """Restore one static sparse table at a time on CPU and stream chunks."""
+    if reader is None or not static_specs:
+        return
+    for export_name, (state_key, (num_rows, emb_dim), dtype) in static_specs.items():
+        weight = torch.empty((num_rows, emb_dim), dtype=dtype, device="cpu")
+        planner = checkpoint_util.PartialLoadPlanner()
+        checkpoint_util.load(
+            {state_key: weight},
+            storage_reader=reader,
+            planner=planner,
+        )
+        if planner.skipped_keys:
+            raise RuntimeError(
+                "sparse export checkpoint is missing states: "
+                + ", ".join(sorted(planner.skipped_keys))
+            )
+        chunk_rows = sparse_export_chunk_rows(read_chunk_bytes, emb_dim, export_name)
         for start in range(0, num_rows, chunk_rows):
             stop = min(start + chunk_rows, num_rows)
             keys = np.arange(start, stop, dtype=np.int64)
@@ -2225,10 +2249,7 @@ def export_distributed_embedding(
 
     if export_cfg.export_sparse_to_feature_store:
         if env_util.use_rtp():
-            raise ValueError(
-                "export_sparse_to_feature_store requires "
-                "USE_DISTRIBUTED_EMBEDDING=1 and a non-RTP export"
-            )
+            raise ValueError(_EXPORT_SPARSE_FS_MODE_ERR)
         if not export_cfg.HasField("feature_store_config"):
             raise ValueError(
                 "export_sparse_to_feature_store requires "
@@ -2267,13 +2288,20 @@ def export_distributed_embedding(
                 "dynamic embedding checkpoint is missing tables: "
                 + ", ".join(sorted(missing_tables))
             )
+        dynamic_names = set(dynamic_row_counts) | expected_dynamic
         static_specs = _collect_static_sparse_specs(
             model,
             dimensions,
-            set(dynamic_row_counts) | expected_dynamic,
+            dynamic_names,
             read_chunk_bytes=read_chunk_bytes,
             quant_format=quant_format,
         )
+        missing_static = (set(dimensions) - dynamic_names) - set(static_specs)
+        if missing_static:
+            raise ValueError(
+                "static sparse export is missing tables: "
+                + ", ".join(sorted(missing_static))
+            )
         static_records = sum(shape[0] for _, shape, _ in static_specs.values())
         dynamic_records = sum(dynamic_row_counts.values())
         total_records = static_records + dynamic_records
@@ -2297,12 +2325,12 @@ def export_distributed_embedding(
             data_input_path=data_input_path,
             mixed_precision=mixed_precision,
         )
-        static_state = _load_static_sparse_state(checkpoint_path, static_specs)
+        static_reader = _prepare_static_sparse_reader(checkpoint_path, static_specs)
         try:
             uploader.start(total_records=total_records)
-            _stream_static_sparse_state(
+            _stream_static_sparse_tables(
+                static_reader,
                 static_specs,
-                static_state,
                 read_chunk_bytes=read_chunk_bytes,
                 quant_format=quant_format,
                 on_values=uploader.write,

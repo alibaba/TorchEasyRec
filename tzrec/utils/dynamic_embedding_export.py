@@ -222,6 +222,19 @@ def _find_shards(
     return dict(shards_by_table)
 
 
+def sparse_export_chunk_rows(
+    read_chunk_bytes: int, embedding_dim: int, embedding_name: str
+) -> int:
+    """Compute bounded row count per key/value chunk for sparse export."""
+    chunk_rows = read_chunk_bytes // (8 + embedding_dim * 4)
+    if chunk_rows == 0:
+        raise ValueError(
+            f"read_chunk_bytes={read_chunk_bytes} cannot fit one key/value "
+            f"row of {embedding_name} (requires {8 + embedding_dim * 4} bytes)"
+        )
+    return chunk_rows
+
+
 def _build_streaming_arrays(
     shards_by_table: Mapping[str, List[_CheckpointShard]],
     embedding_dimensions: Mapping[str, int],
@@ -241,12 +254,7 @@ def _build_streaming_arrays(
     metadata: Dict[str, Dict[str, Any]] = {}
     for name, all_shards in shards_by_table.items():
         dimension = embedding_dimensions[name]
-        chunk_rows = read_chunk_bytes // (8 + dimension * 4)
-        if chunk_rows == 0:
-            raise ValueError(
-                f"read_chunk_bytes={read_chunk_bytes} cannot fit one key/value "
-                f"row of {name} (requires {8 + dimension * 4} bytes)"
-            )
+        chunk_rows = sparse_export_chunk_rows(read_chunk_bytes, dimension, name)
         shards = (
             [s for s in all_shards if shard_filter(s)]
             if shard_filter is not None
@@ -384,13 +392,9 @@ def prepare_dynamic_embedding_upload(
     chunk_rows_by_table: Dict[str, int] = {}
     for name, shards in shards_by_table.items():
         dimension = embedding_dimensions[name]
-        chunk_rows = read_chunk_bytes // (8 + dimension * 4)
-        if chunk_rows == 0:
-            raise ValueError(
-                f"read_chunk_bytes={read_chunk_bytes} cannot fit one key/value "
-                f"row of {name} (requires {8 + dimension * 4} bytes)"
-            )
+        chunk_rows = sparse_export_chunk_rows(read_chunk_bytes, dimension, name)
         if quant_format:
+            # NOTE: Dry-run on 0 rows validates even embedding_dim before dense export.
             quant_util.distributed_quantize_embeddings(
                 np.empty((0, dimension), dtype=np.float32),
                 dimension,
