@@ -18,7 +18,7 @@ import threading
 import traceback
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Union, cast
 
 import numpy as np
 import pyarrow as pa
@@ -156,7 +156,6 @@ class DataBalanceHandle:
         config: data_pb2.DataConfig,
         num_workers: int,
         rank: int,
-        balance_pg: dist.ProcessGroup,
     ) -> None:
         if config.batch_cost_size > 0 or not config.in_order:
             raise ValueError(
@@ -175,6 +174,7 @@ class DataBalanceHandle:
         ):
             raise ValueError(f"Unsupported sample_cost_field type: {dtype}")
         self._rank = rank
+        balance_pg = cast(dist.ProcessGroup, dist.new_group(backend="gloo"))
         self._exchanger = CrossRankExchanger(config.sample_cost_field, balance_pg)
         ctx = mp.get_context("spawn")
         self._raw_queues, self._out_queues = [

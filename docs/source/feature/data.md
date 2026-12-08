@@ -417,7 +417,7 @@ in_order: true
   - `SAMPLE_ROLLING`：样本级打散。共享池填满后，每次随机抽取`batch_size`条样本输出并移出池，补满后再抽下一批
 - 仅训练（`Mode.TRAIN`）且`shuffle=true`时生效；评估、预测不生效
 - 支持的训练数据源：`KafkaDataset`、`ParquetDataset`、`OdpsDataset`，以及单rank的`CsvDataset`
-- 每个rank独立维护一个样本池；仅启用`is_rank_cost_balance`时，组批后还会跨rank交换样本
+- 每个rank独立维护一个样本池，样本只在本rank内混洗；不同rank之间不交换样本
 
 样本级打散配置示例：
 

@@ -49,7 +49,7 @@ class DataBalanceTest(unittest.TestCase):
             schema=pa.schema([("cost", pa.float64()), ("unsupported", pa.bool_())])
         )
         with self.assertRaisesRegex(ValueError, error):
-            DataBalanceHandle(reader, config, 1, 0, None)
+            DataBalanceHandle(reader, config, 1, 0)
 
     @parameterized.expand(
         [
