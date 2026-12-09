@@ -9,15 +9,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Asynchronous delta embedding tracking, lookup, and sink orchestration."""
+
 import os
+import threading
 import time
+from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
+    Deque,
     Dict,
     Iterable,
     Iterator,
@@ -30,8 +34,6 @@ from typing import (
 )
 
 import numpy as np
-import pyarrow as pa
-import pyarrow.parquet as pq
 import torch
 from torch import nn
 from torch.distributed._shard.metadata import ShardMetadata
@@ -55,16 +57,25 @@ from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 from tzrec.protos.train_pb2 import DeltaEmbeddingDumpConfig, DeltaEmbeddingQuantType
 from tzrec.utils.dynamicemb_util import lookup_embeddings_for_publish
-from tzrec.utils.feature_store_uploader import (
+from tzrec.utils.logging_util import logger
+from tzrec.utils.online_learning.delta_embedding_sink import (
+    _DELTA_DUMP_QUANT_SCHEMA,
+    _DELTA_DUMP_SCHEMA,
+    DeltaChunk,
+    DeltaChunkSink,
+    FeatureStoreDeltaSink,
+    ParquetDeltaSink,
+)
+from tzrec.utils.online_learning.feature_store_util import (
     FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
     FEATURE_STORE_EMBEDDING_TYPE_UINT8,
-    DeltaChunkSink,
-    FeatureStoreDeltaUploader,
-    RawDeltaChunk,
-    quantize_delta_embeddings,
+    FeatureStoreUploadAborted,
 )
-from tzrec.utils.logging_util import logger
-from tzrec.utils.quant_util import DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES
+from tzrec.utils.quant_util import (
+    DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES,
+    DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS,
+    distributed_quantize_embeddings,
+)
 from tzrec.utils.zch_util import (
     ZCH_EMPTY_SLOT,
     iter_zch_tables,
@@ -75,6 +86,33 @@ if TYPE_CHECKING:
     from tzrec.utils.rocksdb_util import RocksDBRuntime
 
 _CONSUMER = "delta_embedding_dump"
+
+# Single-producer, single-worker FIFO queue item: (global_step, chunk) carries
+# one FP32 table slice; (global_step, None) marks the end of global_step (empty
+# steps emit only the None sentinel so sinks still run begin_step + end_step).
+_QueueItem = Tuple[int, Optional[DeltaChunk]]
+
+# Rows per tombstone chunk: chunks alias one zero buffer of this size so an
+# eviction drain never materializes a single huge zero matrix.
+_TOMBSTONE_CHUNK_ROWS = 65536
+# 262,144 rows comes from low-dim DynamicEmb lookup throughput microbenchmarks;
+# 64 MiB is an engineering guardrail that caps target embedding payload bytes
+# on wide tables (keys and transient lookup buffers sit outside this cap).
+_FIND_BATCH_ROWS = 262144
+_MAX_LOOKUP_CHUNK_BYTES = 64 * 1024 * 1024
+
+# Conservative per-rank logical FP32 payload budget (engineering default, not a
+# hard process RSS limit: lookup/D2H, quantization, Arrow/Parquet, and SDK IPC
+# buffers sit outside this budget).
+_DEFAULT_MAX_INFLIGHT_BYTES = 512 * 1024 * 1024
+_DEFAULT_MAX_PENDING_STEPS = 32
+_DEFAULT_SHUTDOWN_TIMEOUT_SECS = 600
+_DEFAULT_POLL_INTERVAL_SECS = 1
+
+_ShardedEmbeddingModule = Union[
+    ShardedEmbeddingCollection, ShardedEmbeddingBagCollection
+]
+_EmbeddingLookup = Union[GroupedEmbeddingsLookup, GroupedPooledEmbeddingsLookup]
 
 
 class DumpDecision(IntEnum):
@@ -91,380 +129,45 @@ class DumpDecision(IntEnum):
     PAIRED = 2
 
 
-# Rows per tombstone chunk: chunks alias one zero buffer of this size so an
-# eviction drain never materializes a single huge zero matrix.
-_TOMBSTONE_CHUNK_ROWS = 65536
-# Rows and byte ceiling per lookup batch: raises DynamicEmb/static publish
-# throughput while bounding transient GPU/CPU buffers and preventing int32
-# Arrow ListArray offset overflow on wide tables.
-_FIND_BATCH_ROWS = 262144
-_MAX_LOOKUP_CHUNK_BYTES = 64 * 1024 * 1024
-_PARQUET_DICT_COLUMNS = (
-    "global_step",
-    "rank",
-    "world_size",
-    "feature_name",
-    "table_fqn",
-    "source",
-)
-_PARQUET_PAGE_CACHE_FLUSH_BYTES = 128 * 1024 * 1024
-_ShardedEmbeddingModule = Union[
-    ShardedEmbeddingCollection, ShardedEmbeddingBagCollection
-]
-_EmbeddingLookup = Union[GroupedEmbeddingsLookup, GroupedPooledEmbeddingsLookup]
-_DELTA_DUMP_SCHEMA = pa.schema(
-    [
-        ("global_step", pa.int64()),
-        ("rank", pa.int32()),
-        ("world_size", pa.int32()),
-        ("feature_name", pa.string()),
-        ("table_fqn", pa.string()),
-        ("key_id", pa.int64()),
-        ("embedding", pa.list_(pa.float32())),
-        ("source", pa.string()),
-    ]
-)
-_DELTA_DUMP_QUANT_SCHEMA = pa.schema(
-    [
-        ("global_step", pa.int64()),
-        ("rank", pa.int32()),
-        ("world_size", pa.int32()),
-        ("feature_name", pa.string()),
-        ("table_fqn", pa.string()),
-        ("key_id", pa.int64()),
-        ("embedding", pa.list_(pa.uint8())),
-        ("source", pa.string()),
-    ]
-)
-_PARQUET_STATISTICS_COLUMNS = tuple(
-    name for name in _DELTA_DUMP_SCHEMA.names if name != "embedding"
-)
+def quantize_delta_embeddings(
+    embeddings: np.ndarray,
+    feature_name: str,
+    table_fqn: str,
+) -> np.ndarray:
+    """Quantize a 2-D FP32 delta embedding chunk to QUint8RowwiseF16.
+
+    Args:
+        embeddings: Two-dimensional float32 array of shape ``(rows, emb_dim)``.
+        feature_name: Feature name label used in error messages.
+        table_fqn: Table FQN used in error messages.
+
+    Returns:
+        Quantized two-dimensional uint8 array including scale/offset trailer.
+    """
+    emb_dim = int(embeddings.shape[1])
+    try:
+        return distributed_quantize_embeddings(
+            embeddings,
+            emb_dim,
+            feature_name,
+            DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0],
+        )
+    except ValueError as e:
+        # quant_util errors address the distributed-export DIST_QUANT
+        # switch; delta dump quantization is toggled by quant_type.
+        raise ValueError(
+            "Delta embedding dump INT8 quantization failed for "
+            f"feature '{feature_name}' (table '{table_fqn}'): {e}. "
+            "Disable delta dump quantization by setting "
+            "delta_embedding_dump_config.quant_type to "
+            "DELTA_EMBEDDING_QUANT_NONE."
+        ) from e
 
 
 def _chunk_rows_for_dim(emb_dim: int, max_rows: int = _FIND_BATCH_ROWS) -> int:
     """Return a row chunk size bounded by both ``max_rows`` and byte ceiling."""
     row_bytes = max(int(emb_dim), 1) * 4
     return max(1, min(int(max_rows), _MAX_LOOKUP_CHUNK_BYTES // row_bytes))
-
-
-def _release_file_page_cache(fd: int, offset: int, length: int, *, wait: bool) -> None:
-    """Flush and optionally drop OS page cache for a written file range."""
-    try:
-        if hasattr(os, "sync_file_range"):
-            flags = os.SYNC_FILE_RANGE_WRITE
-            if wait:
-                flags |= os.SYNC_FILE_RANGE_WAIT_BEFORE | os.SYNC_FILE_RANGE_WAIT_AFTER
-            os.sync_file_range(fd, offset, length, flags)
-        if wait and hasattr(os, "posix_fadvise"):
-            os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
-    except OSError:
-        pass
-
-
-def _encoded_parquet_schema(schema: pa.Schema) -> pa.Schema:
-    """Build the dictionary-encoded Parquet writer schema for constant columns."""
-    dict_set = set(_PARQUET_DICT_COLUMNS)
-    return pa.schema(
-        [
-            field.with_type(pa.dictionary(pa.int8(), field.type))
-            if field.name in dict_set
-            else field
-            for field in schema
-        ]
-    )
-
-
-class ParquetDeltaSink:
-    """Streaming local Parquet sink with compact encoding and bounded page cache.
-
-    Constant metadata columns are written as ``DictionaryArray`` backed by a
-    shared zero-index buffer with ``store_schema=False`` so readers observe the
-    exact logical schema (``_DELTA_DUMP_SCHEMA`` / ``_DELTA_DUMP_QUANT_SCHEMA``)
-    while cutting Parquet encoding time and output size.
-    """
-
-    def __init__(
-        self,
-        output_path_fn: Callable[[int], str],
-        rank: int,
-        world_size: int,
-        schema: pa.Schema,
-        quant_type: int,
-    ) -> None:
-        self._output_path_fn = output_path_fn
-        self._rank = int(rank)
-        self._world_size = int(world_size)
-        self._schema = schema
-        self._encoded_schema = _encoded_parquet_schema(schema)
-        self._quant_type = quant_type
-        self._zero_codes: Optional[pa.Array] = None
-        self._active_step: Optional[int] = None
-        self._output_path: Optional[str] = None
-        self._tmp_path: Optional[str] = None
-        self._file_obj: Optional[Any] = None
-        self._writer: Optional[pq.ParquetWriter] = None
-        self._flushed_offset = 0
-        self._dropped_offset = 0
-
-    def begin_step(self, global_step: int) -> None:
-        """Prepare per-step state; the temp file is opened lazily on first write."""
-        self._active_step = int(global_step)
-        self._output_path = None
-        self._tmp_path = None
-        self._file_obj = None
-        self._writer = None
-        self._flushed_offset = 0
-        self._dropped_offset = 0
-
-    def _open_writer(self, global_step: int) -> pq.ParquetWriter:
-        if self._writer is not None:
-            return self._writer
-        output_path = self._output_path_fn(global_step)
-        parent_dir = os.path.dirname(output_path)
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-        tmp_path = f"{output_path}.rank{self._rank}.tmp"
-        self._output_path = output_path
-        self._tmp_path = tmp_path
-        file_obj = open(tmp_path, "wb", buffering=0)
-        try:
-            writer = pq.ParquetWriter(
-                file_obj,
-                self._encoded_schema,
-                use_dictionary=list(_PARQUET_DICT_COLUMNS),
-                write_statistics=list(_PARQUET_STATISTICS_COLUMNS),
-                compression="snappy",
-                store_schema=False,
-            )
-        except BaseException:
-            file_obj.close()
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-            self._tmp_path = None
-            raise
-        self._file_obj = file_obj
-        self._writer = writer
-        return writer
-
-    def _zero_index_slice(self, num_rows: int) -> pa.Array:
-        if self._zero_codes is None or len(self._zero_codes) < num_rows:
-            self._zero_codes = pa.array(np.zeros(num_rows, dtype=np.int8))
-        return self._zero_codes.slice(0, num_rows)
-
-    def _chunk_to_table(self, global_step: int, chunk: RawDeltaChunk) -> pa.Table:
-        embeddings = chunk.embeddings
-        if (
-            self._quant_type == DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
-            and not chunk.pre_quantized
-        ):
-            embeddings = quantize_delta_embeddings(
-                embeddings, chunk.feature_name, chunk.table_fqn
-            )
-        value_type = (
-            pa.uint8()
-            if self._quant_type == DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
-            else pa.float32()
-        )
-        num_rows = int(chunk.key_ids.shape[0])
-        emb_dim = int(embeddings.shape[1])
-        idx = self._zero_index_slice(num_rows)
-        labels = (
-            global_step,
-            self._rank,
-            self._world_size,
-            chunk.feature_name,
-            chunk.table_fqn,
-            chunk.source,
-        )
-        constants = [
-            pa.DictionaryArray.from_arrays(
-                idx, pa.array([value], type=self._schema.field(name).type)
-            )
-            for name, value in zip(_PARQUET_DICT_COLUMNS, labels)
-        ]
-        if emb_dim == 0:
-            offsets = np.zeros(num_rows + 1, dtype=np.int32)
-        else:
-            offsets = np.arange(0, (num_rows + 1) * emb_dim, emb_dim, dtype=np.int32)
-        emb_values = pa.array(
-            np.ascontiguousarray(embeddings).reshape(-1), type=value_type
-        )
-        embedding_col = pa.ListArray.from_arrays(
-            pa.array(offsets, type=pa.int32()), emb_values
-        )
-        key_col = pa.array(np.ascontiguousarray(chunk.key_ids), type=pa.int64())
-        return pa.Table.from_arrays(
-            [*constants[:5], key_col, embedding_col, constants[5]],
-            schema=self._encoded_schema,
-        )
-
-    def emit_chunk(self, global_step: int, chunk: RawDeltaChunk) -> None:
-        """Encode and stream one ``RawDeltaChunk`` as a Parquet row group."""
-        if chunk.num_rows == 0:
-            return
-        writer = self._open_writer(global_step)
-        writer.write_table(self._chunk_to_table(global_step, chunk))
-        if self._file_obj is not None:
-            pos = int(self._file_obj.tell())
-            if pos - self._flushed_offset >= _PARQUET_PAGE_CACHE_FLUSH_BYTES:
-                fd = self._file_obj.fileno()
-                if self._flushed_offset > self._dropped_offset:
-                    _release_file_page_cache(
-                        fd,
-                        self._dropped_offset,
-                        self._flushed_offset - self._dropped_offset,
-                        wait=True,
-                    )
-                    self._dropped_offset = self._flushed_offset
-                _release_file_page_cache(
-                    fd,
-                    self._flushed_offset,
-                    pos - self._flushed_offset,
-                    wait=False,
-                )
-                self._flushed_offset = pos
-
-    def end_step(self, global_step: int, num_rows: int) -> Optional[str]:
-        """Flush, drop output page cache, and atomically commit the shard file."""
-        del num_rows
-        try:
-            if self._writer is None:
-                if self._world_size <= 1:
-                    self._active_step = None
-                    return None
-                writer = self._open_writer(global_step)
-                writer.write_table(self._encoded_schema.empty_table())
-            assert self._writer is not None
-            assert self._tmp_path is not None
-            assert self._output_path is not None
-            self._writer.close()
-            self._writer = None
-            if self._file_obj is not None:
-                self._file_obj.flush()
-                fd = self._file_obj.fileno()
-                try:
-                    os.fdatasync(fd)
-                    if hasattr(os, "posix_fadvise"):
-                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
-                self._file_obj.close()
-                self._file_obj = None
-            output_path = self._output_path
-            os.replace(self._tmp_path, output_path)
-            self._tmp_path = None
-            self._output_path = None
-            self._active_step = None
-            return output_path
-        except BaseException:
-            self.abort_step(global_step)
-            raise
-
-    def abort_step(self, global_step: int) -> None:
-        """Close any open handles and delete the incomplete temporary shard."""
-        del global_step
-        if self._writer is not None:
-            try:
-                self._writer.close()
-            except BaseException:
-                pass
-            self._writer = None
-        if self._file_obj is not None:
-            try:
-                self._file_obj.close()
-            except BaseException:
-                pass
-            self._file_obj = None
-        if self._tmp_path is not None and os.path.exists(self._tmp_path):
-            try:
-                os.remove(self._tmp_path)
-            except OSError:
-                pass
-        self._tmp_path = None
-        self._output_path = None
-        self._active_step = None
-
-    def check_error(self) -> None:
-        """No-op for synchronous local writes."""
-
-    def close(self, raise_on_error: bool = True, drain: bool = True) -> None:
-        """Clean up any unclosed temporary shard."""
-        del raise_on_error, drain
-        if self._active_step is not None:
-            self.abort_step(self._active_step)
-
-
-class TeeDeltaSink:
-    """Fan-out sink writing locally and uploading to FeatureStore.
-
-    Under INT8 quantization each chunk is quantized once and shared by both
-    downstream sinks.
-    """
-
-    def __init__(
-        self,
-        local_sink: ParquetDeltaSink,
-        remote_sink: DeltaChunkSink,
-        quant_type: int,
-    ) -> None:
-        self._local_sink = local_sink
-        self._remote_sink = remote_sink
-        self._quant_type = quant_type
-
-    def begin_step(self, global_step: int) -> None:
-        """Start remote step first so back-pressure runs before opening local files."""
-        self._remote_sink.begin_step(global_step)
-        try:
-            self._local_sink.begin_step(global_step)
-        except BaseException:
-            self._remote_sink.abort_step(global_step)
-            raise
-
-    def emit_chunk(self, global_step: int, chunk: RawDeltaChunk) -> None:
-        """Quantize once when INT8 is enabled and forward to both sinks."""
-        if chunk.num_rows == 0:
-            return
-        if (
-            self._quant_type == DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
-            and not chunk.pre_quantized
-        ):
-            quantized = quantize_delta_embeddings(
-                chunk.embeddings, chunk.feature_name, chunk.table_fqn
-            )
-            chunk = RawDeltaChunk(
-                feature_name=chunk.feature_name,
-                table_fqn=chunk.table_fqn,
-                source=chunk.source,
-                key_ids=chunk.key_ids,
-                embeddings=quantized,
-                pre_quantized=True,
-            )
-        self._local_sink.emit_chunk(global_step, chunk)
-        self._remote_sink.emit_chunk(global_step, chunk)
-
-    def end_step(self, global_step: int, num_rows: int) -> Optional[str]:
-        """Commit local Parquet and finalize the remote FeatureStore step."""
-        output_path = self._local_sink.end_step(global_step, num_rows)
-        self._remote_sink.end_step(global_step, num_rows)
-        return output_path
-
-    def abort_step(self, global_step: int) -> None:
-        """Abort both sinks cleanly."""
-        try:
-            self._local_sink.abort_step(global_step)
-        finally:
-            self._remote_sink.abort_step(global_step)
-
-    def check_error(self) -> None:
-        """Surface remote background upload errors."""
-        self._remote_sink.check_error()
-
-    def close(self, raise_on_error: bool = True, drain: bool = True) -> None:
-        """Close local and remote sinks."""
-        try:
-            self._local_sink.close(raise_on_error=raise_on_error, drain=drain)
-        finally:
-            self._remote_sink.close(raise_on_error=raise_on_error, drain=drain)
 
 
 @dataclass(frozen=True)
@@ -1171,7 +874,19 @@ class ModelDeltaTracker:
 
 
 class DeltaEmbeddingDumper:
-    """Dump touched embedding ids and latest embedding rows during training.
+    """Dump touched embedding ids and latest embedding rows asynchronously.
+
+    Each rank owns a single shared background worker and one bounded FIFO queue
+    that drives all configured sinks (local Parquet and/or FeatureStore). The
+    training thread runs delta lookup and D2H to produce FP32 ``DeltaChunk``
+    snapshots, while the background worker performs shared INT8 quantization
+    (when enabled) and synchronous sink writes/uploads.
+
+    Any producer or worker failure transitions this rank to terminal failure:
+    queued chunks are dropped, blocked producers wake up, active sinks abort
+    uncommitted local state, and the first error propagates to the training
+    thread. Because ``DeltaTracker`` and evicted-key buffers have already been
+    consumed, failed steps are never skipped.
 
     Args:
         model: The model containing embedding tables to track.
@@ -1179,6 +894,8 @@ class DeltaEmbeddingDumper:
         model_dir: Base directory for model outputs; used as default output location.
         device: Training device; validated to be CUDA.
         rocksdb: Optional rank-local backend borrowed from the model runtime.
+        max_inflight_bytes: Per-rank logical FP32 payload budget across queued
+            and currently processed chunks.
     """
 
     def __init__(
@@ -1189,8 +906,11 @@ class DeltaEmbeddingDumper:
         device: torch.device,
         *,
         rocksdb: Optional["RocksDBRuntime"] = None,
+        max_inflight_bytes: int = _DEFAULT_MAX_INFLIGHT_BYTES,
     ) -> None:
         validate_delta_embedding_dump_config(config, device)
+        if max_inflight_bytes <= 0:
+            raise ValueError("max_inflight_bytes must be > 0")
         self._model = model
         self._rocksdb = rocksdb
         self._config = config
@@ -1271,33 +991,35 @@ class DeltaEmbeddingDumper:
                         f"row_bytes=emb_dim+"
                         f"{DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES} to be even."
                     )
-        self._uploader: Optional[FeatureStoreDeltaUploader] = None
-        if self._feature_store_enabled:
-            # QUint8RowwiseF16 rows are uint8 values plus a 4-byte fp16
-            # scale/offset trailer, so quantized dumps need ARRAY<UINT8> views.
-            is_quantized = (
-                self._quant_type == DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
-            )
-            quant_overhead = (
-                DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES if is_quantized else 0
-            )
-            embedding_dimensions = {
-                fqn: int(info.global_cols) + quant_overhead
-                for fqn, info in self._table_shard_infos.items()
-            }
-            self._uploader = FeatureStoreDeltaUploader(
-                config.feature_store_config,
-                embedding_dimensions=embedding_dimensions,
-                embedding_field_type=(
-                    FEATURE_STORE_EMBEDDING_TYPE_UINT8
-                    if is_quantized
-                    else FEATURE_STORE_EMBEDDING_TYPE_FLOAT
-                ),
-                rank=self._rank,
-                world_size=self._world_size,
-                manage_remote_view=self._rank == 0,
-            )
-        self._sink: DeltaChunkSink = self._build_sink()
+
+        self._condition = threading.Condition()
+        self._cancel_event = threading.Event()
+        self._queue: Deque[_QueueItem] = deque()
+        self._max_inflight_bytes = int(max_inflight_bytes)
+        self._inflight_steps = 0
+        self._inflight_bytes = 0
+        self._active_producer_step: Optional[int] = None
+        self._started = False
+        self._closing = False
+        self._aborting = False
+        self._closed = False
+        self._worker: Optional[threading.Thread] = None
+        self._error: Optional[BaseException] = None
+        self._completed_step = 0
+        self._completed_probes: List[Dict[str, Any]] = []
+
+        self._feature_store_sink: Optional[FeatureStoreDeltaSink] = None
+        self._sinks: List[DeltaChunkSink] = self._build_sinks()
+        if self._feature_store_sink is not None:
+            fs_settings = self._feature_store_sink.settings
+            self._max_pending_steps = fs_settings.max_pending_steps
+            self._shutdown_timeout_secs = fs_settings.shutdown_timeout_secs
+            self._poll_interval_secs = fs_settings.poll_interval_secs
+        else:
+            self._max_pending_steps = _DEFAULT_MAX_PENDING_STEPS
+            self._shutdown_timeout_secs = _DEFAULT_SHUTDOWN_TIMEOUT_SECS
+            self._poll_interval_secs = _DEFAULT_POLL_INTERVAL_SECS
+
         unit = "minutes" if self._paired_interval_secs is not None else "steps"
         paired_value = (
             config.paired_dump_interval_minutes
@@ -1323,6 +1045,49 @@ class DeltaEmbeddingDumper:
             self._feature_store_enabled,
             DeltaEmbeddingQuantType.Name(self._quant_type),
         )
+
+    def _build_sinks(self) -> List[DeltaChunkSink]:
+        """Construct the ordered list of synchronous sinks for the worker."""
+        sinks: List[DeltaChunkSink] = []
+        write_local = not self._feature_store_enabled or self._retain_local_dump
+        if write_local:
+            sinks.append(
+                ParquetDeltaSink(
+                    output_path_fn=self._output_path,
+                    rank=self._rank,
+                    world_size=self._world_size,
+                    schema=self._schema,
+                )
+            )
+        if self._feature_store_enabled:
+            # QUint8RowwiseF16 rows are uint8 values plus a 4-byte fp16
+            # scale/offset trailer, so quantized dumps need ARRAY<UINT8> views.
+            is_quantized = (
+                self._quant_type == DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
+            )
+            quant_overhead = (
+                DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES if is_quantized else 0
+            )
+            embedding_dimensions = {
+                fqn: int(info.global_cols) + quant_overhead
+                for fqn, info in self._table_shard_infos.items()
+            }
+            fs_sink = FeatureStoreDeltaSink(
+                self._config.feature_store_config,
+                embedding_dimensions=embedding_dimensions,
+                embedding_field_type=(
+                    FEATURE_STORE_EMBEDDING_TYPE_UINT8
+                    if is_quantized
+                    else FEATURE_STORE_EMBEDDING_TYPE_FLOAT
+                ),
+                rank=self._rank,
+                world_size=self._world_size,
+                manage_remote_view=self._rank == 0,
+                cancel_event=self._cancel_event,
+            )
+            self._feature_store_sink = fs_sink
+            sinks.append(fs_sink)
+        return sinks
 
     def clear(self) -> None:
         """Clear tracked sparse ids, usually after restore-time dummy steps.
@@ -1352,17 +1117,43 @@ class DeltaEmbeddingDumper:
             yield
 
     def start(self) -> None:
-        """Start timed cadence and per-rank FeatureStore publication.
+        """Run startup rendezvous, launch the shared worker, and arm timers.
 
-        The rank-zero view rendezvous (create the DynamicEmbedding view,
-        barrier, then non-primary ranks open it) lives in
-        :meth:`FeatureStoreDeltaUploader.start`; this method only delegates and
-        arms the timed cadence. Under the multi-rank timed cadence only rank
-        zero arms a deadline, because it alone evaluates the clock and
-        broadcasts the per-step dump decision to the other ranks.
+        FeatureView provisioning, rank-zero rendezvous, and the distributed
+        barrier execute on the training thread before the background worker
+        starts. Under the multi-rank timed cadence only rank zero arms a
+        deadline, because it alone evaluates the clock and broadcasts the
+        per-step dump decision to the other ranks.
         """
-        if self._uploader is not None:
-            self._uploader.start()
+        with self._condition:
+            if self._started:
+                return
+            if self._closed:
+                raise RuntimeError("DeltaEmbeddingDumper is already closed")
+            self._raise_if_failed_locked()
+
+        if self._feature_store_sink is not None:
+            self._feature_store_sink.open_for_training()
+
+        # All sinks share one background worker: production normally runs a
+        # single sink, while dual-write (retain_local_dump=True) is archival;
+        # one worker avoids duplicate queues/ledgers and shares quantization.
+        worker = threading.Thread(
+            target=self._run_worker,
+            name="tzrec-delta-embedding-dumper",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except BaseException:
+            if self._feature_store_sink is not None:
+                self._feature_store_sink.close_writer(suppress_errors=True)
+            raise
+
+        with self._condition:
+            self._worker = worker
+            self._started = True
+
         if self._paired_interval_secs is not None and (
             self._decision_group is None or self._rank == 0
         ):
@@ -1371,70 +1162,348 @@ class DeltaEmbeddingDumper:
             if self._sparse_interval_secs is not None:
                 self._next_sparse_time = now + self._sparse_interval_secs
 
-    def _build_sink(self) -> DeltaChunkSink:
-        """Build the streaming output sink for local Parquet and/or FeatureStore."""
-        write_local = not self._feature_store_enabled or self._retain_local_dump
-        local_sink = (
-            ParquetDeltaSink(
-                output_path_fn=self._output_path,
-                rank=self._rank,
-                world_size=self._world_size,
-                schema=self._schema,
-                quant_type=self._quant_type,
-            )
-            if write_local
-            else None
-        )
-        if local_sink is not None and self._uploader is not None:
-            return TeeDeltaSink(local_sink, self._uploader, self._quant_type)
-        if self._uploader is not None:
-            return self._uploader
-        assert local_sink is not None
-        return local_sink
-
-    def _active_sink(self) -> DeltaChunkSink:
-        """Return the active streaming sink, lazily constructed for test doubles."""
-        sink = getattr(self, "_sink", None)
-        if sink is not None:
-            return sink
-        return self._build_sink()
-
     def close(self, raise_on_error: bool = True, drain: bool = True) -> None:
-        """Close this rank's sink; abnormal shutdown can skip draining."""
-        sink = getattr(self, "_sink", None)
-        if sink is not None:
-            sink.close(raise_on_error=raise_on_error, drain=drain)
-        elif self._uploader is not None:
-            self._uploader.close(raise_on_error=raise_on_error, drain=drain)
+        """Close the shared worker; abnormal shutdown skips draining.
+
+        Normal shutdown (``drain=True``) waits up to ``shutdown_timeout_secs``
+        for all submitted steps to commit before returning. Abnormal shutdown
+        (``drain=False``) stops accepting work, drops queued chunks, and signals
+        cancellation immediately without touching worker-owned sink handles from
+        the training thread.
+        """
+        with self._condition:
+            if self._closed:
+                if raise_on_error:
+                    self._raise_if_failed_locked()
+                return
+            if not self._started:
+                self._closed = True
+                if raise_on_error:
+                    self._raise_if_failed_locked()
+                return
+            self._closing = True
+            if not drain:
+                self._aborting = True
+                self._cancel_event.set()
+                self._clear_queue_locked()
+            self._condition.notify_all()
+            worker = self._worker
+
+        if drain and worker is not None:
+            worker.join(timeout=self._shutdown_timeout_secs)
+            if worker.is_alive():
+                timeout_error = TimeoutError(
+                    "DeltaEmbeddingDumper did not drain before shutdown timeout"
+                )
+                with self._condition:
+                    if self._error is None:
+                        self._error = timeout_error
+                    self._aborting = True
+                    self._cancel_event.set()
+                    self._clear_queue_locked()
+                    self._condition.notify_all()
+
+        with self._condition:
+            self._closed = True
+            if raise_on_error:
+                self._raise_if_failed_locked()
+
+    def check_error(self) -> None:
+        """Surface any background dump or upload failure to the training thread."""
+        with self._condition:
+            self._raise_if_failed_locked()
 
     def completed_upload_state(self) -> Optional[Tuple[int, List[Dict[str, Any]]]]:
         """Snapshot this rank's completed FeatureStore upload watermark.
+
+        The watermark tracks FIFO step completion for the dense/sparse joint
+        publish gate; it is NOT a remote transactional commit marker (already
+        written FeatureStore rows may become visible immediately). On failure
+        the watermark stops advancing.
 
         Returns:
             The last FIFO-completed submitted step and its sampled probe rows,
             or None in local-file mode, where nothing is uploaded and so no
             sparse publication watermark exists.
         """
-        if self._uploader is None:
+        if self._feature_store_sink is None:
             return None
-        return self._uploader.completed_upload()
+        with self._condition:
+            return self._completed_step, list(self._completed_probes)
 
-    def _feature_store_upload_error(self) -> Optional[BaseException]:
-        """Collect this rank's uploader error without changing control flow."""
-        if not self._feature_store_enabled:
-            return None
-        if self._uploader is not None:
-            try:
-                self._uploader.check_error()
-            except BaseException as exc:
-                return exc
-        return None
+    def _raise_if_failed_locked(self) -> None:
+        if self._error is not None:
+            raise self._error
 
-    def _check_feature_store_upload_error(self) -> None:
-        """Surface this rank's background upload failure to the trainer."""
-        error = self._feature_store_upload_error()
-        if error is not None:
-            raise error.with_traceback(error.__traceback__)
+    def _ensure_accepting_locked(self) -> None:
+        self._raise_if_failed_locked()
+        if not self._started:
+            raise RuntimeError(
+                "DeltaEmbeddingDumper.start() must be called before dump()"
+            )
+        if self._closing or self._closed or self._aborting:
+            raise RuntimeError("cannot submit to a closing or aborted dumper")
+
+    def _clear_queue_locked(self) -> None:
+        """Drop all unpopped queue items while keeping byte accounting exact."""
+        dropped_bytes = 0
+        while self._queue:
+            _, queued_chunk = self._queue.popleft()
+            if queued_chunk is not None:
+                dropped_bytes += queued_chunk.nbytes
+        self._inflight_bytes -= dropped_bytes
+        assert self._inflight_bytes >= 0
+
+    def _begin_step(self, global_step: int) -> None:
+        """Admit ``global_step`` with step backpressure before reading deltas."""
+        with self._condition:
+            self._ensure_accepting_locked()
+            if self._active_producer_step is not None:
+                raise RuntimeError(
+                    f"cannot begin delta step {global_step} while step "
+                    f"{self._active_producer_step} is active"
+                )
+            while self._inflight_steps >= self._max_pending_steps:
+                self._condition.wait(self._poll_interval_secs)
+                self._ensure_accepting_locked()
+            self._inflight_steps += 1
+            self._active_producer_step = global_step
+
+    def _enqueue_chunk(self, global_step: int, chunk: DeltaChunk) -> None:
+        """Enqueue one FP32 ``DeltaChunk`` under the per-rank payload budget."""
+        if chunk.num_rows == 0:
+            return
+        chunk_bytes = chunk.nbytes
+        with self._condition:
+            self._ensure_accepting_locked()
+            if self._active_producer_step != global_step:
+                raise RuntimeError(
+                    f"enqueue chunk step {global_step} does not match active step "
+                    f"{self._active_producer_step}"
+                )
+            # Admit a single oversized chunk only when nothing else is in flight
+            # so forward progress is guaranteed without unbounded queueing.
+            while (
+                self._inflight_bytes > 0
+                and self._inflight_bytes + chunk_bytes > self._max_inflight_bytes
+            ):
+                self._condition.wait(self._poll_interval_secs)
+                self._ensure_accepting_locked()
+            self._inflight_bytes += chunk_bytes
+            self._queue.append((global_step, chunk))
+            self._condition.notify_all()
+
+    def _end_step(self, global_step: int) -> None:
+        """Enqueue the step-end sentinel ``(global_step, None)``."""
+        with self._condition:
+            self._ensure_accepting_locked()
+            if self._active_producer_step != global_step:
+                raise RuntimeError(
+                    f"end step {global_step} does not match active step "
+                    f"{self._active_producer_step}"
+                )
+            self._active_producer_step = None
+            self._queue.append((global_step, None))
+            self._condition.notify_all()
+
+    def _fail_from_producer(self, exc: BaseException) -> None:
+        """Transition to terminal failure after a producer-side error.
+
+        DeltaTracker and evicted keys have already been consumed for the active
+        step, so skipping the step is unsafe; drop queued items and signal the
+        worker to abort active sinks and exit.
+        """
+        with self._condition:
+            self._active_producer_step = None
+            if self._error is None:
+                self._error = exc
+            self._aborting = True
+            self._cancel_event.set()
+            self._clear_queue_locked()
+            self._condition.notify_all()
+
+    def _next_queue_item(self) -> Optional[_QueueItem]:
+        """Pop the next FIFO item, or return None when draining/aborting ends."""
+        with self._condition:
+            while True:
+                if self._aborting:
+                    return None
+                if self._queue:
+                    return self._queue.popleft()
+                if self._closing:
+                    return None
+                self._condition.wait(self._poll_interval_secs)
+
+    def _release_chunk_bytes(self, nbytes: int) -> None:
+        """Release original FP32 chunk budget after all sinks finish with it."""
+        with self._condition:
+            self._inflight_bytes -= nbytes
+            assert self._inflight_bytes >= 0
+            self._condition.notify_all()
+
+    def _complete_step(self, global_step: int) -> None:
+        """Commit FIFO completion and FeatureStore watermark under the lock."""
+        fs_state: Optional[Tuple[int, List[Dict[str, Any]]]] = None
+        if self._feature_store_sink is not None:
+            fs_state = self._feature_store_sink.last_step_probes()
+        with self._condition:
+            self._inflight_steps -= 1
+            assert self._inflight_steps >= 0
+            if not self._aborting and self._error is None and fs_state is not None:
+                step_rows, step_probes = fs_state
+                self._completed_step = global_step
+                if step_rows > 0:
+                    # 0-row steps keep previous probes as freshest evidence.
+                    self._completed_probes = step_probes
+            self._condition.notify_all()
+
+    def _record_worker_error(
+        self, failed_step: Optional[int], exc: BaseException
+    ) -> None:
+        """Latch the first worker error, cancel queued work, and wake producer."""
+        with self._condition:
+            if self._error is None:
+                self._error = exc
+            self._aborting = True
+            self._cancel_event.set()
+            self._clear_queue_locked()
+            self._condition.notify_all()
+        step_ctx = f" at global_step={failed_step}" if failed_step is not None else ""
+        logger.error(
+            "Delta embedding dump worker failed%s: %s",
+            step_ctx,
+            exc,
+            exc_info=True,
+        )
+
+    def _record_close_error(self, exc: BaseException) -> None:
+        """Surface a FeatureStore writer close failure on normal shutdown."""
+        with self._condition:
+            if self._error is None and not self._aborting:
+                self._error = exc
+                self._condition.notify_all()
+                return
+        logger.error(
+            "Failed to close FeatureStore SDK writer cleanly (%s)",
+            type(exc.__cause__ or exc).__name__,
+        )
+
+    def _maybe_quantize_chunk(
+        self, chunk: DeltaChunk, quantized_zero_rows: Dict[int, np.ndarray]
+    ) -> DeltaChunk:
+        """Quantize an FP32 chunk once in the background worker for all sinks.
+
+        Centralizing quantization here keeps CPU quantization off the training
+        thread and avoids repeating it in dual-write mode. Tombstone rows cache
+        a single quantized zero row per embedding dimension and materialize one
+        contiguous uint8 array shared across sinks.
+        """
+        if self._quant_type != DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8:
+            return chunk
+        if chunk.source == "dynamicemb_evicted":
+            emb_dim = int(chunk.embeddings.shape[1])
+            zero_row = quantized_zero_rows.get(emb_dim)
+            if zero_row is None:
+                zero_row = quantize_delta_embeddings(
+                    np.zeros((1, emb_dim), dtype=np.float32),
+                    chunk.feature_name,
+                    chunk.table_fqn,
+                )
+                quantized_zero_rows[emb_dim] = zero_row
+            quantized = np.repeat(zero_row, chunk.num_rows, axis=0)
+        else:
+            quantized = quantize_delta_embeddings(
+                chunk.embeddings, chunk.feature_name, chunk.table_fqn
+            )
+        return DeltaChunk(
+            feature_name=chunk.feature_name,
+            table_fqn=chunk.table_fqn,
+            source=chunk.source,
+            key_ids=chunk.key_ids,
+            embeddings=quantized,
+        )
+
+    def _run_worker(self) -> None:
+        """Consume FIFO queue items, quantize once, and drive all sinks."""
+        current_step: Optional[int] = None
+        active_chunk_nbytes = 0
+        quantized_zero_rows: Dict[int, np.ndarray] = {}
+
+        def _abort_active_sinks() -> None:
+            nonlocal current_step
+            if current_step is None:
+                return
+            for sink in self._sinks:
+                try:
+                    sink.abort_step()
+                except BaseException:
+                    logger.exception(
+                        "Failed to abort delta sink %s for step %s",
+                        type(sink).__name__,
+                        current_step,
+                    )
+            current_step = None
+
+        try:
+            while True:
+                item = self._next_queue_item()
+                if item is None:
+                    _abort_active_sinks()
+                    return
+
+                global_step, chunk = item
+                if chunk is not None:
+                    active_chunk_nbytes = chunk.nbytes
+                try:
+                    if current_step is None:
+                        current_step = global_step
+                        for sink in self._sinks:
+                            sink.begin_step(global_step)
+                    elif current_step != global_step:
+                        raise RuntimeError(
+                            f"out-of-order delta queue item for step {global_step} "
+                            f"while step {current_step} is active"
+                        )
+
+                    if chunk is None:
+                        for sink in self._sinks:
+                            sink.end_step()
+                        self._complete_step(global_step)
+                        current_step = None
+                    else:
+                        processed = self._maybe_quantize_chunk(
+                            chunk, quantized_zero_rows
+                        )
+                        if processed is not chunk:
+                            chunk = None
+                        for sink in self._sinks:
+                            sink.write_chunk(processed)
+                        processed = None
+                        chunk = None
+                finally:
+                    # Drop local chunk references before releasing its payload
+                    # budget so the backing storage is eligible for GC first.
+                    processed = None
+                    chunk = None
+                    item = None
+                    if active_chunk_nbytes > 0:
+                        self._release_chunk_bytes(active_chunk_nbytes)
+                        active_chunk_nbytes = 0
+        except FeatureStoreUploadAborted:
+            _abort_active_sinks()
+            return
+        except BaseException as exc:
+            failed_step = current_step
+            _abort_active_sinks()
+            self._record_worker_error(failed_step, exc)
+        finally:
+            if self._feature_store_sink is not None:
+                # Worker exclusively closes the SDK writer so training and
+                # worker threads never touch the SDK handle concurrently.
+                try:
+                    self._feature_store_sink.close_writer(suppress_errors=False)
+                except BaseException as exc:
+                    self._record_close_error(exc)
 
     def maybe_dump(self, global_step: int, *, allow_dump: bool = True) -> DumpDecision:
         """Dump on the configured step or time interval and advance tracker state.
@@ -1448,7 +1517,7 @@ class DeltaEmbeddingDumper:
             This step's rank-uniform decision level; the caller drives the
             same-step dense export from ``DumpDecision.PAIRED``.
         """
-        self._check_feature_store_upload_error()
+        self.check_error()
         decision = self._dump_decision(global_step) if allow_dump else DumpDecision.NONE
         if decision != DumpDecision.NONE:
             self.dump(global_step)
@@ -1487,7 +1556,7 @@ class DeltaEmbeddingDumper:
         a step boundary can never split ranks. The per-step broadcast assumes
         lockstep stepping, i.e. streaming inputs for the timed cadence, and
         that no rank drops out mid-step: ``maybe_dump`` surfaces a rank-local
-        upload failure before entering it, so the failing rank raises while
+        background failure before entering it, so the failing rank raises while
         the others block here until the process group is torn down.
 
         Args:
@@ -1545,6 +1614,7 @@ class DeltaEmbeddingDumper:
             paired boundary that already exported. None when there is no
             positive step to publish.
         """
+        self.check_error()
         if global_step <= 0:
             logger.info("Skipping delta embedding dump at step %s.", global_step)
             return None
@@ -1572,59 +1642,42 @@ class DeltaEmbeddingDumper:
         torch.distributed.all_reduce(step_tensor, op=torch.distributed.ReduceOp.MAX)
         return int(step_tensor.item())
 
-    def dump(self, global_step: int) -> Optional[str]:
-        """Stream currently tracked sparse ids and embeddings to configured sinks.
+    def dump(self, global_step: int) -> None:
+        """Enqueue currently tracked sparse ids and embeddings for background dump.
+
+        Returning from ``dump`` means all chunks for ``global_step`` have been
+        snapshotted on CPU and submitted to the background worker; local files
+        or remote uploads complete asynchronously unless drained by ``close()``.
 
         Args:
             global_step: Current training step.
-
-        Returns:
-            Path to the dumped parquet file, or None if no local file was written.
         """
         global_step = int(global_step)
         if global_step <= 0:
             raise ValueError("delta embedding dump global_step must be > 0")
-        table_weights = self._collect_table_weights()
-        dynamic_modules = self._collect_dynamic_modules()
-        sink = self._active_sink()
-        # Start the sink before entering publish_lookup so any back-pressure
-        # wait does not hold RocksDB's publish I/O phase open.
-        sink.begin_step(global_step)
+        # Enforce step backpressure before consuming DeltaTracker/evicted state.
+        self._begin_step(global_step)
         try:
-            with (
-                self._rocksdb.io_phase("publish_lookup")
-                if self._rocksdb is not None
-                else nullcontext()
-            ):
-                num_rows = self._append_model_delta_rows(
-                    sink,
-                    global_step=global_step,
-                    table_weights=table_weights,
-                    dynamic_modules=dynamic_modules,
-                    dump_evicted_tombstones=self._dump_evicted_tombstones,
-                )
-        except BaseException:
-            sink.abort_step(global_step)
+            table_weights = self._collect_table_weights()
+            dynamic_modules = self._collect_dynamic_modules()
+            num_rows = self._append_model_delta_rows(
+                global_step=global_step,
+                table_weights=table_weights,
+                dynamic_modules=dynamic_modules,
+                dump_evicted_tombstones=self._dump_evicted_tombstones,
+            )
+            self._end_step(global_step)
+        except BaseException as exc:
+            self._fail_from_producer(exc)
             raise
-        output_path = sink.end_step(global_step, num_rows)
         if num_rows == 0:
-            if output_path is None:
-                logger.debug("No delta embedding rows to dump at step %s.", global_step)
-            else:
-                logger.debug(
-                    "Dumped empty delta embedding shard to %s at step %s.",
-                    output_path,
-                    global_step,
-                )
-        elif output_path is None:
+            logger.debug("Submitted empty delta embedding step %s.", global_step)
+        else:
             logger.debug(
-                "Submitted %s delta embedding rows for FeatureStore upload at step %s.",
+                "Submitted %s delta embedding rows at step %s.",
                 num_rows,
                 global_step,
             )
-        else:
-            logger.debug("Dumped %s delta embedding rows to %s.", num_rows, output_path)
-        return output_path
 
     def _output_path(self, global_step: int) -> str:
         if self._world_size == 1:
@@ -1643,7 +1696,6 @@ class DeltaEmbeddingDumper:
 
     def _append_model_delta_rows(
         self,
-        sink: DeltaChunkSink,
         global_step: int,
         table_weights: Dict[str, _TableWeight],
         dynamic_modules: Dict[str, nn.Module],
@@ -1661,7 +1713,6 @@ class DeltaEmbeddingDumper:
         collective is needed.
 
         Args:
-            sink: Streaming chunk sink receiving per-table ``RawDeltaChunk``s.
             global_step: Current training step.
             table_weights: Local weight shards keyed by table FQN.
             dynamic_modules: Dynamic embedding modules keyed by table FQN.
@@ -1670,7 +1721,7 @@ class DeltaEmbeddingDumper:
                 tracker rows are still visited so the buffers are drained.
 
         Returns:
-            Number of rows emitted.
+            Number of rows submitted.
         """
         num_rows = 0
         unique_rows_by_fqn = self._tracker.get_unique(_CONSUMER)
@@ -1687,7 +1738,6 @@ class DeltaEmbeddingDumper:
                     else torch.empty(0, dtype=torch.int64, device="cuda")
                 )
                 num_rows += self._append_dynamic_rows(
-                    sink,
                     global_step=global_step,
                     fqn=fqn,
                     dynamic_module=dynamic_module,
@@ -1713,8 +1763,7 @@ class DeltaEmbeddingDumper:
                 embeddings, key_ids = self._lookup_embeddings(
                     fqn, batch_ids, table_weights
                 )
-                num_rows += self._emit_table_chunk(
-                    sink,
+                num_rows += self._enqueue_table_chunk(
                     global_step=global_step,
                     feature_name=feature_name,
                     table_fqn=fqn,
@@ -1843,7 +1892,6 @@ class DeltaEmbeddingDumper:
 
     def _append_dynamic_rows(
         self,
-        sink: DeltaChunkSink,
         global_step: int,
         fqn: str,
         dynamic_module: nn.Module,
@@ -1860,7 +1908,6 @@ class DeltaEmbeddingDumper:
         evicted keys. Skip other misses and report their count.
 
         Args:
-            sink: Streaming chunk sink receiving per-table ``RawDeltaChunk``s.
             global_step: Current training step.
             fqn: Dynamic table FQN.
             dynamic_module: Dynamic embedding module hosting the table.
@@ -1869,12 +1916,17 @@ class DeltaEmbeddingDumper:
                 keys and publish tombstones for the missing ones.
 
         Returns:
-            Number of rows emitted.
+            Number of rows submitted.
         """
         table_name = fqn.rsplit(".", maxsplit=1)[-1]
         table_id = cast(List[str], dynamic_module.table_names).index(table_name)
-        # pyre-ignore [29]
-        emb_dim = dynamic_module._dynamicemb_options[table_id].dim
+        options = cast(List[Any], dynamic_module._dynamicemb_options)
+        emb_dim = int(options[table_id].dim)
+        # BatchedDynamicEmbeddingTablesV2 allocates padded temporary lookup
+        # buffers at width max_D across all tables in the module (both GPU
+        # load_to_padded and RocksDBStorage.find), so bound chunk rows by the
+        # module's actual padded allocation width.
+        alloc_dim = max(emb_dim, max(int(opt.dim) for opt in options))
         ids = tracker_ids.to(dtype=torch.int64)
         evicted_ids: Optional[torch.Tensor] = None
         if dump_evicted_tombstones:
@@ -1884,14 +1936,22 @@ class DeltaEmbeddingDumper:
                 ids = torch.cat([ids.cpu(), evicted_ids])
         ids = ids.unique(sorted=True)
         feature_name = _feature_name(self._tracker.fqn_to_feature_names.get(fqn, []))
-        chunk_rows = _chunk_rows_for_dim(emb_dim, _FIND_BATCH_ROWS)
+        chunk_rows = _chunk_rows_for_dim(alloc_dim, _FIND_BATCH_ROWS)
         num_rows = 0
         num_never_admitted = 0
         for start in range(0, ids.numel(), chunk_rows):
             batch_ids = ids[start : start + chunk_rows].to(tracker_ids.device)
-            hit_chunks, missing_ids = lookup_embeddings_for_publish(
-                dynamic_module, batch_ids, table_id
-            )
+            # Keep publish_lookup strictly around the DynamicEmb/RocksDB lookup
+            # so queue backpressure waits never hold RocksDB's publish I/O
+            # phase open (microbenchmarked at ~0.7-3.6 ms over 564 chunks).
+            with (
+                self._rocksdb.io_phase("publish_lookup")
+                if self._rocksdb is not None
+                else nullcontext()
+            ):
+                hit_chunks, missing_ids = lookup_embeddings_for_publish(
+                    dynamic_module, batch_ids, table_id
+                )
             if evicted_ids is not None:
                 positions = torch.searchsorted(evicted_ids, missing_ids).clamp_max(
                     evicted_ids.numel() - 1
@@ -1903,8 +1963,7 @@ class DeltaEmbeddingDumper:
                 tombstone_ids = missing_ids.new_empty(0)
                 num_never_admitted += missing_ids.numel()
             for hit_ids, values_cpu in hit_chunks:
-                num_rows += self._emit_table_chunk(
-                    sink,
+                num_rows += self._enqueue_table_chunk(
                     global_step=global_step,
                     feature_name=feature_name,
                     table_fqn=fqn,
@@ -1913,7 +1972,6 @@ class DeltaEmbeddingDumper:
                     source="model_delta_tracker",
                 )
             num_rows += self._append_tombstone_chunks(
-                sink,
                 global_step=global_step,
                 fqn=fqn,
                 tombstone_ids=tombstone_ids,
@@ -1940,29 +1998,25 @@ class DeltaEmbeddingDumper:
 
     def _append_tombstone_chunks(
         self,
-        sink: DeltaChunkSink,
         global_step: int,
         fqn: str,
         tombstone_ids: torch.Tensor,
         emb_dim: int,
     ) -> int:
-        """Emit zero-row tombstones for evicted keys in bounded chunks.
+        """Enqueue zero-row FP32 tombstones for evicted keys in bounded chunks.
 
-        One zero buffer backs every chunk: each emitted ``RawDeltaChunk`` holds
-        a zero-copy row-slice view of this storage, so retained tombstone zeros
-        stay one chunk-sized buffer regardless of eviction volume. Under INT8
-        quantization the zero buffer is quantized once up front and shared the
-        same way.
+        One read-only FP32 zero buffer backs every chunk in this drain so large
+        evictions never materialize one giant zero matrix; INT8 quantization is
+        deferred to the shared background worker.
 
         Args:
-            sink: Streaming chunk sink receiving per-table ``RawDeltaChunk``s.
             global_step: Current training step.
             fqn: Dynamic table FQN.
             tombstone_ids: Evicted key ids to tombstone.
             emb_dim: The table's embedding dimension.
 
         Returns:
-            Number of tombstone rows emitted.
+            Number of tombstone rows submitted.
         """
         if tombstone_ids.numel() == 0:
             return 0
@@ -1972,25 +2026,25 @@ class DeltaEmbeddingDumper:
             tombstone_ids.numel(),
         )
         zero_rows = np.zeros((chunk_rows, emb_dim), dtype=np.float32)
-        pre_quantized = False
-        if self._quant_type == DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8:
-            zero_rows = quantize_delta_embeddings(zero_rows, feature_name, fqn)
-            pre_quantized = True
+        zero_rows.setflags(write=False)
         tombstone_ids_np = np.ascontiguousarray(
             tombstone_ids.detach().cpu().to(torch.int64).numpy()
         )
         num_rows = 0
         for start in range(0, tombstone_ids_np.shape[0], chunk_rows):
             key_chunk = tombstone_ids_np[start : start + chunk_rows]
-            chunk = RawDeltaChunk(
+            if tombstone_ids_np.shape[0] > chunk_rows:
+                # Copy slices on multi-chunk evictions so completed chunks can
+                # release their key memory independently.
+                key_chunk = key_chunk.copy()
+            chunk = DeltaChunk(
                 feature_name=feature_name,
                 table_fqn=fqn,
                 source="dynamicemb_evicted",
                 key_ids=key_chunk,
                 embeddings=zero_rows[: key_chunk.shape[0]],
-                pre_quantized=pre_quantized,
             )
-            sink.emit_chunk(global_step, chunk)
+            self._enqueue_chunk(global_step, chunk)
             num_rows += chunk.num_rows
         return num_rows
 
@@ -2072,22 +2126,31 @@ class DeltaEmbeddingDumper:
                     modules[table_fqn] = dynamic_module
         return modules
 
-    def _emit_table_chunk(
+    def _enqueue_table_chunk(
         self,
-        sink: DeltaChunkSink,
         global_step: int,
         feature_name: str,
         table_fqn: str,
         key_ids: torch.Tensor,
         embeddings: torch.Tensor,
         source: str,
-        pre_quantized: bool = False,
     ) -> int:
+        # Lookup tiers return either independent CPU buffers or (on RocksDB
+        # when emb_dim < max_D) a non-contiguous slice of a wider padded block;
+        # .contiguous() stays zero-copy for tight owned CPU tensors and compacts
+        # wider slices so the oversized backing allocation is freed immediately.
         key_ids_cpu = key_ids.detach().cpu().to(torch.int64).contiguous()
-        if pre_quantized:
-            embeddings_cpu = embeddings.detach().cpu().contiguous()
-        else:
-            embeddings_cpu = embeddings.detach().cpu().to(torch.float32).contiguous()
+        if (
+            key_ids_cpu.untyped_storage().nbytes()
+            > key_ids_cpu.numel() * key_ids_cpu.element_size()
+        ):
+            key_ids_cpu = key_ids_cpu.clone()
+        embeddings_cpu = embeddings.detach().cpu().to(torch.float32).contiguous()
+        if (
+            embeddings_cpu.untyped_storage().nbytes()
+            > embeddings_cpu.numel() * embeddings_cpu.element_size()
+        ):
+            embeddings_cpu = embeddings_cpu.clone()
         if embeddings_cpu.dim() != 2:
             raise ValueError(
                 "delta embedding dump expects a 2-D embedding tensor, "
@@ -2101,13 +2164,12 @@ class DeltaEmbeddingDumper:
                 "delta embedding dump key ids and embeddings row count mismatch: "
                 f"key_ids={num_rows}, embeddings={embeddings_cpu.size(0)}."
             )
-        chunk = RawDeltaChunk(
+        chunk = DeltaChunk(
             feature_name=feature_name,
             table_fqn=table_fqn,
             source=source,
             key_ids=key_ids_cpu.numpy(),
             embeddings=embeddings_cpu.numpy(),
-            pre_quantized=pre_quantized,
         )
-        sink.emit_chunk(global_step, chunk)
+        self._enqueue_chunk(global_step, chunk)
         return num_rows
