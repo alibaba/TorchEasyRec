@@ -29,6 +29,7 @@ from torch.amp import GradScaler
 from torch.distributed._shard.sharded_tensor import ShardedTensor
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from torchrec.distributed.types import PipelineType
 from torchrec.optim.apply_optimizer_in_backward import (
     apply_optimizer_in_backward,  # NOQA
 )
@@ -94,6 +95,8 @@ from tzrec.utils import (
 from tzrec.utils.delta_embedding_dump import DeltaEmbeddingDumper, DumpDecision
 from tzrec.utils.dist_util import (
     PredictPipelineSparseDist,
+    PrefetchTrainPipelineSparseDist,
+    TrainPipelineSparseDist,
     create_train_pipeline,
     init_process_group,
 )
@@ -224,6 +227,7 @@ def _evaluate(
     eval_summary_writer: Optional[SummaryWriter] = None,
     global_epoch: Optional[int] = None,
     check_all_workers_data_status: bool = False,
+    detach_pipeline: bool = False,
 ) -> Dict[str, torch.Tensor]:
     """Evaluate the model."""
     is_rank_zero = int(os.environ.get("RANK", 0)) == 0
@@ -268,6 +272,8 @@ def _evaluate(
         if plogger is not None:
             plogger.log(i_step)
 
+    if detach_pipeline and isinstance(pipeline, TrainPipelineSparseDist):
+        pipeline.detach()
     metric_result = _model.compute_metric()
 
     if is_rank_zero:
@@ -560,7 +566,11 @@ def _train_and_evaluate(
                 if eval_dense_ema is not None
                 else nullcontext()
             )
-            with tracking_context, ema_context:
+            prefetch = isinstance(pipeline, PrefetchTrainPipelineSparseDist)
+            scheduling_context = (
+                pipeline.pause_for_eval() if prefetch else nullcontext()
+            )
+            with tracking_context, ema_context, scheduling_context:
                 _evaluate(
                     model,
                     eval_dataloader,
@@ -569,9 +579,10 @@ def _train_and_evaluate(
                     global_step=step,
                     eval_summary_writer=eval_summary_writer,
                     global_epoch=epoch,
+                    detach_pipeline=prefetch,
                     check_all_workers_data_status=check_all_workers_data_status,
                 )
-            model.train()
+                model.train()
 
     # In-process online dense export: rank zero builds the serving graph once
     # here and hot-swaps gathered weights per delta-dump trigger; independent
@@ -608,6 +619,7 @@ def _train_and_evaluate(
 
     # this rank's last consumed event-time, reused by the epoch / final saves
     data_timestamp = -1.0
+    pipeline = None
     try:
         for i_epoch in epoch_iter:
             pipeline = create_train_pipeline(
@@ -727,6 +739,8 @@ def _train_and_evaluate(
                 if prof is not None:
                     prof.step()
 
+            if isinstance(pipeline, PrefetchTrainPipelineSparseDist):
+                pipeline.finish()
             if handed_over:
                 break
 
@@ -810,6 +824,8 @@ def _train_and_evaluate(
             else None
         )
     finally:
+        if isinstance(pipeline, PrefetchTrainPipelineSparseDist):
+            pipeline.finish()
         online_dense_exporter.close()
 
 
@@ -856,6 +872,15 @@ def train_and_evaluate(
         edit_config_json = json.loads(edit_config_json)
         config_util.edit_config(pipeline_config, edit_config_json)
 
+    pipeline_types = {
+        "DEFAULT": PipelineType.NONE,
+        "PREFETCH_SPARSE_DIST": PipelineType.TRAIN_PREFETCH_SPARSE_DIST,
+    }
+    if train_config.pipeline_type not in pipeline_types:
+        raise ValueError(
+            f"Unknown train_config.pipeline_type {train_config.pipeline_type!r}. "
+            f"Expected one of {', '.join(pipeline_types)}."
+        )
     device, backend = init_process_group()
     is_rank_zero = int(os.environ.get("RANK", 0)) == 0
     is_local_rank_zero = int(os.environ.get("LOCAL_RANK", 0)) == 0
@@ -991,6 +1016,11 @@ def train_and_evaluate(
             # pyre-ignore [16]
             batch_size=train_dataloader.dataset.sampled_batch_size,
             checkpoint_path=ckpt_path,
+            pipeline_type=(
+                pipeline_types[train_config.pipeline_type]
+                if device.type == "cuda"
+                else PipelineType.NONE
+            ),
         )
         dense_optim_cls, dense_optim_kwargs = optimizer_builder.create_dense_optimizer(
             train_config.dense_optimizer
