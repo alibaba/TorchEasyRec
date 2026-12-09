@@ -1632,12 +1632,14 @@ class StreamingDCPWriterTest(unittest.TestCase):
         )
 
         ckpt_dir = os.path.join(self.test_dir, "cuda_model")
-        # 32 x 16 MiB = 512 MiB on GPU.
+        # 16 x 36 MiB = 576 MiB on GPU; >32 MiB stays above glibc's max dynamic
+        # M_MMAP_THRESHOLD so freed CPU copies munmap immediately instead of
+        # fragmenting the brk heap after earlier tests in the same process.
         state_dict = {
             f"t_{i}": torch.full(
-                (4 * 1024 * 1024,), float(i), dtype=torch.float32, device="cuda"
+                (9 * 1024 * 1024,), float(i), dtype=torch.float32, device="cuda"
             )
-            for i in range(32)
+            for i in range(16)
         }
         torch.cuda.synchronize()
 
@@ -1805,11 +1807,12 @@ class StreamingDCPWriterTest(unittest.TestCase):
             no_dist=True,
         )
 
-        # Single 512 MiB FBGEMM UVM table (2,097,152 x 64 float32).
-        num_rows = 2 * 1024 * 1024
+        # Single 576 MiB FBGEMM UVM table split into 16 x 36 MiB chunks (>32 MiB
+        # stays above glibc's max dynamic M_MMAP_THRESHOLD).
         dim = 64
-        chunk_bytes = 32 * 1024 * 1024
+        chunk_bytes = 36 * 1024 * 1024
         rows_per_chunk = chunk_bytes // (dim * 4)
+        num_rows = 16 * rows_per_chunk
         emb_op: Any = SplitTableBatchedEmbeddingBagsCodegen(
             embedding_specs=[
                 (num_rows, dim, EmbeddingLocation.MANAGED, ComputeDevice.CUDA)
@@ -1817,7 +1820,7 @@ class StreamingDCPWriterTest(unittest.TestCase):
             device=torch.device("cuda:0"),
         )
         uvm_weight = emb_op.split_embedding_weights()[0]
-        # Populate chunk-by-chunk so test setup does not allocate a 512 MiB buffer.
+        # Populate chunk-by-chunk so test setup does not allocate a 576 MiB buffer.
         for chunk_idx in range(num_rows // rows_per_chunk):
             start = chunk_idx * rows_per_chunk
             uvm_weight.narrow(0, start, rows_per_chunk).fill_(float(chunk_idx + 1))
@@ -1850,7 +1853,7 @@ class StreamingDCPWriterTest(unittest.TestCase):
         self.assertLess(after_save["RssShmem"] - before_save["RssShmem"], 16.0)
         self.assertLess(after_save["VmHWM"] - before_save["VmHWM"], 192.0)
 
-        # Zero in place and verify chunked restore also stays well below 512 MiB.
+        # Zero in place and verify chunked restore also stays well below 576 MiB.
         uvm_weight.zero_()
         torch.cuda.synchronize()
         gc.collect()
