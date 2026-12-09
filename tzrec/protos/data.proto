@@ -176,14 +176,11 @@ message DataConfig {
     // main ranks log cumulative offset progress every log_step_count_steps
     optional uint32 kafka_log_every_n_messages = 32 [default = 0];
 
-    // group training samples into full batches by batch_group_field
-    optional bool enable_batch_group = 33 [default = false];
-
-    // grouping column, declared in label_fields; only used during training
-    optional string batch_group_field = 34;
+    // non-empty column name enables homogeneous group batches during training
+    optional string batch_group_field = 33;
 
     // maximum number of distinct group buckets per worker
-    optional uint32 max_batch_groups = 35 [default = 16];
+    optional uint32 max_batch_groups = 34 [default = 16];
 
     // negative sampler
     oneof sampler {

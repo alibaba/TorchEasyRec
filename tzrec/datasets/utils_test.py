@@ -32,7 +32,6 @@ from tzrec.datasets.utils import (
     calc_remaining_intervals,
     calc_slice_intervals,
     combine_negs_to_candidate_sequence,
-    expand_tdm_sample,
     get_input_fields_proto,
     plan_rank_worker_intervals,
 )
@@ -46,8 +45,18 @@ from tzrec.utils.test_util import (
 
 
 class DatasetUtilsTest(unittest.TestCase):
-    def test_group_batch_buffer(self):
-        buffer = GroupBatchBuffer(4, "group", max_groups=2)
+    @parameterized.expand(
+        [
+            (False, 0, [10, 20]),
+            (False, 1, [10, 20]),
+            (False, 2, [10]),
+            (False, 4, []),
+            (True, 0, []),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_group_batch_buffer(self, drop_remainder, min_batch_size, tail_groups):
+        buffer = GroupBatchBuffer(4, "group", 2, drop_remainder, min_batch_size)
         source = pa.record_batch(
             {
                 "group": [10, 10, 20, 10, 20, 20, 10, 20, 20],
@@ -75,25 +84,36 @@ class DatasetUtilsTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "max_batch_groups=2"):
             list(buffer.add({"group": pa.array([30])}))
+        chunk = source.slice(0, 1)
+        for _ in range(2):
+            self.assertEqual(
+                list(buffer.add(dict(zip(chunk.schema.names, chunk.columns)))), []
+            )
+        tails = list(buffer.flush())
+        for batch, group in zip(tails, tail_groups):
+            rows = [0, 0] if group == 10 else [8]
+            self.assertTrue(pa.record_batch(batch).equals(source.take(pa.array(rows))))
+        self.assertEqual(len(tails), len(tail_groups))
+        self.assertEqual((buffer._buckets, buffer._counts), ({}, {}))
+        self.assertEqual(list(buffer.flush()), [])
+        for dtype, value in [(pa.int32(), 2**31 - 1), (pa.uint64(), 2**63 - 1)]:
+            data = {"group": pa.array([value] * 4, type=dtype)}
+            self.assertEqual(list(buffer.add(data)), [data])
 
-    def test_expand_tdm_sample_batch_group(self):
-        data = {
-            name: pa.array(values)
-            for name, values in dict(
-                item=[1, 2], user=[3, 4], group=[10, 20], label=[1, 0]
-            ).items()
-        }
-        result = expand_tdm_sample(
-            data,
-            {"item": pa.array([5, 6, 7, 8])},
-            {"item": pa.array([9, 10])},
-            data_pb2.DataConfig(
-                label_fields=["label", "group"], batch_group_field="group"
-            ),
-        )
-        self.assertEqual(result["group"].to_pylist(), [10, 20, 10, 10, 20, 20, 10, 20])
-        self.assertEqual(result["user"].to_pylist(), [3, 4, 3, 3, 4, 4, 3, 4])
-        self.assertEqual(result["label"].to_pylist(), [1, 0, 1, 1, 1, 1, 0, 0])
+    @parameterized.expand(
+        [
+            ({}, "missing"),
+            ({"group": pa.array(["10"])}, "integer"),
+            ({"group": pa.array([10.0])}, "integer"),
+            ({"group": pa.array([True])}, "integer"),
+            ({"group": pa.array([10, None])}, "non-null"),
+            ({"group": pa.array([2**63], type=pa.uint64())}, "int64"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_group_batch_buffer_invalid_ids(self, data, error):
+        with self.assertRaisesRegex(ValueError, f"batch_group_field 'group'.*{error}"):
+            list(GroupBatchBuffer(4, "group").add(data))
 
     @staticmethod
     def _rank_batches(

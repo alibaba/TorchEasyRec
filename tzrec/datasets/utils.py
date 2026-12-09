@@ -36,6 +36,7 @@ C_NEG_SAMPLE_MASK = "__NEG_SAMPLE_MASK__"
 
 HARD_NEG_INDICES = "hard_neg_indices"
 CAND_POS_LENGTHS = "cand_pos_lengths"
+BATCH_GROUP_ID = "batch_group_id"
 
 # Checkpoint metadata column names injected into RecordBatch
 CKPT_SOURCE_ID = "__ckpt_source_id__"  # string column for checkpoint source identifier
@@ -383,20 +384,29 @@ class SequenceDenseData(ParsedData):
 
 
 class GroupBatchBuffer:
-    """Accumulate rows by group and emit only full homogeneous batches.
-
-    Unfull buckets remain buffered and are discarded when the buffer is released.
+    """Accumulate homogeneous batches and apply tail limits at the end of a pass.
 
     Args:
         batch_size: Number of rows in each emitted batch.
         group_field: Column used to group rows.
         max_groups: Maximum number of distinct groups per buffer.
+        drop_remainder: Whether to discard all incomplete group batches.
+        min_batch_size: Minimum number of rows in an emitted tail batch.
     """
 
-    def __init__(self, batch_size: int, group_field: str, max_groups: int = 16) -> None:
+    def __init__(
+        self,
+        batch_size: int,
+        group_field: str,
+        max_groups: int = 16,
+        drop_remainder: bool = False,
+        min_batch_size: int = 0,
+    ) -> None:
         self._batch_size = batch_size
         self._group_field = group_field
         self._max_groups = max_groups
+        self._drop_remainder = drop_remainder
+        self._min_batch_size = min_batch_size
         self._buckets: Dict[Any, List[pa.RecordBatch]] = {}
         self._counts: Dict[Any, int] = {}
 
@@ -410,9 +420,25 @@ class GroupBatchBuffer:
             Homogeneous batches with exactly batch_size rows and combined chunks.
 
         Raises:
-            ValueError: If a new group would exceed max_groups.
+            ValueError: If group IDs are missing, null, non-integer, outside int64,
+                or a new group would exceed max_groups.
         """
+        if self._group_field not in input_data:
+            raise ValueError(f"batch_group_field {self._group_field!r} is missing.")
         batch = pa.record_batch(input_data)
+        group_col = batch[self._group_field]
+        if not pa.types.is_integer(group_col.type) or group_col.null_count:
+            raise ValueError(
+                f"batch_group_field {self._group_field!r} "
+                "must contain non-null integer IDs."
+            )
+        if pa.types.is_uint64(group_col.type):
+            try:
+                pc.cast(group_col, pa.int64())
+            except pa.ArrowInvalid as error:
+                raise ValueError(
+                    f"batch_group_field {self._group_field!r} must fit int64."
+                ) from error
         encoded = pc.dictionary_encode(batch[self._group_field])
         keys = encoded.dictionary.to_pylist()
         if len(keys) <= 1:
@@ -452,6 +478,24 @@ class GroupBatchBuffer:
                             full_batch.column_names, full_batch.columns
                         )
                     }
+
+    def flush(self) -> Iterator[Dict[str, pa.Array]]:
+        """Yield eligible group remainders and clear the buffer for the next pass.
+
+        Yields:
+            Homogeneous tail batches satisfying drop_remainder and min_batch_size.
+        """
+        for key, batches in self._buckets.items():
+            if not self._drop_remainder and self._counts[key] >= max(
+                self._min_batch_size, 1
+            ):
+                table = pa.Table.from_batches(batches)
+                yield {
+                    name: column.combine_chunks()
+                    for name, column in zip(table.column_names, table.columns)
+                }
+        self._buckets.clear()
+        self._counts.clear()
 
 
 class RecordBatchTensor:
@@ -702,12 +746,9 @@ def expand_tdm_sample(
 
     Mutates ``input_data`` in place and returns it.
     """
-    batch_size = len(next(iter(input_data.values())))
     item_fea_names = pos_sampled.keys()
     all_fea_names = input_data.keys()
-    label_fields = set(data_config.label_fields) - (
-        {data_config.batch_group_field} if data_config.batch_group_field else set()
-    )
+    label_fields = set(data_config.label_fields)
     user_fea_names = all_fea_names - item_fea_names - label_fields
 
     for item_fea_name in item_fea_names:
@@ -720,6 +761,7 @@ def expand_tdm_sample(
         )
 
     # In the sampling results, the sampled outcomes for each item are contiguous.
+    batch_size = len(input_data[list(label_fields)[0]])
     num_pos_sampled = len(pos_sampled[list(item_fea_names)[0]])
     num_neg_sampled = len(neg_sampled[list(item_fea_names)[0]])
     user_pos_index = np.repeat(np.arange(batch_size), num_pos_sampled // batch_size)

@@ -1112,10 +1112,9 @@ def train_and_evaluate(
             if delta_embedding_dumper is not None:
                 delta_embedding_dumper.start()
             # NOTE: Cost-based or grouped batches can leave ranks with unequal steps.
-            check_all_workers_data_status = (
-                data_config.HasField("batch_cost_size")
-                or data_config.enable_batch_group
-            )
+            check_all_workers_data_status = data_config.HasField(
+                "batch_cost_size"
+            ) or bool(data_config.batch_group_field)
             _train_and_evaluate(
                 model,
                 optimizer,

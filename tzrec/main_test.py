@@ -341,7 +341,7 @@ class MainTest(unittest.TestCase):
         [
             (DataConfig(), False),
             (DataConfig(batch_cost_size=8), True),
-            (DataConfig(enable_batch_group=True), True),
+            (DataConfig(batch_group_field="group"), True),
         ],
         name_func=parameterized_name_func,
     )

@@ -20,6 +20,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import numpy as np
 import pyarrow as pa
+import torch
 from graphlearn.python.nn.pytorch.data import utils
 from parameterized import param, parameterized
 from pyarrow import parquet
@@ -29,6 +30,7 @@ from tzrec.constant import Mode
 from tzrec.datasets.dataset import BaseDataset, BaseReader, create_dataloader
 from tzrec.datasets.utils import (
     BASE_DATA_GROUP,
+    BATCH_GROUP_ID,
     CAND_POS_LENGTHS,
     DATA_TIMESTAMP,
     HARD_NEG_INDICES,
@@ -207,39 +209,59 @@ class DatasetTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("batch_group_field", ""),
-            ("batch_group_field", "raw_c"),
-            ("max_batch_groups", 0),
-            ("batch_cost_size", 8),
+            ("group", "batch_group_field", "  "),
+            ("group", "max_batch_groups", 0),
+            ("group", "batch_cost_size", 8),
+            ("group", "min_batch_size", 5),
+            ("", "min_batch_size", 5),
         ],
         name_func=parameterized_name_func,
     )
-    def test_batch_group_config_validation(self, field, value):
+    def test_batch_group_config_validation(self, group_field, field, value):
         config = data_pb2.DataConfig(
-            enable_batch_group=True, batch_group_field="label", label_fields=["label"]
+            batch_size=4,
+            batch_group_field=group_field,
+            dataset_type=data_pb2.ParquetDataset,
         )
         setattr(config, field, value)
         with self.assertRaisesRegex(ValueError, field):
-            create_dataloader(config, [], "", mode=Mode.TRAIN)
+            create_dataloader(config, raw_c_features(), "", mode=Mode.TRAIN)
 
     @parameterized.expand(
         [
-            (Mode.TRAIN, True, "BATCH", [4, 4]),
-            (Mode.TRAIN, True, "SAMPLE_WINDOW", [4, 4]),
-            (Mode.TRAIN, False, "BATCH", [4, 4]),
-            (Mode.EVAL, True, "BATCH", [4, 4, 1]),
-            (Mode.PREDICT, True, "BATCH", [4, 4, 1]),
-            (Mode.TRAIN, True, "BATCH", [4, 4, 4], 2),
+            (Mode.TRAIN, "group", "BATCH", [4, 4]),
+            (Mode.TRAIN, "label", "BATCH", [4, 4]),
+            (Mode.TRAIN, "group", "SAMPLE_WINDOW", [4, 4]),
+            (Mode.TRAIN, "", "BATCH", [4, 4]),
+            (Mode.EVAL, "group", "BATCH", [4, 4, 1]),
+            (Mode.PREDICT, "group", "BATCH", [4, 4, 1]),
+            (Mode.TRAIN, "group", "BATCH", [4, 4, 4], 2),
+            (Mode.TRAIN, "group", "BATCH", [4, 4, 1], 0, False, 0),
+            (Mode.TRAIN, "group", "BATCH", [4, 4], 0, False, 2),
         ],
         name_func=parameterized_name_func,
     )
-    def test_batch_group(self, mode, enabled, shuffle_mode, sizes, num_workers=0):
+    def test_batch_group(
+        self,
+        mode,
+        group_field,
+        shuffle_mode,
+        sizes,
+        num_workers=0,
+        drop_remainder=True,
+        min_batch_size=4,
+    ):
         test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, test_dir)
         group_ids = [10, 20, 10, 20, 10, 20, 20, 20, 10] * max(num_workers, 1)
         data = {"raw_c": list(range(len(group_ids)))}
+        active = mode == Mode.TRAIN and bool(group_field)
+        if active and group_field == "group":
+            data["group"] = group_ids
         if mode != Mode.PREDICT:
-            data["label"] = group_ids
+            data["label"] = (
+                group_ids if group_field == "label" else [i % 2 for i in data["raw_c"]]
+            )
         path = os.path.join(test_dir, "data.parquet")
         parquet.write_table(pa.table(data), path)
         config = sample_data_config(
@@ -247,14 +269,12 @@ class DatasetTest(unittest.TestCase):
             shuffle_mode,
             num_workers,
             batch_size=4,
-            enable_batch_group=enabled,
-            batch_group_field="label",
-            drop_remainder=True,
-            min_batch_size=4,
+            batch_group_field=group_field,
+            drop_remainder=drop_remainder,
+            min_batch_size=min_batch_size,
             shuffle=shuffle_mode != "BATCH",
         )
         loader = create_dataloader(config, raw_c_features(), path, mode=mode)
-        active = mode == Mode.TRAIN and enabled
         if active:
             self.assertFalse(loader.dataset._reader._drop_remainder)
             self.assertEqual(loader.dataset._reader._min_batch_size, 0)
@@ -274,10 +294,16 @@ class DatasetTest(unittest.TestCase):
                     self.assertEqual(batch.labels, {})
                 else:
                     self.assertEqual(
-                        batch.labels["label"].tolist(), [group_ids[i] for i in rows]
+                        batch.labels["label"].tolist(), [data["label"][i] for i in rows]
                     )
-                    if active:
-                        self.assertEqual(len(set(batch.labels["label"].tolist())), 1)
+                if active:
+                    group_id = batch.additional_infos[BATCH_GROUP_ID]
+                    self.assertEqual(
+                        (group_id.shape, group_id.dtype), ((), torch.int64)
+                    )
+                    self.assertEqual({group_ids[i] for i in rows}, {group_id.item()})
+                else:
+                    self.assertNotIn(BATCH_GROUP_ID, batch.additional_infos)
             self.assertEqual([len(b.to_dict()["raw_c.values"]) for b in batches], sizes)
             if active:
                 self.assertIn(8, seen)

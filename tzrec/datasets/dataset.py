@@ -13,11 +13,13 @@ import copy
 import random
 import weakref
 from collections import OrderedDict
+from itertools import chain
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import torch
 from torch import distributed as dist
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
@@ -31,6 +33,7 @@ from tzrec.datasets.sample_shuffle import (
 )
 from tzrec.datasets.sampler import BaseSampler, TDMSampler
 from tzrec.datasets.utils import (
+    BATCH_GROUP_ID,
     C_NEG_SAMPLE_MASK,
     C_SAMPLE_MASK,
     CAND_POS_LENGTHS,
@@ -224,17 +227,24 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         else:
             self._batch_size = data_config.batch_size
         # only training drops tail batches; eval and predict keep every row
-        self._enable_batch_group = (
-            self._mode == Mode.TRAIN and data_config.enable_batch_group
+        self._enable_batch_group = self._mode == Mode.TRAIN and bool(
+            data_config.batch_group_field
         )
+        if self._enable_batch_group:
+            self._batch_group_field_selected = (
+                self._selected_input_names is None
+                or data_config.batch_group_field in self._selected_input_names
+            )
+            if self._selected_input_names is not None:
+                self._selected_input_names.add(data_config.batch_group_field)
+        if mode == Mode.TRAIN and data_config.min_batch_size > self._batch_size:
+            raise ValueError(
+                f"data_config.min_batch_size[{data_config.min_batch_size}] must not "
+                f"exceed the batch size[{self._batch_size}]."
+            )
         if mode == Mode.TRAIN and not self._enable_batch_group:
             self._drop_remainder = data_config.drop_remainder
             self._min_batch_size = data_config.min_batch_size
-            if self._min_batch_size > self._batch_size:
-                raise ValueError(
-                    f"data_config.min_batch_size[{self._min_batch_size}] must not "
-                    f"exceed the batch size[{self._batch_size}]."
-                )
         else:
             self._drop_remainder = False
             self._min_batch_size = 0
@@ -364,11 +374,16 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 self._batch_size,
                 self._data_config.batch_group_field,
                 self._data_config.max_batch_groups,
+                drop_remainder=self._data_config.drop_remainder,
+                min_batch_size=self._data_config.min_batch_size,
             )
-            raw_batches = (
-                grouped_batch
-                for raw_batch in raw_batches
-                for grouped_batch in group_buffer.add(raw_batch)
+            raw_batches = chain(
+                (
+                    grouped_batch
+                    for raw_batch in raw_batches
+                    for grouped_batch in group_buffer.add(raw_batch)
+                ),
+                group_buffer.flush(),
             )
         for input_data in raw_batches:
             yield self._build_batch(input_data)
@@ -385,6 +400,14 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         Returns:
             an instance of Batch.
         """
+        group_col = None
+        if self._enable_batch_group:
+            group_field = self._data_config.batch_group_field
+            group_col = (
+                input_data[group_field]
+                if self._batch_group_field_selected
+                else input_data.pop(group_field)
+            )
         # Extract checkpoint info if present
         checkpoint_info = None
         if CKPT_SOURCE_ID in input_data and CKPT_ROW_IDX in input_data:
@@ -448,6 +471,11 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 batch.reserves = RecordBatchTensor(pa.record_batch(reserved_data))
         else:
             batch = self._data_parser.to_batch(output_data)
+
+        if group_col is not None:
+            batch.additional_infos[BATCH_GROUP_ID] = torch.tensor(
+                int(group_col[0].as_py()), dtype=torch.int64
+            )
 
         if self._prompt_assembler is not None and self._compiled_prompt is not None:
             if self._mode != Mode.PREDICT:
@@ -929,19 +957,14 @@ def create_dataloader(
     Return:
         dataloader (dataloader): a DataLoader.
     """
-    if mode == Mode.TRAIN and data_config.enable_batch_group:
-        if (
-            not data_config.batch_group_field
-            or data_config.batch_group_field not in data_config.label_fields
-        ):
-            raise ValueError(
-                "batch_group_field must be non-empty and declared in label_fields."
-            )
+    if mode == Mode.TRAIN and data_config.batch_group_field:
+        if not data_config.batch_group_field.strip():
+            raise ValueError("batch_group_field must not contain only whitespace.")
         if data_config.max_batch_groups <= 0:
             raise ValueError("max_batch_groups must be greater than 0.")
         if data_config.batch_cost_size != 0:
             raise ValueError(
-                "enable_batch_group cannot be combined with batch_cost_size."
+                "batch_group_field cannot be combined with batch_cost_size."
             )
     if data_config.shuffle_mode not in ("BATCH", "SAMPLE_WINDOW", "SAMPLE_ROLLING"):
         raise ValueError(
