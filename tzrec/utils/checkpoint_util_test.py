@@ -10,12 +10,15 @@
 # limitations under the License.
 
 
+import gc
 import json
 import multiprocessing as mp
 import os
 import shutil
 import tempfile
 import unittest
+import weakref
+from typing import Any
 from unittest import mock
 
 import torch
@@ -23,7 +26,12 @@ import torch.distributed as dist
 import torchrec
 from parameterized import param, parameterized
 from torch import nn
-from torch.distributed.checkpoint import save
+from torch.distributed.checkpoint import (
+    FileSystemReader,
+    TensorStorageMetadata,
+    load,
+    save,
+)
 from torchrec import EmbeddingBagCollection
 from torchrec.distributed.model_parallel import (
     DistributedModelParallel,
@@ -45,7 +53,7 @@ from tzrec.optim.lr_scheduler import (
 )
 from tzrec.protos.export_pb2 import ExportConfig
 from tzrec.utils import checkpoint_util, filesystem_util, misc_util
-from tzrec.utils.test_util import make_test_dir
+from tzrec.utils.test_util import make_test_dir, mark_ci_scope
 
 
 def _create_test_model(large_table_cnt=2, small_table_cnt=2):
@@ -250,6 +258,127 @@ def _remap_restore_worker(test_dir, rank, world_size, port, remap_file_path):
         shard_w_0_m1.gather(0)
         shard_w_0_m2.gather(0)
         shard_w_2_m2.gather(0)
+
+
+def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo")
+    try:
+        # 1. TorchRec DMP ShardedTensor model + optimizer with small chunk size.
+        dmp_dir = os.path.join(test_dir, "dmp_ckpt")
+        model, optimizer = _create_test_model(large_table_cnt=1, small_table_cnt=1)
+        expected_w = model.state_dict()["ebc.embedding_bags.large_table_0.weight"]
+        gathered_expected = torch.empty(expected_w.size()) if rank == 0 else None
+        expected_w.gather(0, gathered_expected)
+
+        with mock.patch.object(
+            checkpoint_util, "_DEFAULT_DCP_MAX_CHUNK_BYTES", 32 * 1024
+        ):
+            checkpoint_util.save_model(dmp_dir, model, optimizer)
+        dist.barrier()
+
+        if rank == 0:
+            meta = FileSystemReader(os.path.join(dmp_dir, "model")).read_metadata()
+            table_md = meta.state_dict_metadata[
+                "ebc.embedding_bags.large_table_0.weight"
+            ]
+            assert isinstance(table_md, TensorStorageMetadata)
+            assert len(table_md.chunks) > world_size, len(table_md.chunks)
+            # Resharding check: load 2-rank chunked checkpoint into unsharded tensor.
+            full_target = {
+                "ebc.embedding_bags.large_table_0.weight": torch.zeros_like(
+                    gathered_expected
+                )
+            }
+            load(
+                full_target, checkpoint_id=os.path.join(dmp_dir, "model"), no_dist=True
+            )
+            torch.testing.assert_close(
+                full_target["ebc.embedding_bags.large_table_0.weight"],
+                gathered_expected,
+            )
+
+        dist.barrier()
+        model2, optimizer2 = _create_test_model(large_table_cnt=1, small_table_cnt=1)
+        checkpoint_util.restore_model(dmp_dir, model2, optimizer2)
+        restored_w = model2.state_dict()["ebc.embedding_bags.large_table_0.weight"]
+        gathered_restored = torch.empty(restored_w.size()) if rank == 0 else None
+        restored_w.gather(0, gathered_restored)
+        if rank == 0:
+            torch.testing.assert_close(gathered_restored, gathered_expected)
+
+        # 2. DTensor (Shard(0), Shard(1), Replicate) + replicated plain tensor.
+        dt_dir = os.path.join(test_dir, "dtensor_ckpt")
+        mesh = DeviceMesh("cpu", list(range(world_size)))
+        g = torch.Generator().manual_seed(1234)
+        full_s0 = torch.randn(64, 32, generator=g)
+        full_s1 = torch.randn(64, 32, generator=g)
+        full_rep = torch.randn(64, 32, generator=g)
+        full_plain = torch.randn(64, 32, generator=g)
+
+        dt_sd = {
+            "dt_s0": distribute_tensor(full_s0, mesh, [Shard(0)]),
+            "dt_s1": distribute_tensor(full_s1, mesh, [Shard(1)]),
+            "dt_rep": distribute_tensor(full_rep, mesh, [Replicate()]),
+            "plain_rep": full_plain.clone(),
+            "tiny": torch.tensor([1.0, 2.0]),
+        }
+        checkpoint_util._save_dcp(dt_sd, dt_dir, max_chunk_bytes=2048)
+        dist.barrier()
+
+        if rank == 0:
+            meta = FileSystemReader(dt_dir).read_metadata()
+            for key in ("dt_s0", "dt_s1", "dt_rep", "plain_rep"):
+                md = meta.state_dict_metadata[key]
+                assert isinstance(md, TensorStorageMetadata)
+                assert len(md.chunks) == 4, (key, len(md.chunks))
+            tiny_md = meta.state_dict_metadata["tiny"]
+            assert isinstance(tiny_md, TensorStorageMetadata)
+            assert len(tiny_md.chunks) == 1
+
+            unsharded = {
+                "dt_s0": torch.zeros_like(full_s0),
+                "dt_s1": torch.zeros_like(full_s1),
+                "dt_rep": torch.zeros_like(full_rep),
+                "plain_rep": torch.zeros_like(full_plain),
+                "tiny": torch.zeros(2),
+            }
+            load(unsharded, checkpoint_id=dt_dir, no_dist=True)
+            torch.testing.assert_close(unsharded["dt_s0"], full_s0)
+            torch.testing.assert_close(unsharded["dt_s1"], full_s1)
+            torch.testing.assert_close(unsharded["dt_rep"], full_rep)
+            torch.testing.assert_close(unsharded["plain_rep"], full_plain)
+            torch.testing.assert_close(unsharded["tiny"], torch.tensor([1.0, 2.0]))
+
+        dist.barrier()
+        restore_dt_sd = {
+            "dt_s0": distribute_tensor(torch.zeros_like(full_s0), mesh, [Shard(0)]),
+            "dt_s1": distribute_tensor(torch.zeros_like(full_s1), mesh, [Shard(1)]),
+            "dt_rep": distribute_tensor(
+                torch.zeros_like(full_rep), mesh, [Replicate()]
+            ),
+            "plain_rep": torch.zeros_like(full_plain),
+            "tiny": torch.zeros(2),
+        }
+        load(restore_dt_sd, checkpoint_id=dt_dir)
+        torch.testing.assert_close(
+            restore_dt_sd["dt_s0"].to_local(), dt_sd["dt_s0"].to_local()
+        )
+        torch.testing.assert_close(
+            restore_dt_sd["dt_s1"].to_local(), dt_sd["dt_s1"].to_local()
+        )
+        torch.testing.assert_close(
+            restore_dt_sd["dt_rep"].to_local(), dt_sd["dt_rep"].to_local()
+        )
+        torch.testing.assert_close(restore_dt_sd["plain_rep"], full_plain)
+    finally:
+        dist.destroy_process_group()
 
 
 class CheckpointUtilTest(unittest.TestCase):
@@ -1354,6 +1483,315 @@ class DataloaderCheckpointTest(unittest.TestCase):
         self.assertFalse(mgr.maybe_save(1, model=None, data_timestamp=7201.0))
         # crossing the next boundary fires
         self.assertTrue(mgr.maybe_save(2, model=None, data_timestamp=10800.0))
+
+
+class StreamingDCPWriterTest(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = make_test_dir()
+
+    def tearDown(self):
+        if os.path.exists(self.test_dir):
+            shutil.rmtree(self.test_dir)
+
+    def test_streaming_writer_round_trip_single_file_and_view_trim(self):
+        ckpt_dir = os.path.join(self.test_dir, "model")
+        backing = torch.arange(1024 * 64, dtype=torch.float32)
+        view = backing[:128].clone()
+        sliced_view = backing[:128]
+        state_dict = {
+            "weight": torch.randn(32, 16),
+            "sliced": sliced_view,
+            "meta": {"step": 7, "tag": "ok"},
+        }
+        writer = checkpoint_util._create_streaming_writer(ckpt_dir)
+        self.assertIsInstance(writer, checkpoint_util._StreamingFileSystemWriter)
+        save(state_dict, checkpoint_id=ckpt_dir, storage_writer=writer, no_dist=True)
+
+        distcp_files = [f for f in os.listdir(ckpt_dir) if f.endswith(".distcp")]
+        self.assertEqual(distcp_files, ["__0_0.distcp"])
+        # Trimming sliced_view must avoid writing the 256 KiB backing storage.
+        distcp_size = os.path.getsize(os.path.join(ckpt_dir, distcp_files[0]))
+        self.assertLess(distcp_size, 32 * 1024)
+
+        restored = {
+            "weight": torch.zeros_like(state_dict["weight"]),
+            "sliced": torch.zeros_like(view),
+            "meta": {"step": 0, "tag": ""},
+        }
+        load(restored, checkpoint_id=ckpt_dir, no_dist=True)
+        torch.testing.assert_close(restored["weight"], state_dict["weight"])
+        torch.testing.assert_close(restored["sliced"], view)
+        self.assertEqual(restored["meta"], {"step": 7, "tag": "ok"})
+
+    def test_streaming_writer_releases_each_tensor_before_next(self):
+        ckpt_dir = os.path.join(self.test_dir, "stream_release")
+        # Views into a larger tensor trigger clone() per item so every written
+        # tensor is a distinct temporary CPU copy.
+        backing = torch.arange(8 * 1024, dtype=torch.float32)
+        state_dict = {f"t_{i}": backing[i * 64 : (i + 1) * 64] for i in range(6)}
+
+        orig_torch_save = torch.save
+        seen_refs = []
+        max_live_prior = [0]
+
+        def spy_save(obj, f, *args, **kwargs):
+            if isinstance(obj, torch.Tensor):
+                gc.collect()
+                live_prior = sum(1 for ref in seen_refs if ref() is not None)
+                max_live_prior[0] = max(max_live_prior[0], live_prior)
+                seen_refs.append(weakref.ref(obj))
+            return orig_torch_save(obj, f, *args, **kwargs)
+
+        writer = checkpoint_util._create_streaming_writer(ckpt_dir)
+        # Assign directly rather than mock.patch so call_args does not retain tensors.
+        torch.save = spy_save
+        try:
+            save(
+                state_dict, checkpoint_id=ckpt_dir, storage_writer=writer, no_dist=True
+            )
+        finally:
+            torch.save = orig_torch_save
+
+        self.assertEqual(len(seen_refs), 6)
+        self.assertEqual(max_live_prior[0], 0)
+
+    def test_create_streaming_writer_fsspec_and_fallback(self):
+        if checkpoint_util._StreamingFsspecWriter is not None:
+            uri = f"memory://tzrec_streaming_dcp_test_{os.getpid()}/model"
+            writer = checkpoint_util._create_streaming_writer(uri)
+            self.assertIsInstance(writer, checkpoint_util._StreamingFsspecWriter)
+            state_dict = {"w": torch.arange(16, dtype=torch.float32), "info": "abc"}
+            save(state_dict, checkpoint_id=uri, storage_writer=writer, no_dist=True)
+            restored = {"w": torch.zeros(16, dtype=torch.float32), "info": None}
+            load(restored, checkpoint_id=uri, no_dist=True)
+            torch.testing.assert_close(restored["w"], state_dict["w"])
+            self.assertEqual(restored["info"], "abc")
+
+        with (
+            mock.patch.object(
+                checkpoint_util.FileSystemWriter,
+                "validate_checkpoint_id",
+                return_value=False,
+            ),
+            mock.patch.object(
+                checkpoint_util,
+                "_StreamingFsspecWriter",
+                None,
+            ),
+        ):
+            self.assertIsNone(
+                checkpoint_util._create_streaming_writer("custom://bucket/ckpt")
+            )
+
+    @mark_ci_scope("gpu")
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_streaming_writer_cuda_bounded_host_memory_and_zero_shmem_leak(self):
+        # Warm up CUDA/DCP one-time allocations before measuring the save delta.
+        warmup_dir = os.path.join(self.test_dir, "cuda_warmup")
+        save(
+            {"w": torch.ones(1024, device="cuda")},
+            checkpoint_id=warmup_dir,
+            storage_writer=checkpoint_util._create_streaming_writer(warmup_dir),
+            no_dist=True,
+        )
+
+        ckpt_dir = os.path.join(self.test_dir, "cuda_model")
+        # 32 x 16 MiB = 512 MiB on GPU.
+        state_dict = {
+            f"t_{i}": torch.full(
+                (4 * 1024 * 1024,), float(i), dtype=torch.float32, device="cuda"
+            )
+            for i in range(32)
+        }
+        torch.cuda.synchronize()
+
+        def _proc_mem_mib():
+            stats = {}
+            with open("/proc/self/status", "r") as f:
+                for line in f:
+                    for key in ("VmRSS", "VmHWM", "RssShmem"):
+                        if line.startswith(key + ":"):
+                            stats[key] = int(line.split()[1]) / 1024.0
+            return stats
+
+        before = _proc_mem_mib()
+        writer = checkpoint_util._create_streaming_writer(ckpt_dir)
+        save(state_dict, checkpoint_id=ckpt_dir, storage_writer=writer, no_dist=True)
+        gc.collect()
+        after = _proc_mem_mib()
+
+        self.assertLess(after["RssShmem"] - before["RssShmem"], 16.0)
+        self.assertLess(after["VmHWM"] - before["VmHWM"], 128.0)
+
+        restored = {k: torch.empty_like(v, device="cpu") for k, v in state_dict.items()}
+        load(restored, checkpoint_id=ckpt_dir, no_dist=True)
+        for k, v in state_dict.items():
+            torch.testing.assert_close(restored[k], v.cpu())
+
+    def test_chunked_save_planner_splits_large_tensors_and_round_trips(self):
+        ckpt_dir = os.path.join(self.test_dir, "chunked_cpu")
+        max_chunk_bytes = 1024
+        state_dict = {
+            "table_2d": torch.randn(100, 16),  # 6400 B -> 7 chunks
+            "opt_1d": torch.arange(1024, dtype=torch.float32),  # 4096 B -> 4 chunks
+            "tiny": torch.randn(4, 4),  # 64 B -> 1 chunk
+            "scalar": torch.tensor(42),  # 0D -> 1 chunk
+            "meta": {"step": 12},
+        }
+
+        orig_torch_save = torch.save
+        seen_refs = []
+        max_chunk_seen = [0]
+        max_live_prior = [0]
+
+        def spy_save(obj, f, *args, **kwargs):
+            if isinstance(obj, torch.Tensor):
+                max_chunk_seen[0] = max(max_chunk_seen[0], obj.nbytes)
+                gc.collect()
+                live_prior = sum(1 for ref in seen_refs if ref() is not None)
+                max_live_prior[0] = max(max_live_prior[0], live_prior)
+                seen_refs.append(weakref.ref(obj))
+            return orig_torch_save(obj, f, *args, **kwargs)
+
+        torch.save = spy_save
+        try:
+            save(
+                state_dict,
+                checkpoint_id=ckpt_dir,
+                storage_writer=checkpoint_util._create_streaming_writer(ckpt_dir),
+                planner=checkpoint_util._ChunkedSavePlanner(
+                    max_chunk_bytes=max_chunk_bytes
+                ),
+                no_dist=True,
+            )
+        finally:
+            torch.save = orig_torch_save
+
+        self.assertEqual(
+            [f for f in os.listdir(ckpt_dir) if f.endswith(".distcp")],
+            ["__0_0.distcp"],
+        )
+        self.assertLessEqual(max_chunk_seen[0], max_chunk_bytes)
+        self.assertEqual(max_live_prior[0], 0)
+
+        meta = FileSystemReader(ckpt_dir).read_metadata().state_dict_metadata
+        self.assertEqual(len(meta["table_2d"].chunks), 7)
+        self.assertEqual(len(meta["opt_1d"].chunks), 4)
+        self.assertEqual(len(meta["tiny"].chunks), 1)
+        self.assertEqual(len(meta["scalar"].chunks), 1)
+
+        restored = {
+            "table_2d": torch.zeros_like(state_dict["table_2d"]),
+            "opt_1d": torch.zeros_like(state_dict["opt_1d"]),
+            "tiny": torch.zeros_like(state_dict["tiny"]),
+            "scalar": torch.tensor(0),
+            "meta": {"step": 0},
+        }
+        load(restored, checkpoint_id=ckpt_dir, no_dist=True)
+        torch.testing.assert_close(restored["table_2d"], state_dict["table_2d"])
+        torch.testing.assert_close(restored["opt_1d"], state_dict["opt_1d"])
+        torch.testing.assert_close(restored["tiny"], state_dict["tiny"])
+        torch.testing.assert_close(restored["scalar"], state_dict["scalar"])
+        self.assertEqual(restored["meta"], {"step": 12})
+
+    def test_dist_chunked_save_sharded_tensor_reshard_and_dtensor(self):
+        port = misc_util.get_free_port()
+        procs = []
+        ctx = mp.get_context("spawn")
+        for i in range(2):
+            p = ctx.Process(
+                target=_chunked_dist_save_restore_worker,
+                args=(self.test_dir, i, 2, port),
+            )
+            p.start()
+            procs.append(p)
+        for i, p in enumerate(procs):
+            p.join()
+            if p.exitcode != 0:
+                raise RuntimeError(f"worker-{i} failed.")
+
+    @mark_ci_scope("gpu")
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_chunked_save_fbgemm_uvm_single_large_tensor_bounded_memory(self):
+        from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
+            ComputeDevice,
+            EmbeddingLocation,
+            SplitTableBatchedEmbeddingBagsCodegen,
+        )
+
+        # Warm up CUDA/DCP one-time allocations before sampling VmHWM.
+        warmup_dir = os.path.join(self.test_dir, "uvm_warmup")
+        save(
+            {"w": torch.ones(1024, device="cuda")},
+            checkpoint_id=warmup_dir,
+            storage_writer=checkpoint_util._create_streaming_writer(warmup_dir),
+            planner=checkpoint_util._ChunkedSavePlanner(),
+            no_dist=True,
+        )
+
+        # Single 512 MiB FBGEMM UVM table (2,097,152 x 64 float32).
+        num_rows = 2 * 1024 * 1024
+        dim = 64
+        chunk_bytes = 32 * 1024 * 1024
+        rows_per_chunk = chunk_bytes // (dim * 4)
+        emb_op: Any = SplitTableBatchedEmbeddingBagsCodegen(
+            embedding_specs=[
+                (num_rows, dim, EmbeddingLocation.MANAGED, ComputeDevice.CUDA)
+            ],
+            device=torch.device("cuda:0"),
+        )
+        uvm_weight = emb_op.split_embedding_weights()[0]
+        # Populate chunk-by-chunk so test setup does not allocate a 512 MiB buffer.
+        for chunk_idx in range(num_rows // rows_per_chunk):
+            start = chunk_idx * rows_per_chunk
+            uvm_weight.narrow(0, start, rows_per_chunk).fill_(float(chunk_idx + 1))
+        torch.cuda.synchronize()
+
+        def _proc_mem_mib():
+            stats = {}
+            with open("/proc/self/status", "r") as f:
+                for line in f:
+                    for key in ("VmRSS", "VmHWM", "RssShmem"):
+                        if line.startswith(key + ":"):
+                            stats[key] = int(line.split()[1]) / 1024.0
+            return stats
+
+        ckpt_dir = os.path.join(self.test_dir, "uvm_model")
+        before_save = _proc_mem_mib()
+        save(
+            {"uvm_weight": uvm_weight},
+            checkpoint_id=ckpt_dir,
+            storage_writer=checkpoint_util._create_streaming_writer(ckpt_dir),
+            planner=checkpoint_util._ChunkedSavePlanner(max_chunk_bytes=chunk_bytes),
+            no_dist=True,
+        )
+        torch.cuda.synchronize()
+        gc.collect()
+        after_save = _proc_mem_mib()
+
+        meta = FileSystemReader(ckpt_dir).read_metadata().state_dict_metadata
+        self.assertEqual(len(meta["uvm_weight"].chunks), 16)
+        self.assertLess(after_save["RssShmem"] - before_save["RssShmem"], 16.0)
+        self.assertLess(after_save["VmHWM"] - before_save["VmHWM"], 192.0)
+
+        # Zero in place and verify chunked restore also stays well below 512 MiB.
+        uvm_weight.zero_()
+        torch.cuda.synchronize()
+        gc.collect()
+        before_load = _proc_mem_mib()
+        load({"uvm_weight": uvm_weight}, checkpoint_id=ckpt_dir, no_dist=True)
+        torch.cuda.synchronize()
+        gc.collect()
+        after_load = _proc_mem_mib()
+
+        self.assertLess(after_load["VmHWM"] - before_load["VmHWM"], 192.0)
+        for chunk_idx in range(num_rows // rows_per_chunk):
+            start = chunk_idx * rows_per_chunk
+            sub = uvm_weight.narrow(0, start, rows_per_chunk)
+            self.assertTrue(
+                bool(torch.all(sub == float(chunk_idx + 1)).item()),
+                f"chunk {chunk_idx} mismatch",
+            )
 
 
 if __name__ == "__main__":
