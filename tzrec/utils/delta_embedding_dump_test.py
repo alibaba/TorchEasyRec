@@ -97,6 +97,9 @@ from tzrec.utils.delta_embedding_dump import (
     DeltaEmbeddingDumper,
     DumpDecision,
     ModelDeltaTracker,
+    ParquetDeltaSink,
+    TeeDeltaSink,
+    _chunk_rows_for_dim,
     _dynamicemb_pop_evicted_keys_supported,
     _local_table_weight,
     _table_shard_info_from_config,
@@ -114,6 +117,7 @@ from tzrec.utils.dynamicemb_util import (
 from tzrec.utils.feature_store_uploader import (
     FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
     FEATURE_STORE_EMBEDDING_TYPE_UINT8,
+    RawDeltaChunk,
 )
 from tzrec.utils.quant_util import dequantize_quint8_rowwise_f16
 from tzrec.utils.test_util import (
@@ -137,6 +141,58 @@ _SHARED_EBC_INPUT_IDS = [1, 2]
 _SHARED_EC_INPUT_IDS = [5, 6]
 _SHARED_EBC_EMBEDDING_DIM = 4
 _SHARED_EC_EMBEDDING_DIM = 8
+
+
+class _RecordingSink:
+    def __init__(self, dumper):
+        self._dumper = dumper
+        self.chunks: List[RawDeltaChunk] = []
+        self.steps: List[int] = []
+        self.events: List[tuple] = []
+
+    def begin_step(self, global_step: int) -> None:
+        self.events.append(("begin", global_step))
+
+    def emit_chunk(self, global_step: int, chunk: RawDeltaChunk) -> None:
+        self.steps.append(global_step)
+        self.chunks.append(chunk)
+        self.events.append(("emit", global_step, chunk.num_rows))
+
+    def end_step(self, global_step: int, num_rows: int):
+        self.events.append(("end", global_step, num_rows))
+        return None
+
+    def abort_step(self, global_step: int) -> None:
+        self.events.append(("abort", global_step))
+
+    def check_error(self) -> None:
+        pass
+
+    def close(self, raise_on_error: bool = True, drain: bool = True) -> None:
+        del raise_on_error, drain
+
+    def to_parquet_table(self) -> pa.Table:
+        if not self.chunks:
+            return self._dumper._schema.empty_table()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_path = os.path.join(tmp_dir, "recorded.parquet")
+            sink = ParquetDeltaSink(
+                output_path_fn=lambda _step: output_path,
+                rank=self._dumper._rank,
+                world_size=self._dumper._world_size,
+                schema=self._dumper._schema,
+                quant_type=self._quant_type_of_dumper(),
+            )
+            step = self.steps[0]
+            sink.begin_step(step)
+            for chunk_step, chunk in zip(self.steps, self.chunks):
+                sink.emit_chunk(chunk_step, chunk)
+            sink.end_step(step, sum(c.num_rows for c in self.chunks))
+            return pq.read_table(output_path)
+
+    def _quant_type_of_dumper(self) -> int:
+        return self._dumper._quant_type
+
 
 try:
     from dynamicemb.dynamicemb_config import EvictedItemMode
@@ -1363,9 +1419,9 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         dumper._world_size = 4
         dumper._quant_type = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE
         dumper._schema = _DELTA_DUMP_SCHEMA
-        table_chunks = []
-        num_rows = dumper._append_table_chunk(
-            table_chunks,
+        sink = _RecordingSink(dumper)
+        num_rows = dumper._emit_table_chunk(
+            sink,
             global_step=10,
             feature_name="user_id",
             table_fqn="model.ebc.user_emb",
@@ -1374,69 +1430,105 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             source="model_delta_tracker",
         )
         self.assertEqual(num_rows, 1)
-        self.assertEqual(len(table_chunks), 1)
-        table = table_chunks[0]
+        self.assertEqual(len(sink.chunks), 1)
+        table = sink.to_parquet_table()
         self.assertEqual(table.schema, _DELTA_DUMP_SCHEMA)
         self.assertEqual(table["rank"].to_pylist(), [1])
         self.assertEqual(table["world_size"].to_pylist(), [4])
         self.assertEqual(table["key_id"].to_pylist(), [42])
         self.assertEqual(table["embedding"].to_pylist(), [[1.0, 2.0]])
 
-    def test_write_table_chunks_preserves_parquet_schema(self):
-        dumper = object.__new__(DeltaEmbeddingDumper)
-        dumper._rank = 0
-        dumper._world_size = 1
-        dumper._quant_type = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE
-        dumper._schema = _DELTA_DUMP_SCHEMA
-        table_chunks = []
-        dumper._append_table_chunk(
-            table_chunks,
-            global_step=5,
-            feature_name="user_id",
-            table_fqn="model.ebc.user_emb",
-            key_ids=torch.tensor([7, 8]),
-            embeddings=torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
-            source="model_delta_tracker",
-        )
+    def test_parquet_sink_preserves_schema_and_compact_encoding(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             output_path = os.path.join(tmp_dir, "delta.parquet")
-            dumper._write_table_chunks(table_chunks, output_path)
+            sink = ParquetDeltaSink(
+                output_path_fn=lambda _step: output_path,
+                rank=0,
+                world_size=1,
+                schema=_DELTA_DUMP_SCHEMA,
+                quant_type=DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE,
+            )
+            sink.begin_step(5)
+            sink.emit_chunk(
+                5,
+                RawDeltaChunk(
+                    feature_name="user_id",
+                    table_fqn="model.ebc.user_emb",
+                    source="model_delta_tracker",
+                    key_ids=np.array([7, 8], dtype=np.int64),
+                    embeddings=np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
+                ),
+            )
+            written = sink.end_step(5, 2)
+            self.assertEqual(written, output_path)
             table = pq.read_table(output_path)
+            pf = pq.ParquetFile(output_path)
+            rg = pf.metadata.row_group(0)
+            col_meta = {
+                rg.column(i).path_in_schema: rg.column(i) for i in range(rg.num_columns)
+            }
+            # Embedding column disables both dictionary encoding and statistics;
+            # key_id disables dictionary encoding; constant columns use dictionary.
+            self.assertIsNone(col_meta["embedding.list.element"].statistics)
+            self.assertFalse(col_meta["embedding.list.element"].has_dictionary_page)
+            self.assertFalse(col_meta["key_id"].has_dictionary_page)
+            self.assertTrue(col_meta["table_fqn"].has_dictionary_page)
+            from tzrec.tools.feature_store.check_feature_store_delta import (
+                sample_local_records,
+            )
+
+            samples = sample_local_records([output_path], sample_count=2)
+            self.assertEqual([s.key_id for s in samples], [7, 8])
 
         self.assertEqual(table.schema, _DELTA_DUMP_SCHEMA)
         self.assertEqual(table["key_id"].to_pylist(), [7, 8])
         self.assertEqual(table["embedding"].type, pa.list_(pa.float32()))
         self.assertEqual(table["embedding"].to_pylist(), [[1.0, 2.0], [3.0, 4.0]])
 
-    def test_write_empty_table_chunks_preserves_parquet_schema(self):
-        dumper = object.__new__(DeltaEmbeddingDumper)
-        dumper._rank = 0
-        dumper._quant_type = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE
-        dumper._schema = _DELTA_DUMP_SCHEMA
+    def test_parquet_sink_empty_multirank_shard_preserves_schema(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             output_path = os.path.join(tmp_dir, "delta.parquet")
-            dumper._write_table_chunks([], output_path)
+            sink = ParquetDeltaSink(
+                output_path_fn=lambda _step: output_path,
+                rank=0,
+                world_size=2,
+                schema=_DELTA_DUMP_SCHEMA,
+                quant_type=DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE,
+            )
+            sink.begin_step(5)
+            written = sink.end_step(5, 0)
+            self.assertEqual(written, output_path)
             table = pq.read_table(output_path)
 
         self.assertEqual(table.schema, _DELTA_DUMP_SCHEMA)
         self.assertEqual(table.num_rows, 0)
 
-    def test_write_table_chunks_leaves_no_partial_shard_on_error(self):
-        dumper = object.__new__(DeltaEmbeddingDumper)
-        dumper._rank = 0
-        dumper._quant_type = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE
-        dumper._schema = _DELTA_DUMP_SCHEMA
+    def test_parquet_sink_leaves_no_partial_shard_on_error(self):
         writer = mock.MagicMock()
-        writer.__enter__.return_value = writer
         writer.write_table.side_effect = RuntimeError("boom mid-write")
         with tempfile.TemporaryDirectory() as tmp_dir:
             output_path = os.path.join(tmp_dir, "delta.parquet")
-            # The temp file is created by ParquetWriter before the write fails;
-            # the error handler must remove it so the dir is left clean.
-            open(f"{output_path}.rank0.tmp", "w").close()
+            sink = ParquetDeltaSink(
+                output_path_fn=lambda _step: output_path,
+                rank=0,
+                world_size=1,
+                schema=_DELTA_DUMP_SCHEMA,
+                quant_type=DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE,
+            )
+            sink.begin_step(5)
             with mock.patch.object(pq, "ParquetWriter", return_value=writer):
                 with self.assertRaises(RuntimeError):
-                    dumper._write_table_chunks([mock.MagicMock()], output_path)
+                    sink.emit_chunk(
+                        5,
+                        RawDeltaChunk(
+                            feature_name="user_id",
+                            table_fqn="model.ebc.user_emb",
+                            source="model_delta_tracker",
+                            key_ids=np.array([7], dtype=np.int64),
+                            embeddings=np.array([[1.0, 2.0]], dtype=np.float32),
+                        ),
+                    )
+            sink.abort_step(5)
             # Neither the canonical shard nor the temp file should survive, so
             # a downstream glob(*.parquet) never observes a truncated write.
             self.assertEqual(os.listdir(tmp_dir), [])
@@ -1448,9 +1540,9 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         dumper._quant_type = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
         dumper._schema = _DELTA_DUMP_QUANT_SCHEMA
         embeddings = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
-        table_chunks = []
-        num_rows = dumper._append_table_chunk(
-            table_chunks,
+        sink = _RecordingSink(dumper)
+        num_rows = dumper._emit_table_chunk(
+            sink,
             global_step=5,
             feature_name="user_id",
             table_fqn="model.ebc.user_emb",
@@ -1459,7 +1551,10 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             source="model_delta_tracker",
         )
         self.assertEqual(num_rows, 2)
-        table = table_chunks[0]
+        # Producer stays unquantized; sinks quantize off the producer path.
+        self.assertEqual(sink.chunks[0].embeddings.dtype, np.float32)
+        self.assertFalse(sink.chunks[0].pre_quantized)
+        table = sink.to_parquet_table()
         self.assertEqual(table.schema, _DELTA_DUMP_QUANT_SCHEMA)
         self.assertEqual(table["embedding"].type, pa.list_(pa.uint8()))
         emb_lists = table["embedding"].to_pylist()
@@ -1481,26 +1576,35 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         actual = np.array(emb_lists, dtype=np.uint8)
         np.testing.assert_array_equal(actual, expected)
 
-    def test_quant_write_table_chunks_preserves_uint8_schema(self):
-        dumper = object.__new__(DeltaEmbeddingDumper)
-        dumper._rank = 0
-        dumper._world_size = 1
-        dumper._quant_type = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
-        dumper._schema = _DELTA_DUMP_QUANT_SCHEMA
-        table_chunks = []
-        dumper._append_table_chunk(
-            table_chunks,
-            global_step=5,
-            feature_name="user_id",
-            table_fqn="model.ebc.user_emb",
-            key_ids=torch.tensor([7, 8]),
-            embeddings=torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
-            source="model_delta_tracker",
-        )
+    def test_quant_parquet_sink_preserves_uint8_schema(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             output_path = os.path.join(tmp_dir, "delta.parquet")
-            dumper._write_table_chunks(table_chunks, output_path)
+            sink = ParquetDeltaSink(
+                output_path_fn=lambda _step: output_path,
+                rank=0,
+                world_size=1,
+                schema=_DELTA_DUMP_QUANT_SCHEMA,
+                quant_type=DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8,
+            )
+            sink.begin_step(5)
+            sink.emit_chunk(
+                5,
+                RawDeltaChunk(
+                    feature_name="user_id",
+                    table_fqn="model.ebc.user_emb",
+                    source="model_delta_tracker",
+                    key_ids=np.array([7, 8], dtype=np.int64),
+                    embeddings=np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
+                ),
+            )
+            sink.end_step(5, 2)
             table = pq.read_table(output_path)
+            from tzrec.tools.feature_store.check_feature_store_delta import (
+                sample_local_records,
+            )
+
+            samples = sample_local_records([output_path], sample_count=2)
+            self.assertTrue(all(s.quantized for s in samples))
         self.assertEqual(table.schema, _DELTA_DUMP_QUANT_SCHEMA)
         self.assertEqual(table["embedding"].type, pa.list_(pa.uint8()))
         self.assertEqual(table["key_id"].to_pylist(), [7, 8])
@@ -1510,27 +1614,181 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             self.assertEqual(len(row), 6)
 
     def test_quant_failure_error_mentions_delta_dump_switch(self):
-        dumper = object.__new__(DeltaEmbeddingDumper)
-        dumper._rank = 0
-        dumper._world_size = 1
-        dumper._quant_type = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
-        dumper._schema = _DELTA_DUMP_QUANT_SCHEMA
-        with self.assertRaises(ValueError) as ctx:
-            dumper._append_table_chunk(
-                [],
-                global_step=5,
-                feature_name="user_id",
-                table_fqn="model.ebc.user_emb",
-                key_ids=torch.tensor([7, 8]),
-                embeddings=torch.tensor([[float("nan"), 2.0], [3.0, 4.0]]),
-                source="model_delta_tracker",
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_path = os.path.join(tmp_dir, "delta.parquet")
+            sink = ParquetDeltaSink(
+                output_path_fn=lambda _step: output_path,
+                rank=0,
+                world_size=1,
+                schema=_DELTA_DUMP_QUANT_SCHEMA,
+                quant_type=DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8,
             )
+            sink.begin_step(5)
+            with self.assertRaises(ValueError) as ctx:
+                sink.emit_chunk(
+                    5,
+                    RawDeltaChunk(
+                        feature_name="user_id",
+                        table_fqn="model.ebc.user_emb",
+                        source="model_delta_tracker",
+                        key_ids=np.array([7, 8], dtype=np.int64),
+                        embeddings=np.array(
+                            [[float("nan"), 2.0], [3.0, 4.0]], dtype=np.float32
+                        ),
+                    ),
+                )
+            sink.abort_step(5)
         msg = str(ctx.exception)
         self.assertIn("Delta embedding dump INT8 quantization failed", msg)
         self.assertIn("delta_embedding_dump_config.quant_type", msg)
         self.assertIn("DELTA_EMBEDDING_QUANT_NONE", msg)
         self.assertIn("user_id", msg)
         self.assertIn("finite", msg)
+
+    def test_tee_sink_quantizes_once_and_fans_out_to_both_sinks(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_path = os.path.join(tmp_dir, "delta.parquet")
+            local_sink = ParquetDeltaSink(
+                output_path_fn=lambda _step: output_path,
+                rank=0,
+                world_size=1,
+                schema=_DELTA_DUMP_QUANT_SCHEMA,
+                quant_type=DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8,
+            )
+            remote_chunks: List[RawDeltaChunk] = []
+            remote_sink = SimpleNamespace(
+                begin_step=mock.MagicMock(),
+                emit_chunk=mock.MagicMock(
+                    side_effect=lambda _step, chunk: remote_chunks.append(chunk)
+                ),
+                end_step=mock.MagicMock(return_value=None),
+                abort_step=mock.MagicMock(),
+                check_error=mock.MagicMock(),
+                close=mock.MagicMock(),
+            )
+            tee = TeeDeltaSink(
+                local_sink,
+                remote_sink,
+                DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8,
+            )
+            with mock.patch(
+                "tzrec.utils.delta_embedding_dump.quantize_delta_embeddings",
+                wraps=__import__(
+                    "tzrec.utils.feature_store_uploader",
+                    fromlist=["quantize_delta_embeddings"],
+                ).quantize_delta_embeddings,
+            ) as quant_mock:
+                tee.begin_step(5)
+                tee.emit_chunk(
+                    5,
+                    RawDeltaChunk(
+                        feature_name="user_id",
+                        table_fqn="model.ebc.user_emb",
+                        source="model_delta_tracker",
+                        key_ids=np.array([7, 8], dtype=np.int64),
+                        embeddings=np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
+                    ),
+                )
+                written = tee.end_step(5, 2)
+            self.assertEqual(quant_mock.call_count, 1)
+            self.assertEqual(written, output_path)
+            self.assertEqual(len(remote_chunks), 1)
+            self.assertTrue(remote_chunks[0].pre_quantized)
+            self.assertEqual(remote_chunks[0].embeddings.dtype, np.uint8)
+            table = pq.read_table(output_path)
+            self.assertEqual(table.schema, _DELTA_DUMP_QUANT_SCHEMA)
+            np.testing.assert_array_equal(
+                np.array(table["embedding"].to_pylist(), dtype=np.uint8),
+                remote_chunks[0].embeddings,
+            )
+
+    def test_static_table_lookup_chunks_large_tables_by_batch_limit(self):
+        dumper = object.__new__(DeltaEmbeddingDumper)
+        dumper._rank = 0
+        dumper._world_size = 1
+        dumper._quant_type = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE
+        dumper._schema = _DELTA_DUMP_SCHEMA
+        dumper._zch_modules = {}
+        dumper._tracker = SimpleNamespace(
+            fqn_to_feature_names={"model.ebc.user_emb": ["user_id"]},
+            get_unique=lambda _c: {
+                "model.ebc.user_emb": SimpleNamespace(
+                    ids=torch.tensor([4, 2, 0, 3, 1, 2], dtype=torch.int64)
+                )
+            },
+        )
+        weight = torch.arange(10, dtype=torch.float32).reshape(5, 2)
+        table_weights = {
+            "model.ebc.user_emb": _TableWeight(
+                tensor=weight,
+                shard_info=_TableShardInfo(
+                    row_offset=0,
+                    local_rows=5,
+                    global_rows=5,
+                    local_cols=2,
+                    global_cols=2,
+                ),
+            )
+        }
+        sink = _RecordingSink(dumper)
+        with mock.patch("tzrec.utils.delta_embedding_dump._FIND_BATCH_ROWS", 2):
+            num_rows = dumper._append_model_delta_rows(
+                sink,
+                global_step=7,
+                table_weights=table_weights,
+                dynamic_modules={},
+                dump_evicted_tombstones=False,
+            )
+        self.assertEqual(num_rows, 5)
+        self.assertEqual([c.num_rows for c in sink.chunks], [2, 2, 1])
+        table = sink.to_parquet_table()
+        self.assertEqual(table["key_id"].to_pylist(), [0, 1, 2, 3, 4])
+        # Byte cap shrinks chunk size on wide embeddings.
+        self.assertEqual(_chunk_rows_for_dim(16, 262144), 262144)
+        self.assertEqual(_chunk_rows_for_dim(512, 262144), 32768)
+
+    def test_parquet_sink_sliding_page_cache_flush_and_drop(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_path = os.path.join(tmp_dir, "delta.parquet")
+            sink = ParquetDeltaSink(
+                output_path_fn=lambda _step: output_path,
+                rank=0,
+                world_size=1,
+                schema=_DELTA_DUMP_SCHEMA,
+                quant_type=DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE,
+            )
+            release_calls = []
+            with (
+                mock.patch(
+                    "tzrec.utils.delta_embedding_dump._PARQUET_PAGE_CACHE_FLUSH_BYTES",
+                    1,
+                ),
+                mock.patch(
+                    "tzrec.utils.delta_embedding_dump._release_file_page_cache",
+                    side_effect=lambda fd, off, length, wait: release_calls.append(
+                        (off, length, wait)
+                    ),
+                ),
+            ):
+                sink.begin_step(5)
+                for key_start in (0, 2):
+                    sink.emit_chunk(
+                        5,
+                        RawDeltaChunk(
+                            feature_name="user_id",
+                            table_fqn="model.ebc.user_emb",
+                            source="model_delta_tracker",
+                            key_ids=np.array(
+                                [key_start, key_start + 1], dtype=np.int64
+                            ),
+                            embeddings=np.ones((2, 4), dtype=np.float32),
+                        ),
+                    )
+                sink.end_step(5, 4)
+            # First write triggers async sync (wait=False); second waits & drops
+            # the first window (wait=True) then syncs the second (wait=False).
+            self.assertTrue(any(not wait for _, _, wait in release_calls))
+            self.assertTrue(any(wait for _, _, wait in release_calls))
 
     def test_default_quant_type_is_none(self):
         cfg = DeltaEmbeddingDumpConfig()
@@ -2489,7 +2747,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         self.assertEqual(dumper.completed_upload_state(), (42, [probe]))
         uploader.completed_upload.assert_called_once_with()
 
-    def test_dump_submits_empty_table_to_uploader_when_no_delta_rows(self):
+    def test_dump_streams_empty_step_to_uploader_when_no_delta_rows(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             dumper = object.__new__(DeltaEmbeddingDumper)
             dumper._rocksdb = None
@@ -2499,6 +2757,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             dumper._world_size = 1
             dumper._feature_store_enabled = True
             dumper._uploader = mock.MagicMock()
+            dumper._uploader.end_step.return_value = None
             dumper._retain_local_dump = False
             dumper._quant_type = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE
             dumper._schema = _DELTA_DUMP_SCHEMA
@@ -2509,13 +2768,11 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 mock.patch.object(dumper, "_append_model_delta_rows", return_value=0),
             ):
                 self.assertIsNone(dumper.dump(50))
-        dumper._uploader.submit.assert_called_once()
-        step, table = dumper._uploader.submit.call_args.args
-        self.assertEqual(step, 50)
-        self.assertEqual(table.schema, _DELTA_DUMP_SCHEMA)
-        self.assertEqual(table.num_rows, 0)
+        dumper._uploader.begin_step.assert_called_once_with(50)
+        dumper._uploader.emit_chunk.assert_not_called()
+        dumper._uploader.end_step.assert_called_once_with(50, 0)
 
-    def test_dump_submits_concatenated_rows_to_uploader(self):
+    def test_dump_streams_chunks_to_uploader_with_io_phase_boundaries(self):
         phases = []
 
         @contextmanager
@@ -2535,18 +2792,22 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             dumper._world_size = 1
             dumper._feature_store_enabled = True
             dumper._uploader = mock.MagicMock()
-            dumper._uploader.submit.side_effect = lambda *_: self.assertEqual(
+            dumper._uploader.begin_step.side_effect = lambda *_: self.assertEqual(
                 phases, []
             )
+            dumper._uploader.end_step.side_effect = lambda *_: (
+                self.assertEqual(phases, []),
+                None,
+            )[1]
             dumper._retain_local_dump = False
             dumper._quant_type = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE
             dumper._schema = _DELTA_DUMP_SCHEMA
             dumper._dump_evicted_tombstones = False
 
-            def append_rows(table_chunks, **kwargs):
+            def append_rows(sink, **kwargs):
                 self.assertEqual(phases, ["publish_lookup"])
-                return dumper._append_table_chunk(
-                    table_chunks,
+                return dumper._emit_table_chunk(
+                    sink,
                     global_step=kwargs["global_step"],
                     feature_name="user_id",
                     table_fqn="model.ebc.embedding_bags.user_emb",
@@ -2563,11 +2824,41 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 ),
             ):
                 self.assertIsNone(dumper.dump(50))
-        dumper._uploader.submit.assert_called_once()
-        step, table = dumper._uploader.submit.call_args.args
+        dumper._uploader.begin_step.assert_called_once_with(50)
+        dumper._uploader.emit_chunk.assert_called_once()
+        step, chunk = dumper._uploader.emit_chunk.call_args.args
         self.assertEqual(step, 50)
-        self.assertEqual(table.schema, _DELTA_DUMP_SCHEMA)
-        self.assertEqual(table["key_id"].to_pylist(), [7])
+        self.assertEqual(chunk.key_ids.tolist(), [7])
+        dumper._uploader.end_step.assert_called_once_with(50, 1)
+
+    def test_dump_aborts_sink_when_lookup_raises(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            dumper = object.__new__(DeltaEmbeddingDumper)
+            dumper._rocksdb = None
+            dumper._output_dir = tmp_dir
+            dumper._file_prefix = "delta_embedding"
+            dumper._rank = 0
+            dumper._world_size = 1
+            dumper._feature_store_enabled = True
+            dumper._uploader = mock.MagicMock()
+            dumper._retain_local_dump = False
+            dumper._quant_type = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE
+            dumper._schema = _DELTA_DUMP_SCHEMA
+            dumper._dump_evicted_tombstones = False
+            with (
+                mock.patch.object(dumper, "_collect_table_weights", return_value={}),
+                mock.patch.object(dumper, "_collect_dynamic_modules", return_value={}),
+                mock.patch.object(
+                    dumper,
+                    "_append_model_delta_rows",
+                    side_effect=RuntimeError("lookup failed"),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "lookup failed"):
+                    dumper.dump(50)
+        dumper._uploader.begin_step.assert_called_once_with(50)
+        dumper._uploader.abort_step.assert_called_once_with(50)
+        dumper._uploader.end_step.assert_not_called()
 
     def test_pause_tracking_suppresses_zch_lookup_recording(self):
         tracker = object.__new__(ModelDeltaTracker)
@@ -3024,7 +3315,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             flush=mock.MagicMock(),
             _dynamicemb_options=[SimpleNamespace(dim=2)],
         )
-        table_chunks = []
+        sink = _RecordingSink(dumper)
 
         def lookup(module, keys, table_id):
             chunks, missing = _fake_publish_lookup(module, keys, table_id)
@@ -3038,7 +3329,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             side_effect=lookup,
         ):
             num_rows = dumper._append_dynamic_rows(
-                table_chunks,
+                sink,
                 global_step=5,
                 fqn=self._DYN_TABLE_FQN,
                 dynamic_module=dynamic_module,
@@ -3051,7 +3342,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         dynamic_module.flush.assert_not_called()
         torch.testing.assert_close(fake_tables.ids.cpu(), torch.tensor([101, 102, 103]))
         torch.testing.assert_close(fake_tables.table_ids.cpu(), torch.tensor([0, 0, 0]))
-        table = pa.concat_tables(table_chunks)
+        table = sink.to_parquet_table()
         embeddings = table["embedding"].to_pylist()
         if quantized:
             embeddings = dequantize_quint8_rowwise_f16(
@@ -3208,7 +3499,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             founds=[False, False],
             values=[[0.0, 0.0], [0.0, 0.0]],
         )
-        table_chunks = []
+        sink = _RecordingSink(dumper)
         dumper._tracker.get_unique = lambda consumer: {}
 
         with mock.patch(
@@ -3216,7 +3507,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             side_effect=_fake_publish_lookup,
         ):
             num_rows = dumper._append_model_delta_rows(
-                table_chunks,
+                sink,
                 global_step=5,
                 table_weights={},
                 dynamic_modules={self._DYN_TABLE_FQN: dynamic_module},
@@ -3227,7 +3518,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         self.assertEqual(dynamic_module.tables.ids.device.type, "cuda")
         dynamic_module.flush.assert_not_called()
         dynamic_module.pop_evicted_keys.assert_called_once_with(["dyn_table"])
-        table = pa.concat_tables(table_chunks)
+        table = sink.to_parquet_table()
         self.assertEqual(table["key_id"].to_pylist(), [7, 9])
         self.assertEqual(table["embedding"].to_pylist(), [[0.0, 0.0], [0.0, 0.0]])
         self.assertEqual(
@@ -3245,14 +3536,14 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             [9, 8, 7, 10, 7],
             rows={7: [0.0, 0.0, 0.0], 9: [5.0, 6.0, 0.0]},
         )
-        table_chunks = []
+        sink = _RecordingSink(dumper)
 
         with mock.patch(
             "tzrec.utils.delta_embedding_dump.lookup_embeddings_for_publish",
             side_effect=_fake_publish_lookup,
         ):
             num_rows = dumper._append_dynamic_rows(
-                table_chunks,
+                sink,
                 global_step=5,
                 fqn=self._DYN_TABLE_FQN,
                 dynamic_module=dynamic_module,
@@ -3261,7 +3552,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             )
 
         self.assertEqual(num_rows, 4)
-        table = pa.concat_tables(table_chunks)
+        table = sink.to_parquet_table()
         rows = dict(
             zip(
                 table["key_id"].to_pylist(),
@@ -3290,14 +3581,14 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             founds=[True, False, True],
             values=[[1.0, 2.0, 0.0], [3.0, 4.0, 0.0], [5.0, 6.0, 0.0]],
         )
-        table_chunks = []
+        sink = _RecordingSink(dumper)
 
         with mock.patch(
             "tzrec.utils.delta_embedding_dump.lookup_embeddings_for_publish",
             side_effect=_fake_publish_lookup,
         ):
             num_rows = dumper._append_dynamic_rows(
-                table_chunks,
+                sink,
                 global_step=5,
                 fqn=self._DYN_TABLE_FQN,
                 dynamic_module=dynamic_module,
@@ -3306,7 +3597,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             )
 
         self.assertEqual(num_rows, 3)
-        table = pa.concat_tables(table_chunks)
+        table = sink.to_parquet_table()
         self.assertEqual(table["key_id"].to_pylist(), [101, 103, 102])
         self.assertEqual(
             table["source"].to_pylist(),
@@ -3322,7 +3613,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             [200, 102, 102, -7, 2**62],
             rows={101: [1.0, 2.0, 0.0], 200: [5.0, 6.0, 0.0]},
         )
-        table_chunks = []
+        sink = _RecordingSink(dumper)
 
         with mock.patch(
             "tzrec.utils.delta_embedding_dump.lookup_embeddings_for_publish",
@@ -3331,7 +3622,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             with mock.patch("tzrec.utils.delta_embedding_dump._FIND_BATCH_ROWS", 2):
                 with mock.patch("tzrec.utils.delta_embedding_dump.logger") as log:
                     num_rows = dumper._append_dynamic_rows(
-                        table_chunks,
+                        sink,
                         global_step=5,
                         fqn=self._DYN_TABLE_FQN,
                         dynamic_module=dynamic_module,
@@ -3346,7 +3637,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             sorted(looked_up), [-8, -7, 101, 102, 103, 200, 2**62, 2**62 + 1]
         )
         self.assertEqual(num_rows, 5)
-        table = pa.concat_tables(table_chunks)
+        table = sink.to_parquet_table()
         rows = dict(
             zip(
                 table["key_id"].to_pylist(),
@@ -3421,10 +3712,10 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         dumper = self._eviction_dumper(
             DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
         )
-        table_chunks = []
+        sink = _RecordingSink(dumper)
 
         num_rows = dumper._append_tombstone_chunks(
-            table_chunks,
+            sink,
             global_step=5,
             fqn=self._DYN_TABLE_FQN,
             tombstone_ids=torch.tensor([11], dtype=torch.int64),
@@ -3432,7 +3723,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         )
 
         self.assertEqual(num_rows, 1)
-        table = pa.concat_tables(table_chunks)
+        table = sink.to_parquet_table()
         rows = table["embedding"].to_pylist()
         self.assertEqual(rows, [[0, 0, 0, 60, 0, 0]])
         decoded = dequantize_quint8_rowwise_f16(
@@ -3447,11 +3738,11 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         # embeddings all alias one chunk-sized zero buffer.
         dumper = self._eviction_dumper()
         tombstone_ids = torch.tensor(list(range(10)), dtype=torch.int64)
-        table_chunks = []
+        sink = _RecordingSink(dumper)
 
         with mock.patch("tzrec.utils.delta_embedding_dump._TOMBSTONE_CHUNK_ROWS", 3):
             num_rows = dumper._append_tombstone_chunks(
-                table_chunks,
+                sink,
                 global_step=5,
                 fqn=self._DYN_TABLE_FQN,
                 tombstone_ids=tombstone_ids,
@@ -3460,16 +3751,13 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
 
         self.assertEqual(num_rows, 10)
         # 3 + 3 + 3 + 1 rows: chunk boundaries at the constant, order kept.
-        self.assertEqual([chunk.num_rows for chunk in table_chunks], [3, 3, 3, 1])
-        table = pa.concat_tables(table_chunks)
+        self.assertEqual([chunk.num_rows for chunk in sink.chunks], [3, 3, 3, 1])
+        table = sink.to_parquet_table()
         self.assertEqual(table["key_id"].to_pylist(), list(range(10)))
         self.assertEqual(table["embedding"].to_pylist(), [[0.0, 0.0]] * 10)
         # Every chunk's embedding values wrap the same storage, so retained
         # tombstone zeros stay one chunk regardless of eviction count.
-        addresses = [
-            chunk.column("embedding").chunk(0).values.buffers()[1].address
-            for chunk in table_chunks
-        ]
+        addresses = [chunk.embeddings.ctypes.data for chunk in sink.chunks]
         self.assertEqual(len(set(addresses)), 1)
 
     def test_append_tombstone_chunks_int8_chunks_share_one_buffer(self):
@@ -3480,11 +3768,11 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
         )
         tombstone_ids = torch.tensor(list(range(10)), dtype=torch.int64)
-        table_chunks = []
+        sink = _RecordingSink(dumper)
 
         with mock.patch("tzrec.utils.delta_embedding_dump._TOMBSTONE_CHUNK_ROWS", 3):
             num_rows = dumper._append_tombstone_chunks(
-                table_chunks,
+                sink,
                 global_step=5,
                 fqn=self._DYN_TABLE_FQN,
                 tombstone_ids=tombstone_ids,
@@ -3492,14 +3780,12 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             )
 
         self.assertEqual(num_rows, 10)
-        self.assertEqual([chunk.num_rows for chunk in table_chunks], [3, 3, 3, 1])
-        table = pa.concat_tables(table_chunks)
+        self.assertEqual([chunk.num_rows for chunk in sink.chunks], [3, 3, 3, 1])
+        self.assertTrue(all(chunk.pre_quantized for chunk in sink.chunks))
+        table = sink.to_parquet_table()
         self.assertEqual(table["key_id"].to_pylist(), list(range(10)))
         self.assertEqual(table["embedding"].to_pylist(), [[0, 0, 0, 60, 0, 0]] * 10)
-        addresses = [
-            chunk.column("embedding").chunk(0).values.buffers()[1].address
-            for chunk in table_chunks
-        ]
+        addresses = [chunk.embeddings.ctypes.data for chunk in sink.chunks]
         self.assertEqual(len(set(addresses)), 1)
 
     def test_clear_discards_retained_evicted_keys(self):

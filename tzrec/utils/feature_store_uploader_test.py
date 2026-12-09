@@ -42,6 +42,7 @@ from tzrec.utils.feature_store_uploader import (
     FeatureStoreUploadError,
     FeatureStoreUploadSettings,
     FeatureStoreWriter,
+    RawDeltaChunk,
 )
 from tzrec.utils.npz_util import savez_streaming
 from tzrec.utils.test_util import make_test_dir, parameterized_name_func
@@ -1610,6 +1611,356 @@ class FeatureStoreDeltaUploaderTest(unittest.TestCase):
         probes.clear()
         _, fresh = uploader.completed_upload()
         self.assertEqual([probe["sk"] for probe in fresh], [1])
+
+    @parameterized.expand(
+        [("arrow", "ARROW"), ("json", "JSON")],
+        name_func=parameterized_name_func,
+    )
+    def test_stream_chunks_uploads_with_remap_and_probes(self, _, upload_format):
+        user_fqn = "model.ebc_user.embedding_bags.u_emb"
+        item_fqn = "model.ebc.embedding_bags.item_emb"
+        view = _FakeView(max_workers=4)
+        uploader = self._uploader(
+            _feature_store_config(upload_format=upload_format, upload_batch_size=2),
+            client_factory=_FakeClientFactory(view),
+            embedding_dimensions={user_fqn: 2, item_fqn: 2},
+            clock_ms=lambda: 1000,
+        )
+        uploader.start()
+        uploader.begin_step(10)
+        # Tombstone chunk is uploaded but skipped for probe sampling.
+        uploader.emit_chunk(
+            10,
+            RawDeltaChunk(
+                feature_name="item_id",
+                table_fqn=item_fqn,
+                source="dynamicemb_evicted",
+                key_ids=np.array([99], dtype=np.int64),
+                embeddings=np.array([[0.0, 0.0]], dtype=np.float32),
+            ),
+        )
+        uploader.emit_chunk(
+            10,
+            RawDeltaChunk(
+                feature_name="user_id",
+                table_fqn=user_fqn,
+                source="model_delta_tracker",
+                key_ids=np.array([1, 2, 3], dtype=np.int64),
+                embeddings=np.array(
+                    [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float32
+                ),
+            ),
+        )
+        uploader.emit_chunk(
+            10,
+            RawDeltaChunk(
+                feature_name="item_id",
+                table_fqn=item_fqn,
+                source="model_delta_tracker",
+                key_ids=np.array([10, 11], dtype=np.int64),
+                embeddings=np.array([[7.0, 8.0], [9.0, 10.0]], dtype=np.float32),
+            ),
+        )
+        uploader.end_step(10, 6)
+        # Subsequent 0-row step advances watermark while keeping prior probes.
+        uploader.begin_step(20)
+        uploader.end_step(20, 0)
+        uploader.close()
+
+        step, probes = uploader.completed_upload()
+        self.assertEqual(step, 20)
+        self.assertEqual(len(probes), 4)
+        remapped_user_fqn = "model.ebc.embedding_bags.u_emb"
+        self.assertEqual(probes[0]["pk"], remapped_user_fqn)
+        self.assertEqual(probes[0]["sk"], 1)
+        self.assertEqual(probes[1]["pk"], item_fqn)
+        self.assertEqual(probes[1]["sk"], 10)
+        self.assertTrue(all(p["sk"] != 99 for p in probes))
+        uploaded_keys = [item["key_id"] for call in view.calls for item in call["data"]]
+        self.assertEqual(uploaded_keys, [99, 1, 2, 3, 10, 11])
+        self.assertEqual([call["ts"] for call in view.calls], [1000, 1001, 1002, 1003])
+
+    def test_stream_chunks_background_int8_quantization_and_prequantized(self):
+        view = _FakeView(
+            max_workers=2,
+            embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_UINT8,
+        )
+        uploader = self._uploader(
+            _feature_store_config(upload_format="ARROW", upload_batch_size=2),
+            client_factory=_FakeClientFactory(view),
+            embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_UINT8,
+            embedding_dimensions={"model.ebc.embedding_bags.user_emb": 6},
+        )
+        fp32_rows = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+        expected_uint8 = quant_util.distributed_quantize_embeddings(
+            fp32_rows,
+            2,
+            "user_id",
+            quant_util.DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0],
+        )
+        tombstone_uint8 = np.array([[0, 0, 0, 60, 0, 0]], dtype=np.uint8)
+        uploader.start()
+        uploader.begin_step(10)
+        uploader.emit_chunk(
+            10,
+            RawDeltaChunk(
+                feature_name="user_id",
+                table_fqn="model.ebc.embedding_bags.user_emb",
+                source="model_delta_tracker",
+                key_ids=np.array([1, 2], dtype=np.int64),
+                embeddings=fp32_rows,
+                pre_quantized=False,
+            ),
+        )
+        uploader.emit_chunk(
+            10,
+            RawDeltaChunk(
+                feature_name="user_id",
+                table_fqn="model.ebc.embedding_bags.user_emb",
+                source="dynamicemb_evicted",
+                key_ids=np.array([3], dtype=np.int64),
+                embeddings=tombstone_uint8,
+                pre_quantized=True,
+            ),
+        )
+        uploader.end_step(10, 3)
+        uploader.close()
+
+        self.assertEqual(len(view.arrow_calls), 2)
+        batch0 = view.arrow_calls[0]["batch"]
+        batch1 = view.arrow_calls[1]["batch"]
+        self.assertEqual(batch0.column("embedding").type, pa.list_(pa.uint8()))
+        np.testing.assert_array_equal(
+            np.array(batch0.column("embedding").to_pylist(), np.uint8),
+            expected_uint8,
+        )
+        np.testing.assert_array_equal(
+            np.array(batch1.column("embedding").to_pylist(), np.uint8),
+            tombstone_uint8,
+        )
+        _, probes = uploader.completed_upload()
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(probes[0]["encoding"], "int8")
+        self.assertEqual(
+            probes[0]["crc32"], "%08x" % zlib.crc32(expected_uint8[0].tobytes())
+        )
+
+    def test_stream_chunks_flush_window_packs_small_tables_and_retries_only_failed(
+        self,
+    ):
+        # 4 tables x 1 row each with max_workers=2 -> 2 flush windows (2 batches each).
+        # Window 1 succeeds; Window 2 fails once and retries with newer monotonic ts,
+        # without re-uploading Window 1.
+        ok_win = {
+            "total_batches": 2,
+            "failed_batches": 0,
+            "total_records": 2,
+            "success_records": 2,
+            "failed_records": 0,
+        }
+        bad_win = {
+            "total_batches": 2,
+            "failed_batches": 1,
+            "total_records": 2,
+            "success_records": 1,
+            "failed_records": 1,
+        }
+        first_view = _FakeView([ok_win, bad_win], max_workers=2)
+        second_view = _FakeView([ok_win], max_workers=2)
+        dims = {f"model.ebc.t_{i}": 2 for i in range(4)}
+        uploader = self._uploader(
+            _feature_store_config(upload_batch_size=10, max_workers=2, max_retries=2),
+            client_factory=_SequencedClientFactory([first_view, second_view]),
+            embedding_dimensions=dims,
+            clock_ms=lambda: 500,
+        )
+        uploader.start()
+        uploader.begin_step(10)
+        for i in range(4):
+            uploader.emit_chunk(
+                10,
+                RawDeltaChunk(
+                    feature_name=f"f_{i}",
+                    table_fqn=f"model.ebc.t_{i}",
+                    source="model_delta_tracker",
+                    key_ids=np.array([i + 1], dtype=np.int64),
+                    embeddings=np.array([[float(i), float(i + 1)]], dtype=np.float32),
+                ),
+            )
+        uploader.end_step(10, 4)
+        uploader.close()
+
+        # First view received window 1 (keys 1,2, ts 500,501) and window 2
+        # (keys 3,4, ts 502,503).
+        self.assertEqual([c["ts"] for c in first_view.calls], [500, 501, 502, 503])
+        self.assertEqual(
+            [c["data"][0]["key_id"] for c in first_view.calls], [1, 2, 3, 4]
+        )
+        # Retry re-uploaded ONLY window 2 (keys 3,4) with strictly newer ts [504, 505].
+        self.assertEqual([c["ts"] for c in second_view.calls], [504, 505])
+        self.assertEqual([c["data"][0]["key_id"] for c in second_view.calls], [3, 4])
+        self.assertEqual(uploader.completed_upload()[0], 10)
+
+    def test_stream_chunks_max_inflight_bytes_backpressure_oversized_and_error_wakeup(
+        self,
+    ):
+        # 1. Oversized single chunk > max_inflight_bytes still makes forward progress,
+        # and partial window flushes before wait so producer never deadlocks.
+        gate = threading.Event()
+        entered_flush = threading.Event()
+
+        class _GatedView(_FakeView):
+            def write_flush(self):
+                entered_flush.set()
+                gate.wait(timeout=5.0)
+                return super().write_flush()
+
+        view = _GatedView(max_workers=4)
+        # One 2-row float32 chunk is 2*8 + 2*2*4 = 32 bytes; set cap to 32 bytes.
+        uploader = self._uploader(
+            _feature_store_config(upload_batch_size=2, max_workers=4),
+            client_factory=_FakeClientFactory(view),
+            max_inflight_bytes=32,
+        )
+        uploader.start()
+        uploader.begin_step(10)
+        # Oversized chunk (64 bytes > 32 bytes) is admitted immediately when
+        # inflight == 0.
+        big_chunk = RawDeltaChunk(
+            feature_name="user_id",
+            table_fqn="model.ebc.embedding_bags.user_emb",
+            source="model_delta_tracker",
+            key_ids=np.array([1, 2, 3, 4], dtype=np.int64),
+            embeddings=np.ones((4, 2), dtype=np.float32),
+        )
+        small_chunk = RawDeltaChunk(
+            feature_name="user_id",
+            table_fqn="model.ebc.embedding_bags.user_emb",
+            source="model_delta_tracker",
+            key_ids=np.array([5, 6], dtype=np.int64),
+            embeddings=np.ones((2, 2), dtype=np.float32),
+        )
+        uploader.emit_chunk(10, big_chunk)
+        self.assertTrue(entered_flush.wait(timeout=2.0))
+        # Producer must block on second chunk while big_chunk is still in flight.
+        emit_done = threading.Event()
+
+        def emit_second():
+            uploader.emit_chunk(10, small_chunk)
+            emit_done.set()
+
+        t = threading.Thread(target=emit_second)
+        t.start()
+        self.assertFalse(emit_done.wait(timeout=0.05))
+        gate.set()
+        t.join(timeout=5.0)
+        self.assertTrue(emit_done.is_set())
+        uploader.end_step(10, 6)
+        uploader.close()
+        self.assertEqual(uploader.completed_upload()[0], 10)
+
+        # 2. Worker error immediately wakes a producer blocked on max_inflight_bytes.
+        fail_view = _FakeView(max_workers=4)
+        fail_uploader = self._uploader(
+            _feature_store_config(max_retries=1, poll_interval_secs=5),
+            client_factory=_FakeClientFactory(fail_view),
+            max_inflight_bytes=16,
+        )
+        fail_uploader.start()
+        fail_uploader.begin_step(10)
+        bad_chunk = RawDeltaChunk(
+            feature_name="user_id",
+            table_fqn="model.ebc.embedding_bags.user_emb",
+            source="model_delta_tracker",
+            key_ids=np.array([-1, 2], dtype=np.int64),
+            embeddings=np.ones((2, 2), dtype=np.float32),
+        )
+        fail_uploader.emit_chunk(10, bad_chunk)
+        started = time.monotonic()
+        with self.assertRaises(FeatureStoreUploadError):
+            while True:
+                fail_uploader.emit_chunk(10, small_chunk)
+                time.sleep(0.01)
+                if time.monotonic() - started > 3.0:
+                    self.fail("Producer did not wake on worker error")
+        self.assertLess(time.monotonic() - started, 2.0)
+        fail_uploader.close(raise_on_error=False, drain=False)
+
+    def test_stream_abort_step_drops_inflight_without_advancing_watermark(self):
+        view = _FakeView(max_workers=4)
+        uploader = self._uploader(
+            _feature_store_config(upload_batch_size=2, max_workers=4),
+            client_factory=_FakeClientFactory(view),
+        )
+        uploader.start()
+        uploader.begin_step(10)
+        uploader.emit_chunk(
+            10,
+            RawDeltaChunk(
+                feature_name="user_id",
+                table_fqn="model.ebc.embedding_bags.user_emb",
+                source="model_delta_tracker",
+                key_ids=np.array([1], dtype=np.int64),
+                embeddings=np.array([[1.0, 2.0]], dtype=np.float32),
+            ),
+        )
+        uploader.abort_step(10)
+        # Subsequent step still succeeds and advances watermark cleanly.
+        uploader.begin_step(20)
+        uploader.emit_chunk(
+            20,
+            RawDeltaChunk(
+                feature_name="user_id",
+                table_fqn="model.ebc.embedding_bags.user_emb",
+                source="model_delta_tracker",
+                key_ids=np.array([2], dtype=np.int64),
+                embeddings=np.array([[3.0, 4.0]], dtype=np.float32),
+            ),
+        )
+        uploader.end_step(20, 1)
+        uploader.close()
+        self.assertEqual(uploader.completed_upload()[0], 20)
+
+    def test_validate_raw_chunk_rejects_invalid_inputs(self):
+        writer = FeatureStoreWriter(
+            _feature_store_config(),
+            embedding_dimensions={"model.ebc.user_emb": 2},
+            embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
+        )
+        good_keys = np.array([1, 2], dtype=np.int64)
+        good_emb = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "must not be empty"):
+            writer.validate_raw_chunk("", good_keys, good_emb)
+        with self.assertRaisesRegex(ValueError, "absent from model contract"):
+            writer.validate_raw_chunk("model.ebc.unknown", good_keys, good_emb)
+        with self.assertRaisesRegex(ValueError, "key_id=-1"):
+            writer.validate_raw_chunk(
+                "model.ebc.user_emb", np.array([1, -1], dtype=np.int64), good_emb
+            )
+        with self.assertRaisesRegex(ValueError, "NaN or Inf"):
+            writer.validate_raw_chunk(
+                "model.ebc.user_emb",
+                good_keys,
+                np.array([[float("nan"), 2.0], [3.0, 4.0]], dtype=np.float32),
+            )
+        with self.assertRaisesRegex(ValueError, "NaN or Inf"):
+            writer.validate_raw_chunk(
+                "model.ebc.user_emb",
+                good_keys,
+                np.array([[float("inf"), 2.0], [3.0, 4.0]], dtype=np.float32),
+            )
+        with self.assertRaisesRegex(ValueError, "dimension mismatch"):
+            writer.validate_raw_chunk(
+                "model.ebc.user_emb",
+                good_keys,
+                np.ones((2, 3), dtype=np.float32),
+            )
+        with self.assertRaisesRegex(ValueError, "dtype mismatch"):
+            writer.validate_raw_chunk(
+                "model.ebc.user_emb",
+                good_keys,
+                np.ones((2, 2), dtype=np.uint8),
+            )
 
 
 _TABLE_NAME = "model.ebc.embedding_bags.user_emb"

@@ -25,7 +25,9 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Protocol,
     Tuple,
+    Union,
     cast,
 )
 
@@ -35,7 +37,11 @@ import pyarrow as pa
 from tzrec.protos.train_pb2 import FeatureStoreConfig
 from tzrec.utils.checkpoint_util import remap_input_tile_user_key
 from tzrec.utils.logging_util import logger
-from tzrec.utils.quant_util import DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES
+from tzrec.utils.quant_util import (
+    DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES,
+    DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS,
+    distributed_quantize_embeddings,
+)
 from tzrec.utils.sparse_embedding_contract import SPARSE_EMBEDDING_INVALID_KEY
 
 FEATURE_STORE_PK_FIELD = "embedding_name"
@@ -63,6 +69,125 @@ _FEATURE_STORE_PROGRESS_LOG_INTERVAL_BATCHES = 100
 _PROBE_SAMPLE_COUNT = 4
 _MAX_BATCH_BYTES = 8 * 1024 * 1024
 _BATCH_OVERHEAD_BYTES = 4096
+_DEFAULT_MAX_INFLIGHT_BYTES = 2 * 1024 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class RawDeltaChunk:
+    """Compact CPU payload for one homogeneous table slice before sink encoding."""
+
+    feature_name: str
+    table_fqn: str
+    source: str
+    key_ids: np.ndarray
+    embeddings: np.ndarray
+    pre_quantized: bool = False
+
+    @property
+    def num_rows(self) -> int:
+        """Return the number of rows in this chunk."""
+        return int(self.key_ids.shape[0])
+
+    @property
+    def nbytes(self) -> int:
+        """Return the raw CPU byte footprint of keys and embeddings."""
+        return int(self.key_ids.nbytes + self.embeddings.nbytes)
+
+
+class DeltaChunkSink(Protocol):
+    """Streaming sink interface consumed by ``DeltaEmbeddingDumper``."""
+
+    def begin_step(self, global_step: int) -> None:
+        """Start a new dump step before chunks are emitted."""
+
+    def emit_chunk(self, global_step: int, chunk: RawDeltaChunk) -> None:
+        """Accept one homogeneous table chunk for ``global_step``."""
+
+    def end_step(self, global_step: int, num_rows: int) -> Optional[str]:
+        """Finalize ``global_step`` and return any local output path."""
+
+    def abort_step(self, global_step: int) -> None:
+        """Discard an incomplete step after a producer-side error."""
+
+    def check_error(self) -> None:
+        """Raise any asynchronous background sink error."""
+
+    def close(self, raise_on_error: bool = True, drain: bool = True) -> None:
+        """Release sink resources, optionally draining pending work."""
+
+
+def quantize_delta_embeddings(
+    embeddings: np.ndarray,
+    feature_name: str,
+    table_fqn: str,
+) -> np.ndarray:
+    """Quantize a 2-D FP32 delta embedding chunk to QUint8RowwiseF16.
+
+    Args:
+        embeddings: Two-dimensional float32 array of shape ``(rows, emb_dim)``.
+        feature_name: Feature name label used in error messages.
+        table_fqn: Table FQN used in error messages.
+
+    Returns:
+        Quantized two-dimensional uint8 array including scale/offset trailer.
+    """
+    emb_dim = int(embeddings.shape[1])
+    try:
+        return distributed_quantize_embeddings(
+            embeddings,
+            emb_dim,
+            feature_name,
+            DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0],
+        )
+    except ValueError as e:
+        # quant_util errors address the distributed-export DIST_QUANT
+        # switch; delta dump quantization is toggled by quant_type.
+        raise ValueError(
+            "Delta embedding dump INT8 quantization failed for "
+            f"feature '{feature_name}' (table '{table_fqn}'): {e}. "
+            "Disable delta dump quantization by setting "
+            "delta_embedding_dump_config.quant_type to "
+            "DELTA_EMBEDDING_QUANT_NONE."
+        ) from e
+
+
+@dataclass(frozen=True)
+class _BeginStep:
+    global_step: int
+
+
+@dataclass(frozen=True)
+class _RawChunkItem:
+    global_step: int
+    chunk: RawDeltaChunk
+
+
+@dataclass(frozen=True)
+class _EndStep:
+    global_step: int
+    num_rows: int
+
+
+@dataclass(frozen=True)
+class _AbortStep:
+    global_step: int
+
+
+@dataclass(frozen=True)
+class _TableStep:
+    global_step: int
+    table: pa.Table
+
+
+_QueueItem = Union[_BeginStep, _RawChunkItem, _EndStep, _AbortStep, _TableStep]
+
+
+@dataclass(frozen=True)
+class _WindowSubBatch:
+    remapped_fqn: str
+    key_ids: np.ndarray
+    embeddings: np.ndarray
+    release_bytes: int
 
 
 @dataclass(frozen=True)
@@ -249,6 +374,8 @@ class FeatureStoreWriter:
         self._last_publish_ts = 0
         self._view = None
         self.max_workers = 1
+        self._cached_pk: Optional[Tuple[str, int, pa.Array]] = None
+        self._cached_offsets: Optional[Tuple[int, int, pa.Array]] = None
 
     def allocate_timestamp_range(self, batch_count: int) -> Tuple[int, int]:
         """Allocate a rank-locally monotonic timestamp range (in-memory only).
@@ -292,6 +419,167 @@ class FeatureStoreWriter:
             num_rows = len(payload)
             if num_rows == 0:
                 return 0
+            view.write_features(
+                data=payload,
+                version=self.settings.version,
+                write_mode=write_mode,
+                ts=ts,
+            )
+        return num_rows
+
+    def validate_raw_chunk(
+        self,
+        table_fqn: str,
+        key_ids: np.ndarray,
+        embeddings: np.ndarray,
+    ) -> str:
+        """Validate one homogeneous single-table chunk and return its remapped PK.
+
+        Enforces the exact same contract invariants as :meth:`validate_batch`
+        once per table chunk instead of per 1,000-row RecordBatch.
+
+        Args:
+            table_fqn: Raw table FQN from the sparse model contract.
+            key_ids: One-dimensional int64 serving keys.
+            embeddings: Two-dimensional float32 or uint8 embedding matrix.
+
+        Returns:
+            Remapped FeatureStore PK string for ``table_fqn``.
+
+        Raises:
+            ValueError: On empty or unknown ``table_fqn``, invalid dtype/shape,
+                reserved ``key_id=-1``, NaN/Inf embeddings, or dimension mismatch.
+        """
+        if not table_fqn:
+            raise ValueError("embedding batch table_fqn must not be empty")
+        if table_fqn not in self._embedding_dimensions:
+            raise ValueError(
+                "embedding batch table_fqn is absent from model contract: "
+                f"{table_fqn!r}"
+            )
+        if key_ids.ndim != 1 or key_ids.dtype != np.dtype(np.int64):
+            raise ValueError("embedding batch key_ids must be 1-D int64")
+        if embeddings.ndim != 2 or embeddings.shape[0] != key_ids.shape[0]:
+            raise ValueError(
+                "embedding batch key_ids and embeddings row count mismatch: "
+                f"key_ids={key_ids.shape[0]}, embeddings={embeddings.shape}"
+            )
+        expected_dtype = np.dtype(
+            np.uint8
+            if self._embedding_field_type == FEATURE_STORE_EMBEDDING_TYPE_UINT8
+            else np.float32
+        )
+        if embeddings.dtype != expected_dtype:
+            raise ValueError(
+                f"embedding batch dtype mismatch for {table_fqn!r}: "
+                f"expected={expected_dtype}, actual={embeddings.dtype}"
+            )
+        expected_dim = self._embedding_dimensions[table_fqn]
+        actual_dim = int(embeddings.shape[1])
+        if actual_dim != expected_dim:
+            raise ValueError(
+                f"delta embedding dimension mismatch for {table_fqn!r}: "
+                f"expected={expected_dim}, actual={actual_dim}"
+            )
+        if key_ids.shape[0] > 0:
+            if bool((key_ids == SPARSE_EMBEDDING_INVALID_KEY).any()):
+                raise ValueError(
+                    "embedding batch key_id=-1 is reserved as the Processor/"
+                    "NvEmbeddings invalid-key sentinel"
+                )
+            if np.issubdtype(embeddings.dtype, np.floating) and not bool(
+                np.isfinite(embeddings).all()
+            ):
+                raise ValueError("embedding batch contains NaN or Inf")
+        return remap_input_tile_user_key(table_fqn)
+
+    def submit_raw_subbatch(
+        self,
+        remapped_fqn: str,
+        key_ids: np.ndarray,
+        embeddings: np.ndarray,
+        ts: int,
+        write_mode: str,
+    ) -> int:
+        """Build and submit one pre-validated homogeneous sub-batch.
+
+        Args:
+            remapped_fqn: Remapped PK string returned by :meth:`validate_raw_chunk`.
+            key_ids: Slice of 1-D int64 keys for this HTTP batch.
+            embeddings: Slice of 2-D float32/uint8 embeddings for this HTTP batch.
+            ts: Monotonic publish timestamp for this HTTP batch.
+            write_mode: FeatureStore write mode (e.g. ``MERGE``).
+
+        Returns:
+            Number of rows submitted (0 if empty).
+        """
+        num_rows = int(key_ids.shape[0])
+        if num_rows == 0:
+            return 0
+        self.open()
+        view = self._view
+        if self.settings.upload_format == FEATURE_STORE_UPLOAD_FORMAT_DEFAULT:
+            dim = int(embeddings.shape[1])
+            cached_pk = self._cached_pk
+            if (
+                cached_pk is None
+                or cached_pk[0] != remapped_fqn
+                or cached_pk[1] < num_rows
+            ):
+                alloc_rows = max(num_rows, self.settings.upload_batch_size)
+                pk_arr = pa.array([remapped_fqn] * alloc_rows, type=pa.string())
+                cached_pk = (remapped_fqn, alloc_rows, pk_arr)
+                self._cached_pk = cached_pk
+            pk_column = cached_pk[2].slice(0, num_rows)
+
+            cached_offsets = self._cached_offsets
+            if (
+                cached_offsets is None
+                or cached_offsets[0] != dim
+                or cached_offsets[1] < num_rows
+            ):
+                alloc_rows = max(num_rows, self.settings.upload_batch_size)
+                off_arr = pa.array(
+                    np.arange(alloc_rows + 1, dtype=np.int32) * dim,
+                    type=pa.int32(),
+                )
+                cached_offsets = (dim, alloc_rows, off_arr)
+                self._cached_offsets = cached_offsets
+            offsets = cached_offsets[2].slice(0, num_rows + 1)
+
+            value_type = (
+                pa.uint8()
+                if self._embedding_field_type == FEATURE_STORE_EMBEDDING_TYPE_UINT8
+                else pa.float32()
+            )
+            flat_values = pa.array(
+                np.ascontiguousarray(embeddings).reshape(-1), type=value_type
+            )
+            embedding_column = pa.ListArray.from_arrays(offsets, flat_values)
+            sk_column = pa.array(np.ascontiguousarray(key_ids), type=pa.int64())
+            wire_batch = pa.RecordBatch.from_arrays(
+                [pk_column, sk_column, embedding_column],
+                names=[
+                    FEATURE_STORE_PK_FIELD,
+                    FEATURE_STORE_SK_FIELD,
+                    FEATURE_STORE_VALUE_FIELD,
+                ],
+            )
+            view.write_features_arrow(
+                batch=wire_batch,
+                version=self.settings.version,
+                write_mode=write_mode,
+                ts=ts,
+            )
+        else:
+            payload = [
+                {
+                    FEATURE_STORE_PK_FIELD: remapped_fqn,
+                    FEATURE_STORE_SK_FIELD: int(key_ids[i]),
+                    FEATURE_STORE_VALUE_FIELD: embeddings[i].copy(),
+                }
+                for i in range(num_rows)
+            ]
             view.write_features(
                 data=payload,
                 version=self.settings.version,
@@ -728,8 +1016,11 @@ class FeatureStoreDeltaUploader:
         world_size: int = 1,
         manage_remote_view: bool = True,
         clock_ms: Optional[Callable[[], int]] = None,
+        max_inflight_bytes: int = _DEFAULT_MAX_INFLIGHT_BYTES,
     ) -> None:
         """Initialize the uploader with validated settings and in-memory state."""
+        if max_inflight_bytes <= 0:
+            raise ValueError("max_inflight_bytes must be > 0")
         self._writer = FeatureStoreWriter(
             config,
             embedding_dimensions,
@@ -742,8 +1033,12 @@ class FeatureStoreDeltaUploader:
         self._world_size = int(world_size)
         self._manage_remote_view = bool(manage_remote_view)
         self._embedding_field_type = embedding_field_type
+        self._max_inflight_bytes = int(max_inflight_bytes)
         self._condition = threading.Condition()
-        self._pending: Deque[Tuple[int, pa.Table]] = deque()
+        self._queue: Deque[_QueueItem] = deque()
+        self._inflight_steps = 0
+        self._inflight_bytes = 0
+        self._active_producer_step: Optional[int] = None
         self._started = False
         self._closing = False
         self._aborting = False
@@ -817,23 +1112,121 @@ class FeatureStoreDeltaUploader:
             self._rank,
         )
 
+    def _ensure_accepting_locked(self) -> None:
+        """Validate uploader state under ``self._condition`` before queueing."""
+        self._raise_if_failed_locked()
+        if not self._started:
+            raise RuntimeError(
+                "FeatureStoreDeltaUploader.start() must be called before submit()"
+            )
+        if self._closing or self._closed:
+            raise RuntimeError("cannot submit to a closing FeatureStore uploader")
+
+    def begin_step(self, global_step: int) -> None:
+        """Start streaming chunks for ``global_step`` with step back-pressure."""
+        global_step = int(global_step)
+        if global_step <= 0:
+            raise ValueError("FeatureStore delta global_step must be > 0")
+        with self._condition:
+            self._ensure_accepting_locked()
+            if self._active_producer_step is not None:
+                raise RuntimeError(
+                    "cannot begin FeatureStore delta step "
+                    f"{global_step} while step {self._active_producer_step} is active"
+                )
+            while self._inflight_steps >= self._settings.max_pending_steps:
+                self._condition.wait(self._settings.poll_interval_secs)
+                self._ensure_accepting_locked()
+            self._inflight_steps += 1
+            self._active_producer_step = global_step
+            self._queue.append(_BeginStep(global_step))
+            self._condition.notify_all()
+
+    def emit_chunk(self, global_step: int, chunk: RawDeltaChunk) -> None:
+        """Enqueue one homogeneous table chunk with bounded-byte back-pressure."""
+        if chunk.num_rows == 0:
+            return
+        global_step = int(global_step)
+        chunk_bytes = chunk.nbytes
+        with self._condition:
+            self._ensure_accepting_locked()
+            if self._active_producer_step != global_step:
+                raise RuntimeError(
+                    f"emit_chunk step {global_step} does not match active step "
+                    f"{self._active_producer_step}"
+                )
+            # Admit an oversized chunk when nothing is in flight so a single
+            # large chunk can never deadlock the producer.
+            while (
+                self._inflight_bytes > 0
+                and self._inflight_bytes + chunk_bytes > self._max_inflight_bytes
+            ):
+                self._condition.wait(self._settings.poll_interval_secs)
+                self._ensure_accepting_locked()
+            self._inflight_bytes += chunk_bytes
+            self._queue.append(_RawChunkItem(global_step, chunk))
+            self._condition.notify_all()
+
+    def end_step(self, global_step: int, num_rows: int) -> Optional[str]:
+        """Finish streaming chunks for ``global_step`` so the worker can commit."""
+        global_step = int(global_step)
+        with self._condition:
+            self._ensure_accepting_locked()
+            if self._active_producer_step != global_step:
+                raise RuntimeError(
+                    f"end_step {global_step} does not match active step "
+                    f"{self._active_producer_step}"
+                )
+            self._active_producer_step = None
+            self._queue.append(_EndStep(global_step, int(num_rows)))
+            self._condition.notify_all()
+        return None
+
+    def abort_step(self, global_step: int) -> None:
+        """Discard an in-progress streamed step after a producer-side error."""
+        global_step = int(global_step)
+        with self._condition:
+            if self._active_producer_step != global_step:
+                return
+            self._active_producer_step = None
+            retained: Deque[_QueueItem] = deque()
+            removed_begin = False
+            freed_bytes = 0
+            for item in self._queue:
+                if isinstance(item, _BeginStep) and item.global_step == global_step:
+                    removed_begin = True
+                elif (
+                    isinstance(item, _RawChunkItem) and item.global_step == global_step
+                ):
+                    freed_bytes += item.chunk.nbytes
+                else:
+                    retained.append(item)
+            self._queue = retained
+            if freed_bytes:
+                self._inflight_bytes = max(0, self._inflight_bytes - freed_bytes)
+            if removed_begin:
+                self._inflight_steps = max(0, self._inflight_steps - 1)
+            elif self._started and not self._closed:
+                self._queue.append(_AbortStep(global_step))
+            self._condition.notify_all()
+
     def submit(self, global_step: int, table: pa.Table) -> None:
         """Enqueue one step's in-memory delta table with back-pressure."""
         global_step = int(global_step)
         if global_step <= 0:
             raise ValueError("FeatureStore delta global_step must be > 0")
         with self._condition:
-            self._raise_if_failed_locked()
-            if not self._started:
+            self._ensure_accepting_locked()
+            if self._active_producer_step is not None:
                 raise RuntimeError(
-                    "FeatureStoreDeltaUploader.start() must be called before submit()"
+                    f"cannot submit step {global_step} while streamed step "
+                    f"{self._active_producer_step} is active"
                 )
-            if self._closing or self._closed:
-                raise RuntimeError("cannot submit to a closing FeatureStore uploader")
-            while len(self._pending) >= self._settings.max_pending_steps:
+            while self._inflight_steps >= self._settings.max_pending_steps:
                 self._condition.wait(self._settings.poll_interval_secs)
-                self._raise_if_failed_locked()
-            self._pending.append((global_step, table))
+                self._ensure_accepting_locked()
+            self._inflight_steps += 1
+            self._queue.append(_TableStep(global_step, table))
             self._condition.notify_all()
 
     def check_error(self) -> None:
@@ -886,35 +1279,189 @@ class FeatureStoreDeltaUploader:
 
     def _run(self) -> None:
         current_step: Optional[int] = None
+        stream_rows = 0
+        stream_batches = 0
+        stream_started_at = 0.0
+        stream_next_progress = _FEATURE_STORE_PROGRESS_LOG_INTERVAL_BATCHES
+        stream_logged_first = False
+        primary_probes: List[Dict[str, Any]] = []
+        fallback_probes: List[Dict[str, Any]] = []
+        seen_probe_pks: set[str] = set()
+        window: List[_WindowSubBatch] = []
+        window_bytes = 0
+
+        def _release_inflight_bytes(nbytes: int) -> None:
+            if nbytes <= 0:
+                return
+            with self._condition:
+                self._inflight_bytes = max(0, self._inflight_bytes - nbytes)
+                self._condition.notify_all()
+
+        def _flush_stream_window(is_step_end: bool = False) -> None:
+            nonlocal stream_batches, stream_next_progress, stream_logged_first
+            nonlocal window_bytes
+            if not window:
+                return
+            assert current_step is not None
+            self._flush_window_with_retries(current_step, window)
+            stream_batches += len(window)
+            flushed_bytes = window_bytes
+            window.clear()
+            window_bytes = 0
+            _release_inflight_bytes(flushed_bytes)
+            if (
+                not stream_logged_first
+                or stream_batches >= stream_next_progress
+                or is_step_end
+            ):
+                log_progress = logger.info if stream_logged_first else logger.debug
+                log_progress(
+                    "FeatureStore delta upload progress: step=%s "
+                    "batches=%s elapsed_secs=%.1f",
+                    current_step,
+                    stream_batches,
+                    time.monotonic() - stream_started_at,
+                )
+                stream_logged_first = True
+                while stream_next_progress <= stream_batches:
+                    stream_next_progress += _FEATURE_STORE_PROGRESS_LOG_INTERVAL_BATCHES
+
         try:
             while True:
+                item: Optional[_QueueItem] = None
                 with self._condition:
                     if self._aborting:
                         return
-                    if not self._pending:
-                        if self._closing:
+                    if not self._queue:
+                        if window:
+                            # Flush partial window before waiting so a producer
+                            # blocked on max_inflight_bytes can never deadlock.
+                            pass
+                        elif self._closing:
                             return
-                        self._condition.wait(self._settings.poll_interval_secs)
-                        continue
-                    current_step, table = self._pending[0]
+                        else:
+                            self._condition.wait(self._settings.poll_interval_secs)
+                            continue
+                    else:
+                        item = self._queue.popleft()
 
+                if item is None:
+                    _flush_stream_window(is_step_end=False)
+                    continue
+
+                if isinstance(item, _BeginStep):
+                    current_step = item.global_step
+                    stream_rows = 0
+                    stream_batches = 0
+                    stream_started_at = time.monotonic()
+                    stream_next_progress = _FEATURE_STORE_PROGRESS_LOG_INTERVAL_BATCHES
+                    stream_logged_first = False
+                    primary_probes.clear()
+                    fallback_probes.clear()
+                    seen_probe_pks.clear()
+                    window.clear()
+                    window_bytes = 0
+                    self._writer.open()
+                    continue
+
+                if isinstance(item, _RawChunkItem):
+                    chunk = item.chunk
+                    embeddings = chunk.embeddings
+                    if (
+                        self._embedding_field_type == FEATURE_STORE_EMBEDDING_TYPE_UINT8
+                        and not chunk.pre_quantized
+                    ):
+                        embeddings = quantize_delta_embeddings(
+                            embeddings, chunk.feature_name, chunk.table_fqn
+                        )
+                    remapped_fqn = self._writer.validate_raw_chunk(
+                        chunk.table_fqn, chunk.key_ids, embeddings
+                    )
+                    self._collect_raw_chunk_probes(
+                        remapped_fqn,
+                        chunk.key_ids,
+                        embeddings,
+                        chunk.source,
+                        primary_probes,
+                        fallback_probes,
+                        seen_probe_pks,
+                    )
+                    num_rows = chunk.num_rows
+                    stream_rows += num_rows
+                    batch_size = self._settings.upload_batch_size
+                    max_in_flight = self._writer.max_workers
+                    total_bytes = chunk.nbytes
+                    assigned_bytes = 0
+                    for start in range(0, num_rows, batch_size):
+                        stop = min(start + batch_size, num_rows)
+                        if stop == num_rows:
+                            slice_bytes = total_bytes - assigned_bytes
+                        else:
+                            slice_bytes = (total_bytes * (stop - start)) // num_rows
+                            assigned_bytes += slice_bytes
+                        window.append(
+                            _WindowSubBatch(
+                                remapped_fqn=remapped_fqn,
+                                key_ids=chunk.key_ids[start:stop],
+                                embeddings=embeddings[start:stop],
+                                release_bytes=slice_bytes,
+                            )
+                        )
+                        window_bytes += slice_bytes
+                        if len(window) >= max_in_flight:
+                            _flush_stream_window(is_step_end=False)
+                    continue
+
+                if isinstance(item, _EndStep):
+                    _flush_stream_window(is_step_end=True)
+                    probes = (primary_probes + fallback_probes)[:_PROBE_SAMPLE_COUNT]
+                    with self._condition:
+                        self._completed_step = item.global_step
+                        if stream_rows > 0:
+                            # 0-row steps keep previous probes as freshest evidence.
+                            self._completed_probes = probes
+                        self._inflight_steps = max(0, self._inflight_steps - 1)
+                        self._condition.notify_all()
+                    if stream_rows > 0:
+                        logger.info(
+                            "FeatureStore delta upload completed: step=%s "
+                            "batches=%s elapsed_secs=%.1f",
+                            item.global_step,
+                            stream_batches,
+                            time.monotonic() - stream_started_at,
+                        )
+                    current_step = None
+                    continue
+
+                if isinstance(item, _AbortStep):
+                    discarded_bytes = window_bytes
+                    window.clear()
+                    window_bytes = 0
+                    with self._condition:
+                        self._inflight_bytes = max(
+                            0, self._inflight_bytes - discarded_bytes
+                        )
+                        self._inflight_steps = max(0, self._inflight_steps - 1)
+                        self._condition.notify_all()
+                    current_step = None
+                    continue
+
+                # Backwards-compatible whole-table step path from submit().
+                current_step = item.global_step
+                table = item.table
                 if table.num_rows == 0:
-                    # Joint dense/sparse publish gate stalls if empty intervals
-                    # never advance the watermark; skip the upload entirely and
-                    # keep the previous probes as the freshest evidence.
                     with self._condition:
                         self._completed_step = current_step
-                        self._pending.popleft()
+                        self._inflight_steps = max(0, self._inflight_steps - 1)
                         self._condition.notify_all()
                     current_step = None
                     continue
 
                 probes = self._upload_with_retries(current_step, table)
-
                 with self._condition:
                     self._completed_step = current_step
                     self._completed_probes = probes
-                    self._pending.popleft()
+                    self._inflight_steps = max(0, self._inflight_steps - 1)
                     self._condition.notify_all()
                 current_step = None
         except _UploadAborted:
@@ -938,6 +1485,101 @@ class FeatureStoreDeltaUploader:
             )
         finally:
             self._close_writer(suppress_errors=True)
+
+    def _flush_window_with_retries(
+        self, global_step: int, window: List[_WindowSubBatch]
+    ) -> None:
+        """Upload and flush one bounded window of sub-batches with retries."""
+        for attempt in range(1, self._settings.max_retries + 1):
+            self._raise_if_aborting()
+            window_batches = 0
+            window_records = 0
+            try:
+                self._writer.open()
+                range_start, _ = self._writer.allocate_timestamp_range(len(window))
+                for idx, sub in enumerate(window):
+                    self._raise_if_aborting()
+                    num_rows = self._writer.submit_raw_subbatch(
+                        sub.remapped_fqn,
+                        sub.key_ids,
+                        sub.embeddings,
+                        range_start + idx,
+                        write_mode=FEATURE_STORE_WRITE_MODE,
+                    )
+                    if num_rows == 0:
+                        continue
+                    window_batches += 1
+                    window_records += num_rows
+                if window_batches > 0:
+                    self._writer.flush(
+                        expected_records=window_records,
+                        expected_batches=window_batches,
+                    )
+                return
+            except _UploadAborted:
+                raise
+            except BaseException as exc:
+                self._close_writer(suppress_errors=True)
+                if attempt >= self._settings.max_retries:
+                    raise
+                logger.warning(
+                    "FeatureStore delta upload attempt %s/%s failed for step %s "
+                    "(%s); retrying after backoff",
+                    attempt,
+                    self._settings.max_retries,
+                    global_step,
+                    exc,
+                )
+                if self._settings.retry_backoff_secs > 0:
+                    time.sleep(self._settings.retry_backoff_secs * attempt)
+        raise AssertionError("unreachable FeatureStore retry state")
+
+    def _collect_raw_chunk_probes(
+        self,
+        remapped_fqn: str,
+        key_ids: np.ndarray,
+        embeddings: np.ndarray,
+        source: str,
+        primary_probes: List[Dict[str, Any]],
+        fallback_probes: List[Dict[str, Any]],
+        seen_pks: set[str],
+    ) -> None:
+        """Sample up to ``_PROBE_SAMPLE_COUNT`` non-tombstone probe rows."""
+        if (
+            source == "dynamicemb_evicted"
+            or key_ids.shape[0] == 0
+            or len(primary_probes) >= _PROBE_SAMPLE_COUNT
+        ):
+            return
+        encoding = (
+            "int8"
+            if self._embedding_field_type == FEATURE_STORE_EMBEDDING_TYPE_UINT8
+            else "fp32"
+        )
+        start_idx = 0
+        if remapped_fqn not in seen_pks:
+            seen_pks.add(remapped_fqn)
+            primary_probes.append(
+                {
+                    "pk": remapped_fqn,
+                    "sk": int(key_ids[0]),
+                    "crc32": "%08x" % zlib.crc32(embeddings[0].tobytes()),
+                    "encoding": encoding,
+                }
+            )
+            start_idx = 1
+        needed = _PROBE_SAMPLE_COUNT - len(primary_probes) - len(fallback_probes)
+        for i in range(
+            start_idx, min(int(key_ids.shape[0]), start_idx + max(0, needed))
+        ):
+            fallback_probes.append(
+                {
+                    "pk": remapped_fqn,
+                    "sk": int(key_ids[i]),
+                    "crc32": "%08x" % zlib.crc32(embeddings[i].tobytes()),
+                    "encoding": encoding,
+                }
+            )
 
     def _raise_if_failed_locked(self) -> None:
         if self._error is not None:
