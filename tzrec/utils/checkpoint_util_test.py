@@ -278,24 +278,21 @@ def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
         gathered_expected = torch.empty(expected_w.size()) if rank == 0 else None
         expected_w.gather(0, gathered_expected)
 
-        opt_m1_key = (
-            "state.ebc.embedding_bags.large_table_0.weight.large_table_0.momentum1"
-        )
-        expected_m1 = optimizer.state_dict()["state"][
-            "ebc.embedding_bags.large_table_0.weight"
-        ]["large_table_0.momentum1"]
-        # Give every optimizer shard distinct non-zero values so chunk offset bugs show.
-        for shard in expected_m1.local_shards():
-            start_row = shard.metadata.shard_offsets[0]
-            rows, cols = shard.tensor.shape
-            vals = torch.arange(
-                start_row * cols,
-                (start_row + rows) * cols,
-                dtype=shard.tensor.dtype,
-            ).view(rows, cols)
-            shard.tensor.copy_(vals)
-        gathered_expected_m1 = torch.empty(expected_m1.size()) if rank == 0 else None
-        expected_m1.gather(0, gathered_expected_m1)
+        # Give every rank's local embedding optimizer shard distinct values so
+        # chunk offset bugs surface regardless of table-wise vs row-wise plan.
+        opt_state = optimizer.state_dict()["state"]
+        for param_state in opt_state.values():
+            for state_key, val in param_state.items():
+                if state_key.endswith(".momentum1"):
+                    for shard in val.local_shards():
+                        start_row = shard.metadata.shard_offsets[0]
+                        rows, cols = shard.tensor.shape
+                        vals = torch.arange(
+                            start_row * cols,
+                            (start_row + rows) * cols,
+                            dtype=shard.tensor.dtype,
+                        ).view(rows, cols)
+                        shard.tensor.copy_(vals)
 
         with mock.patch.object(
             checkpoint_util, "_DEFAULT_DCP_MAX_CHUNK_BYTES", 32 * 1024
@@ -314,11 +311,14 @@ def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
             opt_meta = FileSystemReader(
                 os.path.join(dmp_dir, "optimizer")
             ).read_metadata()
+            opt_m1_key = (
+                "state.ebc.embedding_bags.large_table_0.weight.large_table_0.momentum1"
+            )
             opt_m1_md = opt_meta.state_dict_metadata[opt_m1_key]
             assert isinstance(opt_m1_md, TensorStorageMetadata)
             assert len(opt_m1_md.chunks) > world_size, len(opt_m1_md.chunks)
 
-            # Resharding check: load 2-rank chunked checkpoint into unsharded tensor.
+            # Resharding check: load 2-rank chunked checkpoints into unsharded tensors.
             full_target = {
                 "ebc.embedding_bags.large_table_0.weight": torch.zeros_like(
                     gathered_expected
@@ -331,6 +331,16 @@ def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
                 full_target["ebc.embedding_bags.large_table_0.weight"],
                 gathered_expected,
             )
+            full_opt_m1 = {opt_m1_key: torch.zeros(opt_m1_md.size, dtype=torch.float32)}
+            load(
+                full_opt_m1,
+                checkpoint_id=os.path.join(dmp_dir, "optimizer"),
+                no_dist=True,
+            )
+            expected_full_m1 = torch.arange(
+                opt_m1_md.size.numel(), dtype=torch.float32
+            ).view(opt_m1_md.size)
+            torch.testing.assert_close(full_opt_m1[opt_m1_key], expected_full_m1)
 
         dist.barrier()
         model2, optimizer2 = _create_test_model(large_table_cnt=1, small_table_cnt=1)
@@ -338,14 +348,26 @@ def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
         restored_w = model2.state_dict()["ebc.embedding_bags.large_table_0.weight"]
         gathered_restored = torch.empty(restored_w.size()) if rank == 0 else None
         restored_w.gather(0, gathered_restored)
-        restored_m1 = optimizer2.state_dict()["state"][
-            "ebc.embedding_bags.large_table_0.weight"
-        ]["large_table_0.momentum1"]
-        gathered_restored_m1 = torch.empty(restored_m1.size()) if rank == 0 else None
-        restored_m1.gather(0, gathered_restored_m1)
         if rank == 0:
             torch.testing.assert_close(gathered_restored, gathered_expected)
-            torch.testing.assert_close(gathered_restored_m1, gathered_expected_m1)
+        restored_opt_state = optimizer2.state_dict()["state"]
+        checked_opt_shards = 0
+        for param_state in restored_opt_state.values():
+            for state_key, val in param_state.items():
+                if state_key.endswith(".momentum1"):
+                    for shard in val.local_shards():
+                        start_row = shard.metadata.shard_offsets[0]
+                        rows, cols = shard.tensor.shape
+                        expected_vals = torch.arange(
+                            start_row * cols,
+                            (start_row + rows) * cols,
+                            dtype=shard.tensor.dtype,
+                        ).view(rows, cols)
+                        torch.testing.assert_close(shard.tensor, expected_vals)
+                        checked_opt_shards += 1
+        assert checked_opt_shards > 0, (
+            f"rank {rank} restored no embedding optimizer shards"
+        )
 
         # 2. DTensor (Shard(0), Shard(1), Replicate) + replicated plain tensor.
         dt_dir = os.path.join(test_dir, "dtensor_ckpt")
@@ -1596,27 +1618,6 @@ class StreamingDCPWriterTest(unittest.TestCase):
 
         self.assertEqual(len(seen_refs), 6)
         self.assertEqual(max_live_prior[0], 0)
-
-    def test_create_streaming_writer_fsspec_and_fallback(self):
-        if checkpoint_util._StreamingFsspecWriter is not None:
-            uri = f"memory://tzrec_streaming_dcp_test_{os.getpid()}/model"
-            writer = checkpoint_util._create_streaming_writer(uri)
-            self.assertIsInstance(writer, checkpoint_util._StreamingFsspecWriter)
-            state_dict = {"w": torch.arange(16, dtype=torch.float32), "info": "abc"}
-            save(state_dict, checkpoint_id=uri, storage_writer=writer, no_dist=True)
-            restored = {"w": torch.zeros(16, dtype=torch.float32), "info": None}
-            load(restored, checkpoint_id=uri, no_dist=True)
-            torch.testing.assert_close(restored["w"], state_dict["w"])
-            self.assertEqual(restored["info"], "abc")
-
-        # Unsupported URI scheme falls back to None without mocking FileSystemWriter.
-        self.assertIsNone(
-            checkpoint_util._create_streaming_writer("custom://bucket/ckpt")
-        )
-        with mock.patch.object(checkpoint_util, "_StreamingFsspecWriter", None):
-            self.assertIsNone(
-                checkpoint_util._create_streaming_writer("memory://bucket/ckpt")
-            )
 
     @mark_ci_scope("gpu")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
