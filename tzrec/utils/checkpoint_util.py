@@ -1249,6 +1249,9 @@ class _StreamingWriteMixin:
             ),
         )
 
+    # NOTE: Relies on PyTorch 2.14's FileSystemWriter.write_data() and
+    # FsspecWriter.write_data() dispatching through _write_data(planner, file_queue);
+    # guarded by test_streaming_writer_releases_each_tensor_before_next.
     def _write_data(
         self,
         planner: SavePlanner,
@@ -1343,12 +1346,17 @@ class _ChunkedSavePlanner(DefaultSavePlanner):
 
     Streaming serialization alone still materializes one full ``WriteItem`` in
     host RAM during both save (``.cpu()``) and load (``torch.load``). Splitting
-    tensors larger than ``max_chunk_bytes`` into ``WriteItemType.SHARD`` row
-    chunks caps transient host RAM to roughly ``max_chunk_bytes`` per rank
-    while preserving standard DCP metadata and resharding compatibility.
+    tensors larger than ``max_chunk_bytes`` along dim 0 into standard
+    ``WriteItemType.SHARD`` chunks bounds per-rank transient host RAM while
+    preserving DCP metadata and resharding compatibility. Items that cannot be
+    cleanly sliced along dim 0 (``BYTE_IO``, scalars or 1-row tensors, strided
+    ``DTensor`` placements, or local shapes not matching chunk metadata) are
+    emitted intact, rows wider than ``max_chunk_bytes`` are emitted one row per
+    chunk, and concurrent saves on multi-GPU hosts scale by ``local_world_size``.
 
     Args:
-        max_chunk_bytes: maximum byte size per emitted chunk along dim 0.
+        max_chunk_bytes: target maximum byte size per dim-0 chunk (a single
+            row wider than this limit is emitted as a 1-row chunk).
         **kwargs: forwarded to ``DefaultSavePlanner``.
     """
 
@@ -1397,8 +1405,6 @@ class _ChunkedSavePlanner(DefaultSavePlanner):
             return [write_item]
 
         rows_per_chunk = max(1, self._max_chunk_bytes // row_bytes)
-        if rows_per_chunk >= sizes[0]:
-            return [write_item]
 
         sub_items: List[WriteItem] = []
         for local_start in range(0, sizes[0], rows_per_chunk):
@@ -1469,6 +1475,10 @@ def save_model(
     dense_ema: Optional[DenseEMA] = None,
 ) -> None:
     """Save model state.
+
+    DCP state (``model``, ``optimizer``, ``dense_ema``) is streamed one chunk
+    at a time (default 256 MiB per dim-0 chunk) to bound host memory while
+    keeping the standard DCP on-disk format unchanged.
 
     Args:
         checkpoint_dir (str): easyrec model checkpoint dir.

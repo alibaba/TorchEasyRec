@@ -262,7 +262,8 @@ def _remap_restore_worker(test_dir, rank, world_size, port, remap_file_path):
 
 def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
     from torch.distributed.device_mesh import DeviceMesh
-    from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+    from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+    from torch.distributed.tensor.placement_types import _StridedShard
 
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
@@ -277,6 +278,25 @@ def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
         gathered_expected = torch.empty(expected_w.size()) if rank == 0 else None
         expected_w.gather(0, gathered_expected)
 
+        opt_m1_key = (
+            "state.ebc.embedding_bags.large_table_0.weight.large_table_0.momentum1"
+        )
+        expected_m1 = optimizer.state_dict()["state"][
+            "ebc.embedding_bags.large_table_0.weight"
+        ]["large_table_0.momentum1"]
+        # Give every optimizer shard distinct non-zero values so chunk offset bugs show.
+        for shard in expected_m1.local_shards():
+            start_row = shard.metadata.shard_offsets[0]
+            rows, cols = shard.tensor.shape
+            vals = torch.arange(
+                start_row * cols,
+                (start_row + rows) * cols,
+                dtype=shard.tensor.dtype,
+            ).view(rows, cols)
+            shard.tensor.copy_(vals)
+        gathered_expected_m1 = torch.empty(expected_m1.size()) if rank == 0 else None
+        expected_m1.gather(0, gathered_expected_m1)
+
         with mock.patch.object(
             checkpoint_util, "_DEFAULT_DCP_MAX_CHUNK_BYTES", 32 * 1024
         ):
@@ -290,6 +310,14 @@ def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
             ]
             assert isinstance(table_md, TensorStorageMetadata)
             assert len(table_md.chunks) > world_size, len(table_md.chunks)
+
+            opt_meta = FileSystemReader(
+                os.path.join(dmp_dir, "optimizer")
+            ).read_metadata()
+            opt_m1_md = opt_meta.state_dict_metadata[opt_m1_key]
+            assert isinstance(opt_m1_md, TensorStorageMetadata)
+            assert len(opt_m1_md.chunks) > world_size, len(opt_m1_md.chunks)
+
             # Resharding check: load 2-rank chunked checkpoint into unsharded tensor.
             full_target = {
                 "ebc.embedding_bags.large_table_0.weight": torch.zeros_like(
@@ -310,12 +338,26 @@ def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
         restored_w = model2.state_dict()["ebc.embedding_bags.large_table_0.weight"]
         gathered_restored = torch.empty(restored_w.size()) if rank == 0 else None
         restored_w.gather(0, gathered_restored)
+        restored_m1 = optimizer2.state_dict()["state"][
+            "ebc.embedding_bags.large_table_0.weight"
+        ]["large_table_0.momentum1"]
+        gathered_restored_m1 = torch.empty(restored_m1.size()) if rank == 0 else None
+        restored_m1.gather(0, gathered_restored_m1)
         if rank == 0:
             torch.testing.assert_close(gathered_restored, gathered_expected)
+            torch.testing.assert_close(gathered_restored_m1, gathered_expected_m1)
 
         # 2. DTensor (Shard(0), Shard(1), Replicate) + replicated plain tensor.
         dt_dir = os.path.join(test_dir, "dtensor_ckpt")
         mesh = DeviceMesh("cpu", list(range(world_size)))
+        # Strided DTensor placements must be left unsplit by _ChunkedSavePlanner.
+        strided_dt = DTensor.from_local(
+            torch.randn(32, 32), mesh, [_StridedShard(dim=0, split_factor=2)]
+        )
+        strided_planner = checkpoint_util._ChunkedSavePlanner(max_chunk_bytes=2048)
+        strided_planner.set_up_planner({"dt_strided": strided_dt})
+        strided_plan = strided_planner.create_local_plan()
+        assert len(strided_plan.items) == 1, len(strided_plan.items)
         g = torch.Generator().manual_seed(1234)
         full_s0 = torch.randn(64, 32, generator=g)
         full_s1 = torch.randn(64, 32, generator=g)
@@ -1567,20 +1609,13 @@ class StreamingDCPWriterTest(unittest.TestCase):
             torch.testing.assert_close(restored["w"], state_dict["w"])
             self.assertEqual(restored["info"], "abc")
 
-        with (
-            mock.patch.object(
-                checkpoint_util.FileSystemWriter,
-                "validate_checkpoint_id",
-                return_value=False,
-            ),
-            mock.patch.object(
-                checkpoint_util,
-                "_StreamingFsspecWriter",
-                None,
-            ),
-        ):
+        # Unsupported URI scheme falls back to None without mocking FileSystemWriter.
+        self.assertIsNone(
+            checkpoint_util._create_streaming_writer("custom://bucket/ckpt")
+        )
+        with mock.patch.object(checkpoint_util, "_StreamingFsspecWriter", None):
             self.assertIsNone(
-                checkpoint_util._create_streaming_writer("custom://bucket/ckpt")
+                checkpoint_util._create_streaming_writer("memory://bucket/ckpt")
             )
 
     @mark_ci_scope("gpu")
@@ -1693,6 +1728,46 @@ class StreamingDCPWriterTest(unittest.TestCase):
         torch.testing.assert_close(restored["tiny"], state_dict["tiny"])
         torch.testing.assert_close(restored["scalar"], state_dict["scalar"])
         self.assertEqual(restored["meta"], {"step": 12})
+
+    def test_chunked_save_planner_guards_and_defaults(self):
+        from dataclasses import replace
+
+        from torch.distributed.checkpoint.metadata import ChunkStorageMetadata
+
+        self.assertEqual(
+            checkpoint_util._DEFAULT_DCP_MAX_CHUNK_BYTES, 256 * 1024 * 1024
+        )
+        for bad in (0, -1):
+            with self.assertRaises(ValueError):
+                checkpoint_util._ChunkedSavePlanner(max_chunk_bytes=bad)
+
+        # Local-shape mismatch (e.g. padded local tensor) must skip splitting.
+        planner = checkpoint_util._ChunkedSavePlanner(max_chunk_bytes=64)
+        planner.set_up_planner({"w": torch.randn(16, 8)})
+        orig_item = checkpoint_util.DefaultSavePlanner.create_local_plan(planner).items[
+            0
+        ]
+        assert orig_item.tensor_data is not None
+        mismatched = replace(
+            orig_item,
+            tensor_data=replace(
+                orig_item.tensor_data,
+                chunk=ChunkStorageMetadata(
+                    offsets=torch.Size((0, 0)), sizes=torch.Size((8, 8))
+                ),
+            ),
+        )
+        self.assertEqual(planner._split_write_item(mismatched), [mismatched])
+
+        # Single row wider than max_chunk_bytes emits 1-row chunks and round-trips.
+        ckpt_dir = os.path.join(self.test_dir, "wide_row")
+        wide = torch.randn(4, 64)  # 256 B/row > 64 B cap -> 4 single-row chunks
+        checkpoint_util._save_dcp({"wide": wide}, ckpt_dir, max_chunk_bytes=64)
+        meta = FileSystemReader(ckpt_dir).read_metadata().state_dict_metadata
+        self.assertEqual(len(meta["wide"].chunks), 4)
+        restored = {"wide": torch.zeros_like(wide)}
+        load(restored, checkpoint_id=ckpt_dir, no_dist=True)
+        torch.testing.assert_close(restored["wide"], wide)
 
     def test_dist_chunked_save_sharded_tensor_reshard_and_dtensor(self):
         port = misc_util.get_free_port()
