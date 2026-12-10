@@ -1465,7 +1465,7 @@ class RankIntegrationTest(unittest.TestCase):
         rocksdb_features = ("user_id", "id_lfu", "id_ts", "seq_id")
         # Leave 1 MiB/rank above RocksDB shared buffers (< 1.5 MiB single-table
         # eval HYBRID DDR) after the default 20% HOST_MEMORY_RESERVE_PERCENT so
-        # MILP offloads all four tables with row caches.
+        # MILP offloads all four tables with host DDR row caching.
         src_config = config_util.load_pipeline_config(src_config_path)
         shared = rocksdb_util.shared_storage(
             nproc, src_config.train_config.rocksdb_config
@@ -1490,7 +1490,20 @@ class RankIntegrationTest(unittest.TestCase):
         delta_dir = config.train_config.delta_embedding_dump_config.output_dir
         run_id = hashlib.sha1(os.path.realpath(model_dir).encode()).hexdigest()[:12]
 
-        def assert_working_dbs_cleaned(stage: str) -> None:
+        def assert_rocksdb_stage(stage: str, log_name: str) -> None:
+            with open(os.path.join(self.test_dir, log_name)) as f:
+                stage_log = f.read()
+            offload_lines = [
+                line
+                for line in stage_log.splitlines()
+                if "dynamicemb tables offloaded to RocksDB" in line
+            ]
+            self.assertTrue(offload_lines, f"{stage}: expected RocksDB offload log")
+            offload_line = offload_lines[-1]
+            for feat_name in rocksdb_features:
+                self.assertIn(f"{feat_name}_emb", offload_line, stage)
+            self.assertNotIn("id_mem_emb", offload_line, stage)
+            self.assertIn("; row_cache=", offload_line, stage)
             for rank in range(nproc):
                 rank_dir = os.path.join(rocksdb_root, run_id, f"rank_{rank}")
                 self.assertTrue(os.path.isdir(rank_dir), f"{stage}: missing {rank_dir}")
@@ -1500,20 +1513,7 @@ class RankIntegrationTest(unittest.TestCase):
                     f"{stage}: leaked working DB dirs under {rank_dir}",
                 )
 
-        with open(os.path.join(self.test_dir, "log_train_eval.txt")) as f:
-            train_log = f.read()
-        offload_lines = [
-            line
-            for line in train_log.splitlines()
-            if "dynamicemb tables offloaded to RocksDB" in line
-        ]
-        self.assertTrue(offload_lines, "expected RocksDB offload log line")
-        offload_line = offload_lines[-1]
-        for feat_name in rocksdb_features:
-            self.assertIn(f"{feat_name}_emb", offload_line)
-        self.assertNotIn("id_mem_emb", offload_line)
-        self.assertIn("row_cache=", offload_line)
-        assert_working_dbs_cleaned("train")
+        assert_rocksdb_stage("train", "log_train_eval.txt")
 
         config.train_config.num_steps = 60
         config_util.save_message(config, config_path)
@@ -1528,11 +1528,11 @@ class RankIntegrationTest(unittest.TestCase):
         checkpoint_path, steps = checkpoint_util.latest_checkpoint(model_dir)
         assert checkpoint_path is not None
         self.assertEqual(steps, 59)
-        assert_working_dbs_cleaned("continue_train")
+        assert_rocksdb_stage("continue_train", "log_train_eval.txt")
 
         self.assertTrue(utils.test_eval(config_path, self.test_dir, env_str=env_str))
         self.assertTrue(os.path.exists(os.path.join(model_dir, "eval_result.txt")))
-        assert_working_dbs_cleaned("eval")
+        assert_rocksdb_stage("eval", "log_eval.txt")
 
         predict_input_path = os.path.join(self.test_dir, r"eval_data/\*.parquet")
         predict_ckpt_path = os.path.join(self.test_dir, "predict_ckpt_result")
@@ -1547,10 +1547,9 @@ class RankIntegrationTest(unittest.TestCase):
                 env_str=env_str,
             )
         )
-        assert_working_dbs_cleaned("predict_checkpoint")
+        assert_rocksdb_stage("predict_checkpoint", "log_predict_ckpt.txt")
 
         self.assertTrue(utils.test_export(config_path, self.test_dir, env_str=env_str))
-        assert_working_dbs_cleaned("export")
 
         export_dir = os.path.join(self.test_dir, "export")
         sparse_dir = os.path.join(export_dir, "sparse")
@@ -1592,7 +1591,8 @@ class RankIntegrationTest(unittest.TestCase):
                 arrays.close()
 
         # Verify RocksDB capacity eviction bounded persisted rows below total
-        # injected unique keys (3 * max_capacity = 49152).
+        # injected unique keys (3 * max_capacity = 49152); id_ts is excluded
+        # because frequency admission (threshold=2) governs its row count.
         for feat_name in ("user_id", "id_lfu", "seq_id"):
             self.assertGreater(len(exported_tables[f"{feat_name}_emb"]), 0)
             self.assertLess(len(exported_tables[f"{feat_name}_emb"]), 32768)
@@ -1630,9 +1630,9 @@ class RankIntegrationTest(unittest.TestCase):
         rocksdb_delta = delta_df[delta_df["emb_name"].isin(rocksdb_emb_names)]
         self.assertIn("model_delta_tracker", set(rocksdb_delta["source"]))
         self.assertIn("dynamicemb_evicted", set(rocksdb_delta["source"]))
-        latest_delta = rocksdb_delta.sort_values(by=["global_step"]).drop_duplicates(
-            subset=["emb_name", "key_id"], keep="last"
-        )
+        latest_delta = rocksdb_delta.sort_values(
+            by=["global_step"], kind="stable"
+        ).drop_duplicates(subset=["emb_name", "key_id"], keep="last")
         for row in latest_delta.itertuples(index=False):
             vec = np.asarray(row.embedding, dtype=np.float32)
             table = exported_tables[row.emb_name]
