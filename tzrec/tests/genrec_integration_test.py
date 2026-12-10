@@ -22,6 +22,7 @@ import pyarrow as pa
 import torch
 from google.protobuf import text_format
 from pyarrow import parquet as pq
+from tokenizers import Tokenizer
 
 from tzrec.datasets.data_parser import DataParser
 from tzrec.main import _create_features
@@ -34,6 +35,8 @@ from tzrec.prompt.assembler import (
 )
 from tzrec.prompt.compile import compile_prompt
 from tzrec.prompt.hole_keys import HOLE_KEYS, HoleKeyBuilder
+from tzrec.protos import data_pb2
+from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.tests import utils
 from tzrec.utils import config_util
@@ -82,6 +85,50 @@ _MEMBERS = [
 def _md5(path: str) -> str:
     with open(path, "rb") as f:
         return hashlib.md5(f.read()).hexdigest()
+
+
+def _write_token_data(path: str, base_vocab_size: int, repeats: int = 2) -> str:
+    """Write the unified ``{prompt_ids, answer}`` pre-tokenized schema.
+
+    Both columns carry final LM token ids: base-word ids and SID atoms
+    (``base_vocab_size + flat``). The rows mix the five CPT compositions --
+    nlp2sid, sid2nlp, sidseq2sid, sidseq2nlp and nlpseq2sid -- in one batch.
+
+    Args:
+        path: directory to write into.
+        base_vocab_size: tokenizer size before the SID atoms were appended.
+        repeats: how often to repeat the composition list.
+
+    Returns:
+        The glob a data config points at.
+    """
+
+    def sid(flat: int) -> int:
+        return base_vocab_size + flat
+
+    compositions = [
+        ([0, 1, 2], [sid(0), sid(5), sid(10)]),
+        ([sid(1), sid(6), sid(11)], [2, 3]),
+        ([sid(0), sid(5), sid(10), sid(3)], [sid(2), sid(7), sid(11)]),
+        ([sid(4), sid(9), sid(2)], [1, 4, 5]),
+        ([0, 1, 2, 3], [sid(1), sid(6), sid(11)]),
+    ]
+    rows = compositions * repeats
+    os.makedirs(path, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "prompt_ids": pa.array(
+                    [prompt for prompt, _ in rows], type=pa.list_(pa.int64())
+                ),
+                "answer": pa.array(
+                    [answer for _, answer in rows], type=pa.list_(pa.int64())
+                ),
+            }
+        ),
+        os.path.join(path, "part-0.parquet"),
+    )
+    return os.path.join(path, "*.parquet")
 
 
 @ci_resources(split="case")
@@ -140,6 +187,82 @@ class GenRecIntegrationTest(unittest.TestCase):
         config_util.save_message(config, config_path)
         return config_path
 
+    def _prepare_token_config(
+        self, stage_dir: str, lm_train_mode: int, num_epochs: int
+    ) -> str:
+        """Write a pre-tokenized pipeline config under one stage directory.
+
+        Args:
+            stage_dir: stage directory the config is written into.
+            lm_train_mode: ``GenRecModelConfig.LMTrainMode`` value.
+            num_epochs: training epochs the config requests.
+
+        Returns:
+            str: path to the written pipeline config.
+        """
+        os.makedirs(stage_dir, exist_ok=True)
+        backbone = os.path.join(self.test_dir, "token_backbone")
+        if not os.path.isdir(backbone):
+            create_tiny_causal_lm(64).save_pretrained(backbone)
+        tokenizer = create_genrec_test_tokenizer(
+            os.path.join(self.test_dir, "token_tok.json"), _WORDS
+        )
+        # the offline pre-tokenizer must start SID atoms here, not at the HF
+        # config's vocab_size, which can lag the added tokens
+        base_vocab_size = Tokenizer.from_file(tokenizer).get_vocab_size(
+            with_added_tokens=True
+        )
+        data_glob = _write_token_data(
+            os.path.join(self.test_dir, "token_data"), base_vocab_size
+        )
+
+        config = EasyRecConfig()
+        config.train_input_path = data_glob
+        config.eval_input_path = data_glob
+        data_config = config.data_config
+        # one batch covers all five CPT compositions the data repeats
+        data_config.batch_size = 5
+        data_config.dataset_type = data_pb2.DatasetType.ParquetDataset
+        data_config.fg_mode = data_pb2.FgMode.FG_NONE
+        data_config.num_workers = 1
+        data_config.label_fields.append("answer")
+
+        fc = config.feature_configs.add()
+        fc.sequence_id_feature.feature_name = "prompt_ids"
+        fc.sequence_id_feature.expression = "user:prompt_ids"
+        fc.sequence_id_feature.sequence_length = 16
+
+        prompt = config.prompt_config
+        prompt.tokenizer_path = tokenizer
+        prompt.prompt = "{{prompt_ids}} Predict :"
+        prompt.response = "{{answer}}"
+        prompt.response_type = "TOKEN_IDS"
+        prompt.response_max_length = 6
+        prompt.max_length = 32
+        slot = prompt.slots.add()
+        slot.name = "prompt_ids"
+        slot.feature_names.append("prompt_ids")
+        slot.input_type = "TOKEN_IDS"
+        prompt.sid_space.codebook.extend(_CODEBOOK)
+
+        lm_config = config.model_config.genrec_causal_lm_model
+        lm_config.hf_model_name_or_path = backbone
+        lm_config.common.beam_widths.extend([2, 2, 2])
+        lm_config.common.lm_train_mode = lm_train_mode
+
+        config.train_config.sparse_optimizer.adagrad_optimizer.lr = 0.0
+        config.train_config.sparse_optimizer.constant_learning_rate.SetInParent()
+        config.train_config.dense_optimizer.adam_optimizer.lr = 0.0001
+        config.train_config.dense_optimizer.constant_learning_rate.SetInParent()
+        config.train_config.num_epochs = num_epochs
+        config.train_config.save_checkpoints_epochs = 1
+        config.train_config.mixed_precision = "BF16"
+        config.eval_config.SetInParent()
+        config.export_config.mixed_precision = "BF16"
+        config_path = os.path.join(stage_dir, "genrec_token.config")
+        config_util.save_message(config, config_path)
+        return config_path
+
     def _train_eval_export(self, attn_kernel: Optional[str] = None) -> str:
         """Run the pipeline; return the trained ``pipeline.config`` path.
 
@@ -164,6 +287,43 @@ class GenRecIntegrationTest(unittest.TestCase):
             os.path.exists(os.path.join(self.test_dir, "train/eval_result.txt"))
         )
         return trained
+
+    def test_genrec_pretokenized_new_tokens_then_full(self) -> None:
+        """Stage 1 trains only new tokens; Stage 2 resumes full-parameter training."""
+        pythonpath = os.environ.get("PYTHONPATH", ".")
+        stage1 = os.path.join(self.test_dir, "stage1")
+        config1 = self._prepare_token_config(
+            stage1, GenRecModelConfig.NEW_TOKENS_ONLY, num_epochs=2
+        )
+        # one epoch of a two-epoch run leaves the checkpoint continue_train resumes
+        self.success = utils.test_train_eval(
+            config1, stage1, num_epochs=1, pythonpath=pythonpath
+        )
+        self.assertTrue(self.success)
+        self.success = utils.test_eval(
+            os.path.join(stage1, "pipeline.config"), stage1, pythonpath=pythonpath
+        )
+        self.assertTrue(self.success)
+        # restoring the optimizer must refresh the protected-row snapshots
+        self.success = utils.test_train_eval(
+            config1, stage1, args_str="--continue_train", pythonpath=pythonpath
+        )
+        self.assertTrue(self.success)
+
+        stage2 = os.path.join(self.test_dir, "stage2")
+        config2 = self._prepare_token_config(
+            stage2, GenRecModelConfig.FULL, num_epochs=1
+        )
+        self.success = utils.test_train_eval(
+            config2,
+            stage2,
+            args_str=(
+                f"--fine_tune_checkpoint {os.path.join(stage1, 'train')} "
+                "--ignore_restore_optimizer"
+            ),
+            pythonpath=pythonpath,
+        )
+        self.assertTrue(self.success)
 
     def _request(self, features, rows: int = 4):
         """What a processor hands the served front-end: FG on the first mock rows."""

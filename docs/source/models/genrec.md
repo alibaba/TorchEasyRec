@@ -117,18 +117,19 @@ model_config {
 
 ### prompt_config
 
-| 参数                      | 说明                                                                                                                 |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `tokenizer_path`          | 必填，基础 tokenizer JSON 文件的本地路径。使用未扩展 SID token 的词表，并与骨干模型对应                              |
-| `prompt`                  | 必填，输入模板，使用 `{{name}}` 引用特征或槽位；需要的提示文本直接写入模板                                           |
-| `response`                | 必填，监督目标模板，示例为 `{{answer}}`，其中的占位符引用 `data_config.label_fields`；预测时也必须保留配置           |
-| `slots`                   | 可选，配置模板中槽位的名称、所引用的特征及投影方式                                                                   |
-| `sid_space.codebook`      | 必填，每层的码本大小，各项必须为正数；列表长度决定生成 SID 的层数                                                    |
-| `sid_space.token_format`  | 可选，SID token 的文本格式，默认 `<\|sid_{i}\|>`，必须包含 `{i}`；`i` 是按层偏移后的编码                             |
-| `sid_space.manifest_path` | 可选，SID 冲突后处理产出的 manifest JSON 文件本地路径，其中的码本大小须与 `sid_space.codebook` 一致                  |
-| `response_type`           | 可选，`response` 的语义，默认 `"SID_CODES"`（按层偏移的 SID 编码）；设为 `"TOKEN_IDS"` 时按 token id 序列训练        |
-| `response_max_length`     | `response_type` 为 `"TOKEN_IDS"` 时必填且须大于 `0`，表示单个样本 response 的最大 token 数；`"SID_CODES"` 下不可设置 |
-| `max_length`              | 可选，配置校验时的总长度上限，默认 `0`。计算范围包含 Prompt 和 response；不用于自动截断输入                          |
+| 参数                      | 说明                                                                                                                   |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `tokenizer_path`          | 必填，基础 tokenizer JSON 文件的本地路径。使用未扩展 SID token 的词表，并与骨干模型对应                                |
+| `prompt`                  | 必填，输入模板，使用 `{{name}}` 引用特征或槽位；需要的提示文本直接写入模板                                             |
+| `response`                | 必填，监督目标模板，示例为 `{{answer}}`，其中的占位符引用 `data_config.label_fields`；预测时也必须保留配置             |
+| `slots`                   | 可选，配置模板中槽位的名称、所引用的特征及投影方式                                                                     |
+| `slots[].input_type`      | 可选，INLINE 槽位的取值语义，默认 `"SID_CODES"`；设为 `"TOKEN_IDS"` 时序列值直接作为最终 LM token id，不再叠加词表偏移 |
+| `sid_space.codebook`      | 必填，每层的码本大小，各项必须为正数；列表长度决定生成 SID 的层数                                                      |
+| `sid_space.token_format`  | 可选，SID token 的文本格式，默认 `<\|sid_{i}\|>`，必须包含 `{i}`；`i` 是按层偏移后的编码                               |
+| `sid_space.manifest_path` | 可选，SID 冲突后处理产出的 manifest JSON 文件本地路径，其中的码本大小须与 `sid_space.codebook` 一致                    |
+| `response_type`           | 可选，`response` 的语义，默认 `"SID_CODES"`（按层偏移的 SID 编码）；设为 `"TOKEN_IDS"` 时按 token id 序列训练          |
+| `response_max_length`     | `response_type` 为 `"TOKEN_IDS"` 时必填且须大于 `0`，表示单个样本 response 的最大 token 数；`"SID_CODES"` 下不可设置   |
+| `max_length`              | 可选，配置校验时的总长度上限，默认 `0`。计算范围包含 Prompt 和 response；不用于自动截断输入                            |
 
 `sid_space.codebook` 应与生成样本 SID 时使用的各层码本大小一致；使用冲突后处理结果时，应与工具的 `--codebook` 一致。
 
@@ -148,6 +149,8 @@ model_config {
 `hist__tag` 保留每个历史物品的标签，经 `pooling: "mean"` 聚合后，使用 `history_tags` 槽位逐项投影；SID 与 tag 历史须逐项对应且长度一致。
 
 同一槽位组合多个特征时，成员必须同为标量或同为序列；序列须逐项对应且长度一致。
+
+单个序列 `id_feature` 还可声明 `input_type: "TOKEN_IDS"`，由离线脚本直接喂入预分词好的最终 LM token id。该槽位须为 `FG_NONE` 下的 INLINE 序列，`sequence_length` 大于 `0`、`value_dim` 为 `1`，且不配置 `embedding_dim`、投影、bucketize 或词表；数据列为 `list<int>`，可混合自然语言词表 id 与 SID atom id，流程不会再叠加 `base_vocab_size` 偏移。
 
 `response` 指定监督目标；预测时仅使用 Prompt 中的输入特征。本例中的最近物品及其标题词均来自保留的历史行为。
 
@@ -173,6 +176,59 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 `response_type: "TOKEN_IDS"` 当前仅支持训练与评估，预测/导出阶段不支持 token 生成。
 
+#### 预分词输入与多任务混训
+
+`slots[].input_type: "TOKEN_IDS"` 与 `response_type: "TOKEN_IDS"` 可以组合出统一的 `{prompt_ids, answer}` 样本结构，在同一个 batch 中混训多种 CPT / SFT 任务（自然语言到 SID、SID 到自然语言、SID 序列到 SID 等）。例如：
+
+```protobuf
+feature_configs {
+    sequence_id_feature {
+        feature_name: "prompt_ids"
+        expression: "user:prompt_ids"
+        sequence_length: 1024
+    }
+}
+data_config {
+    fg_mode: FG_NONE
+    label_fields: "answer"
+}
+prompt_config {
+    tokenizer_path: "data/genrec/backbone/tokenizer.json"
+    prompt: "{{prompt_ids}}"
+    response: "{{answer}}"
+    response_type: "TOKEN_IDS"
+    response_max_length: 512
+    slots {
+        name: "prompt_ids"
+        feature_names: "prompt_ids"
+        input_type: "TOKEN_IDS"
+    }
+    sid_space {
+        codebook: 8192
+        codebook: 8192
+        codebook: 8192
+    }
+}
+model_config {
+    genrec_causal_lm_model {
+        common {
+            lm_train_mode: NEW_TOKENS_ONLY
+            beam_widths: 10
+            beam_widths: 20
+            beam_widths: 5
+        }
+    }
+}
+```
+
+离线预分词时，SID atom 的起始 id 必须以基础 tokenizer 的 `get_vocab_size(with_added_tokens=True)` 为准（即追加 SID token 之前的大小），不要使用骨干模型的 `config.vocab_size`；Qwen 系列两者可能相差数百，偏移取错会让整段 token 落到错误的词表行。`prompt_ids` 为空的样本没有前驱 token，其 response 无法被监督，会被静默跳过；每条样本至少应包含一个 prompt token（例如 BOS）。
+
+#### 新增词表训练与阶段切换
+
+`common.lm_train_mode` 控制 LM 参数的更新范围：`FULL`（默认）更新全部参数；`NEW_TOKENS_ONLY` 冻结 LM 骨干与原始词表行 `[0, base_vocab_size)`，仅更新新增 token 行 `[base_vocab_size, target_vocab_size)`。投影层与稀疏 embedding 不受影响，仍正常训练。旧词表行的梯度在每步更新前被丢弃、权重在每步后恢复，因此可配合 AdamW weight decay、梯度裁剪、梯度累积、GradScaler、DenseEMA 以及断点续训使用。
+
+阶段式训练使用两个独立作业：Stage 1 配置 `lm_train_mode: NEW_TOKENS_ONLY`，让新增 SID token 的嵌入适配目标任务；Stage 2 将配置改为 `lm_train_mode: FULL`，通过 `--fine_tune_checkpoint <Stage 1 输出目录>/train --ignore_restore_optimizer` 从 Stage 1 的 DCP 权重继续全参训练，无需导出或转换权重。从 `fine_tune_checkpoint` 恢复时学习率调度默认从头开始。
+
 #### 长度配置
 
 通过 `sequence_length` 设置历史序列长度，SID 特征的 `value_dim` 须与码本层数一致。
@@ -188,6 +244,7 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 | `common.attn_kernel`        | 可选，注意力计算方式，默认 `"sdpa"`，也可使用 `"flash_attention_2"`                                            |
 | `common.beam_widths`        | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选    |
 | `common.generated_sids_key` | 可选，预测输出列名，默认 `"generated_sids"`                                                                    |
+| `common.lm_train_mode`      | 可选，`FULL`（默认，更新全部 LM 参数）或 `NEW_TOKENS_ONLY`（冻结骨干与原始词表行，仅训练新增 token 行）        |
 
 `hf_model_name_or_path` 指定模型 ID 时，所需配置和预训练权重会自动下载并缓存。
 

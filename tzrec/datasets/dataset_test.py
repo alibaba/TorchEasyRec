@@ -35,7 +35,9 @@ from tzrec.datasets.utils import (
 from tzrec.features.feature import BaseFeature, create_features
 from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
+from tzrec.protos.prompt_pb2 import PromptSlot
 from tzrec.utils.test_util import (
+    GENREC_ANSWER_CODES,
     ci_resources,
     create_genrec_test_prompt,
     make_test_dir,
@@ -1508,6 +1510,104 @@ class PromptResponseValidationTest(unittest.TestCase):
             pa.array([[99]], type=pa.list_(pa.int64())), compiled_prompt=compiled
         )
         self.assertEqual(batch.additional_infos[RESPONSE_LENGTHS].tolist(), [1])
+
+
+class PromptTokenValidationTest(unittest.TestCase):
+    """Pre-tokenized prompt slots are bounded by the collator."""
+
+    def setUp(self) -> None:
+        self.test_dir = make_test_dir()
+        self.compiled_prompt, self.features = create_genrec_test_prompt(
+            self.test_dir,
+            feature_configs=[
+                feature_pb2.FeatureConfig(
+                    sequence_id_feature=feature_pb2.IdFeature(
+                        feature_name="prompt_ids",
+                        expression="user:prompt_ids",
+                        sequence_length=8,
+                    )
+                )
+            ],
+            prompt="History : {{prompt_ids}} . Predict :",
+            slots=[
+                PromptSlot(
+                    name="prompt_ids",
+                    feature_names=["prompt_ids"],
+                    input_type="TOKEN_IDS",
+                )
+            ],
+        )
+
+    def _dataset(self, batch_size: int, mode: Mode = Mode.TRAIN) -> _TestDataset:
+        return _TestDataset(
+            data_config=data_pb2.DataConfig(
+                batch_size=batch_size,
+                dataset_type=data_pb2.DatasetType.OdpsDataset,
+                fg_mode=data_pb2.FgMode.FG_NONE,
+                label_fields=["answer"] if mode != Mode.PREDICT else [],
+            ),
+            features=self.features,
+            input_path="",
+            input_fields=[],
+            mode=mode,
+            compiled_prompt=self.compiled_prompt,
+        )
+
+    def _build_batch(self, prompt_ids: pa.Array, mode: Mode = Mode.TRAIN):
+        input_data = {"prompt_ids": prompt_ids}
+        if mode != Mode.PREDICT:
+            input_data["answer"] = pa.array(
+                [GENREC_ANSWER_CODES] * len(prompt_ids), type=pa.list_(pa.int64())
+            )
+        return self._dataset(len(prompt_ids), mode)._build_batch(input_data)
+
+    def test_pre_tokenized_ids_pass_through_unshifted(self) -> None:
+        batch = self._build_batch(
+            pa.array([[0, 5, 10, 17], [1]], type=pa.list_(pa.int64()))
+        )
+        ids = batch.additional_infos[INPUT_IDS].tolist()
+        ends = batch.additional_infos[CU_SEQLENS].tolist()[1:]
+        prefix = self.compiled_prompt.prompt_plan.static_prefix_len
+        # SID atoms and base word ids are both content and untouched
+        self.assertEqual(ids[prefix : prefix + 4], [0, 5, 10, 17])
+        self.assertEqual(ids[ends[0] + prefix], 1)
+
+    @parameterized.expand(
+        [
+            [
+                "over_ceiling",
+                pa.array([[1, 2, 3, 4, 5, 6, 7, 8, 9]], type=pa.list_(pa.int64())),
+                "sequence_length is 8",
+            ],
+            [
+                "negative_id",
+                pa.array([[-1]], type=pa.list_(pa.int64())),
+                "outside the content vocabulary",
+            ],
+            # content_vocab_size is 6 base words + 12 SID atoms
+            [
+                "padding_id",
+                pa.array([[18]], type=pa.list_(pa.int64())),
+                "outside the content vocabulary",
+            ],
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_invalid_prompt_tokens_are_rejected(
+        self, _name: str, prompt_ids: pa.Array, error: str
+    ) -> None:
+        with self.assertRaisesRegex(ValueError, error):
+            self._build_batch(prompt_ids)
+
+    def test_predict_validates_prompt_tokens_without_a_response(self) -> None:
+        batch = self._build_batch(
+            pa.array([[3, 4]], type=pa.list_(pa.int64())), mode=Mode.PREDICT
+        )
+        self.assertGreater(batch.additional_infos[INPUT_IDS].numel(), 0)
+        with self.assertRaisesRegex(ValueError, "sequence_length is 8"):
+            self._build_batch(
+                pa.array([[1] * 9], type=pa.list_(pa.int64())), mode=Mode.PREDICT
+            )
 
 
 if __name__ == "__main__":

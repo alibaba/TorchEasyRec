@@ -73,6 +73,7 @@ from tzrec.modules.embedding import EmbeddingGroup
 from tzrec.ops import Kernel
 from tzrec.optim import optimizer_builder
 from tzrec.optim.ema import DenseEMA, EMAOptimizer
+from tzrec.optim.frozen_rows import FrozenRowOptimizer
 from tzrec.optim.lr_scheduler import BaseLR
 from tzrec.optim.optimizer import TZRecOptimizer
 from tzrec.prompt.compile import compile_prompt
@@ -973,6 +974,8 @@ def train_and_evaluate(
         # Cold start only; a resumed or fine-tuned run gets its weights from DCP.
         if ckpt_path is None:
             model.init_from_pretrained()
+        if isinstance(model, BaseGenRecModel):
+            model.configure_trainable_parameters()
         model = TrainWrapper(
             model, device=device, mixed_precision=train_config.mixed_precision
         )
@@ -1001,7 +1004,11 @@ def train_and_evaluate(
         part_optim_cls, part_optim_kwargs, part_optim_regex_patterns = (
             optimizer_builder.create_part_optimizer(train_config.dense_optimizer)
         )
-        dense_params = dict(in_backward_optimizer_filter(model.named_parameters()))
+        dense_params = {
+            name: param
+            for name, param in in_backward_optimizer_filter(model.named_parameters())
+            if param.requires_grad
+        }
         remaining_params, part_optim_params = (
             optimizer_builder.group_param_by_regex_pattern(
                 dense_params,
@@ -1051,6 +1058,18 @@ def train_and_evaluate(
                     norm_type=gc_config.norm_type,
                     enable_global_grad_clip=gc_config.enable_global_grad_clip,
                 )
+        # The LM's original vocabulary rows must not move under NEW_TOKENS_ONLY;
+        # the wrapper drops their gradients and restores them after each step,
+        # before the opt-in EMA update sees the parameters.
+        frozen_row_optimizer: Optional[FrozenRowOptimizer] = None
+        inner_model = model.module.model
+        if isinstance(inner_model, BaseGenRecModel):
+            frozen_rows = inner_model.frozen_vocab_rows()
+            if frozen_rows:
+                frozen_row_optimizer = FrozenRowOptimizer(
+                    combined_optimizer, frozen_rows
+                )
+                combined_optimizer = frozen_row_optimizer
         if dense_ema is not None:
             combined_optimizer = EMAOptimizer(combined_optimizer, dense_ema)
         optimizer = TZRecOptimizer(
@@ -1083,6 +1102,8 @@ def train_and_evaluate(
                     else None
                 ),
             )
+            if frozen_row_optimizer is not None:
+                frozen_row_optimizer.refresh_snapshots()
             if runtime.rocksdb is not None:
                 runtime.rocksdb.refresh_background_io_rate()
             if not restore_from_model_dir:
