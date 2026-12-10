@@ -183,6 +183,7 @@ def _mc_ebc_input_dist(
                 kt_key_ordering=self._embedding_module._kt_key_ordering,
                 inverse_indices=ctx.inverse_indices,
                 weights=features.weights_or_none(),
+                rs_mean_embedding_mask=self._embedding_module._rs_mean_embedding_mask,
             )
     # TODO: resolve incompatibility with different contexts
     return self._managed_collision_collection.input_dist(ctx, features)

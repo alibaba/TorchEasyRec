@@ -12,11 +12,18 @@ pip index versions tzrec -f http://tzrec.oss-accelerate.aliyuncs.com/release/nig
 
 ### 本地Conda安装
 
+TorchEasyRec 1.6 的 CPU、cu126 和 cu132 安装包支持 Python 3.11 和 3.12，官方镜像统一使用 Python 3.12。
+GPU 默认使用 cu132。CPU 和 GPU 使用 PyTorch 2.15.0，GPU 使用 Triton 3.9.0。
+PPU 使用 Python 3.12、PyTorch 2.13.0、CUDA 13.0 和 Triton 3.7.0。
+各平台使用带 FTRL 支持的 FBGEMM 和 TorchRec 1.10.0。
+
+以下示例安装 cu132。使用 CUDA 12.6 时，跳过单独安装 torch 的命令，将安装选项改为 `tzrec[cu126]`，由依赖配置安装项目编译的 PyTorch。
+
 ```bash
-conda create -n tzrec python=3.11
+conda create -n tzrec python=3.12
 conda activate tzrec
-pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cu130
-pip install tzrec[cu130]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cu132
+pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
 ```
 
 ### Docker镜像启动 (推荐)
@@ -24,7 +31,7 @@ pip install tzrec[cu130]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerat
 ```bash
 docker run -td --gpus all --shm-size 10gb  --network host mybigpai-public-registry.cn-beijing.cr.aliyuncs.com/easyrec/tzrec-devel:${TZREC_DOCKER_VERSION}
 docker exec -it <CONTAINER_ID> bash
-pip install tzrec[cu130]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
 ```
 
 注：
@@ -32,8 +39,8 @@ pip install tzrec[cu130]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerat
 ```
 GPU版本（CUDA 12.6) 镜像地址:
   mybigpai-public-registry.cn-beijing.cr.aliyuncs.com/easyrec/tzrec-devel:${TZREC_DOCKER_VERSION}-cu126
-GPU版本（CUDA 13.0，含 TensorRT) 镜像地址:
-  mybigpai-public-registry.cn-beijing.cr.aliyuncs.com/easyrec/tzrec-devel:${TZREC_DOCKER_VERSION}-cu130
+GPU版本（CUDA 13.2，含 TensorRT) 镜像地址:
+  mybigpai-public-registry.cn-beijing.cr.aliyuncs.com/easyrec/tzrec-devel:${TZREC_DOCKER_VERSION}-cu132
 CPU版本 镜像地址:
   mybigpai-public-registry.cn-beijing.cr.aliyuncs.com/easyrec/tzrec-devel:${TZREC_DOCKER_VERSION}-cpu
 ```
@@ -43,16 +50,16 @@ CPU版本 镜像地址:
 | 镜像             | 最低驱动  | SASS 覆盖                             | TensorRT |
 | ---------------- | --------- | ------------------------------------- | -------- |
 | `-cu126`         | 525.60.13 | `sm_50 / 60 / 70 / 75 / 80 / 86 / 90` | 否       |
-| `-cu130`（默认） | 580.65.06 | `sm_75 / 80 / 86 / 90 / 100 / 120`    | 是       |
+| `-cu132`（默认） | 580.65.06 | `sm_75 / 80 / 86 / 90 / 100 / 120`    | 是       |
 
 - **CUDA 12.6** 镜像覆盖 Maxwell (M40)、Pascal (P100)、Volta (V100)、Turing (T4)、
   Ampere (A10/A30/A100)、Ada (L4/L20/L40)、Hopper (H100) 等 CC 5.0–9.0 的卡，
   不支持 Blackwell。驱动要求最低，老机器优先选它。
-- **CUDA 13.0** 镜像覆盖 CC 7.5–12.0，含 Blackwell (B100/B200)，另预装 torch-tensorrt 2.14 /
-  TensorRT 11.1，用于 TRT 导出与推理，但需要 580 驱动。
+- **CUDA 13.2** 镜像覆盖 CC 7.5–12.0，含 Blackwell (B100/B200)，另预装 torch-tensorrt 2.15 /
+  TensorRT 11.4，用于 TRT 导出与推理，但需要 580 驱动。
 
 注：fbgemm_gpu 等算子库的 wheel 不含 PTX，显卡架构不在上表时无法 JIT 回退，请按卡选择镜像。
-驱动低于所选镜像要求时，可改用低一档的镜像，或为 cu130 镜像设置
+驱动低于所选镜像要求时，可改用低一档的镜像，或为 cu132 镜像设置
 `LD_LIBRARY_PATH=/usr/local/cuda-13/compat` 使用镜像内置的 cuda-compat 前向兼容库。
 
 ## 前置准备

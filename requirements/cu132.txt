@@ -1,0 +1,16 @@
+dynamicemb @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/dynamicemb/cu132/dynamicemb-0.2.0%2B20261210.4cbd004.cu132-cp311-cp311-linux_x86_64.whl ; python_version=="3.11"
+dynamicemb @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/dynamicemb/cu132/dynamicemb-0.2.0%2B20261210.4cbd004.cu132-cp312-cp312-linux_x86_64.whl ; python_version=="3.12"
+faiss @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/faiss/cu13/faiss-1.16.1%2Bcu13-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; python_version=="3.11"
+faiss @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/faiss/cu13/faiss-1.16.1%2Bcu13-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; python_version=="3.12"
+fbgemm-gpu @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/fbgemm_gpu/cu132/fbgemm_gpu-1.10.0%2Bcu132-cp311-cp311-manylinux_2_28_x86_64.whl ; python_version=="3.11"
+fbgemm-gpu @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/fbgemm_gpu/cu132/fbgemm_gpu-1.10.0%2Bcu132-cp312-cp312-manylinux_2_28_x86_64.whl ; python_version=="3.12"
+fbgemm_gpu_hstu @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/hstu/cu132/fbgemm_gpu_hstu-0.1.0%2B20261210.fece651b.fn5.cu132-cp311-cp311-linux_x86_64.whl ; python_version=="3.11"
+fbgemm_gpu_hstu @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/hstu/cu132/fbgemm_gpu_hstu-0.1.0%2B20261210.fece651b.fn5.cu132-cp312-cp312-linux_x86_64.whl ; python_version=="3.12"
+flash_attn @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/flash_attn/cu132/flash_attn-2.8.3%2B20261210.cu132.torch215.sm80.90.100.120.g060c9188beec-cp311-cp311-linux_x86_64.whl ; python_version=="3.11"
+flash_attn @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/flash_attn/cu132/flash_attn-2.8.3%2B20261210.cu132.torch215.sm80.90.100.120.g060c9188beec-cp312-cp312-linux_x86_64.whl ; python_version=="3.12"
+pynve @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/pynve/cu132/pynve-26.11.0%2B20261210.2e9b954.cu132-cp311-cp311-linux_x86_64.whl ; python_version=="3.11"
+pynve @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/pynve/cu132/pynve-26.11.0%2B20261210.2e9b954.cu132-cp312-cp312-linux_x86_64.whl ; python_version=="3.12"
+torch==2.15.0
+torch-tensorrt==2.15.0
+torchrec @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/torchrec/torchrec-1.10.0%2Btzrec-py3-none-any.whl
+triton==3.9.0

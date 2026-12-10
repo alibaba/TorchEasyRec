@@ -31,16 +31,12 @@ from torchrec.distributed.planner.types import (
     Storage,
     Topology,
 )
-from torchrec.distributed.sharding_plan import placement
 from torchrec.distributed.types import (
     CacheParams,
     EmbeddingModuleShardingPlan,
-    EnumerableShardingSpec,
-    ParameterSharding,
     PipelineType,
     ShardingPlan,
     ShardingType,
-    ShardMetadata,
 )
 from torchrec.modules.embedding_configs import BaseEmbeddingConfig
 
@@ -1119,37 +1115,17 @@ if has_dynamicemb:
     # pyrefly: ignore[unbound-name]
     DynamicEmbeddingCollectionSharder.compute_kernels = _ec_compute_kernels
 
+    original_to_sharding_plan = planners.to_sharding_plan
+
     def _to_sharding_plan(
         sharding_options: List[ShardingOption],
         topology: Topology,
     ) -> ShardingPlan:
-        compute_device = topology.compute_device
-        local_size = topology.local_world_size
+        plan = original_to_sharding_plan(sharding_options, topology)
         world_size = topology.world_size
-        plan = {}
         for sharding_option in sharding_options:
             shards = sharding_option.shards
             sharding_type = sharding_option.sharding_type
-
-            module_plan = plan.get(sharding_option.path, EmbeddingModuleShardingPlan())
-
-            sharding_spec = (
-                None
-                if sharding_type == ShardingType.DATA_PARALLEL.value
-                else EnumerableShardingSpec(
-                    [
-                        ShardMetadata(
-                            shard_sizes=shard.size,
-                            shard_offsets=shard.offset,
-                            placement=placement(
-                                compute_device, cast(int, shard.rank), local_size
-                            ),
-                        )
-                        for shard in shards
-                    ]
-                )
-            )
-
             if (
                 hasattr(sharding_option, "use_dynamicemb")
                 # pyre-ignore [16]
@@ -1179,8 +1155,11 @@ if has_dynamicemb:
                 if dynamicemb_options.index_type is None:
                     dynamicemb_options.index_type = torch.int64
 
+                module_plan = cast(
+                    EmbeddingModuleShardingPlan, plan.plan[sharding_option.path]
+                )
                 module_plan[sharding_option.name] = TZRecDynamicEmbParameterSharding(
-                    sharding_spec=sharding_spec,
+                    sharding_spec=module_plan[sharding_option.name].sharding_spec,
                     sharding_type=ShardingType.ROW_WISE.value,
                     ranks=[i for i in range(world_size)],
                     compute_kernel=EmbeddingComputeKernel.CUSTOMIZED_KERNEL.value,
@@ -1223,20 +1202,7 @@ if has_dynamicemb:
                         "set `dynamicemb { }` on every sparse feature, or use "
                         "another sparse optimizer."
                     )
-                module_plan[sharding_option.name] = ParameterSharding(
-                    sharding_spec=sharding_spec,
-                    sharding_type=sharding_type,
-                    compute_kernel=sharding_option.compute_kernel,
-                    ranks=[cast(int, shard.rank) for shard in shards],
-                    cache_params=sharding_option.cache_params,
-                    enforce_hbm=sharding_option.enforce_hbm,
-                    stochastic_rounding=sharding_option.stochastic_rounding,
-                    bounds_check_mode=sharding_option.bounds_check_mode,
-                    output_dtype=sharding_option.output_dtype,
-                    key_value_params=sharding_option.key_value_params,
-                )
-            plan[sharding_option.path] = module_plan
-        return ShardingPlan(plan)
+        return plan
 
     # pyre-ignore [9]
     planners.to_sharding_plan = _to_sharding_plan
