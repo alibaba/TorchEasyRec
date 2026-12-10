@@ -1458,69 +1458,59 @@ class RankIntegrationTest(unittest.TestCase):
     )
     @mark_ci_scope("gpu")
     def test_multi_tower_din_with_dynamicemb_rocksdb(self):
-        nproc = utils._get_nproc_per_node()
-        rocksdb_root = os.path.join(self.test_dir, "rocksdb")
-        model_dir = os.path.join(self.test_dir, "train")
-        delta_dir = os.path.join(self.test_dir, "delta_dump")
-        config = config_util.load_pipeline_config(
+        src_config_path = (
             "tzrec/tests/configs/multi_tower_din_dynamicemb_rocksdb_mock.config"
         )
-        config.model_dir = model_dir
-        config.train_config.rocksdb_config.root_dir = rocksdb_root
-        config.train_config.delta_embedding_dump_config.output_dir = delta_dir
-
-        max_capacities = {
+        nproc = utils._get_nproc_per_node()
+        src_config = config_util.load_pipeline_config(src_config_path)
+        rocksdb_features = ("user_id", "id_lfu", "id_ts", "seq_id")
+        table_specs = {
             feat_cfg.id_feature.feature_name: (
-                feat_cfg.id_feature.dynamicemb.max_capacity
+                feat_cfg.id_feature.dynamicemb.max_capacity,
+                feat_cfg.id_feature.embedding_dim,
             )
-            for feat_cfg in config.feature_configs
+            for feat_cfg in src_config.feature_configs
             if feat_cfg.WhichOneof("feature") == "id_feature"
         }
-        max_capacities.update(
+        table_specs.update(
             {
                 feat_cfg.sequence_id_feature.feature_name: (
-                    feat_cfg.sequence_id_feature.dynamicemb.max_capacity
+                    feat_cfg.sequence_id_feature.dynamicemb.max_capacity,
+                    feat_cfg.sequence_id_feature.embedding_dim,
                 )
-                for feat_cfg in config.feature_configs
+                for feat_cfg in src_config.feature_configs
                 if feat_cfg.WhichOneof("feature") == "sequence_id_feature"
             }
         )
 
-        features = _create_features(list(config.feature_configs), config.data_config)
-        inputs = utils.build_mock_input_fg_encoded(
-            features, user_id="user_id", item_id="item_id"
+        # Cap remaining DDR below one offloaded table's eval HYBRID DDR
+        # (0.75 * max_capacity / nproc * dim * 4B) so MILP offloads all four
+        # tables on any GPU topology while leaving room for host DDR row caches.
+        min_eval_hybrid_ddr = min(
+            int(0.75 * (cap // nproc) * dim * 4)
+            for cap, dim in (table_specs[name] for name in rocksdb_features)
         )
-        rocksdb_features = ("user_id", "id_lfu", "id_ts", "seq_id")
-        for feat_name in rocksdb_features:
-            # Exceed max_capacity so training spills GPU cache to RocksDB,
-            # reads back on misses, and triggers maybe_evict_records().
-            inputs[feat_name].num_ids = 3 * max_capacities[feat_name]
-        config.train_input_path, _ = utils.create_mock_data(
-            os.path.join(self.test_dir, "train_data"),
-            inputs,
-            list(config.data_config.label_fields),
-            num_rows=65536,
-            num_parts=nproc * 2,
+        shared = rocksdb_util.shared_storage(
+            nproc, src_config.train_config.rocksdb_config
         )
-        config.eval_input_path, _ = utils.create_mock_data(
-            os.path.join(self.test_dir, "eval_data"),
-            inputs,
-            list(config.data_config.label_fields),
-            num_rows=4096,
-            num_parts=nproc * 2,
-            unique_id="item_id",
+        host_limit_bytes = nproc * (shared.ddr + min_eval_hybrid_ddr * 3 // 4)
+        env_str = f"HOST_MEMORY_LIMIT_BYTES={host_limit_bytes}"
+
+        self.assertTrue(
+            utils.test_train_eval(
+                src_config_path,
+                self.test_dir,
+                user_id="user_id",
+                item_id="item_id",
+                env_str=env_str,
+                num_rows=65536,
+            )
         )
         config_path = os.path.join(self.test_dir, "pipeline.config")
-        config_util.save_message(config, config_path)
-
-        # Each offloaded table is 8192 rows/rank * (1024 * 4B + 16B RowWiseAdagrad)
-        # ~= 32.1 MiB built-in DDR (~24.1 MiB HYBRID at cache_load_factor=0.25).
-        # Capping remaining DDR at 20 MiB/rank (< 24.1 MiB) guarantees MILP
-        # offloads all four tables to RocksDB on any GPU topology while still
-        # leaving ~19 MiB/rank for host DDR row caches.
-        shared = rocksdb_util.shared_storage(nproc, config.train_config.rocksdb_config)
-        host_limit_bytes = nproc * (shared.ddr + (20 << 20))
-        env_str = f"HOST_MEMORY_LIMIT_BYTES={host_limit_bytes}"
+        config = config_util.load_pipeline_config(config_path)
+        model_dir = config.model_dir
+        rocksdb_root = config.train_config.rocksdb_config.root_dir
+        delta_dir = config.train_config.delta_embedding_dump_config.output_dir
         run_id = hashlib.sha1(os.path.realpath(model_dir).encode()).hexdigest()[:12]
 
         def assert_working_dbs_cleaned(stage: str) -> None:
@@ -1533,9 +1523,6 @@ class RankIntegrationTest(unittest.TestCase):
                     f"{stage}: leaked working DB dirs under {rank_dir}",
                 )
 
-        self.assertTrue(
-            utils.test_train_eval(config_path, self.test_dir, env_str=env_str)
-        )
         with open(os.path.join(self.test_dir, "log_train_eval.txt")) as f:
             train_log = f.read()
         offload_lines = [
@@ -1633,7 +1620,7 @@ class RankIntegrationTest(unittest.TestCase):
             self.assertGreater(len(exported_tables[f"{feat_name}_emb"]), 0)
             self.assertLess(
                 len(exported_tables[f"{feat_name}_emb"]),
-                2 * max_capacities[feat_name],
+                2 * table_specs[feat_name][0],
             )
 
         predict_export_path = os.path.join(self.test_dir, "predict_export")
