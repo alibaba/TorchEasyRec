@@ -176,15 +176,8 @@ def _init_stub_dumper(
     dumper._rank = rank
     dumper._world_size = world_size
     dumper._quant_type = quant_type
-    dumper._schema = (
-        _DELTA_DUMP_QUANT_SCHEMA
-        if quant_type == DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
-        else _DELTA_DUMP_SCHEMA
-    )
     dumper._rocksdb = None
-    dumper._feature_store_enabled = False
     dumper._feature_store_sink = None
-    dumper._retain_local_dump = False
     dumper._dump_evicted_tombstones = False
     dumper._decision_group = None
     dumper._paired_interval_steps = None
@@ -205,9 +198,7 @@ def _init_stub_dumper(
     dumper._inflight_steps = 0
     dumper._inflight_bytes = 0
     dumper._active_producer_step = None
-    dumper._started = False
     dumper._closing = False
-    dumper._aborting = False
     dumper._closed = False
     dumper._worker = None
     dumper._error = None
@@ -254,22 +245,27 @@ class _RecordingSink(DeltaChunkSink):
         self._current_step = None
 
     def to_parquet_table(self) -> pa.Table:
+        is_quantized = (
+            self._dumper._quant_type
+            == DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
+        )
         if not self.chunks:
-            return self._dumper._schema.empty_table()
+            schema = _DELTA_DUMP_QUANT_SCHEMA if is_quantized else _DELTA_DUMP_SCHEMA
+            return schema.empty_table()
         with tempfile.TemporaryDirectory() as tmp_dir:
-            output_path = os.path.join(tmp_dir, "recorded.parquet")
             sink = ParquetDeltaSink(
-                output_path_fn=lambda _step: output_path,
+                output_dir=tmp_dir,
+                file_prefix="recorded",
                 rank=self._dumper._rank,
                 world_size=self._dumper._world_size,
-                schema=self._dumper._schema,
+                quantized=is_quantized,
             )
             step = self.steps[0]
             sink.begin_step(step)
             for chunk in self.chunks:
                 sink.write_chunk(chunk)
             sink.end_step()
-            return pq.read_table(output_path)
+            return pq.read_table(sink.output_path(step))
 
 
 def _drain_stub_chunks(dumper: DeltaEmbeddingDumper, step: int) -> _RecordingSink:
@@ -501,7 +497,7 @@ def _run_sharded_delta_embedding_dump(rank: int, world_size: int, output_dir: st
         output.sum().backward()
         dumper.dump(50)
         dumper.close()
-        output_path = dumper._output_path(50)
+        output_path = dumper._sinks[0].output_path(50)
         _assert_sharded_dump_file(rank, output_path, dumper)
         torch.distributed.barrier()
 
@@ -543,7 +539,7 @@ def _run_shared_table_fqn_delta_embedding_dump(
         sharded_model(_shared_table_features(rank)).backward()
         dumper.dump(1)
         dumper.close()
-        output_path = dumper._output_path(1)
+        output_path = dumper._sinks[0].output_path(1)
         testcase = unittest.TestCase()
         table = pq.read_table(output_path)
 
@@ -707,7 +703,7 @@ def _run_shared_feature_delta_embedding_dump(
         sharded_model(_shared_feature_kjt(rank)).backward()
         dumper.dump(1)
         dumper.close()
-        output_path = dumper._output_path(1)
+        output_path = dumper._sinks[0].output_path(1)
         table = pq.read_table(output_path)
         expected_fqns = {
             table_name: f"ebc.embedding_bags.{table_name}"
@@ -871,7 +867,7 @@ def _run_zch_delta_embedding_dump(rank: int, world_size: int, output_dir: str):
         )
         dumper.dump(50)
         dumper.close()
-        output_path = dumper._output_path(50)
+        output_path = dumper._sinks[0].output_path(50)
 
         table = pq.read_table(output_path)
         testcase.assertEqual(table.schema, _DELTA_DUMP_SCHEMA)
@@ -1353,7 +1349,14 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                     tmp_dir,
                     torch.device("cuda"),
                 )
-        self.assertIs(dumper._schema, _DELTA_DUMP_QUANT_SCHEMA)
+                # FeatureStore-only mode does not pre-create a local dump dir.
+                self.assertFalse(
+                    os.path.exists(os.path.join(tmp_dir, "delta_embedding_dump"))
+                )
+        self.assertFalse(hasattr(dumper, "_schema"))
+        self.assertFalse(hasattr(dumper, "_config"))
+        self.assertFalse(hasattr(dumper, "_aborting"))
+        self.assertFalse(hasattr(dumper, "_started"))
         self.assertIs(dumper._feature_store_sink, uploader_cls.return_value)
         self.assertEqual(dumper._sinks, [uploader_cls.return_value])
         uploader_cls.assert_called_once()
@@ -1363,6 +1366,19 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         self.assertEqual(
             kwargs["embedding_field_type"], FEATURE_STORE_EMBEDDING_TYPE_UINT8
         )
+
+        # Dual-write mode creates a quantized ParquetDeltaSink alongside FS.
+        config.retain_local_dump = True
+        with self._patched_init_dependencies(self._fake_sharded_ebc(emb_dim=8)):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                dual_dumper = DeltaEmbeddingDumper(
+                    torch.nn.Module(),
+                    config,
+                    tmp_dir,
+                    torch.device("cuda"),
+                )
+        self.assertIsInstance(dual_dumper._sinks[0], ParquetDeltaSink)
+        self.assertIs(dual_dumper._sinks[0]._schema, _DELTA_DUMP_QUANT_SCHEMA)
 
     def test_init_int8_rejects_odd_embedding_dim(self):
         config = self._feature_store_delta_config(
@@ -1389,13 +1405,12 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             self._fake_sharded_ebc(emb_dim=8)
         ) as uploader_cls:
             with tempfile.TemporaryDirectory() as tmp_dir:
-                dumper = DeltaEmbeddingDumper(
+                DeltaEmbeddingDumper(
                     torch.nn.Module(),
                     config,
                     tmp_dir,
                     torch.device("cuda"),
                 )
-        self.assertIs(dumper._schema, _DELTA_DUMP_SCHEMA)
         uploader_cls.assert_called_once()
         kwargs = uploader_cls.call_args.kwargs
         self.assertEqual(kwargs["embedding_dimensions"], {self._USER_EMB_TABLE_FQN: 8})
@@ -2377,12 +2392,13 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
 
     def test_multi_gpu_output_path_uses_step_underscore_dir(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
-            dumper = object.__new__(DeltaEmbeddingDumper)
-            dumper._output_dir = tmp_dir
-            dumper._file_prefix = "delta_embedding"
-            dumper._rank = 1
-            dumper._world_size = 2
-            output_path = dumper._output_path(50)
+            sink = ParquetDeltaSink(
+                output_dir=tmp_dir,
+                file_prefix="delta_embedding",
+                rank=1,
+                world_size=2,
+            )
+            output_path = sink.output_path(50)
             self.assertEqual(
                 output_path,
                 os.path.join(
@@ -2392,22 +2408,23 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 ),
             )
             self.assertNotIn("step=50", output_path)
+            # Computing the path does not eagerly create step_50 on disk.
+            self.assertFalse(os.path.exists(os.path.join(tmp_dir, "step_50")))
 
     def test_multi_gpu_dump_writes_empty_shard_when_rank_has_no_delta(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
-            dumper = _init_stub_dumper(
-                object.__new__(DeltaEmbeddingDumper), rank=1, world_size=2
+            parquet_sink = ParquetDeltaSink(
+                output_dir=tmp_dir,
+                file_prefix="delta_embedding",
+                rank=1,
+                world_size=2,
             )
-            dumper._output_dir = tmp_dir
-            dumper._file_prefix = "delta_embedding"
-            dumper._sinks = [
-                ParquetDeltaSink(
-                    output_path_fn=dumper._output_path,
-                    rank=1,
-                    world_size=2,
-                    schema=_DELTA_DUMP_SCHEMA,
-                )
-            ]
+            dumper = _init_stub_dumper(
+                object.__new__(DeltaEmbeddingDumper),
+                rank=1,
+                world_size=2,
+                sinks=[parquet_sink],
+            )
             dumper.start()
             with (
                 mock.patch.object(dumper, "_collect_table_weights", return_value={}),
@@ -2416,7 +2433,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             ):
                 self.assertIsNone(dumper.dump(50))
             dumper.close()
-            output_path = dumper._output_path(50)
+            output_path = parquet_sink.output_path(50)
             table = pq.read_table(output_path)
 
         self.assertEqual(
@@ -2432,17 +2449,16 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
 
     def test_single_gpu_dump_skips_file_when_rank_has_no_delta(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
-            dumper = _init_stub_dumper(object.__new__(DeltaEmbeddingDumper))
-            dumper._output_dir = tmp_dir
-            dumper._file_prefix = "delta_embedding"
-            dumper._sinks = [
-                ParquetDeltaSink(
-                    output_path_fn=dumper._output_path,
-                    rank=0,
-                    world_size=1,
-                    schema=_DELTA_DUMP_SCHEMA,
-                )
-            ]
+            parquet_sink = ParquetDeltaSink(
+                output_dir=tmp_dir,
+                file_prefix="delta_embedding",
+                rank=0,
+                world_size=1,
+            )
+            dumper = _init_stub_dumper(
+                object.__new__(DeltaEmbeddingDumper),
+                sinks=[parquet_sink],
+            )
             dumper.start()
             with (
                 mock.patch.object(dumper, "_collect_table_weights", return_value={}),
@@ -2451,21 +2467,20 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             ):
                 self.assertIsNone(dumper.dump(50))
             dumper.close()
-            self.assertFalse(os.path.exists(dumper._output_path(50)))
+            self.assertFalse(os.path.exists(parquet_sink.output_path(50)))
 
     def test_completed_upload_state_is_none_in_local_mode(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
-            dumper = _init_stub_dumper(object.__new__(DeltaEmbeddingDumper))
-            dumper._output_dir = tmp_dir
-            dumper._file_prefix = "delta_embedding"
-            dumper._sinks = [
-                ParquetDeltaSink(
-                    output_path_fn=dumper._output_path,
-                    rank=0,
-                    world_size=1,
-                    schema=_DELTA_DUMP_SCHEMA,
-                )
-            ]
+            parquet_sink = ParquetDeltaSink(
+                output_dir=tmp_dir,
+                file_prefix="delta_embedding",
+                rank=0,
+                world_size=1,
+            )
+            dumper = _init_stub_dumper(
+                object.__new__(DeltaEmbeddingDumper),
+                sinks=[parquet_sink],
+            )
             dumper.start()
             self.assertIsNone(dumper.completed_upload_state())
             with (
@@ -4001,6 +4016,10 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         feature_store_config: FeatureStoreConfig | None = None,
         retain_local_dump: bool = False,
         max_inflight_bytes: int = _DEFAULT_MAX_INFLIGHT_BYTES,
+        max_pending_steps: int | None = None,
+        shutdown_timeout_secs: int | None = None,
+        rocksdb: object = None,
+        sinks: List[DeltaChunkSink] | None = None,
         view: _FakeView | None = None,
         rank: int = 0,
         world_size: int = 1,
@@ -4029,6 +4048,10 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             quant_type=quant_type,
             retain_local_dump=retain_local_dump,
         )
+        if max_pending_steps is not None:
+            cfg.max_pending_steps = max_pending_steps
+        if shutdown_timeout_secs is not None:
+            cfg.shutdown_timeout_secs = shutdown_timeout_secs
         if feature_store_config is not None:
             cfg.feature_store_config.CopyFrom(feature_store_config)
 
@@ -4053,8 +4076,12 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
                 cfg,
                 tmp_dir,
                 torch.device("cuda"),
+                rocksdb=rocksdb,
                 max_inflight_bytes=max_inflight_bytes,
             )
+        if sinks is not None:
+            dumper._sinks = list(sinks)
+            dumper._feature_store_sink = None
         if dumper._feature_store_sink is not None and view is not None:
             factory = _FakeClientFactory(view)
             dumper._feature_store_sink._writer._create_client = lambda *a, **k: (
@@ -4077,6 +4104,8 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
 
     def test_parquet_only_async_multistep_fifo_and_drain(self):
         dumper, table_weights = self._build_static_dumper(self._test_dir, emb_dim=4)
+        parquet_sink = dumper._sinks[0]
+        self.assertIsInstance(parquet_sink, ParquetDeltaSink)
         fqn = "model.ebc.embedding_bags.user_emb"
         dumper._tracker.get_unique.side_effect = [
             {fqn: SimpleNamespace(ids=torch.tensor([1, 2], dtype=torch.int64))},
@@ -4099,13 +4128,13 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         self.assertEqual(dumper._inflight_steps, 0)
         self.assertIsNone(dumper.completed_upload_state())
         self.assertEqual(
-            pq.read_table(dumper._output_path(1))["key_id"].to_pylist(), [1, 2]
+            pq.read_table(parquet_sink.output_path(1))["key_id"].to_pylist(), [1, 2]
         )
         self.assertEqual(
-            pq.read_table(dumper._output_path(2))["key_id"].to_pylist(), [3]
+            pq.read_table(parquet_sink.output_path(2))["key_id"].to_pylist(), [3]
         )
         # Single-rank empty step skips file creation.
-        self.assertFalse(os.path.exists(dumper._output_path(3)))
+        self.assertFalse(os.path.exists(parquet_sink.output_path(3)))
 
     def test_dual_write_int8_quantizes_once_and_commits_watermark(self):
         view = _FakeView(embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_UINT8)
@@ -4118,6 +4147,7 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             retain_local_dump=True,
             view=view,
         )
+        parquet_sink = dumper._sinks[0]
         fqn = "model.ebc.embedding_bags.user_emb"
         dumper._tracker.get_unique.side_effect = [
             {fqn: SimpleNamespace(ids=torch.tensor([1, 2], dtype=torch.int64))},
@@ -4141,7 +4171,7 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         # Single shared worker quantizes once for both Parquet and FeatureStore.
         self.assertEqual(quant_mock.call_count, 1)
         self.assertEqual(dumper._inflight_bytes, 0)
-        parquet_table = pq.read_table(dumper._output_path(10))
+        parquet_table = pq.read_table(parquet_sink.output_path(10))
         self.assertEqual(parquet_table.schema, _DELTA_DUMP_QUANT_SCHEMA)
         fs_rows = view.calls[0]["data"]
         np.testing.assert_array_equal(
@@ -4157,6 +4187,7 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
 
     def test_parquet_only_background_error_propagates_to_trainer(self):
         dumper, table_weights = self._build_static_dumper(self._test_dir, emb_dim=4)
+        parquet_sink = dumper._sinks[0]
         fqn = "model.ebc.embedding_bags.user_emb"
         dumper._tracker.get_unique.return_value = {
             fqn: SimpleNamespace(ids=torch.tensor([1], dtype=torch.int64))
@@ -4179,7 +4210,7 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             dumper.final_dump(2)
         with self.assertRaisesRegex(OSError, "disk full"):
             dumper.close(raise_on_error=True)
-        self.assertFalse(os.path.exists(dumper._output_path(1)))
+        self.assertFalse(os.path.exists(parquet_sink.output_path(1)))
         self.assertEqual(dumper._inflight_bytes, 0)
 
     def test_dual_write_parquet_end_step_error_does_not_advance_watermark(self):
@@ -4213,16 +4244,9 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             dumper.close()
 
     def test_incomplete_step_producer_failure_aborts_active_worker_step(self):
-        dumper = _init_stub_dumper(object.__new__(DeltaEmbeddingDumper))
-        dumper._output_dir = self._test_dir
-        dumper._file_prefix = "delta"
+        dumper, _ = self._build_static_dumper(self._test_dir, emb_dim=4)
         chunk1_written = threading.Event()
-        real_parquet = ParquetDeltaSink(
-            output_path_fn=dumper._output_path,
-            rank=0,
-            world_size=1,
-            schema=_DELTA_DUMP_SCHEMA,
-        )
+        real_parquet = dumper._sinks[0]
         orig_write = real_parquet.write_chunk
 
         def signaling_write(chunk):
@@ -4230,7 +4254,6 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             chunk1_written.set()
 
         real_parquet.write_chunk = signaling_write
-        dumper._sinks = [real_parquet]
         dumper.start()
 
         def partial_append(**kwargs):
@@ -4270,11 +4293,6 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         # Under INT8, quantized payload would be 4*8 + 4*8 = 64 bytes, so budget
         # accounting must still release the original 96 bytes!
         chunk_nbytes = 4 * 8 + 4 * 16
-        dumper = _init_stub_dumper(
-            object.__new__(DeltaEmbeddingDumper),
-            quant_type=DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8,
-            max_inflight_bytes=chunk_nbytes,
-        )
         sink_entered = threading.Event()
         sink_release = threading.Event()
         fail_sink = threading.Event()
@@ -4299,7 +4317,13 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             def abort_step(self) -> None:
                 pass
 
-        dumper._sinks = [_GatedSink()]
+        dumper, _ = self._build_static_dumper(
+            self._test_dir,
+            emb_dim=4,
+            quant_type=DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8,
+            max_inflight_bytes=chunk_nbytes,
+            sinks=[_GatedSink()],
+        )
         dumper.start()
         dumper._begin_step(1)
 
@@ -4369,10 +4393,6 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         dumper.close(raise_on_error=False, drain=False)
 
     def test_close_timeout_cancels_worker_and_raises(self):
-        dumper = _init_stub_dumper(
-            object.__new__(DeltaEmbeddingDumper),
-            shutdown_timeout_secs=0,
-        )
         entered = threading.Event()
         release = threading.Event()
 
@@ -4391,7 +4411,10 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             def abort_step(self) -> None:
                 pass
 
-        dumper._sinks = [_SlowSink()]
+        dumper, _ = self._build_static_dumper(
+            self._test_dir,
+            sinks=[_SlowSink()],
+        )
         dumper.start()
         dumper._begin_step(1)
         dumper._enqueue_chunk(
@@ -4416,7 +4439,7 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             dumper._worker.join(timeout=5.0)
 
     def test_stable_cpu_snapshot_isolates_oversized_backing_storage(self):
-        dumper = _init_stub_dumper(object.__new__(DeltaEmbeddingDumper))
+        dumper, _ = self._build_static_dumper(self._test_dir)
         sink = _drain_stub_chunks(dumper, step=1)
         backing_keys = torch.arange(1000, dtype=torch.int64)
         backing_emb = torch.arange(2000, dtype=torch.float32).reshape(1000, 2)
@@ -4439,10 +4462,6 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         self.assertEqual(sink.chunks[0].embeddings.tolist(), [[0.0, 1.0], [2.0, 3.0]])
 
     def test_large_tombstone_eviction_stress_int8(self):
-        dumper = _init_stub_dumper(
-            object.__new__(DeltaEmbeddingDumper),
-            quant_type=DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8,
-        )
         total_rows = 200_000
         emb_dim = 8
         expected_row = distributed_quantize_embeddings(
@@ -4476,10 +4495,13 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             def abort_step(self) -> None:
                 pass
 
-        dumper._tracker = SimpleNamespace(
-            fqn_to_feature_names={"model.ebc.dyn": ["user_id"]}
+        dumper, _ = self._build_static_dumper(
+            self._test_dir,
+            emb_dim=emb_dim,
+            quant_type=DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8,
+            sinks=[_CheckingSink()],
         )
-        dumper._sinks = [_CheckingSink()]
+        dumper._tracker.fqn_to_feature_names = {"model.ebc.dyn": ["user_id"]}
         dumper.start()
         dumper._begin_step(1)
         with mock.patch(
@@ -4512,11 +4534,13 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             finally:
                 phases.pop()
 
-        dumper = _init_stub_dumper(object.__new__(DeltaEmbeddingDumper))
-        dumper._rocksdb = SimpleNamespace(io_phase=io_phase)
-        dumper._tracker = SimpleNamespace(
-            fqn_to_feature_names={"model.ec.embeddings.dyn_table": ["user_id"]}
+        dumper, _ = self._build_static_dumper(
+            self._test_dir,
+            rocksdb=SimpleNamespace(io_phase=io_phase),
         )
+        dumper._tracker.fqn_to_feature_names = {
+            "model.ec.embeddings.dyn_table": ["user_id"]
+        }
         sink = _drain_stub_chunks(dumper, step=5)
         orig_enqueue = dumper._enqueue_chunk
 
@@ -4798,10 +4822,6 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         # 2. On worker failure, terminal failure latches and wakes a blocked
         #    producer BEFORE a slow sink.abort_step() finishes, so the producer
         #    cannot enqueue another chunk or hang behind cleanup.
-        dumper = _init_stub_dumper(
-            object.__new__(DeltaEmbeddingDumper),
-            max_pending_steps=1,
-        )
         step1_entered = threading.Event()
         step1_release = threading.Event()
         step2_entered = threading.Event()
@@ -4830,7 +4850,11 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
                 abort_entered.set()
                 abort_release.wait(timeout=5.0)
 
-        dumper._sinks = [_GatedStepSink()]
+        dumper, _ = self._build_static_dumper(
+            self._test_dir,
+            max_pending_steps=1,
+            sinks=[_GatedStepSink()],
+        )
         dumper.start()
 
         chunk = DeltaChunk(
@@ -4918,7 +4942,7 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         # Condition.wait() (no polling timeout) on normal drain, producer
         # failure, and abnormal cancellation.
         def _run_case(mode: str) -> None:
-            dumper = _init_stub_dumper(object.__new__(DeltaEmbeddingDumper))
+            dumper, _ = self._build_static_dumper(self._test_dir, sinks=[])
             worker_waiting = threading.Event()
             wait_args: List[tuple] = []
             orig_wait = dumper._condition.wait
@@ -4953,10 +4977,6 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
                 _run_case(mode)
 
     def test_event_driven_cancel_wakes_blocked_producer(self):
-        dumper = _init_stub_dumper(
-            object.__new__(DeltaEmbeddingDumper),
-            max_pending_steps=1,
-        )
         sink_entered = threading.Event()
         sink_release = threading.Event()
 
@@ -4975,7 +4995,11 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             def abort_step(self) -> None:
                 pass
 
-        dumper._sinks = [_BlockingSink()]
+        dumper, _ = self._build_static_dumper(
+            self._test_dir,
+            max_pending_steps=1,
+            sinks=[_BlockingSink()],
+        )
         dumper.start()
         chunk = DeltaChunk(
             feature_name="user_id",
@@ -5022,6 +5046,93 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         self.assertIn("closing or aborted", str(producer_errors[0]))
         sink_release.set()
         dumper._worker.join(timeout=5.0)
+
+    def test_start_close_restart_and_cancel_between_sinks(self):
+        # 1. start() is idempotent, close() prevents restart, and repeat close()
+        #    is idempotent.
+        dumper, _ = self._build_static_dumper(self._test_dir, sinks=[])
+        dumper.start()
+        worker = dumper._worker
+        dumper.start()
+        self.assertIs(dumper._worker, worker)
+        dumper.close()
+        dumper.close()
+        with self.assertRaisesRegex(RuntimeError, "already closed"):
+            dumper.start()
+
+        # 2. Failed start() leaves worker unset so close() cleans up cleanly.
+        bad_view = _FakeView(embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_UINT8)
+        bad_dumper, _ = self._build_static_dumper(
+            self._test_dir,
+            feature_store_config=_feature_store_config(),
+            view=bad_view,
+        )
+        with self.assertRaisesRegex(RuntimeError, "embedding type mismatch"):
+            bad_dumper.start()
+        self.assertIsNone(bad_dumper._worker)
+        bad_dumper.close()
+        with self.assertRaisesRegex(RuntimeError, "already closed"):
+            bad_dumper.start()
+
+        # 3. Cancellation between sinks in dual-write skips the second sink,
+        #    aborts the first sink, and releases active chunk bytes cleanly.
+        sink1_entered = threading.Event()
+        sink1_release = threading.Event()
+        sink1_aborted = threading.Event()
+        sink2_writes: List[int] = []
+
+        class _FirstSink(DeltaChunkSink):
+            def begin_step(self, global_step: int) -> None:
+                del global_step
+
+            def write_chunk(self, chunk: DeltaChunk) -> None:
+                del chunk
+                sink1_entered.set()
+                sink1_release.wait(timeout=5.0)
+
+            def end_step(self) -> None:
+                pass
+
+            def abort_step(self) -> None:
+                sink1_aborted.set()
+
+        class _SecondSink(DeltaChunkSink):
+            def begin_step(self, global_step: int) -> None:
+                del global_step
+
+            def write_chunk(self, chunk: DeltaChunk) -> None:
+                sink2_writes.append(chunk.num_rows)
+
+            def end_step(self) -> None:
+                pass
+
+            def abort_step(self) -> None:
+                pass
+
+        dual, _ = self._build_static_dumper(
+            self._test_dir,
+            sinks=[_FirstSink(), _SecondSink()],
+        )
+        dual.start()
+        dual._begin_step(1)
+        dual._enqueue_chunk(
+            1,
+            DeltaChunk(
+                feature_name="user_id",
+                table_fqn="model.ebc.user_emb",
+                source="model_delta_tracker",
+                key_ids=np.array([1], dtype=np.int64),
+                embeddings=np.ones((1, 4), dtype=np.float32),
+            ),
+        )
+        dual._end_step(1)
+        self.assertTrue(sink1_entered.wait(timeout=5.0))
+        dual.close(raise_on_error=False, drain=False)
+        sink1_release.set()
+        dual._worker.join(timeout=5.0)
+        self.assertEqual(sink2_writes, [])
+        self.assertTrue(sink1_aborted.is_set())
+        self.assertEqual(dual._inflight_bytes, 0)
 
 
 if __name__ == "__main__":

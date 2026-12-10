@@ -723,6 +723,10 @@ class FeatureStoreFullUploaderTest(unittest.TestCase):
         ) as write_chunk:
             uploader.write(_TABLE_NAME, keys, values)
         self.assertEqual(write_chunk.call_count, 1)
+        self.assertFalse(hasattr(uploader, "flush"))
+        self.assertFalse(hasattr(uploader, "_quantized"))
+        self.assertFalse(hasattr(uploader, "_dimensions"))
+        self.assertFalse(hasattr(uploader._writer, "sdk_batch_size"))
         self.assertEqual(view.flush_calls, [[1000, 1000], [501]])
         rows = [row for call in view.calls for row in call["data"]]
         np.testing.assert_array_equal([row["key_id"] for row in rows], keys)
@@ -955,21 +959,15 @@ class FeatureStoreFullUploaderTest(unittest.TestCase):
         self.assertEqual(uploader._writer._create_client.call_count, 1)
         self.assertIs(error.exception.__cause__, upload_error)
 
-    @parameterized.expand(
-        [("upload", FeatureStoreUploadError), ("validation", ValueError)],
-        name_func=parameterized_name_func,
-    )
-    def test_close_preserves_flush_error_when_sdk_close_fails(self, _name, error_type):
+    def test_close_preserves_latched_error_when_sdk_close_fails(self):
         view = _FakeView(close_error=RuntimeError("close failed"))
         uploader = self._uploader([view])
         uploader.start(total_records=1)
-        flush_error = error_type("original flush failure")
-        with (
-            mock.patch.object(uploader, "flush", side_effect=flush_error),
-            self.assertRaises(error_type) as error,
-        ):
+        latched_error = FeatureStoreUploadError("original upload failure")
+        uploader._error = latched_error
+        with self.assertRaises(FeatureStoreUploadError) as error:
             uploader.close()
-        self.assertIs(error.exception, flush_error)
+        self.assertIs(error.exception, latched_error)
         self.assertTrue(uploader._closed)
         self.assertEqual(view.closed, [True])
 

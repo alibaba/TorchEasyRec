@@ -215,7 +215,6 @@ class FeatureStoreWriter:
         self._last_publish_ts = 0
         self._view: Any = None
         self.max_workers = 1
-        self.sdk_batch_size = FEATURE_STORE_SDK_BATCH_SIZE
         self._cached_pk: Optional[Tuple[str, int, pa.Array]] = None
         self._cached_offsets: Optional[Tuple[int, int, pa.Array]] = None
 
@@ -371,7 +370,12 @@ class FeatureStoreWriter:
     def _rows_per_batch(
         self, table_fqn: str, remapped_fqn: str, dim: int, itemsize: int
     ) -> int:
-        """Bound HTTP batch rows by config, SDK limit, and payload byte budget."""
+        """Bound HTTP batch rows by config and payload byte budget.
+
+        ``open()`` guarantees the SDK batch size is at least
+        ``upload_batch_size``, so capping at ``upload_batch_size`` also
+        respects the SDK limit.
+        """
         name_bytes = len(remapped_fqn.encode("utf-8"))
         if self.settings.upload_format == FEATURE_STORE_UPLOAD_FORMAT_DEFAULT:
             row_bytes = dim * itemsize + name_bytes + 32
@@ -379,7 +383,6 @@ class FeatureStoreWriter:
             row_bytes = dim * 32 + name_bytes * 6 + 256
         rows_per_batch = min(
             self.settings.upload_batch_size,
-            self.sdk_batch_size,
             (_MAX_BATCH_BYTES - _BATCH_OVERHEAD_BYTES) // row_bytes,
         )
         if rows_per_batch <= 0:
@@ -396,7 +399,7 @@ class FeatureStoreWriter:
         embeddings: np.ndarray,
         ts: int,
         write_mode: str,
-    ) -> int:
+    ) -> None:
         """Encode and submit one pre-validated homogeneous HTTP batch.
 
         In ``feature_store_py`` 2.2.12, both ``write_features_arrow()`` (IPC
@@ -406,7 +409,7 @@ class FeatureStoreWriter:
         """
         num_rows = int(key_ids.shape[0])
         if num_rows == 0:
-            return 0
+            return
         view = self._view
         assert view is not None
         if self.settings.upload_format == FEATURE_STORE_UPLOAD_FORMAT_DEFAULT:
@@ -477,7 +480,6 @@ class FeatureStoreWriter:
                 write_mode=write_mode,
                 ts=ts,
             )
-        return num_rows
 
     def _write_window_with_retries(
         self,
@@ -677,7 +679,6 @@ class FeatureStoreWriter:
         sdk_max_workers = getattr(view, "_max_workers", 1)
         if type(sdk_max_workers) is not int or sdk_max_workers <= 0:
             raise RuntimeError("FeatureStore SDK max_workers must be a positive int")
-        self.sdk_batch_size = sdk_batch_size
         self.max_workers = sdk_max_workers
 
     def _get_or_create_view(self, project: Any) -> Any:
@@ -878,15 +879,15 @@ class FeatureStoreFullUploader:
         dimensions = {str(name): int(dim) for name, dim in embedding_dimensions.items()}
         if any(not name or dim <= 0 for name, dim in dimensions.items()):
             raise ValueError("embedding names must be nonempty and dimensions positive")
-        self._quantized = embedding_field_type == FEATURE_STORE_EMBEDDING_TYPE_UINT8
-        self._dimensions = {
+        quantized = embedding_field_type == FEATURE_STORE_EMBEDDING_TYPE_UINT8
+        stored_dimensions = {
             name: dim
-            + (DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES if self._quantized else 0)
+            + (DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES if quantized else 0)
             for name, dim in dimensions.items()
         }
         self._writer = FeatureStoreWriter(
             config,
-            self._dimensions,
+            stored_dimensions,
             embedding_field_type=embedding_field_type,
         )
         self._max_in_flight_batches = max_in_flight_batches
@@ -973,27 +974,17 @@ class FeatureStoreFullUploader:
             self._error = exc
             raise
 
-    def flush(self) -> None:
-        """Check for any latched upload error; chunks already drain in ``write``."""
-        if self._error is not None:
-            raise self._error
-
     def close(self, raise_on_error: bool = True) -> None:
-        """Drain and close, optionally preserving an existing export exception."""
+        """Close the SDK writer, optionally preserving an existing export error."""
         if self._closed:
             if raise_on_error and self._error is not None:
                 raise self._error
             return
-        flush_failed = False
-        try:
-            if raise_on_error:
-                self.flush()
-        except BaseException:
-            flush_failed = True
-            raise
-        finally:
-            self._closed = True
-            self._close_writer(suppress_errors=flush_failed or not raise_on_error)
+        self._closed = True
+        has_error = self._error is not None
+        self._close_writer(suppress_errors=has_error or not raise_on_error)
+        if raise_on_error and self._error is not None:
+            raise self._error
         if raise_on_error and self._started:
             logger.info(
                 "Dynemb upload to FeatureStore completed: "

@@ -17,7 +17,7 @@ import time
 import zlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 import numpy as np
 import pyarrow as pa
@@ -153,20 +153,22 @@ class ParquetDeltaSink(DeltaChunkSink):
 
     def __init__(
         self,
-        output_path_fn: Callable[[int], str],
+        output_dir: str,
+        file_prefix: str,
         rank: int,
         world_size: int,
-        schema: pa.Schema,
+        *,
+        quantized: bool = False,
     ) -> None:
-        self._output_path_fn = output_path_fn
+        self._output_dir = output_dir
+        self._file_prefix = file_prefix
         self._rank = int(rank)
         self._world_size = int(world_size)
+        schema = _DELTA_DUMP_QUANT_SCHEMA if quantized else _DELTA_DUMP_SCHEMA
         self._schema = schema
         self._encoded_schema = _encoded_parquet_schema(schema)
-        self._value_type: pa.DataType = schema.field("embedding").type.value_type
-        self._expected_dtype = np.dtype(
-            np.uint8 if pa.types.is_uint8(self._value_type) else np.float32
-        )
+        self._value_type: pa.DataType = pa.uint8() if quantized else pa.float32()
+        self._expected_dtype = np.dtype(np.uint8 if quantized else np.float32)
         self._zero_codes: Optional[pa.Array] = None
         self._active_step: Optional[int] = None
         self._output_path: Optional[str] = None
@@ -174,18 +176,33 @@ class ParquetDeltaSink(DeltaChunkSink):
         self._file_obj: Optional[Any] = None
         self._writer: Optional[pq.ParquetWriter] = None
 
+    def output_path(self, global_step: int) -> str:
+        """Return the destination Parquet path for ``global_step`` on this rank."""
+        if self._world_size == 1:
+            return os.path.join(
+                self._output_dir, f"{self._file_prefix}_step_{global_step}.parquet"
+            )
+        return os.path.join(
+            self._output_dir,
+            f"step_{global_step}",
+            (
+                f"{self._file_prefix}_step_{global_step}_rank_{self._rank}"
+                f"_of_{self._world_size}.parquet"
+            ),
+        )
+
     def begin_step(self, global_step: int) -> None:
-        """Prepare per-step state; the temp file is opened lazily on first write."""
+        """Start ``global_step``; the temp file is opened lazily on first write."""
+        if self._active_step is not None:
+            raise RuntimeError(
+                f"ParquetDeltaSink step {self._active_step} is still active"
+            )
         self._active_step = int(global_step)
-        self._output_path = None
-        self._tmp_path = None
-        self._file_obj = None
-        self._writer = None
 
     def _open_writer(self, global_step: int) -> pq.ParquetWriter:
         if self._writer is not None:
             return self._writer
-        output_path = self._output_path_fn(global_step)
+        output_path = self.output_path(global_step)
         parent_dir = os.path.dirname(output_path)
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
@@ -210,6 +227,7 @@ class ParquetDeltaSink(DeltaChunkSink):
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
             self._tmp_path = None
+            self._output_path = None
             raise
         self._file_obj = file_obj
         self._writer = writer
@@ -373,7 +391,6 @@ class FeatureStoreDeltaSink(DeltaChunkSink):
             manage_remote_view=manage_remote_view,
             clock_ms=clock_ms,
         )
-        self._settings = self._writer.settings
         self._rank = int(rank)
         self._world_size = int(world_size)
         self._manage_remote_view = bool(manage_remote_view)
@@ -383,13 +400,8 @@ class FeatureStoreDeltaSink(DeltaChunkSink):
         self._step_rows = 0
         self._step_batches = 0
         self._step_started_at = 0.0
-        self._next_progress_batch = _FEATURE_STORE_PROGRESS_LOG_INTERVAL_BATCHES
-        self._logged_first_window = False
         self._primary_probes: List[Dict[str, Any]] = []
         self._fallback_probes: List[Dict[str, Any]] = []
-        self._seen_probe_pks: Set[str] = set()
-        self._last_step_rows = 0
-        self._last_step_probes: List[Dict[str, Any]] = []
 
     def open_for_training(self) -> None:
         """Run the rank-zero view rendezvous and open the SDK handle on startup.
@@ -421,12 +433,13 @@ class FeatureStoreDeltaSink(DeltaChunkSink):
         except BaseException:
             self.close_writer(suppress_errors=True)
             raise
+        settings = self._writer.settings
         logger.info(
             "FeatureStore delta sink opened: project=%s feature_view=%s "
             "version=%s rank=%s",
-            self._settings.project_name,
-            self._settings.feature_view_name,
-            self._settings.version,
+            settings.project_name,
+            settings.feature_view_name,
+            settings.version,
             self._rank,
         )
 
@@ -444,24 +457,27 @@ class FeatureStoreDeltaSink(DeltaChunkSink):
 
     def begin_step(self, global_step: int) -> None:
         """Reset per-step counters and probe accumulators for ``global_step``."""
+        if self._active_step is not None:
+            raise RuntimeError(
+                f"FeatureStoreDeltaSink step {self._active_step} is still active"
+            )
         self._active_step = int(global_step)
         self._step_rows = 0
         self._step_batches = 0
         self._step_started_at = time.monotonic()
-        self._next_progress_batch = _FEATURE_STORE_PROGRESS_LOG_INTERVAL_BATCHES
-        self._logged_first_window = False
         self._primary_probes.clear()
         self._fallback_probes.clear()
-        self._seen_probe_pks.clear()
 
     def _on_window_flushed(self, num_rows: int, num_batches: int) -> None:
         del num_rows
+        prev_batches = self._step_batches
         self._step_batches += num_batches
-        if (
-            not self._logged_first_window
-            or self._step_batches >= self._next_progress_batch
-        ):
-            log_progress = logger.info if self._logged_first_window else logger.debug
+        crossed_interval = (
+            self._step_batches // _FEATURE_STORE_PROGRESS_LOG_INTERVAL_BATCHES
+            > prev_batches // _FEATURE_STORE_PROGRESS_LOG_INTERVAL_BATCHES
+        )
+        if prev_batches == 0 or crossed_interval:
+            log_progress = logger.info if crossed_interval else logger.debug
             log_progress(
                 "FeatureStore delta upload progress: step=%s "
                 "batches=%s elapsed_secs=%.1f",
@@ -469,11 +485,6 @@ class FeatureStoreDeltaSink(DeltaChunkSink):
                 self._step_batches,
                 time.monotonic() - self._step_started_at,
             )
-            self._logged_first_window = True
-            while self._next_progress_batch <= self._step_batches:
-                self._next_progress_batch += (
-                    _FEATURE_STORE_PROGRESS_LOG_INTERVAL_BATCHES
-                )
 
     def write_chunk(self, chunk: DeltaChunk) -> None:
         """Validate, upload, flush, and sample probes for one ``DeltaChunk``."""
@@ -503,14 +514,10 @@ class FeatureStoreDeltaSink(DeltaChunkSink):
         self._step_rows += chunk.num_rows
 
     def end_step(self) -> None:
-        """Finalize step probes and log completion for the active step."""
+        """Log completion and close the active step."""
         if self._active_step is None:
             return
         step = self._active_step
-        self._last_step_rows = self._step_rows
-        self._last_step_probes = (self._primary_probes + self._fallback_probes)[
-            :_PROBE_SAMPLE_COUNT
-        ]
         if self._step_rows > 0:
             logger.info(
                 "FeatureStore delta upload completed: step=%s "
@@ -528,11 +535,12 @@ class FeatureStoreDeltaSink(DeltaChunkSink):
         self._step_batches = 0
         self._primary_probes.clear()
         self._fallback_probes.clear()
-        self._seen_probe_pks.clear()
 
-    def last_step_probes(self) -> Tuple[int, List[Dict[str, Any]]]:
-        """Return ``(num_rows, probes)`` from the most recently ended step."""
-        return self._last_step_rows, list(self._last_step_probes)
+    def step_probes(self) -> Optional[List[Dict[str, Any]]]:
+        """Return probes from the completed step, or None when it had 0 rows."""
+        if self._step_rows == 0:
+            return None
+        return (self._primary_probes + self._fallback_probes)[:_PROBE_SAMPLE_COUNT]
 
     def _collect_chunk_probes(
         self,
@@ -554,8 +562,7 @@ class FeatureStoreDeltaSink(DeltaChunkSink):
             else "fp32"
         )
         start_idx = 0
-        if remapped_fqn not in self._seen_probe_pks:
-            self._seen_probe_pks.add(remapped_fqn)
+        if not any(probe["pk"] == remapped_fqn for probe in self._primary_probes):
             self._primary_probes.append(
                 {
                     "pk": remapped_fqn,

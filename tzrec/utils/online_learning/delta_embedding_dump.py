@@ -59,8 +59,6 @@ from tzrec.protos.train_pb2 import DeltaEmbeddingDumpConfig, DeltaEmbeddingQuant
 from tzrec.utils.dynamicemb_util import lookup_embeddings_for_publish
 from tzrec.utils.logging_util import logger
 from tzrec.utils.online_learning.delta_embedding_sink import (
-    _DELTA_DUMP_QUANT_SCHEMA,
-    _DELTA_DUMP_SCHEMA,
     DeltaChunk,
     DeltaChunkSink,
     FeatureStoreDeltaSink,
@@ -929,14 +927,8 @@ class DeltaEmbeddingDumper:
             raise ValueError("max_inflight_bytes must be > 0")
         self._model = model
         self._rocksdb = rocksdb
-        self._config = config
         self._quant_type = config.quant_type
         self._dump_evicted_tombstones = bool(config.dump_evicted_tombstones)
-        self._schema = (
-            _DELTA_DUMP_QUANT_SCHEMA
-            if self._quant_type == DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
-            else _DELTA_DUMP_SCHEMA
-        )
         self._paired_interval_steps: Optional[int] = None
         self._paired_interval_secs: Optional[float] = None
         self._sparse_interval_steps: Optional[int] = None
@@ -954,10 +946,10 @@ class DeltaEmbeddingDumper:
         self._next_paired_time: Optional[float] = None
         self._next_sparse_time: Optional[float] = None
         self._last_dump_step: Optional[int] = None
-        self._output_dir = config.output_dir or os.path.join(
+        output_dir = config.output_dir or os.path.join(
             model_dir, "delta_embedding_dump"
         )
-        self._file_prefix = config.file_prefix or "delta_embedding"
+        file_prefix = config.file_prefix or "delta_embedding"
         self._rank, self._world_size = _distributed_rank_world_size()
         self._decision_group: Optional[torch.distributed.ProcessGroup] = None
         if self._paired_interval_secs is not None and self._world_size > 1:
@@ -974,9 +966,8 @@ class DeltaEmbeddingDumper:
                 Optional[torch.distributed.ProcessGroup],
                 torch.distributed.new_group(backend="gloo"),
             )
-        self._feature_store_enabled = config.HasField("feature_store_config")
-        self._retain_local_dump = config.retain_local_dump
-        os.makedirs(self._output_dir, exist_ok=True)
+        feature_store_enabled = config.HasField("feature_store_config")
+        write_local = not feature_store_enabled or config.retain_local_dump
 
         self._tracker = ModelDeltaTracker(
             model,
@@ -1021,9 +1012,7 @@ class DeltaEmbeddingDumper:
         self._inflight_steps = 0
         self._inflight_bytes = 0
         self._active_producer_step: Optional[int] = None
-        self._started = False
         self._closing = False
-        self._aborting = False
         self._closed = False
         self._worker: Optional[threading.Thread] = None
         self._error: Optional[BaseException] = None
@@ -1031,7 +1020,13 @@ class DeltaEmbeddingDumper:
         self._completed_probes: List[Dict[str, Any]] = []
 
         self._feature_store_sink: Optional[FeatureStoreDeltaSink] = None
-        self._sinks: List[DeltaChunkSink] = self._build_sinks()
+        self._sinks: List[DeltaChunkSink] = self._build_sinks(
+            config,
+            output_dir=output_dir,
+            file_prefix=file_prefix,
+            write_local=write_local,
+            feature_store_enabled=feature_store_enabled,
+        )
 
         unit = "minutes" if self._paired_interval_secs is not None else "steps"
         paired_value = (
@@ -1051,33 +1046,41 @@ class DeltaEmbeddingDumper:
             paired_value,
             unit,
             sparse_value,
-            self._output_dir,
+            output_dir if write_local else None,
             self._rank,
             self._world_size,
             sorted(self._tracker.fqn_to_feature_names),
-            self._feature_store_enabled,
+            feature_store_enabled,
             DeltaEmbeddingQuantType.Name(self._quant_type),
         )
 
-    def _build_sinks(self) -> List[DeltaChunkSink]:
+    def _build_sinks(
+        self,
+        config: DeltaEmbeddingDumpConfig,
+        *,
+        output_dir: str,
+        file_prefix: str,
+        write_local: bool,
+        feature_store_enabled: bool,
+    ) -> List[DeltaChunkSink]:
         """Construct the ordered list of synchronous sinks for the worker."""
         sinks: List[DeltaChunkSink] = []
-        write_local = not self._feature_store_enabled or self._retain_local_dump
+        is_quantized = (
+            self._quant_type == DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
+        )
         if write_local:
             sinks.append(
                 ParquetDeltaSink(
-                    output_path_fn=self._output_path,
+                    output_dir=output_dir,
+                    file_prefix=file_prefix,
                     rank=self._rank,
                     world_size=self._world_size,
-                    schema=self._schema,
+                    quantized=is_quantized,
                 )
             )
-        if self._feature_store_enabled:
+        if feature_store_enabled:
             # QUint8RowwiseF16 rows are uint8 values plus a 4-byte fp16
             # scale/offset trailer, so quantized dumps need ARRAY<UINT8> views.
-            is_quantized = (
-                self._quant_type == DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8
-            )
             quant_overhead = (
                 DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES if is_quantized else 0
             )
@@ -1086,7 +1089,7 @@ class DeltaEmbeddingDumper:
                 for fqn, info in self._table_shard_infos.items()
             }
             fs_sink = FeatureStoreDeltaSink(
-                self._config.feature_store_config,
+                config.feature_store_config,
                 embedding_dimensions=embedding_dimensions,
                 embedding_field_type=(
                     FEATURE_STORE_EMBEDDING_TYPE_UINT8
@@ -1139,10 +1142,10 @@ class DeltaEmbeddingDumper:
         per-step dump decision to the other ranks.
         """
         with self._condition:
-            if self._started:
-                return
             if self._closed:
                 raise RuntimeError("DeltaEmbeddingDumper is already closed")
+            if self._worker is not None:
+                return
             self._raise_if_failed_locked()
 
         if self._feature_store_sink is not None:
@@ -1165,7 +1168,6 @@ class DeltaEmbeddingDumper:
 
         with self._condition:
             self._worker = worker
-            self._started = True
 
         if self._paired_interval_secs is not None and (
             self._decision_group is None or self._rank == 0
@@ -1189,17 +1191,16 @@ class DeltaEmbeddingDumper:
                 if raise_on_error:
                     self._raise_if_failed_locked()
                 return
-            if not self._started:
+            if self._worker is None:
                 self._closed = True
                 if raise_on_error:
                     self._raise_if_failed_locked()
                 return
             self._closing = True
-            if not drain:
-                self._aborting = True
-                self._cancel_event.set()
-                self._clear_queue_locked()
-            self._condition.notify_all()
+            if drain:
+                self._condition.notify_all()
+            else:
+                self._cancel_locked()
             worker = self._worker
 
         if drain and worker is not None:
@@ -1209,12 +1210,7 @@ class DeltaEmbeddingDumper:
                     "DeltaEmbeddingDumper did not drain before shutdown timeout"
                 )
                 with self._condition:
-                    if self._error is None:
-                        self._error = timeout_error
-                    self._aborting = True
-                    self._cancel_event.set()
-                    self._clear_queue_locked()
-                    self._condition.notify_all()
+                    self._cancel_locked(error=timeout_error)
 
         with self._condition:
             self._closed = True
@@ -1250,11 +1246,11 @@ class DeltaEmbeddingDumper:
 
     def _ensure_accepting_locked(self) -> None:
         self._raise_if_failed_locked()
-        if not self._started:
+        if self._worker is None:
             raise RuntimeError(
                 "DeltaEmbeddingDumper.start() must be called before dump()"
             )
-        if self._closing or self._closed or self._aborting:
+        if self._closing or self._closed or self._cancel_event.is_set():
             raise RuntimeError("cannot submit to a closing or aborted dumper")
 
     def _clear_queue_locked(self) -> None:
@@ -1266,6 +1262,22 @@ class DeltaEmbeddingDumper:
                 dropped_bytes += queued_chunk.nbytes
         self._inflight_bytes -= dropped_bytes
         assert self._inflight_bytes >= 0
+
+    def _cancel_locked(
+        self,
+        error: Optional[BaseException] = None,
+        *,
+        active_chunk_nbytes: int = 0,
+    ) -> None:
+        """Latch first error, mark cancelled, clear queued bytes, and wake waiters."""
+        if error is not None and self._error is None:
+            self._error = error
+        self._cancel_event.set()
+        self._clear_queue_locked()
+        if active_chunk_nbytes > 0:
+            self._inflight_bytes -= active_chunk_nbytes
+            assert self._inflight_bytes >= 0
+        self._condition.notify_all()
 
     def _begin_step(self, global_step: int) -> None:
         """Admit ``global_step`` with step backpressure before reading deltas."""
@@ -1328,18 +1340,13 @@ class DeltaEmbeddingDumper:
         """
         with self._condition:
             self._active_producer_step = None
-            if self._error is None:
-                self._error = exc
-            self._aborting = True
-            self._cancel_event.set()
-            self._clear_queue_locked()
-            self._condition.notify_all()
+            self._cancel_locked(error=exc)
 
     def _next_queue_item(self) -> Optional[_QueueItem]:
         """Pop the next FIFO item, or return None when draining/aborting ends."""
         with self._condition:
             while True:
-                if self._aborting:
+                if self._cancel_event.is_set():
                     return None
                 if self._queue:
                     return self._queue.popleft()
@@ -1356,17 +1363,20 @@ class DeltaEmbeddingDumper:
 
     def _complete_step(self, global_step: int) -> None:
         """Commit FIFO completion and FeatureStore watermark under the lock."""
-        fs_state: Optional[Tuple[int, List[Dict[str, Any]]]] = None
+        step_probes: Optional[List[Dict[str, Any]]] = None
         if self._feature_store_sink is not None:
-            fs_state = self._feature_store_sink.last_step_probes()
+            step_probes = self._feature_store_sink.step_probes()
         with self._condition:
             self._inflight_steps -= 1
             assert self._inflight_steps >= 0
-            if not self._aborting and self._error is None and fs_state is not None:
-                step_rows, step_probes = fs_state
+            if (
+                not self._cancel_event.is_set()
+                and self._error is None
+                and self._feature_store_sink is not None
+            ):
                 self._completed_step = global_step
-                if step_rows > 0:
-                    # 0-row steps keep previous probes as freshest evidence.
+                if step_probes is not None:
+                    # 0-row steps return None so previous probes stay intact.
                     self._completed_probes = step_probes
             self._condition.notify_all()
 
@@ -1379,15 +1389,7 @@ class DeltaEmbeddingDumper:
     ) -> None:
         """Latch the first worker error, cancel queued work, and wake producer."""
         with self._condition:
-            if self._error is None:
-                self._error = exc
-            self._aborting = True
-            self._cancel_event.set()
-            self._clear_queue_locked()
-            if active_chunk_nbytes > 0:
-                self._inflight_bytes -= active_chunk_nbytes
-                assert self._inflight_bytes >= 0
-            self._condition.notify_all()
+            self._cancel_locked(error=exc, active_chunk_nbytes=active_chunk_nbytes)
         step_ctx = f" at global_step={failed_step}" if failed_step is not None else ""
         logger.error(
             "Delta embedding dump worker failed%s: %s",
@@ -1399,7 +1401,7 @@ class DeltaEmbeddingDumper:
     def _record_close_error(self, exc: BaseException) -> None:
         """Surface a FeatureStore writer close failure on normal shutdown."""
         with self._condition:
-            if self._error is None and not self._aborting:
+            if self._error is None and not self._cancel_event.is_set():
                 self._error = exc
                 self._condition.notify_all()
                 return
@@ -1450,9 +1452,8 @@ class DeltaEmbeddingDumper:
     def _run_worker(self) -> None:
         """Consume FIFO queue items, quantize once, and drive all sinks."""
         current_step: Optional[int] = None
-        active_chunk_nbytes = 0
+        chunk_nbytes = 0
         quantized_zero_rows: Dict[int, np.ndarray] = {}
-        item: Optional[_QueueItem] = None
         chunk: Optional[DeltaChunk] = None
         processed: Optional[DeltaChunk] = None
 
@@ -1475,12 +1476,21 @@ class DeltaEmbeddingDumper:
             while True:
                 item = self._next_queue_item()
                 if item is None:
-                    _abort_active_sinks()
                     return
 
                 global_step, chunk = item
-                if chunk is not None:
-                    active_chunk_nbytes = chunk.nbytes
+                # Drop tuple reference immediately so releasing ``chunk`` after
+                # INT8 quantization frees the original FP32 buffer before I/O.
+                item = None
+                chunk_nbytes = chunk.nbytes if chunk is not None else 0
+
+                if self._cancel_event.is_set():
+                    chunk = None
+                    if chunk_nbytes > 0:
+                        self._release_chunk_bytes(chunk_nbytes)
+                        chunk_nbytes = 0
+                    return
+
                 if current_step is None:
                     current_step = global_step
                     for sink in self._sinks:
@@ -1496,53 +1506,43 @@ class DeltaEmbeddingDumper:
                         sink.end_step()
                     self._complete_step(global_step)
                     current_step = None
-                    item = None
                 else:
                     processed = self._maybe_quantize_chunk(chunk, quantized_zero_rows)
                     if processed is not chunk:
                         chunk = None
                     for sink in self._sinks:
+                        if self._cancel_event.is_set():
+                            processed = None
+                            chunk = None
+                            self._release_chunk_bytes(chunk_nbytes)
+                            chunk_nbytes = 0
+                            return
                         sink.write_chunk(processed)
                     # Drop local chunk references before releasing its payload
                     # budget so the backing storage is eligible for GC first.
                     processed = None
                     chunk = None
-                    item = None
-                    self._release_chunk_bytes(active_chunk_nbytes)
-                    active_chunk_nbytes = 0
+                    self._release_chunk_bytes(chunk_nbytes)
+                    chunk_nbytes = 0
         except FeatureStoreUploadAborted as exc:
             processed = None
             chunk = None
-            item = None
             with self._condition:
-                was_aborting = self._aborting
-                if active_chunk_nbytes > 0:
-                    self._inflight_bytes -= active_chunk_nbytes
-                    assert self._inflight_bytes >= 0
-                    active_chunk_nbytes = 0
-                if not was_aborting:
-                    if self._error is None:
-                        self._error = exc
-                    self._aborting = True
-                    self._cancel_event.set()
-                    self._clear_queue_locked()
-                self._condition.notify_all()
-            _abort_active_sinks()
-            return
+                error = None if self._cancel_event.is_set() else exc
+                self._cancel_locked(error=error, active_chunk_nbytes=chunk_nbytes)
+            chunk_nbytes = 0
         except BaseException as exc:
-            failed_step = current_step
             processed = None
             chunk = None
-            item = None
             # Latch terminal failure and release queued/active bytes atomically
             # before waking blocked producers or running potentially blocking
             # sink cleanup, so a producer cannot enqueue into a failing worker.
             self._record_worker_error(
-                failed_step, exc, active_chunk_nbytes=active_chunk_nbytes
+                current_step, exc, active_chunk_nbytes=chunk_nbytes
             )
-            active_chunk_nbytes = 0
-            _abort_active_sinks()
+            chunk_nbytes = 0
         finally:
+            _abort_active_sinks()
             if self._feature_store_sink is not None:
                 # Worker exclusively closes the SDK writer so training and
                 # worker threads never touch the SDK handle concurrently.
@@ -1724,21 +1724,6 @@ class DeltaEmbeddingDumper:
                 num_rows,
                 global_step,
             )
-
-    def _output_path(self, global_step: int) -> str:
-        if self._world_size == 1:
-            return os.path.join(
-                self._output_dir, f"{self._file_prefix}_step_{global_step}.parquet"
-            )
-        step_dir = os.path.join(self._output_dir, f"step_{global_step}")
-        os.makedirs(step_dir, exist_ok=True)
-        return os.path.join(
-            step_dir,
-            (
-                f"{self._file_prefix}_step_{global_step}_rank_{self._rank}"
-                f"_of_{self._world_size}.parquet"
-            ),
-        )
 
     def _append_model_delta_rows(
         self,

@@ -51,15 +51,12 @@ class ParquetDeltaSinkTest(unittest.TestCase):
         self._test_dir = make_test_dir("parquet_delta_sink_")
         self.addCleanup(shutil.rmtree, self._test_dir, True)
 
-    def _path(self, step: int) -> str:
-        return os.path.join(self._test_dir, f"delta_step_{step}.parquet")
-
     def test_fp32_readback_schema_dict_and_stats_config(self):
         sink = ParquetDeltaSink(
-            output_path_fn=self._path,
+            output_dir=self._test_dir,
+            file_prefix="delta",
             rank=0,
             world_size=1,
-            schema=_DELTA_DUMP_SCHEMA,
         )
         self.assertIsInstance(sink, DeltaChunkSink)
         sink.begin_step(5)
@@ -74,7 +71,10 @@ class ParquetDeltaSinkTest(unittest.TestCase):
         )
         sink.end_step()
 
-        output_path = self._path(5)
+        output_path = sink.output_path(5)
+        self.assertEqual(
+            output_path, os.path.join(self._test_dir, "delta_step_5.parquet")
+        )
         self.assertTrue(os.path.exists(output_path))
         self.assertFalse(os.path.exists(f"{output_path}.rank0.tmp"))
 
@@ -101,10 +101,11 @@ class ParquetDeltaSinkTest(unittest.TestCase):
 
     def test_uint8_readback_preserves_quant_schema_and_bytes(self):
         sink = ParquetDeltaSink(
-            output_path_fn=self._path,
+            output_dir=self._test_dir,
+            file_prefix="delta",
             rank=1,
             world_size=2,
-            schema=_DELTA_DUMP_QUANT_SCHEMA,
+            quantized=True,
         )
         payload = np.array([[0, 255, 12, 34, 56, 78]], dtype=np.uint8)
         sink.begin_step(7)
@@ -119,7 +120,12 @@ class ParquetDeltaSinkTest(unittest.TestCase):
         )
         sink.end_step()
 
-        table = pq.read_table(self._path(7))
+        output_path = sink.output_path(7)
+        self.assertEqual(
+            output_path,
+            os.path.join(self._test_dir, "step_7", "delta_step_7_rank_1_of_2.parquet"),
+        )
+        table = pq.read_table(output_path)
         self.assertEqual(table.schema, _DELTA_DUMP_QUANT_SCHEMA)
         self.assertEqual(table.column("rank").to_pylist(), [1])
         self.assertEqual(table.column("world_size").to_pylist(), [2])
@@ -127,33 +133,34 @@ class ParquetDeltaSinkTest(unittest.TestCase):
 
     def test_empty_single_rank_skips_file_and_multi_rank_writes_empty_shard(self):
         single = ParquetDeltaSink(
-            output_path_fn=self._path,
+            output_dir=self._test_dir,
+            file_prefix="delta",
             rank=0,
             world_size=1,
-            schema=_DELTA_DUMP_SCHEMA,
         )
         single.begin_step(1)
         single.end_step()
-        self.assertFalse(os.path.exists(self._path(1)))
+        self.assertFalse(os.path.exists(single.output_path(1)))
 
         multi = ParquetDeltaSink(
-            output_path_fn=self._path,
+            output_dir=self._test_dir,
+            file_prefix="delta",
             rank=1,
             world_size=2,
-            schema=_DELTA_DUMP_QUANT_SCHEMA,
+            quantized=True,
         )
         multi.begin_step(2)
         multi.end_step()
-        table = pq.read_table(self._path(2))
+        table = pq.read_table(multi.output_path(2))
         self.assertEqual(table.schema, _DELTA_DUMP_QUANT_SCHEMA)
         self.assertEqual(table.num_rows, 0)
 
     def test_fdatasync_error_propagates_and_cleans_tmp_file(self):
         sink = ParquetDeltaSink(
-            output_path_fn=self._path,
+            output_dir=self._test_dir,
+            file_prefix="delta",
             rank=0,
             world_size=1,
-            schema=_DELTA_DUMP_SCHEMA,
         )
         sink.begin_step(3)
         sink.write_chunk(
@@ -169,17 +176,17 @@ class ParquetDeltaSinkTest(unittest.TestCase):
         with mock.patch.object(os, sync_fn, side_effect=OSError("disk I/O error")):
             with self.assertRaisesRegex(OSError, "disk I/O error"):
                 sink.end_step()
-        self.assertFalse(os.path.exists(self._path(3)))
-        self.assertFalse(os.path.exists(f"{self._path(3)}.rank0.tmp"))
+        self.assertFalse(os.path.exists(sink.output_path(3)))
+        self.assertFalse(os.path.exists(f"{sink.output_path(3)}.rank0.tmp"))
 
     def test_posix_fadvise_error_is_best_effort(self):
         if not hasattr(os, "posix_fadvise"):
             self.skipTest("posix_fadvise unavailable on this platform")
         sink = ParquetDeltaSink(
-            output_path_fn=self._path,
+            output_dir=self._test_dir,
+            file_prefix="delta",
             rank=0,
             world_size=1,
-            schema=_DELTA_DUMP_SCHEMA,
         )
         sink.begin_step(4)
         sink.write_chunk(
@@ -196,14 +203,14 @@ class ParquetDeltaSinkTest(unittest.TestCase):
         ) as fadvise:
             sink.end_step()
         fadvise.assert_called_once()
-        self.assertTrue(os.path.exists(self._path(4)))
+        self.assertTrue(os.path.exists(sink.output_path(4)))
 
     def test_abort_step_handles_partial_and_uninitialized_state(self):
         sink = ParquetDeltaSink(
-            output_path_fn=self._path,
+            output_dir=self._test_dir,
+            file_prefix="delta",
             rank=0,
             world_size=1,
-            schema=_DELTA_DUMP_SCHEMA,
         )
         # Safe before begin_step.
         sink.abort_step()
@@ -221,10 +228,14 @@ class ParquetDeltaSinkTest(unittest.TestCase):
                 embeddings=np.array([[1.0, 2.0]], dtype=np.float32),
             )
         )
-        self.assertTrue(os.path.exists(f"{self._path(6)}.rank0.tmp"))
+        self.assertTrue(os.path.exists(f"{sink.output_path(6)}.rank0.tmp"))
+        # Re-entering begin_step while a step is active must fail instead of
+        # silently dropping the open writer/file handle.
+        with self.assertRaisesRegex(RuntimeError, "still active"):
+            sink.begin_step(7)
         sink.abort_step()
-        self.assertFalse(os.path.exists(f"{self._path(6)}.rank0.tmp"))
-        self.assertFalse(os.path.exists(self._path(6)))
+        self.assertFalse(os.path.exists(f"{sink.output_path(6)}.rank0.tmp"))
+        self.assertFalse(os.path.exists(sink.output_path(6)))
 
 
 class FeatureStoreDeltaSinkTest(unittest.TestCase):
@@ -301,8 +312,7 @@ class FeatureStoreDeltaSinkTest(unittest.TestCase):
 
         # Each chunk flushes independently (no cross-chunk window packing).
         self.assertEqual(view.flush_calls, [[2], [2], [1]])
-        rows, probes = sink.last_step_probes()
-        self.assertEqual(rows, 5)
+        probes = sink.step_probes()
         self.assertEqual(
             probes,
             [
@@ -347,10 +357,8 @@ class FeatureStoreDeltaSinkTest(unittest.TestCase):
             )
         )
         sink.end_step()
-        rows, probes = sink.last_step_probes()
-        self.assertEqual(rows, 1)
         self.assertEqual(
-            probes,
+            sink.step_probes(),
             [
                 {
                     "pk": _TABLE_A,
@@ -361,15 +369,32 @@ class FeatureStoreDeltaSinkTest(unittest.TestCase):
             ],
         )
 
-    def test_empty_step_issues_no_sdk_writes_and_reports_zero_rows(self):
+    def test_empty_and_tombstone_only_steps_distinguish_none_vs_empty_probes(self):
         view = _FakeView()
         sink, _ = self._sink(view)
         sink.open_for_training()
         sink.begin_step(12)
+        with self.assertRaisesRegex(RuntimeError, "still active"):
+            sink.begin_step(13)
         sink.end_step()
         self.assertEqual(view.calls, [])
         self.assertEqual(view.flush_calls, [])
-        self.assertEqual(sink.last_step_probes(), (0, []))
+        # Empty (0-row) step returns None so caller preserves prior probes.
+        self.assertIsNone(sink.step_probes())
+
+        # Non-empty tombstone-only step returns [] (not None).
+        sink.begin_step(13)
+        sink.write_chunk(
+            DeltaChunk(
+                feature_name="f_a",
+                table_fqn=_TABLE_A,
+                source="dynamicemb_evicted",
+                key_ids=np.array([100], dtype=np.int64),
+                embeddings=np.zeros((1, 2), dtype=np.float32),
+            )
+        )
+        sink.end_step()
+        self.assertEqual(sink.step_probes(), [])
 
     def test_open_for_training_runs_rank_zero_barrier_on_failure(self):
         view = _FakeView(embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_UINT8)
