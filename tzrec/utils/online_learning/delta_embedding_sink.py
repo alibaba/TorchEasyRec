@@ -233,11 +233,6 @@ class ParquetDeltaSink(DeltaChunkSink):
         self._writer = writer
         return writer
 
-    def _zero_index_slice(self, num_rows: int) -> pa.Array:
-        if self._zero_codes is None or len(self._zero_codes) < num_rows:
-            self._zero_codes = pa.array(np.zeros(num_rows, dtype=np.int8))
-        return self._zero_codes.slice(0, num_rows)
-
     def _chunk_to_table(self, global_step: int, chunk: DeltaChunk) -> pa.Table:
         embeddings = chunk.embeddings
         if embeddings.dtype != self._expected_dtype:
@@ -247,7 +242,9 @@ class ParquetDeltaSink(DeltaChunkSink):
             )
         num_rows = int(chunk.key_ids.shape[0])
         emb_dim = int(embeddings.shape[1])
-        idx = self._zero_index_slice(num_rows)
+        if self._zero_codes is None or len(self._zero_codes) < num_rows:
+            self._zero_codes = pa.array(np.zeros(num_rows, dtype=np.int8))
+        idx = self._zero_codes.slice(0, num_rows)
         labels = (
             global_step,
             self._rank,
@@ -288,14 +285,10 @@ class ParquetDeltaSink(DeltaChunkSink):
         writer.write_table(self._chunk_to_table(self._active_step, chunk))
 
     def end_step(self) -> None:
-        """Flush, release file page cache, and atomically rename the shard.
+        """Flush, release OS page cache, and atomically rename the shard.
 
-        Only the end-of-file sync and advisory cache release are performed:
-        write-once delta shards otherwise compete with RocksDB hot SST pages in
-        the OS page cache, while sliding mid-write drops regressed NAS replay
-        throughput. All real I/O errors propagate; only ``posix_fadvise`` is
-        best-effort. Atomic rename prevents exposing partial files (without
-        adding a parent-directory fsync transaction).
+        Write-once shards otherwise compete with RocksDB SST pages in the page
+        cache. Real I/O errors propagate; only ``posix_fadvise`` is best-effort.
         """
         if self._active_step is None:
             return

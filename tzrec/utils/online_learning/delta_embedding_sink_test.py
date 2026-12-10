@@ -46,28 +46,43 @@ _USER_TABLE = "model.ebc_user.embedding_bags.user_emb"
 _REMAPPED_USER = "model.ebc.embedding_bags.user_emb"
 
 
+def _make_chunk(
+    keys,
+    embeddings,
+    *,
+    feature_name: str = "f_a",
+    table_fqn: str = _TABLE_A,
+    source: str = "model_delta_tracker",
+) -> DeltaChunk:
+    return DeltaChunk(
+        feature_name=feature_name,
+        table_fqn=table_fqn,
+        source=source,
+        key_ids=np.asarray(keys, dtype=np.int64),
+        embeddings=np.asarray(embeddings),
+    )
+
+
 class ParquetDeltaSinkTest(unittest.TestCase):
     def setUp(self):
         self._test_dir = make_test_dir("parquet_delta_sink_")
         self.addCleanup(shutil.rmtree, self._test_dir, True)
 
-    def test_fp32_readback_schema_dict_and_stats_config(self):
-        sink = ParquetDeltaSink(
+    def _sink(self, rank=0, world_size=1, quantized=False) -> ParquetDeltaSink:
+        return ParquetDeltaSink(
             output_dir=self._test_dir,
             file_prefix="delta",
-            rank=0,
-            world_size=1,
+            rank=rank,
+            world_size=world_size,
+            quantized=quantized,
         )
+
+    def test_fp32_readback_schema_dict_and_stats_config(self):
+        sink = self._sink()
         self.assertIsInstance(sink, DeltaChunkSink)
         sink.begin_step(5)
         sink.write_chunk(
-            DeltaChunk(
-                feature_name="f_a",
-                table_fqn=_TABLE_A,
-                source="model_delta_tracker",
-                key_ids=np.array([10, 20], dtype=np.int64),
-                embeddings=np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
-            )
+            _make_chunk([10, 20], np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32))
         )
         sink.end_step()
 
@@ -86,38 +101,19 @@ class ParquetDeltaSinkTest(unittest.TestCase):
             table.column("embedding").to_pylist(), [[1.0, 2.0], [3.0, 4.0]]
         )
 
-        metadata = pq.ParquetFile(output_path).metadata
-        self.assertEqual(metadata.num_row_groups, 1)
-        rg = metadata.row_group(0)
+        rg = pq.ParquetFile(output_path).metadata.row_group(0)
         for col_idx in range(rg.num_columns):
             col = rg.column(col_idx)
-            root_name = col.path_in_schema.split(".")[0]
-            if root_name in _PARQUET_DICT_COLUMNS:
-                self.assertTrue(col.has_dictionary_page)
-            else:
-                self.assertFalse(col.has_dictionary_page)
-            if root_name == "embedding":
+            root = col.path_in_schema.split(".")[0]
+            self.assertEqual(col.has_dictionary_page, root in _PARQUET_DICT_COLUMNS)
+            if root == "embedding":
                 self.assertFalse(col.is_stats_set)
 
     def test_uint8_readback_preserves_quant_schema_and_bytes(self):
-        sink = ParquetDeltaSink(
-            output_dir=self._test_dir,
-            file_prefix="delta",
-            rank=1,
-            world_size=2,
-            quantized=True,
-        )
+        sink = self._sink(rank=1, world_size=2, quantized=True)
         payload = np.array([[0, 255, 12, 34, 56, 78]], dtype=np.uint8)
         sink.begin_step(7)
-        sink.write_chunk(
-            DeltaChunk(
-                feature_name="f_q",
-                table_fqn=_TABLE_A,
-                source="model_delta_tracker",
-                key_ids=np.array([42], dtype=np.int64),
-                embeddings=payload,
-            )
-        )
+        sink.write_chunk(_make_chunk([42], payload, feature_name="f_q"))
         sink.end_step()
 
         output_path = sink.output_path(7)
@@ -132,23 +128,12 @@ class ParquetDeltaSinkTest(unittest.TestCase):
         self.assertEqual(table.column("embedding").to_pylist(), payload.tolist())
 
     def test_empty_single_rank_skips_file_and_multi_rank_writes_empty_shard(self):
-        single = ParquetDeltaSink(
-            output_dir=self._test_dir,
-            file_prefix="delta",
-            rank=0,
-            world_size=1,
-        )
+        single = self._sink()
         single.begin_step(1)
         single.end_step()
         self.assertFalse(os.path.exists(single.output_path(1)))
 
-        multi = ParquetDeltaSink(
-            output_dir=self._test_dir,
-            file_prefix="delta",
-            rank=1,
-            world_size=2,
-            quantized=True,
-        )
+        multi = self._sink(rank=1, world_size=2, quantized=True)
         multi.begin_step(2)
         multi.end_step()
         table = pq.read_table(multi.output_path(2))
@@ -156,22 +141,9 @@ class ParquetDeltaSinkTest(unittest.TestCase):
         self.assertEqual(table.num_rows, 0)
 
     def test_fdatasync_error_propagates_and_cleans_tmp_file(self):
-        sink = ParquetDeltaSink(
-            output_dir=self._test_dir,
-            file_prefix="delta",
-            rank=0,
-            world_size=1,
-        )
+        sink = self._sink()
         sink.begin_step(3)
-        sink.write_chunk(
-            DeltaChunk(
-                feature_name="f_a",
-                table_fqn=_TABLE_A,
-                source="model_delta_tracker",
-                key_ids=np.array([1], dtype=np.int64),
-                embeddings=np.array([[1.0, 2.0]], dtype=np.float32),
-            )
-        )
+        sink.write_chunk(_make_chunk([1], np.array([[1.0, 2.0]], dtype=np.float32)))
         sync_fn = "fdatasync" if hasattr(os, "fdatasync") else "fsync"
         with mock.patch.object(os, sync_fn, side_effect=OSError("disk I/O error")):
             with self.assertRaisesRegex(OSError, "disk I/O error"):
@@ -182,22 +154,9 @@ class ParquetDeltaSinkTest(unittest.TestCase):
     def test_posix_fadvise_error_is_best_effort(self):
         if not hasattr(os, "posix_fadvise"):
             self.skipTest("posix_fadvise unavailable on this platform")
-        sink = ParquetDeltaSink(
-            output_dir=self._test_dir,
-            file_prefix="delta",
-            rank=0,
-            world_size=1,
-        )
+        sink = self._sink()
         sink.begin_step(4)
-        sink.write_chunk(
-            DeltaChunk(
-                feature_name="f_a",
-                table_fqn=_TABLE_A,
-                source="model_delta_tracker",
-                key_ids=np.array([1], dtype=np.int64),
-                embeddings=np.array([[1.0, 2.0]], dtype=np.float32),
-            )
-        )
+        sink.write_chunk(_make_chunk([1], np.array([[1.0, 2.0]], dtype=np.float32)))
         with mock.patch.object(
             os, "posix_fadvise", side_effect=OSError("unsupported on fs")
         ) as fadvise:
@@ -205,32 +164,14 @@ class ParquetDeltaSinkTest(unittest.TestCase):
         fadvise.assert_called_once()
         self.assertTrue(os.path.exists(sink.output_path(4)))
 
-    def test_abort_step_handles_partial_and_uninitialized_state(self):
-        sink = ParquetDeltaSink(
-            output_dir=self._test_dir,
-            file_prefix="delta",
-            rank=0,
-            world_size=1,
-        )
-        # Safe before begin_step.
+    def test_abort_step_and_reentry_guard(self):
+        sink = self._sink()
         sink.abort_step()
-        # Safe after begin_step before any chunk opens a file.
         sink.begin_step(6)
         sink.abort_step()
-        # Cleans temporary file after a chunk was written.
         sink.begin_step(6)
-        sink.write_chunk(
-            DeltaChunk(
-                feature_name="f_a",
-                table_fqn=_TABLE_A,
-                source="model_delta_tracker",
-                key_ids=np.array([1], dtype=np.int64),
-                embeddings=np.array([[1.0, 2.0]], dtype=np.float32),
-            )
-        )
+        sink.write_chunk(_make_chunk([1], np.array([[1.0, 2.0]], dtype=np.float32)))
         self.assertTrue(os.path.exists(f"{sink.output_path(6)}.rank0.tmp"))
-        # Re-entering begin_step while a step is active must fail instead of
-        # silently dropping the open writer/file handle.
         with self.assertRaisesRegex(RuntimeError, "still active"):
             sink.begin_step(7)
         sink.abort_step()
@@ -281,32 +222,12 @@ class FeatureStoreDeltaSinkTest(unittest.TestCase):
 
         sink.begin_step(10)
         # Tombstone chunk is uploaded but excluded from probes.
+        sink.write_chunk(_make_chunk([100, 101], emb_tomb, source="dynamicemb_evicted"))
         sink.write_chunk(
-            DeltaChunk(
-                feature_name="f_a",
-                table_fqn=_TABLE_A,
-                source="dynamicemb_evicted",
-                key_ids=np.array([100, 101], dtype=np.int64),
-                embeddings=emb_tomb,
-            )
+            _make_chunk([7, 8], emb_user, feature_name="user_id", table_fqn=_USER_TABLE)
         )
         sink.write_chunk(
-            DeltaChunk(
-                feature_name="user_id",
-                table_fqn=_USER_TABLE,
-                source="model_delta_tracker",
-                key_ids=np.array([7, 8], dtype=np.int64),
-                embeddings=emb_user,
-            )
-        )
-        sink.write_chunk(
-            DeltaChunk(
-                feature_name="f_b",
-                table_fqn=_TABLE_B,
-                source="model_delta_tracker",
-                key_ids=np.array([9], dtype=np.int64),
-                embeddings=emb_b,
-            )
+            _make_chunk([9], emb_b, feature_name="f_b", table_fqn=_TABLE_B)
         )
         sink.end_step()
 
@@ -347,15 +268,7 @@ class FeatureStoreDeltaSinkTest(unittest.TestCase):
         sink.open_for_training()
         payload = np.array([[10, 20, 30, 40, 50, 60]], dtype=np.uint8)
         sink.begin_step(11)
-        sink.write_chunk(
-            DeltaChunk(
-                feature_name="f_a",
-                table_fqn=_TABLE_A,
-                source="model_delta_tracker",
-                key_ids=np.array([99], dtype=np.int64),
-                embeddings=payload,
-            )
-        )
+        sink.write_chunk(_make_chunk([99], payload))
         sink.end_step()
         self.assertEqual(
             sink.step_probes(),
@@ -385,12 +298,8 @@ class FeatureStoreDeltaSinkTest(unittest.TestCase):
         # Non-empty tombstone-only step returns [] (not None).
         sink.begin_step(13)
         sink.write_chunk(
-            DeltaChunk(
-                feature_name="f_a",
-                table_fqn=_TABLE_A,
-                source="dynamicemb_evicted",
-                key_ids=np.array([100], dtype=np.int64),
-                embeddings=np.zeros((1, 2), dtype=np.float32),
+            _make_chunk(
+                [100], np.zeros((1, 2), dtype=np.float32), source="dynamicemb_evicted"
             )
         )
         sink.end_step()

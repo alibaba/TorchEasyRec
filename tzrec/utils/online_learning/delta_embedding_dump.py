@@ -156,53 +156,19 @@ def _distributed_rank_world_size() -> Tuple[int, int]:
     return rank, world_size
 
 
-def _resolve_dump_config(
-    config: DeltaEmbeddingDumpConfig,
-    field_name: str,
-    *,
-    log_override: bool = False,
-) -> int:
-    """Resolve a positive async dump setting with legacy FeatureStore fallback.
-
-    Precedence is explicit ``delta_embedding_dump_config.<field_name>`` over
-    explicit ``feature_store_config.<field_name>`` over the
-    ``DeltaEmbeddingDumpConfig`` proto default.
-
-    Args:
-        config: Delta embedding dump configuration proto.
-        field_name: Name of the positive integer proto field to resolve.
-        log_override: When True, log the effective value if both new and legacy
-            fields are explicitly set with different values.
-
-    Returns:
-        Validated positive integer value.
-    """
-    has_new = config.HasField(field_name)
-    has_legacy = config.HasField(
-        "feature_store_config"
-    ) and config.feature_store_config.HasField(field_name)
-    if has_new:
+def _resolve_dump_config(config: DeltaEmbeddingDumpConfig, field_name: str) -> int:
+    """Resolve a positive async dump setting with legacy FeatureStore fallback."""
+    if config.HasField(field_name):
         value = int(getattr(config, field_name))
         source = f"delta_embedding_dump_config.{field_name}"
-        if has_legacy and log_override:
-            legacy_value = int(getattr(config.feature_store_config, field_name))
-            if value != legacy_value:
-                logger.info(
-                    "Both delta_embedding_dump_config.%s (%d) and "
-                    "feature_store_config.%s (%d) are set; using %d",
-                    field_name,
-                    value,
-                    field_name,
-                    legacy_value,
-                    value,
-                )
-    elif has_legacy:
+    elif config.HasField(
+        "feature_store_config"
+    ) and config.feature_store_config.HasField(field_name):
         value = int(getattr(config.feature_store_config, field_name))
         source = f"delta_embedding_dump_config.feature_store_config.{field_name}"
     else:
         value = int(getattr(config, field_name))
         source = f"delta_embedding_dump_config.{field_name}"
-
     if value <= 0:
         raise ValueError(f"{source} must be > 0, got {value}.")
     return value
@@ -1003,11 +969,9 @@ class DeltaEmbeddingDumper:
         self._cancel_event = threading.Event()
         self._queue: Deque[_QueueItem] = deque()
         self._max_inflight_bytes = int(max_inflight_bytes)
-        self._max_pending_steps = _resolve_dump_config(
-            config, "max_pending_steps", log_override=True
-        )
+        self._max_pending_steps = _resolve_dump_config(config, "max_pending_steps")
         self._shutdown_timeout_secs = _resolve_dump_config(
-            config, "shutdown_timeout_secs", log_override=True
+            config, "shutdown_timeout_secs"
         )
         self._inflight_steps = 0
         self._inflight_bytes = 0
@@ -1178,14 +1142,7 @@ class DeltaEmbeddingDumper:
                 self._next_sparse_time = now + self._sparse_interval_secs
 
     def close(self, raise_on_error: bool = True, drain: bool = True) -> None:
-        """Close the shared worker; abnormal shutdown skips draining.
-
-        Normal shutdown (``drain=True``) waits up to ``shutdown_timeout_secs``
-        for all submitted steps to commit before returning. Abnormal shutdown
-        (``drain=False``) stops accepting work, drops queued chunks, and signals
-        cancellation immediately without touching worker-owned sink handles from
-        the training thread.
-        """
+        """Close the shared worker; ``drain=False`` cancels queued work immediately."""
         with self._condition:
             if self._closed:
                 if raise_on_error:
@@ -1223,17 +1180,10 @@ class DeltaEmbeddingDumper:
             self._raise_if_failed_locked()
 
     def completed_upload_state(self) -> Optional[Tuple[int, List[Dict[str, Any]]]]:
-        """Snapshot this rank's completed FeatureStore upload watermark.
+        """Return ``(completed_step, probes)`` for FeatureStore, or None locally.
 
-        The watermark tracks FIFO step completion for the dense/sparse joint
-        publish gate; it is NOT a remote transactional commit marker (already
-        written FeatureStore rows may become visible immediately). On failure
-        the watermark stops advancing.
-
-        Returns:
-            The last FIFO-completed submitted step and its sampled probe rows,
-            or None in local-file mode, where nothing is uploaded and so no
-            sparse publication watermark exists.
+        The watermark tracks FIFO step completion for the dense/sparse publish
+        gate (not a remote transactional commit) and stops advancing on failure.
         """
         if self._feature_store_sink is None:
             return None
@@ -1253,29 +1203,23 @@ class DeltaEmbeddingDumper:
         if self._closing or self._closed or self._cancel_event.is_set():
             raise RuntimeError("cannot submit to a closing or aborted dumper")
 
-    def _clear_queue_locked(self) -> None:
-        """Drop all unpopped queue items while keeping byte accounting exact."""
-        dropped_bytes = 0
-        while self._queue:
-            _, queued_chunk = self._queue.popleft()
-            if queued_chunk is not None:
-                dropped_bytes += queued_chunk.nbytes
-        self._inflight_bytes -= dropped_bytes
-        assert self._inflight_bytes >= 0
-
     def _cancel_locked(
         self,
         error: Optional[BaseException] = None,
         *,
         active_chunk_nbytes: int = 0,
     ) -> None:
-        """Latch first error, mark cancelled, clear queued bytes, and wake waiters."""
+        """Latch first error, mark cancelled, drop queued/active bytes, and wake."""
         if error is not None and self._error is None:
             self._error = error
         self._cancel_event.set()
-        self._clear_queue_locked()
-        if active_chunk_nbytes > 0:
-            self._inflight_bytes -= active_chunk_nbytes
+        dropped_bytes = active_chunk_nbytes
+        while self._queue:
+            _, queued_chunk = self._queue.popleft()
+            if queued_chunk is not None:
+                dropped_bytes += queued_chunk.nbytes
+        if dropped_bytes > 0:
+            self._inflight_bytes -= dropped_bytes
             assert self._inflight_bytes >= 0
         self._condition.notify_all()
 
@@ -1306,8 +1250,7 @@ class DeltaEmbeddingDumper:
                     f"enqueue chunk step {global_step} does not match active step "
                     f"{self._active_producer_step}"
                 )
-            # Admit a single oversized chunk only when nothing else is in flight
-            # so forward progress is guaranteed without unbounded queueing.
+            # Admit a single oversized chunk when idle to guarantee progress.
             while (
                 self._inflight_bytes > 0
                 and self._inflight_bytes + chunk_bytes > self._max_inflight_bytes
@@ -1331,17 +1274,6 @@ class DeltaEmbeddingDumper:
             self._queue.append((global_step, None))
             self._condition.notify_all()
 
-    def _fail_from_producer(self, exc: BaseException) -> None:
-        """Transition to terminal failure after a producer-side error.
-
-        DeltaTracker and evicted keys have already been consumed for the active
-        step, so skipping the step is unsafe; drop queued items and signal the
-        worker to abort active sinks and exit.
-        """
-        with self._condition:
-            self._active_producer_step = None
-            self._cancel_locked(error=exc)
-
     def _next_queue_item(self) -> Optional[_QueueItem]:
         """Pop the next FIFO item, or return None when draining/aborting ends."""
         with self._condition:
@@ -1354,18 +1286,13 @@ class DeltaEmbeddingDumper:
                     return None
                 self._condition.wait()
 
-    def _release_chunk_bytes(self, nbytes: int) -> None:
-        """Release original FP32 chunk budget after all sinks finish with it."""
-        with self._condition:
-            self._inflight_bytes -= nbytes
-            assert self._inflight_bytes >= 0
-            self._condition.notify_all()
-
     def _complete_step(self, global_step: int) -> None:
         """Commit FIFO completion and FeatureStore watermark under the lock."""
-        step_probes: Optional[List[Dict[str, Any]]] = None
-        if self._feature_store_sink is not None:
-            step_probes = self._feature_store_sink.step_probes()
+        step_probes = (
+            self._feature_store_sink.step_probes()
+            if self._feature_store_sink is not None
+            else None
+        )
         with self._condition:
             self._inflight_steps -= 1
             assert self._inflight_steps >= 0
@@ -1380,46 +1307,10 @@ class DeltaEmbeddingDumper:
                     self._completed_probes = step_probes
             self._condition.notify_all()
 
-    def _record_worker_error(
-        self,
-        failed_step: Optional[int],
-        exc: BaseException,
-        *,
-        active_chunk_nbytes: int = 0,
-    ) -> None:
-        """Latch the first worker error, cancel queued work, and wake producer."""
-        with self._condition:
-            self._cancel_locked(error=exc, active_chunk_nbytes=active_chunk_nbytes)
-        step_ctx = f" at global_step={failed_step}" if failed_step is not None else ""
-        logger.error(
-            "Delta embedding dump worker failed%s: %s",
-            step_ctx,
-            exc,
-            exc_info=True,
-        )
-
-    def _record_close_error(self, exc: BaseException) -> None:
-        """Surface a FeatureStore writer close failure on normal shutdown."""
-        with self._condition:
-            if self._error is None and not self._cancel_event.is_set():
-                self._error = exc
-                self._condition.notify_all()
-                return
-        logger.error(
-            "Failed to close FeatureStore SDK writer cleanly (%s)",
-            type(exc.__cause__ or exc).__name__,
-        )
-
     def _maybe_quantize_chunk(
         self, chunk: DeltaChunk, quantized_zero_rows: Dict[int, np.ndarray]
     ) -> DeltaChunk:
-        """Quantize an FP32 chunk once in the background worker for all sinks.
-
-        Centralizing quantization here keeps CPU quantization off the training
-        thread and avoids repeating it in dual-write mode. Tombstone rows cache
-        a single quantized zero row per embedding dimension and materialize one
-        contiguous uint8 array shared across sinks.
-        """
+        """Quantize an FP32 chunk once in the worker; cache zero tombstone rows."""
         if self._quant_type != DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8:
             return chunk
         emb_dim = int(chunk.embeddings.shape[1])
@@ -1454,24 +1345,6 @@ class DeltaEmbeddingDumper:
         current_step: Optional[int] = None
         chunk_nbytes = 0
         quantized_zero_rows: Dict[int, np.ndarray] = {}
-        chunk: Optional[DeltaChunk] = None
-        processed: Optional[DeltaChunk] = None
-
-        def _abort_active_sinks() -> None:
-            nonlocal current_step
-            if current_step is None:
-                return
-            for sink in self._sinks:
-                try:
-                    sink.abort_step()
-                except BaseException:
-                    logger.exception(
-                        "Failed to abort delta sink %s for step %s",
-                        type(sink).__name__,
-                        current_step,
-                    )
-            current_step = None
-
         try:
             while True:
                 item = self._next_queue_item()
@@ -1479,17 +1352,11 @@ class DeltaEmbeddingDumper:
                     return
 
                 global_step, chunk = item
-                # Drop tuple reference immediately so releasing ``chunk`` after
-                # INT8 quantization frees the original FP32 buffer before I/O.
+                # Drop tuple ref so releasing chunk after INT8 frees FP32 early.
                 item = None
                 chunk_nbytes = chunk.nbytes if chunk is not None else 0
-
                 if self._cancel_event.is_set():
-                    chunk = None
-                    if chunk_nbytes > 0:
-                        self._release_chunk_bytes(chunk_nbytes)
-                        chunk_nbytes = 0
-                    return
+                    raise FeatureStoreUploadAborted()
 
                 if current_step is None:
                     current_step = global_step
@@ -1508,48 +1375,69 @@ class DeltaEmbeddingDumper:
                     current_step = None
                 else:
                     processed = self._maybe_quantize_chunk(chunk, quantized_zero_rows)
-                    if processed is not chunk:
-                        chunk = None
+                    chunk = None
                     for sink in self._sinks:
                         if self._cancel_event.is_set():
-                            processed = None
-                            chunk = None
-                            self._release_chunk_bytes(chunk_nbytes)
-                            chunk_nbytes = 0
-                            return
+                            raise FeatureStoreUploadAborted()
                         sink.write_chunk(processed)
-                    # Drop local chunk references before releasing its payload
-                    # budget so the backing storage is eligible for GC first.
+                    # Drop buffer refs before releasing budget so GC runs first.
                     processed = None
-                    chunk = None
-                    self._release_chunk_bytes(chunk_nbytes)
+                    with self._condition:
+                        self._inflight_bytes -= chunk_nbytes
+                        assert self._inflight_bytes >= 0
+                        self._condition.notify_all()
                     chunk_nbytes = 0
-        except FeatureStoreUploadAborted as exc:
-            processed = None
-            chunk = None
-            with self._condition:
-                error = None if self._cancel_event.is_set() else exc
-                self._cancel_locked(error=error, active_chunk_nbytes=chunk_nbytes)
-            chunk_nbytes = 0
         except BaseException as exc:
-            processed = None
             chunk = None
-            # Latch terminal failure and release queued/active bytes atomically
-            # before waking blocked producers or running potentially blocking
-            # sink cleanup, so a producer cannot enqueue into a failing worker.
-            self._record_worker_error(
-                current_step, exc, active_chunk_nbytes=chunk_nbytes
+            processed = None
+            aborted = (
+                isinstance(exc, FeatureStoreUploadAborted)
+                and self._cancel_event.is_set()
             )
-            chunk_nbytes = 0
+            # Latch terminal failure and release queued/active bytes atomically
+            # before waking producers or running potentially blocking cleanup.
+            with self._condition:
+                self._cancel_locked(
+                    error=None if aborted else exc,
+                    active_chunk_nbytes=chunk_nbytes,
+                )
+            if not aborted:
+                step_ctx = (
+                    f" at global_step={current_step}"
+                    if current_step is not None
+                    else ""
+                )
+                logger.error(
+                    "Delta embedding dump worker failed%s: %s",
+                    step_ctx,
+                    exc,
+                    exc_info=True,
+                )
         finally:
-            _abort_active_sinks()
+            if current_step is not None:
+                for sink in self._sinks:
+                    try:
+                        sink.abort_step()
+                    except BaseException:
+                        logger.exception(
+                            "Failed to abort delta sink %s for step %s",
+                            type(sink).__name__,
+                            current_step,
+                        )
             if self._feature_store_sink is not None:
-                # Worker exclusively closes the SDK writer so training and
-                # worker threads never touch the SDK handle concurrently.
+                # Worker exclusively owns closing the SDK writer.
                 try:
                     self._feature_store_sink.close_writer(suppress_errors=False)
                 except BaseException as exc:
-                    self._record_close_error(exc)
+                    with self._condition:
+                        if self._error is None and not self._cancel_event.is_set():
+                            self._error = exc
+                            self._condition.notify_all()
+                            return
+                    logger.error(
+                        "Failed to close FeatureStore SDK writer cleanly (%s)",
+                        type(exc.__cause__ or exc).__name__,
+                    )
 
     def maybe_dump(self, global_step: int, *, allow_dump: bool = True) -> DumpDecision:
         """Dump on the configured step or time interval and advance tracker state.
@@ -1714,7 +1602,10 @@ class DeltaEmbeddingDumper:
             )
             self._end_step(global_step)
         except BaseException as exc:
-            self._fail_from_producer(exc)
+            # DeltaTracker/evicted state is already consumed; fail terminally.
+            with self._condition:
+                self._active_producer_step = None
+                self._cancel_locked(error=exc)
             raise
         if num_rows == 0:
             logger.debug("Submitted empty delta embedding step %s.", global_step)

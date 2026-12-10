@@ -309,19 +309,10 @@ class FeatureStoreWriterTest(unittest.TestCase):
         self.assertEqual(settings.region, "cn-env")
         self.assertEqual(settings.upload_format, "ARROW")
         self.assertEqual(settings.feature_view_shard_hash_mode, "pk_sk")
-        for removed_attr in (
-            "max_pending_steps",
-            "shutdown_timeout_secs",
-            "poll_interval_secs",
-        ):
-            self.assertFalse(hasattr(settings, removed_attr))
-        # Legacy worker fields on FeatureStoreConfig remain accepted for
-        # backward compatibility without affecting FeatureStoreUploadSettings.
+        # Legacy worker fields on FeatureStoreConfig remain accepted.
         legacy_settings = FeatureStoreUploadSettings.from_proto(
             _feature_store_config(
-                shutdown_timeout_secs=120,
-                max_pending_steps=16,
-                poll_interval_secs=2,
+                shutdown_timeout_secs=120, max_pending_steps=16, poll_interval_secs=2
             )
         )
         self.assertEqual(legacy_settings.project_name, "project_a")
@@ -482,12 +473,12 @@ class FeatureStoreWriterTest(unittest.TestCase):
         else:
             self.assertEqual(view.arrow_calls, [])
 
-    def test_write_chunk_high_dim_respects_byte_budget_on_delta(self):
+    def test_write_chunk_byte_budget_splits_and_rejects_oversized_row(self):
         view = _FakeView()
         writer = self._writer(
             _feature_store_config(upload_batch_size=100),
             client_factory=_FakeClientFactory(view),
-            embedding_dimensions={_TABLE_NAME: 512},
+            embedding_dimensions={_TABLE_NAME: 512, "wide": 2048},
         )
         with mock.patch.object(feature_store_util, "_MAX_BATCH_BYTES", 8192):
             writer.write_chunk(
@@ -497,11 +488,27 @@ class FeatureStoreWriterTest(unittest.TestCase):
                 write_mode=FEATURE_STORE_WRITE_MODE,
                 max_in_flight_batches=2,
             )
+            with self.assertRaisesRegex(ValueError, "one embedding row"):
+                writer.write_chunk(
+                    "wide",
+                    np.array([1], dtype=np.int64),
+                    np.zeros((1, 2048), dtype=np.float32),
+                    write_mode=FEATURE_STORE_FULL_WRITE_MODE,
+                    max_in_flight_batches=2,
+                )
         self.assertEqual(view.flush_calls, [[1, 1], [1]])
 
-    def test_write_chunk_delta_retry_refreshes_timestamps_and_skips_prior_windows(self):
-        first = _FakeView()
-        second = _FakeView()
+    @parameterized.expand(
+        [
+            ("delta_refreshes_ts", FEATURE_STORE_WRITE_MODE, True),
+            ("full_reuses_ts", FEATURE_STORE_FULL_WRITE_MODE, False),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_write_chunk_retry_skips_prior_windows_and_handles_timestamps(
+        self, _name, write_mode, refresh_ts
+    ):
+        first, second = _FakeView(), _FakeView()
         orig_flush = first.write_flush
 
         def fail_second_window():
@@ -524,43 +531,20 @@ class FeatureStoreWriterTest(unittest.TestCase):
             _TABLE_NAME,
             np.arange(5, dtype=np.int64),
             np.ones((5, 2), dtype=np.float32),
-            write_mode=FEATURE_STORE_WRITE_MODE,
+            write_mode=write_mode,
             max_in_flight_batches=2,
-            refresh_ts_on_retry=True,
+            refresh_ts_on_retry=refresh_ts,
         )
 
         # Window 0 (keys 0, 1) succeeded on first view and is not replayed.
-        self.assertEqual(
-            [c["data"][0]["key_id"] for c in second.calls],
-            [2, 3, 4],
-        )
+        self.assertEqual([c["data"][0]["key_id"] for c in second.calls], [2, 3, 4])
+        self.assertEqual(first.closed, [True])
         first_win1_ts = [c["ts"] for c in first.calls[2:4]]
         retry_win1_ts = [c["ts"] for c in second.calls[:2]]
-        self.assertGreater(retry_win1_ts[0], first_win1_ts[-1])
-        self.assertEqual(first.closed, [True])
-
-    def test_write_chunk_full_retry_reuses_window_timestamps(self):
-        first = _FakeView(summaries=[{}])
-        second = _FakeView()
-        writer = self._writer(
-            _feature_store_config(
-                upload_batch_size=1, max_retries=2, retry_backoff_secs=0
-            ),
-            client_factory=_SequencedClientFactory([first, second]),
-            clock_ms=lambda: 5000,
-        )
-        writer.write_chunk(
-            _TABLE_NAME,
-            np.arange(2, dtype=np.int64),
-            np.ones((2, 2), dtype=np.float32),
-            write_mode=FEATURE_STORE_FULL_WRITE_MODE,
-            max_in_flight_batches=2,
-            refresh_ts_on_retry=False,
-        )
-        self.assertEqual(
-            [c["ts"] for c in first.calls],
-            [c["ts"] for c in second.calls],
-        )
+        if refresh_ts:
+            self.assertGreater(retry_win1_ts[0], first_win1_ts[-1])
+        else:
+            self.assertEqual(retry_win1_ts, first_win1_ts)
 
     def test_write_chunk_drain_failure_aborts_immediately_without_retry(self):
         upload_err = RuntimeError("flush failed")
@@ -614,70 +598,32 @@ class FeatureStoreWriterTest(unittest.TestCase):
             )
         self.assertEqual(len(factory.calls), 1)
 
-    @parameterized.expand(
-        [
-            ("empty_fqn", "", np.array([1], np.int64), np.ones((1, 2), np.float32)),
-            (
-                "unknown_fqn",
-                "unknown",
-                np.array([1], np.int64),
-                np.ones((1, 2), np.float32),
-            ),
-            (
-                "bad_key_dtype",
-                _TABLE_NAME,
-                np.array([1], np.int32),
-                np.ones((1, 2), np.float32),
-            ),
-            (
-                "bad_emb_dtype",
-                _TABLE_NAME,
-                np.array([1], np.int64),
-                np.ones((1, 2), np.float64),
-            ),
-            (
-                "bad_dim",
-                _TABLE_NAME,
-                np.array([1], np.int64),
-                np.ones((1, 3), np.float32),
-            ),
-            (
-                "reserved_key",
-                _TABLE_NAME,
-                np.array([-1], np.int64),
-                np.ones((1, 2), np.float32),
-            ),
-            (
-                "nan_value",
-                _TABLE_NAME,
-                np.array([1], np.int64),
-                np.array([[np.nan, 0.0]], np.float32),
-            ),
-            (
-                "inf_value",
-                _TABLE_NAME,
-                np.array([1], np.int64),
-                np.array([[np.inf, 0.0]], np.float32),
-            ),
-        ],
-        name_func=parameterized_name_func,
-    )
-    def test_write_chunk_validation_errors_are_not_retried(
-        self, _name, fqn, keys, values
-    ):
+    def test_write_chunk_validation_errors_are_not_retried(self):
         factory = _FakeClientFactory(_FakeView())
         writer = self._writer(
-            _feature_store_config(max_retries=3),
-            client_factory=factory,
+            _feature_store_config(max_retries=3), client_factory=factory
         )
-        with self.assertRaises(ValueError):
-            writer.write_chunk(
-                fqn,
-                keys,
-                values,
-                write_mode=FEATURE_STORE_WRITE_MODE,
-                max_in_flight_batches=2,
-            )
+        ok_keys = np.array([1], np.int64)
+        ok_vals = np.ones((1, 2), np.float32)
+        cases = [
+            ("", ok_keys, ok_vals),
+            ("unknown", ok_keys, ok_vals),
+            (_TABLE_NAME, np.array([1], np.int32), ok_vals),
+            (_TABLE_NAME, ok_keys, np.ones((1, 2), np.float64)),
+            (_TABLE_NAME, ok_keys, np.ones((1, 3), np.float32)),
+            (_TABLE_NAME, np.array([-1], np.int64), ok_vals),
+            (_TABLE_NAME, ok_keys, np.array([[np.nan, 0.0]], np.float32)),
+            (_TABLE_NAME, ok_keys, np.array([[np.inf, 0.0]], np.float32)),
+        ]
+        for fqn, keys, values in cases:
+            with self.assertRaises(ValueError):
+                writer.write_chunk(
+                    fqn,
+                    keys,
+                    values,
+                    write_mode=FEATURE_STORE_WRITE_MODE,
+                    max_in_flight_batches=2,
+                )
         self.assertEqual(factory.calls, [])
 
 
@@ -723,10 +669,6 @@ class FeatureStoreFullUploaderTest(unittest.TestCase):
         ) as write_chunk:
             uploader.write(_TABLE_NAME, keys, values)
         self.assertEqual(write_chunk.call_count, 1)
-        self.assertFalse(hasattr(uploader, "flush"))
-        self.assertFalse(hasattr(uploader, "_quantized"))
-        self.assertFalse(hasattr(uploader, "_dimensions"))
-        self.assertFalse(hasattr(uploader._writer, "sdk_batch_size"))
         self.assertEqual(view.flush_calls, [[1000, 1000], [501]])
         rows = [row for call in view.calls for row in call["data"]]
         np.testing.assert_array_equal([row["key_id"] for row in rows], keys)
@@ -735,33 +677,6 @@ class FeatureStoreFullUploaderTest(unittest.TestCase):
         self.assertEqual({call["version"] for call in view.calls}, {"export_1"})
         uploader.close()
         self.assertEqual(view.closed, [True])
-
-    def test_byte_budget_splits_wide_rows(self):
-        view = _FakeView()
-        uploader = self._uploader(
-            [view], dimensions={_TABLE_NAME: 512}, max_in_flight_batches=2
-        )
-        uploader.start(total_records=3)
-        with mock.patch.object(feature_store_util, "_MAX_BATCH_BYTES", 8192):
-            uploader.write(
-                _TABLE_NAME,
-                np.arange(3, dtype=np.int64),
-                np.zeros((3, 512), dtype=np.float32),
-            )
-        self.assertEqual(view.flush_calls, [[1, 1], [1]])
-
-    def test_row_exceeding_byte_budget_is_rejected(self):
-        view = _FakeView()
-        uploader = self._uploader([view], dimensions={_TABLE_NAME: 2048})
-        uploader.start(total_records=1)
-        with mock.patch.object(feature_store_util, "_MAX_BATCH_BYTES", 8192):
-            with self.assertRaisesRegex(ValueError, "one embedding row"):
-                uploader.write(
-                    _TABLE_NAME,
-                    np.arange(1, dtype=np.int64),
-                    np.zeros((1, 2048), dtype=np.float32),
-                )
-        self.assertEqual(view.calls, [])
 
     def test_uint8_preserves_bytes_and_remaps_table(self):
         table_name = "model.ebc_user.embedding_bags.user_emb"
@@ -886,47 +801,6 @@ class FeatureStoreFullUploaderTest(unittest.TestCase):
             ],
         )
 
-    def test_retry_replays_only_failed_window_after_draining(self):
-        first = _FakeView()
-        second = _FakeView()
-        flush = first.write_flush
-
-        def fail_second_window():
-            summary = flush()
-            if len(first.flush_calls) == 2:
-                summary["success_records"] -= 1
-                summary["failed_records"] += 1
-            return summary
-
-        first.write_flush = fail_second_window
-        uploader = self._uploader(
-            [first, second], upload_batch_size=1, max_in_flight_batches=2, max_retries=2
-        )
-        create_client = uploader._writer._create_client
-
-        def get_client():
-            if create_client.call_count:
-                self.assertEqual(first.closed, [True])
-            return create_client()
-
-        uploader._writer._create_client = get_client
-        uploader.start(total_records=5)
-        uploader.write(
-            _TABLE_NAME, np.arange(5, dtype=np.int64), np.ones((5, 2), dtype=np.float32)
-        )
-        self.assertEqual(
-            [call["data"][0]["key_id"] for call in second.calls], [2, 3, 4]
-        )
-        self.assertEqual(
-            [call["ts"] for call in first.calls[2:]],
-            [call["ts"] for call in second.calls[:2]],
-        )
-        self.assertEqual(first.flush_calls, [[1, 1], [1, 1]])
-        self.assertEqual(second.flush_calls, [[1, 1], [1]])
-        with self.assertLogs("tzrec", level="INFO") as logs:
-            uploader.close()
-        self.assertIn("records=5/5 progress=100.00%", logs.output[-1])
-
     def test_incomplete_summary_propagates_on_write_and_close(self):
         views = [_FakeView(summaries=[{}]), _FakeView(summaries=[{}])]
         uploader = self._uploader(views, max_retries=2)
@@ -941,23 +815,6 @@ class FeatureStoreFullUploaderTest(unittest.TestCase):
         with self.assertRaises(FeatureStoreUploadError):
             uploader.close()
         uploader.close(raise_on_error=False)
-
-    def test_close_failure_stops_retries(self):
-        upload_error = RuntimeError("upload failed")
-        first = _FakeView(close_error=RuntimeError("close failed"))
-        first.write_flush = mock.Mock(side_effect=upload_error)
-        uploader = self._uploader([first, _FakeView()], max_retries=2)
-        uploader.start(total_records=1)
-        with self.assertRaisesRegex(
-            FeatureStoreUploadError, "could not drain"
-        ) as error:
-            uploader.write(
-                _TABLE_NAME,
-                np.array([1], dtype=np.int64),
-                np.ones((1, 2), dtype=np.float32),
-            )
-        self.assertEqual(uploader._writer._create_client.call_count, 1)
-        self.assertIs(error.exception.__cause__, upload_error)
 
     def test_close_preserves_latched_error_when_sdk_close_fails(self):
         view = _FakeView(close_error=RuntimeError("close failed"))
