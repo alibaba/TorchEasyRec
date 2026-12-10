@@ -53,16 +53,12 @@ class FrozenRowOptimizer(OptimizerWrapper):
         super().__init__(optimizer)
         # tuple: (weight, snapshot of its leading rows, snapshot row count)
         self._frozen_rows: List[Tuple[nn.Parameter, torch.Tensor, int]] = []
-        seen = set()
         for param, num_rows in frozen_rows:
-            if id(param) in seen:
-                continue
             if not 0 <= num_rows <= param.shape[0]:
                 raise ValueError(
                     f"FrozenRowOptimizer: cannot freeze {num_rows} rows of a "
                     f"parameter with {param.shape[0]} rows."
                 )
-            seen.add(id(param))
             if num_rows == 0:
                 continue
             self._frozen_rows.append(
