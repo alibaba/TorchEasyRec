@@ -572,7 +572,14 @@ class BaseFeature(object, metaclass=_meta_cls):
         if self._is_user_feat is None:
             # legacy without dag, we may not set is_user_feat
             if self.is_grouped_sequence:
-                return True
+                try:
+                    side_inputs = self.side_inputs
+                except InvalidFgInputError:
+                    return True
+                return all(
+                    side in ("user", "const") or self._is_sequence_input(side, name)
+                    for side, name in side_inputs
+                )
             for side, _ in self.side_inputs:
                 if side != "user":
                     return False
@@ -1255,6 +1262,41 @@ class BaseFeature(object, metaclass=_meta_cls):
             self._fg_op.reset_executor()
 
 
+def _set_user_features(
+    features: List[BaseFeature], fg_handler: pyfg.FgArrowHandler
+) -> None:
+    """Set ``is_user_feat`` across a feature DAG."""
+    user_raw_inputs = fg_handler.user_inputs() | set(
+        fg_handler.sequence_input_to_name().keys()
+    )
+    user_feats = fg_handler.user_features() | set(
+        fg_handler.sequence_feature_to_name().keys()
+    )
+    by_name = {f.name: f for f in features}
+    memo: Dict[str, bool] = {}
+
+    def _is_user(name: str) -> bool:
+        if name not in memo:
+            if name not in user_feats or name not in by_name:
+                memo[name] = False
+            else:
+                try:
+                    side_inputs = by_name[name].side_inputs
+                except InvalidFgInputError:
+                    memo[name] = True
+                else:
+                    memo[name] = all(
+                        _is_user(inp)
+                        if side == "feature"
+                        else (side == "const" or inp in user_raw_inputs)
+                        for side, inp in side_inputs
+                    )
+        return memo[name]
+
+    for feature in features:
+        feature.is_user_feat = _is_user(feature.name)
+
+
 def get_hard_search_inputs(
     features: List[BaseFeature], fg_handler: pyfg.FgArrowHandler
 ) -> Set[str]:
@@ -1514,11 +1556,7 @@ def create_features(
         # pyre-ignore [16]
         fg_handler = pyfg.FgArrowHandler(fg_json, 1)
         if has_dag:
-            user_feats = fg_handler.user_features() | set(
-                fg_handler.sequence_feature_to_name().keys()
-            )
-            for feature in features:
-                feature.is_user_feat = feature.name in user_feats
+            _set_user_features(features, fg_handler)
         if has_hard_search:
             _set_hard_search_features(features, fg_handler)
 

@@ -10,6 +10,7 @@
 # limitations under the License.
 
 import glob
+import io
 import json
 import math
 import os
@@ -18,6 +19,7 @@ import re
 import shutil
 import tempfile
 import threading
+import warnings
 import weakref
 from contextlib import nullcontext
 from dataclasses import replace
@@ -39,17 +41,35 @@ import torch.distributed as dist
 from torch import nn, optim
 from torch.distributed.checkpoint import (
     FileSystemReader,
+    FileSystemWriter,
+    StorageWriter,
     TensorStorageMetadata,
     load,
     save,
 )
 from torch.distributed.checkpoint.default_planner import (
     DefaultLoadPlanner,
+    DefaultSavePlanner,
     DTensor,
     LoadPlan,
     _create_read_items,
 )
+from torch.distributed.checkpoint.filesystem import _StorageInfo
+from torch.distributed.checkpoint.metadata import ChunkStorageMetadata, MetadataIndex
+from torch.distributed.checkpoint.planner import (
+    SavePlan,
+    SavePlanner,
+    WriteItem,
+    WriteItemType,
+)
+from torch.distributed.checkpoint.storage import WriteResult
+from torch.futures import Future
 from torchrec.modules.mc_modules import MCHManagedCollisionModule
+
+try:
+    from torch.distributed.checkpoint._fsspec_filesystem import FsspecWriter
+except Exception:  # pragma: no cover
+    FsspecWriter = None
 
 from tzrec.acc.utils import is_input_tile_emb
 from tzrec.constant import TRAIN_EVAL_RESULT_FILENAME
@@ -1178,6 +1198,276 @@ def restore_model(
             )
 
 
+class _StreamingWriteMixin:
+    """Mixin that streams DCP ``TORCH_SAVE`` tensors without retaining CPU copies.
+
+    PyTorch DCP's ``_write_files_from_queue`` unconditionally stores every
+    serialized CPU tensor in a local ``tensor_dict`` until the shard file is
+    flushed and closed, and its default ``_OverlappingCpuLoader`` stages D2H
+    copies in pinned ``CachingHostAllocator`` buffers (unreclaimable shmem).
+    This mixin copies each tensor synchronously to CPU, writes it with
+    ``torch.save``, and drops the reference immediately while keeping the
+    standard single-file ``.distcp`` format unchanged.
+    """
+
+    fs: Any
+    transforms: Any
+    sync_files: bool
+
+    def _stream_write_item(
+        self,
+        stream: io.IOBase,
+        data: Any,
+        write_item: WriteItem,
+        storage_key: str,
+    ) -> WriteResult:
+        """Write one resolved item to ``stream`` and return its ``WriteResult``."""
+        offset = stream.tell()
+        transform_to, transform_descriptors = self.transforms.transform_save_stream(
+            write_item, stream
+        )
+        if write_item.type == WriteItemType.BYTE_IO:
+            if not isinstance(data, io.BytesIO):
+                raise AssertionError("Data must be io.BytesIO for BYTE_IO write items")
+            transform_to.write(data.getbuffer())
+        else:
+            if not isinstance(data, torch.Tensor):
+                raise AssertionError(
+                    "Data must be torch.Tensor for non-BYTE_IO write items"
+                )
+            torch.save(data, transform_to)
+        transform_to.close()
+        length = stream.tell() - offset
+        return WriteResult(
+            index=write_item.index,
+            size_in_bytes=length,
+            storage_data=_StorageInfo(
+                storage_key,
+                offset,
+                length,
+                transform_descriptors=transform_descriptors or None,
+            ),
+        )
+
+    # NOTE: Relies on PyTorch 2.14's FileSystemWriter.write_data() and
+    # FsspecWriter.write_data() dispatching through _write_data(planner, file_queue);
+    # guarded by test_streaming_writer_releases_each_tensor_before_next.
+    def _write_data(
+        self,
+        planner: SavePlanner,
+        file_queue: queue.Queue,
+    ) -> Future[List[WriteResult]]:
+        """Stream queued write items into their target `.distcp` files."""
+        results: List[WriteResult] = []
+        while True:
+            try:
+                file_name, storage_key, write_items = file_queue.get_nowait()
+            except queue.Empty:
+                break
+            bytes_items = [wi for wi in write_items if wi.type == WriteItemType.BYTE_IO]
+            tensor_items = [
+                wi for wi in write_items if wi.type != WriteItemType.BYTE_IO
+            ]
+            with self.fs.create_stream(file_name, "wb") as stream:
+                for wi in bytes_items:
+                    results.append(
+                        self._stream_write_item(
+                            stream,
+                            planner.resolve_data(wi),
+                            wi,
+                            storage_key,
+                        )
+                    )
+                for wi in tensor_items:
+                    tensor = planner.resolve_data(wi).detach().cpu()
+                    if tensor.untyped_storage().size() != tensor.nbytes:
+                        tensor = tensor.clone()
+                    results.append(
+                        self._stream_write_item(stream, tensor, wi, storage_key)
+                    )
+                    del tensor
+                if self.sync_files:
+                    stream.flush()
+                    try:
+                        os.fsync(stream.fileno())
+                    except (AttributeError, io.UnsupportedOperation) as e:
+                        warnings.warn(
+                            "fsync not supported for this stream, "
+                            f"relying on flush(): {e}",
+                            stacklevel=2,
+                        )
+        fut: Future[List[WriteResult]] = Future()
+        fut.set_result(results)
+        return fut
+
+
+class _StreamingFileSystemWriter(_StreamingWriteMixin, FileSystemWriter):
+    """Local/POSIX DCP writer that streams tensors without retaining CPU copies."""
+
+
+_StreamingFsspecWriter: Optional[Any]
+if FsspecWriter is not None:
+
+    class _StreamingFsspecWriterImpl(_StreamingWriteMixin, FsspecWriter):
+        """Fsspec DCP writer that streams tensors without retaining CPU copies."""
+
+    _StreamingFsspecWriter = _StreamingFsspecWriterImpl
+else:
+    _StreamingFsspecWriter = None
+
+
+def _create_streaming_writer(checkpoint_id: str) -> Optional[StorageWriter]:
+    """Build a streaming DCP writer for ``checkpoint_id`` when supported."""
+    if FileSystemWriter.validate_checkpoint_id(checkpoint_id):
+        return _StreamingFileSystemWriter(
+            checkpoint_id,
+            single_file_per_rank=True,
+            thread_count=1,
+            per_thread_copy_ahead=0,
+        )
+    if (
+        _StreamingFsspecWriter is not None
+        and _StreamingFsspecWriter.validate_checkpoint_id(checkpoint_id)
+    ):
+        return _StreamingFsspecWriter(
+            checkpoint_id,
+            single_file_per_rank=True,
+            thread_count=1,
+            per_thread_copy_ahead=0,
+        )
+    return None
+
+
+_DEFAULT_DCP_MAX_CHUNK_BYTES = 256 * 1024 * 1024
+
+
+class _ChunkedSavePlanner(DefaultSavePlanner):
+    """DCP save planner that splits oversized tensors into dim-0 row chunks.
+
+    Streaming serialization alone still materializes one full ``WriteItem`` in
+    host RAM during both save (``.cpu()``) and load (``torch.load``). Splitting
+    tensors larger than ``max_chunk_bytes`` along dim 0 into standard
+    ``WriteItemType.SHARD`` chunks bounds per-rank transient host RAM while
+    preserving DCP metadata and resharding compatibility. Items that cannot be
+    cleanly sliced along dim 0 (``BYTE_IO``, scalars or 1-row tensors, strided
+    ``DTensor`` placements, or local shapes not matching chunk metadata) are
+    emitted intact, rows wider than ``max_chunk_bytes`` are emitted one row per
+    chunk, and concurrent saves on multi-GPU hosts scale by ``local_world_size``.
+
+    Args:
+        max_chunk_bytes: target maximum byte size per dim-0 chunk (a single
+            row wider than this limit is emitted as a 1-row chunk).
+        **kwargs: forwarded to ``DefaultSavePlanner``.
+    """
+
+    def __init__(
+        self,
+        max_chunk_bytes: int = _DEFAULT_DCP_MAX_CHUNK_BYTES,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        if max_chunk_bytes <= 0:
+            raise ValueError(f"max_chunk_bytes must be positive, got {max_chunk_bytes}")
+        self._max_chunk_bytes = max_chunk_bytes
+        self._chunk_slices: Dict[
+            Tuple[str, Tuple[int, ...]], Tuple[MetadataIndex, int, int]
+        ] = {}
+
+    def _split_write_item(self, write_item: WriteItem) -> List[WriteItem]:
+        """Split ``write_item`` along dim 0 when its chunk exceeds the cap."""
+        if (
+            write_item.type == WriteItemType.BYTE_IO
+            or write_item.tensor_data is None
+            or write_item.tensor_data.chunk is None
+        ):
+            return [write_item]
+
+        chunk = write_item.tensor_data.chunk
+        sizes = chunk.sizes
+        offsets = chunk.offsets
+        if len(sizes) == 0 or sizes[0] <= 1 or len(offsets) != len(sizes):
+            return [write_item]
+
+        # Strided DTensor placements do not map contiguous local dim-0 slices
+        # onto contiguous global offsets.
+        state_obj = self.state_dict.get(write_item.index.fqn)
+        if isinstance(state_obj, DTensor) and any(
+            getattr(p, "split_factor", 1) != 1 for p in state_obj.placements
+        ):
+            return [write_item]
+
+        raw = self.lookup_object(write_item.index)
+        if not isinstance(raw, torch.Tensor) or tuple(raw.shape) != tuple(sizes):
+            return [write_item]
+
+        row_bytes = math.prod(sizes[1:]) * raw.element_size()
+        if row_bytes <= 0 or sizes[0] * row_bytes <= self._max_chunk_bytes:
+            return [write_item]
+
+        rows_per_chunk = max(1, self._max_chunk_bytes // row_bytes)
+
+        sub_items: List[WriteItem] = []
+        for local_start in range(0, sizes[0], rows_per_chunk):
+            chunk_rows = min(rows_per_chunk, sizes[0] - local_start)
+            sub_offsets = torch.Size((offsets[0] + local_start, *offsets[1:]))
+            sub_sizes = torch.Size((chunk_rows, *sizes[1:]))
+            sub_chunk = ChunkStorageMetadata(offsets=sub_offsets, sizes=sub_sizes)
+            sub_index = MetadataIndex(fqn=write_item.index.fqn, offset=sub_offsets)
+            sub_items.append(
+                WriteItem(
+                    index=sub_index,
+                    type=WriteItemType.SHARD,
+                    tensor_data=replace(write_item.tensor_data, chunk=sub_chunk),
+                )
+            )
+            self._chunk_slices[(write_item.index.fqn, tuple(sub_offsets))] = (
+                write_item.index,
+                local_start,
+                chunk_rows,
+            )
+        return sub_items
+
+    def create_local_plan(self) -> SavePlan:
+        """Build the local save plan with oversized tensors split into chunks."""
+        self._chunk_slices.clear()
+        plan = super().create_local_plan()
+        items: List[WriteItem] = []
+        for wi in plan.items:
+            items.extend(self._split_write_item(wi))
+        self.plan = replace(plan, items=items)
+        return self.plan
+
+    def resolve_data(self, write_item: WriteItem) -> Any:
+        """Resolve a write item, slicing only the requested chunk when split."""
+        if write_item.index.offset is not None:
+            key = (write_item.index.fqn, tuple(write_item.index.offset))
+            chunk_slice = self._chunk_slices.get(key)
+            if chunk_slice is not None:
+                orig_index, local_start, chunk_rows = chunk_slice
+                tensor = self.lookup_object(orig_index)
+                return self.transform_object(
+                    write_item, tensor.narrow(0, local_start, chunk_rows)
+                )
+        return super().resolve_data(write_item)
+
+
+def _save_dcp(
+    state_dict: Dict[str, Any],
+    checkpoint_id: str,
+    max_chunk_bytes: Optional[int] = None,
+) -> None:
+    """Save ``state_dict`` via DCP with streaming writes and chunked tensors."""
+    chunk_bytes = (
+        _DEFAULT_DCP_MAX_CHUNK_BYTES if max_chunk_bytes is None else max_chunk_bytes
+    )
+    save(
+        state_dict,
+        checkpoint_id=checkpoint_id,
+        storage_writer=_create_streaming_writer(checkpoint_id),
+        planner=_ChunkedSavePlanner(max_chunk_bytes=chunk_bytes),
+    )
+
+
 def save_model(
     checkpoint_dir: str,
     model: nn.Module,
@@ -1185,6 +1475,10 @@ def save_model(
     dense_ema: Optional[DenseEMA] = None,
 ) -> None:
     """Save model state.
+
+    DCP state (``model``, ``optimizer``, ``dense_ema``) is streamed one chunk
+    at a time (default 256 MiB per dim-0 chunk) to bound host memory while
+    keeping the standard DCP on-disk format unchanged.
 
     Args:
         checkpoint_dir (str): easyrec model checkpoint dir.
@@ -1194,17 +1488,11 @@ def save_model(
     """
     if int(os.environ.get("LOCAL_RANK", 0)) == 0:
         logger.info(f"Saving checkpoint to {checkpoint_dir}...")
-    save(model.state_dict(), checkpoint_id=os.path.join(checkpoint_dir, "model"))
+    _save_dcp(model.state_dict(), os.path.join(checkpoint_dir, "model"))
     if optimizer:
-        save(
-            optimizer.state_dict(),
-            checkpoint_id=os.path.join(checkpoint_dir, "optimizer"),
-        )
+        _save_dcp(optimizer.state_dict(), os.path.join(checkpoint_dir, "optimizer"))
     if dense_ema is not None:
-        save(
-            dense_ema.state_dict(),
-            checkpoint_id=os.path.join(checkpoint_dir, "dense_ema"),
-        )
+        _save_dcp(dense_ema.state_dict(), os.path.join(checkpoint_dir, "dense_ema"))
     if has_dynamicemb:
         from dynamicemb.dump_load import DynamicEmbDump
 

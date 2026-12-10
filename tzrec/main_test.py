@@ -55,7 +55,7 @@ from tzrec.protos.train_pb2 import (
     TrainConfig,
 )
 from tzrec.utils import checkpoint_util, predict_util
-from tzrec.utils.delta_embedding_dump import DumpDecision
+from tzrec.utils.online_learning.delta_embedding_dump import DumpDecision
 from tzrec.utils.online_learning_util import OnlineLearningHandover
 from tzrec.utils.runtime import ShardedModelRuntime
 from tzrec.utils.test_util import make_test_dir, parameterized_name_func

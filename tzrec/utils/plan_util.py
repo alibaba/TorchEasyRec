@@ -97,6 +97,8 @@ def create_planner(
         topo_kwargs["intra_host_bw"] = float(os.environ["INTRA_NODE_BANDWIDTH"])
     if "CROSS_NODE_BANDWIDTH" in os.environ:
         topo_kwargs["inter_host_bw"] = float(os.environ["CROSS_NODE_BANDWIDTH"])
+    if "SSD_MEM_BW" in os.environ:
+        topo_kwargs["ssd_mem_bw"] = float(os.environ["SSD_MEM_BW"])
     topology = Topology(
         local_world_size=local_world_size,
         world_size=dist.get_world_size(),
