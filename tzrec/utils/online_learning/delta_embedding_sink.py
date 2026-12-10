@@ -24,14 +24,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from tzrec.protos.train_pb2 import FeatureStoreConfig
-from tzrec.utils.logging_util import logger
-from tzrec.utils.online_learning.feature_store_util import (
+from tzrec.utils.feature_store_util import (
     FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
     FEATURE_STORE_EMBEDDING_TYPE_UINT8,
     FEATURE_STORE_WRITE_MODE,
     FeatureStoreUploadError,
     FeatureStoreWriter,
 )
+from tzrec.utils.logging_util import logger
 
 _FEATURE_STORE_PROGRESS_LOG_INTERVAL_BATCHES = 100
 _PROBE_SAMPLE_COUNT = 4

@@ -99,6 +99,18 @@ from tzrec.utils.dynamicemb_util import (
     has_dynamicemb,
     set_auto_retain_evicted_keys,
 )
+from tzrec.utils.feature_store_util import (
+    FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
+    FEATURE_STORE_EMBEDDING_TYPE_UINT8,
+    FeatureStoreUploadError,
+    FeatureStoreWriter,
+)
+from tzrec.utils.feature_store_util_test import (
+    _FakeClientFactory,
+    _FakeCredentialsClient,
+    _FakeView,
+    _feature_store_config,
+)
 from tzrec.utils.online_learning.delta_embedding_dump import (
     _CONSUMER,
     _DEFAULT_MAX_INFLIGHT_BYTES,
@@ -120,18 +132,6 @@ from tzrec.utils.online_learning.delta_embedding_sink import (
     DeltaChunk,
     DeltaChunkSink,
     ParquetDeltaSink,
-)
-from tzrec.utils.online_learning.feature_store_util import (
-    FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
-    FEATURE_STORE_EMBEDDING_TYPE_UINT8,
-    FeatureStoreUploadError,
-    FeatureStoreWriter,
-)
-from tzrec.utils.online_learning.feature_store_util_test import (
-    _FakeClientFactory,
-    _FakeCredentialsClient,
-    _FakeView,
-    _feature_store_config,
 )
 from tzrec.utils.quant_util import (
     DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS,

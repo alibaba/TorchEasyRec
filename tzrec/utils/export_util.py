@@ -87,6 +87,7 @@ from tzrec.utils.dynamic_embedding_export import (
     get_dynamic_embedding_export,
     get_sharded_dynamic_embedding_export,
 )
+from tzrec.utils.feature_store_util import FeatureStoreFullUploader
 from tzrec.utils.filesystem_util import url_to_fs
 from tzrec.utils.fx_util import (
     UNTRACEABLE_MODULES,
@@ -99,7 +100,6 @@ from tzrec.utils.fx_util import (
     symbolic_trace,
 )
 from tzrec.utils.logging_util import logger
-from tzrec.utils.online_learning.feature_store_util import FeatureStoreFullUploader
 from tzrec.utils.runtime import ShardedModelRuntime
 from tzrec.utils.state_dict_util import fix_mch_state, init_parameters
 from tzrec.utils.zch_util import iter_zch_tables

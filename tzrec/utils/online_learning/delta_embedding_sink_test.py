@@ -18,6 +18,17 @@ from unittest import mock
 import numpy as np
 import pyarrow.parquet as pq
 
+from tzrec.utils.feature_store_util import (
+    FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
+    FEATURE_STORE_EMBEDDING_TYPE_UINT8,
+    FeatureStoreWriter,
+)
+from tzrec.utils.feature_store_util_test import (
+    _FakeClientFactory,
+    _FakeCredentialsClient,
+    _FakeView,
+    _feature_store_config,
+)
 from tzrec.utils.online_learning.delta_embedding_sink import (
     _DELTA_DUMP_QUANT_SCHEMA,
     _DELTA_DUMP_SCHEMA,
@@ -26,17 +37,6 @@ from tzrec.utils.online_learning.delta_embedding_sink import (
     DeltaChunkSink,
     FeatureStoreDeltaSink,
     ParquetDeltaSink,
-)
-from tzrec.utils.online_learning.feature_store_util import (
-    FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
-    FEATURE_STORE_EMBEDDING_TYPE_UINT8,
-    FeatureStoreWriter,
-)
-from tzrec.utils.online_learning.feature_store_util_test import (
-    _FakeClientFactory,
-    _FakeCredentialsClient,
-    _FakeView,
-    _feature_store_config,
 )
 from tzrec.utils.test_util import make_test_dir
 

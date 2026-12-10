@@ -24,11 +24,9 @@ from google.protobuf.descriptor import FieldDescriptor
 from parameterized import parameterized
 
 from tzrec.protos.train_pb2 import FeatureStoreConfig
-from tzrec.utils import quant_util
+from tzrec.utils import feature_store_util, quant_util
 from tzrec.utils.dynamic_embedding_export import get_dynamic_embedding_export
-from tzrec.utils.npz_util import savez_streaming
-from tzrec.utils.online_learning import feature_store_util
-from tzrec.utils.online_learning.feature_store_util import (
+from tzrec.utils.feature_store_util import (
     FEATURE_STORE_DEFAULT_ENTITY_JOIN_ID,
     FEATURE_STORE_DEFAULT_ENTITY_NAME,
     FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
@@ -41,6 +39,7 @@ from tzrec.utils.online_learning.feature_store_util import (
     FeatureStoreUploadSettings,
     FeatureStoreWriter,
 )
+from tzrec.utils.npz_util import savez_streaming
 from tzrec.utils.test_util import make_test_dir, parameterized_name_func
 
 _TABLE_NAME = "model.ebc.embedding_bags.user_emb"

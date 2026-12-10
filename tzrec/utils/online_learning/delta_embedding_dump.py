@@ -57,17 +57,17 @@ from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 from tzrec.protos.train_pb2 import DeltaEmbeddingDumpConfig, DeltaEmbeddingQuantType
 from tzrec.utils.dynamicemb_util import lookup_embeddings_for_publish
+from tzrec.utils.feature_store_util import (
+    FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
+    FEATURE_STORE_EMBEDDING_TYPE_UINT8,
+    FeatureStoreUploadAborted,
+)
 from tzrec.utils.logging_util import logger
 from tzrec.utils.online_learning.delta_embedding_sink import (
     DeltaChunk,
     DeltaChunkSink,
     FeatureStoreDeltaSink,
     ParquetDeltaSink,
-)
-from tzrec.utils.online_learning.feature_store_util import (
-    FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
-    FEATURE_STORE_EMBEDDING_TYPE_UINT8,
-    FeatureStoreUploadAborted,
 )
 from tzrec.utils.quant_util import (
     DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES,
