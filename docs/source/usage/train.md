@@ -267,6 +267,7 @@ rocksdb_config {
     block_cache_data_bytes_per_rank: 4294967296
     enable_row_cache: true
     row_cache_admit_prob: 0.0625
+    enable_prefetch: true
 }
 ```
 
@@ -282,6 +283,7 @@ rocksdb_config {
 - `block_cache_data_bytes_per_rank` 是每个 rank 给数据块留的 block cache 额度，单位为字节，默认 1 GiB。
 - `enable_row_cache` 默认关闭。启用后，MILP 会在各 node 的剩余 DDR 预算内，为卸载到 RocksDB 的表联合规划主机写回行缓存（RowCache）额度，并在计算 checkpoint 恢复的 `import_budget_bytes` 时扣除已分配的 RowCache 内存。`eval` 和 `predict_checkpoint` 模式也会为开启淘汰策略的表启用 RowCache 以复用恢复期预热的热行；`export` 模式会自动关闭 RowCache。
 - `row_cache_admit_prob` 是训练写回时，复访冷 key 遇到满桶的概率准入率，取值范围 `[0, 1]`，默认 `0.0625`（1/16）。
+- `enable_prefetch` 默认开启（`true`）。在 GPU 训练阶段，基于下一个 batch 已分发的稀疏输入执行只读 GPU 缓存探测，并在后台并发预读 RocksDB 冷行，与当前步的前反向计算重叠；写回、淘汰与导入会自动失效受影响的预取行。设为 `false` 可关闭后台预取。
 
 (embedding-sharding-constraints)=
 

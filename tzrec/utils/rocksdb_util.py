@@ -39,7 +39,18 @@ import os
 import shutil
 import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    cast,
+)
 
 from torch import nn
 
@@ -268,6 +279,15 @@ def is_rocksdb_options(options: Optional["DynamicEmbTableOptions"]) -> bool:
     return isinstance(options.external_storage, RocksDBStorageFactory)
 
 
+class _PrefetchTarget(NamedTuple):
+    """Resolved mapping from one pipelined module's inputs to a RocksDB group."""
+
+    lookup_index: int
+    emb_index: int
+    group_features: Callable[[Any], List[Any]]
+    group: Any
+
+
 def rocksdb_modules(model: nn.Module) -> List[Any]:
     """Return the fused DynamicEmb modules of ``model`` stored in RocksDB."""
     from dynamicemb.dump_load import get_dynamic_emb_module
@@ -374,11 +394,66 @@ class RocksDBRuntime:
             storage.bind_cache(m.cache)
             self.groups.append(m)
 
+    def resolve_prefetch_targets(
+        self, modules: Any
+    ) -> Dict[str, List[_PrefetchTarget]]:
+        """Map pipelined module forward names to this runtime's RocksDB groups."""
+        from torch.nn.parallel import DistributedDataParallel
+        from torchrec.distributed.train_pipeline.runtime_forwards import (
+            PipelinedForward,
+        )
+
+        targets: Dict[str, List[_PrefetchTarget]] = {}
+        group_ids = {id(group) for group in self.groups}
+        for module in modules:
+            forward = module.forward
+            if not isinstance(forward, PipelinedForward):
+                continue
+            for lookup_index, lookup in enumerate(getattr(module, "_lookups", ())):
+                while isinstance(lookup, DistributedDataParallel):
+                    lookup = lookup.module
+                group_features = getattr(lookup, "_group_features", None)
+                if group_features is None:
+                    continue
+                for emb_index, (op, config) in enumerate(
+                    zip(lookup._emb_modules, lookup.grouped_configs)
+                ):
+                    group = getattr(op, "emb_module", None)
+                    if id(group) in group_ids and not config.has_feature_processor:
+                        targets.setdefault(forward.name, []).append(
+                            _PrefetchTarget(
+                                lookup_index=lookup_index,
+                                emb_index=emb_index,
+                                group_features=group_features,
+                                group=group,
+                            )
+                        )
+        return targets
+
+    def submit_prefetch(
+        self,
+        batch_key: object,
+        inputs: Any,
+        targets: List[_PrefetchTarget],
+    ) -> None:
+        """Submit upcoming sparse features for read-only background prefetch."""
+        for target in targets:
+            features = target.group_features(inputs[target.lookup_index])[
+                target.emb_index
+            ]
+            target.group.tables.submit_prefetch(
+                batch_key,
+                features.values(),
+                features.offsets(),
+                target.group.feature_offsets,
+            )
+
     def evict(self) -> None:
         """Reclaim excess persisted rows from each RocksDB table.
 
-        Call only with no lookup in flight (a completed update, or the end of
-        a pass).
+        Call after the formal training lookup and update, before checkpoint or
+        publication work. The backend invalidates any overlapping prefetched
+        entries for evicted namespaces.
         """
         for m in self.groups:
             m.tables.maybe_evict_records()

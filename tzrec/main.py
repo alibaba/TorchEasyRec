@@ -620,6 +620,7 @@ def _train_and_evaluate(
                     check_all_workers_data_status
                     or is_finite_kafka_replay(train_reader)
                 ),
+                rocksdb=runtime.rocksdb,
             )
             if plogger is not None:
                 plogger.set_description(f"Training Epoch {i_epoch}")
@@ -729,6 +730,9 @@ def _train_and_evaluate(
                     break
                 if prof is not None:
                     prof.step()
+
+            if runtime.rocksdb is not None and runtime.rocksdb.session is not None:
+                runtime.rocksdb.session.drain_prefetch()
 
             if handed_over:
                 break

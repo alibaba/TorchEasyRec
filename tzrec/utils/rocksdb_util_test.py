@@ -14,14 +14,16 @@ import dataclasses
 import os
 import unittest
 from types import SimpleNamespace
+from typing import cast
 from unittest import mock
 
+import torch
 from parameterized import parameterized
 from torch import nn
 from torch.distributed.checkpoint import save
 
 from tzrec.protos import train_pb2
-from tzrec.utils import checkpoint_util, rocksdb_util
+from tzrec.utils import checkpoint_util, dist_util, rocksdb_util
 from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
 
 
@@ -299,6 +301,400 @@ class RocksDBRuntimeTest(unittest.TestCase):
             rt.attach(nn.Linear(1, 1))
         storage.bind_cache.assert_called_once_with(good_cache)
         self.assertEqual(rt.groups, [good_mod])
+
+    def test_resolve_prefetch_targets_and_submit(self):
+        from torch.nn.parallel import DistributedDataParallel
+        from torchrec.distributed.train_pipeline.runtime_forwards import (
+            PipelinedForward,
+        )
+
+        self.assertTrue(train_pb2.RocksDBConfig(root_dir="/tmp").enable_prefetch)
+        self.assertFalse(
+            train_pb2.RocksDBConfig(
+                root_dir="/tmp", enable_prefetch=False
+            ).enable_prefetch
+        )
+
+        runtime = rocksdb_util.RocksDBRuntime(
+            self.train_config.rocksdb_config, self.test_dir, "train"
+        )
+        feat_offsets = torch.tensor([0, 1], dtype=torch.int64)
+        rocksdb_group = SimpleNamespace(
+            tables=mock.Mock(), feature_offsets=feat_offsets
+        )
+        other_group = SimpleNamespace(tables=mock.Mock())
+        runtime.groups = [rocksdb_group]
+
+        def split_fn(kjt):
+            return [kjt[0], kjt[1], kjt[2]]
+
+        inner_lookup = SimpleNamespace(
+            _group_features=split_fn,
+            _emb_modules=[
+                SimpleNamespace(emb_module=other_group),
+                SimpleNamespace(emb_module=rocksdb_group),
+                SimpleNamespace(emb_module=rocksdb_group),
+            ],
+            grouped_configs=[
+                SimpleNamespace(has_feature_processor=False),
+                SimpleNamespace(has_feature_processor=False),
+                SimpleNamespace(has_feature_processor=True),
+            ],
+        )
+        ddp_lookup = mock.Mock(spec=DistributedDataParallel)
+        ddp_lookup.module = inner_lookup
+
+        pipelined_fwd = mock.Mock(spec=PipelinedForward)
+        pipelined_fwd.name = "ebc"
+        pipelined_module = SimpleNamespace(forward=pipelined_fwd, _lookups=[ddp_lookup])
+        plain_module = SimpleNamespace(forward=lambda x: x, _lookups=[inner_lookup])
+
+        targets = runtime.resolve_prefetch_targets([pipelined_module, plain_module])
+        self.assertEqual(list(targets.keys()), ["ebc"])
+        self.assertEqual(len(targets["ebc"]), 1)
+        self.assertEqual(targets["ebc"][0].lookup_index, 0)
+        self.assertEqual(targets["ebc"][0].emb_index, 1)
+        self.assertIs(targets["ebc"][0].group, rocksdb_group)
+
+        fake_values = torch.tensor([1, 2], dtype=torch.int64)
+        fake_offsets = torch.tensor([0, 2], dtype=torch.int64)
+        fake_kjt = SimpleNamespace(
+            values=lambda: fake_values,
+            offsets=lambda: fake_offsets,
+        )
+        runtime.submit_prefetch("batch-1", [["f0", fake_kjt, "f2"]], targets["ebc"])
+        rocksdb_group.tables.submit_prefetch.assert_called_once_with(
+            "batch-1", fake_values, fake_offsets, feat_offsets
+        )
+
+    def test_create_train_pipeline_rocksdb_prefetch_gating_and_forward(self):
+        from torchrec.distributed.types import NoWait, ShardedModule
+
+        sharded = mock.Mock(spec=ShardedModule)
+        model = SimpleNamespace(
+            module=sharded,
+            device=torch.device("cuda:0"),
+            training=True,
+        )
+        optimizer = mock.Mock()
+        session = SimpleNamespace(
+            prefetch_scope=mock.MagicMock(),
+            drain_prefetch=mock.Mock(),
+        )
+        runtime = SimpleNamespace(
+            config=train_pb2.RocksDBConfig(root_dir="/tmp", enable_prefetch=True),
+            session=session,
+            resolve_prefetch_targets=mock.Mock(return_value={"m0": ["t0"]}),
+            submit_prefetch=mock.Mock(),
+        )
+
+        # Enabled when all conditions hold.
+        pipeline = dist_util.create_train_pipeline(model, optimizer, rocksdb=runtime)
+        self.assertIsInstance(pipeline, dist_util.TrainPipelineSparseDist)
+        self.assertIs(pipeline._rocksdb, runtime)
+
+        # Disabled when enable_prefetch=False, eval (no optimizer), or CPU.
+        disabled_runtime = SimpleNamespace(
+            config=train_pb2.RocksDBConfig(root_dir="/tmp", enable_prefetch=False),
+            session=session,
+        )
+        self.assertIsNone(
+            dist_util.create_train_pipeline(
+                model, optimizer, rocksdb=disabled_runtime
+            )._rocksdb
+        )
+        self.assertIsNone(
+            dist_util.create_train_pipeline(model, None, rocksdb=runtime)._rocksdb
+        )
+        cpu_model = SimpleNamespace(module=sharded, device=torch.device("cpu"))
+        self.assertIsNone(
+            dist_util.create_train_pipeline(
+                cpu_model, optimizer, rocksdb=runtime
+            )._rocksdb
+        )
+
+        # Forward resolves all next-context requests in order, submits prefetch for
+        # mapped modules, and wraps current forward in prefetch_scope(contexts[0]).
+        events = []
+        request_0 = mock.Mock()
+        inputs_0 = mock.Mock()
+        request_0.wait.side_effect = lambda: (events.append("wait:m0"), inputs_0)[1]
+        request_1 = mock.Mock()
+        inputs_1 = mock.Mock()
+        request_1.wait.side_effect = lambda: (events.append("wait:m1"), inputs_1)[1]
+
+        @rocksdb_util.contextmanager
+        def scope(batch_key):
+            events.append(("enter", batch_key))
+            try:
+                yield
+            finally:
+                events.append(("exit", batch_key))
+
+        session.prefetch_scope = scope
+        runtime.submit_prefetch.side_effect = lambda batch_key, inputs, targets: (
+            events.append(("submit", batch_key, inputs, targets))
+        )
+        fwd_fn = mock.Mock(
+            side_effect=lambda b: (events.append(("fwd", b)), (torch.tensor(0.0), b))[1]
+        )
+        pipe = dist_util.TrainPipelineSparseDist(
+            model,
+            optimizer,
+            torch.device("cpu"),
+            custom_model_fwd=fwd_fn,
+            rocksdb=runtime,
+        )
+        pipe._pipelined_modules = []
+        pipe.contexts = [
+            SimpleNamespace(index=10, input_dist_tensors_requests={}),
+            SimpleNamespace(
+                index=11,
+                input_dist_tensors_requests={"m0": request_0, "m1": request_1},
+                fused_splits_awaitables=[],
+                input_dist_splits_requests={},
+            ),
+        ]
+        pipe._data_dist_stream = None
+        with mock.patch("torch.cuda.current_stream", return_value=mock.Mock()):
+            pipe._forward_with_rocksdb_prefetch("batch10")
+        self.assertIsInstance(
+            pipe.contexts[1].input_dist_tensors_requests["m0"], NoWait
+        )
+        self.assertIsInstance(
+            pipe.contexts[1].input_dist_tensors_requests["m1"], NoWait
+        )
+        self.assertEqual(
+            events,
+            [
+                "wait:m0",
+                ("submit", (id(pipe), 11), inputs_0, ["t0"]),
+                "wait:m1",
+                ("enter", (id(pipe), 10)),
+                ("fwd", "batch10"),
+                ("exit", (id(pipe), 10)),
+            ],
+        )
+
+    @mark_ci_scope("gpu")
+    @unittest.skipUnless(
+        torch.cuda.is_available() and checkpoint_util.has_dynamicemb,
+        "CUDA and DynamicEmb are required.",
+    )
+    def test_rocksdb_prefetch_gpu_training_parity(self):
+        import torch.distributed as dist
+        from dynamicemb import (
+            DynamicEmbInitializerArgs,
+            DynamicEmbInitializerMode,
+            DynamicEmbScoreStrategy,
+            DynamicEmbTableOptions,
+        )
+        from dynamicemb.planner import DynamicEmbParameterSharding
+        from dynamicemb.shard import DynamicEmbeddingBagCollectionSharder
+        from torchrec.distributed.embedding_types import EmbeddingComputeKernel
+        from torchrec.distributed.planner import (
+            EmbeddingShardingPlanner,
+            Topology,
+        )
+        from torchrec.distributed.planner.types import ParameterConstraints
+        from torchrec.distributed.types import (
+            ModuleSharder,
+            ShardingEnv,
+            ShardingType,
+        )
+        from torchrec.modules.embedding_configs import EmbeddingBagConfig
+        from torchrec.modules.embedding_modules import EmbeddingBagCollection
+        from torchrec.optim.apply_optimizer_in_backward import (
+            apply_optimizer_in_backward,
+        )
+        from torchrec.optim.keyed import CombinedOptimizer, KeyedOptimizerWrapper
+        from torchrec.optim.optimizers import SGD, in_backward_optimizer_filter
+        from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
+        from torchrec.streamable import Pipelineable
+        from tzrec_ext.rocksdb.storage import RocksDBStorageFactory
+
+        device = torch.device("cuda:0")
+        started_pg = False
+        if not dist.is_initialized():
+            dist.init_process_group(
+                "gloo", store=dist.HashStore(), rank=0, world_size=1
+            )
+            started_pg = True
+
+        class _ToyBatch(Pipelineable):
+            def __init__(self, kjt: KeyedJaggedTensor, labels: torch.Tensor):
+                self.kjt = kjt
+                self.labels = labels
+
+            def to(self, device: torch.device, non_blocking: bool = False):
+                return _ToyBatch(
+                    self.kjt.to(device, non_blocking=non_blocking),
+                    self.labels.to(device, non_blocking=non_blocking),
+                )
+
+            def pin_memory(self):
+                return _ToyBatch(self.kjt.pin_memory(), self.labels.pin_memory())
+
+            def record_stream(self, stream: torch.Stream) -> None:
+                self.kjt.record_stream(stream)
+                self.labels.record_stream(stream)
+
+        class _ToyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.ebc = EmbeddingBagCollection(
+                    tables=[
+                        EmbeddingBagConfig(
+                            name="t0",
+                            embedding_dim=8,
+                            num_embeddings=64,
+                            feature_names=["f0"],
+                        )
+                    ],
+                    device=torch.device("meta"),
+                )
+                self.head = nn.Linear(8, 1)
+
+            def forward(self, batch: _ToyBatch):
+                pooled = self.ebc(batch.kjt)["f0"]
+                pred = self.head(pooled).squeeze(-1)
+                loss = ((pred - batch.labels) ** 2).mean()
+                return loss, (loss, pred)
+
+        def _run(enable_prefetch: bool):
+            torch.manual_seed(1234)
+            torch.cuda.manual_seed_all(1234)
+            run_dir = os.path.join(self.test_dir, f"prefetch_{int(enable_prefetch)}")
+            rocksdb_cfg = train_pb2.RocksDBConfig(
+                root_dir=os.path.join(run_dir, "db"),
+                async_writeback=True,
+                enable_row_cache=True,
+                row_cache_admit_prob=1.0,
+                enable_prefetch=enable_prefetch,
+            )
+            runtime = rocksdb_util.RocksDBRuntime(rocksdb_cfg, run_dir, "train")
+            try:
+                model = _ToyModel()
+                apply_optimizer_in_backward(
+                    SGD, list(model.ebc.parameters()), {"lr": 0.1}
+                )
+                backend_cfg = dataclasses.replace(
+                    _backend_config(),
+                    async_writeback=True,
+                    row_cache_admit_prob=1.0,
+                )
+                table_options = DynamicEmbTableOptions(
+                    dim=8,
+                    max_capacity=32,
+                    index_type=torch.int64,
+                    embedding_dtype=torch.float32,
+                    device_id=0,
+                    score_strategy=DynamicEmbScoreStrategy.STEP,
+                    caching=True,
+                    local_hbm_for_values=1 << 8,
+                    initializer_args=DynamicEmbInitializerArgs(
+                        mode=DynamicEmbInitializerMode.CONSTANT, value=0.25
+                    ),
+                    external_storage=RocksDBStorageFactory(
+                        backend_cfg, "ebc.t0", row_cache_bytes=4 << 10
+                    ),
+                )
+                sharder = DynamicEmbeddingBagCollectionSharder(
+                    fused_params={"learning_rate": 0.1}
+                )
+                planner = EmbeddingShardingPlanner(
+                    topology=Topology(world_size=1, compute_device="cuda"),
+                    constraints={
+                        "t0": ParameterConstraints(
+                            sharding_types=[ShardingType.ROW_WISE.value],
+                            compute_kernels=["fused"],
+                        )
+                    },
+                )
+                plan = planner.collective_plan(
+                    model, [cast(ModuleSharder[nn.Module], sharder)], dist.group.WORLD
+                )
+                orig = plan.plan["ebc"]["t0"]
+                plan.plan["ebc"]["t0"] = DynamicEmbParameterSharding(
+                    sharding_spec=orig.sharding_spec,
+                    sharding_type=orig.sharding_type,
+                    ranks=orig.ranks,
+                    compute_kernel=EmbeddingComputeKernel.CUSTOMIZED_KERNEL.value,
+                    dynamicemb_options=table_options,
+                )
+                runtime.bind(plan)
+                dmp = dist_util.DistributedModelParallel(
+                    model,
+                    env=ShardingEnv.from_process_group(dist.group.WORLD),
+                    device=device,
+                    plan=plan,
+                    sharders=[cast(ModuleSharder[nn.Module], sharder)],
+                )
+                runtime.attach(dmp)
+                # Pre-seed distinct cold rows in RocksDB so prefetch serves real
+                # persisted values alongside newly initialized keys and writebacks.
+                storage = runtime.groups[0].tables
+                seed_keys = torch.arange(0, 16, dtype=torch.int64, device=device)
+                seed_table_ids = torch.zeros_like(seed_keys)
+                seed_values = torch.linspace(
+                    0.1, 1.6, 16 * storage.max_value_dim(), device=device
+                ).view(16, storage.max_value_dim())
+                seed_scores = torch.ones_like(seed_keys)
+                storage.insert(seed_keys, seed_table_ids, seed_values, seed_scores)
+                runtime.session.db.drain_writes()
+
+                dense_params = dict(
+                    in_backward_optimizer_filter(dmp.named_parameters())
+                )
+                dense_opt = KeyedOptimizerWrapper(
+                    dense_params, lambda p: torch.optim.SGD(p, lr=0.1)
+                )
+                opt = CombinedOptimizer([dmp.fused_optimizer, dense_opt])
+
+                batches = []
+                for step in range(8):
+                    values = torch.tensor(
+                        [(step * 5 + j) % 24 for j in range(8)], dtype=torch.int64
+                    )
+                    kjt = KeyedJaggedTensor.from_lengths_sync(
+                        keys=["f0"],
+                        values=values,
+                        lengths=torch.ones(8, dtype=torch.int64),
+                    )
+                    labels = torch.linspace(0.0, 1.0, 8)
+                    batches.append(_ToyBatch(kjt, labels))
+
+                losses = []
+                pipeline = dist_util.create_train_pipeline(dmp, opt, rocksdb=runtime)
+                batch_iter = iter(batches)
+                while True:
+                    try:
+                        loss, _ = pipeline.progress(batch_iter)
+                    except StopIteration:
+                        break
+                    runtime.evict()
+                    losses.append(float(loss.detach().cpu()))
+                runtime.session.drain_prefetch()
+                prefetch_calls = runtime.session.metrics.counters.get(
+                    "prefetch_submit_calls", 0
+                )
+                head_weight = dmp.module.head.weight.detach().cpu().clone()
+                return losses, head_weight, prefetch_calls
+            finally:
+                runtime.close()
+
+        try:
+            losses_off, weights_off, calls_off = _run(False)
+            losses_on, weights_on, calls_on = _run(True)
+            self.assertEqual(calls_off, 0)
+            self.assertGreater(calls_on, 0)
+            self.assertEqual(len(losses_on), 8)
+            for a, b in zip(losses_off, losses_on):
+                self.assertAlmostEqual(a, b, places=6)
+            torch.testing.assert_close(weights_on, weights_off, atol=0.0, rtol=0.0)
+        finally:
+            if started_pg:
+                dist.destroy_process_group()
 
 
 class SharedStorageTest(unittest.TestCase):
