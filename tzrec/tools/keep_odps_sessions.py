@@ -112,6 +112,7 @@ def main() -> None:
         mode=mode,
         auto_keep_alive=False,
         session_manifest=session_manifest,
+        allow_manifest_subset=False,
     )
     reader = dataset._reader
     assert isinstance(reader, OdpsReader)

@@ -522,6 +522,8 @@ class OdpsDataset(BaseDataset):
         session_manifest (str): shared NAS path containing the pinned session IDs,
             overriding the mode's environment variable. An empty string disables
             attaching.
+        allow_manifest_subset (bool): allow training to select input paths from
+            a larger manifest. Disable when resuming a keeper.
     """
 
     def __init__(
@@ -531,6 +533,7 @@ class OdpsDataset(BaseDataset):
         input_path: str,
         auto_keep_alive: bool = True,
         session_manifest: Optional[str] = None,
+        allow_manifest_subset: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(data_config, features, input_path, **kwargs)
@@ -556,6 +559,7 @@ class OdpsDataset(BaseDataset):
             init_session_threads=max(self._data_config.num_workers, 1),
             session_manifest=session_manifest or None,
             auto_keep_alive=auto_keep_alive,
+            allow_manifest_subset=allow_manifest_subset and self._mode == Mode.TRAIN,
         )
 
 
@@ -640,6 +644,8 @@ class OdpsReader(BaseReader):
             fetch their record counts.
         session_manifest (str): shared NAS path containing the pinned session IDs.
         auto_keep_alive (bool): run a daemon for locally created sessions.
+        allow_manifest_subset (bool): attach only the requested input paths
+            when the manifest also contains other paths.
         min_batch_size (int): drop a final batch with fewer rows, 0 disables.
         equalize_rank_steps (bool): make every rank yield the same number of batches.
     """
@@ -660,6 +666,7 @@ class OdpsReader(BaseReader):
         init_session_threads: int = 1,
         session_manifest: Optional[str] = None,
         auto_keep_alive: bool = True,
+        allow_manifest_subset: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -677,6 +684,7 @@ class OdpsReader(BaseReader):
         self._is_orderby_partition = is_orderby_partition
         self._init_session_threads = init_session_threads
         self._session_manifest = session_manifest
+        self._allow_manifest_subset = allow_manifest_subset
         self._quota_name = quota_name
         self._compression = _get_compression_type(compression)
         os.environ["STORAGE_API_QUOTA_NAME"] = quota_name
@@ -846,7 +854,7 @@ class OdpsReader(BaseReader):
         return [partitions]
 
     def _load_session_manifest(self, path: str) -> Dict[str, List[Tuple[str, int]]]:
-        """Load and validate a versioned manifest, then check every session."""
+        """Validate a versioned manifest and check the requested sessions."""
         with open(path, encoding="utf-8") as f:
             manifest = json.load(f)
         version = manifest.get("version") if isinstance(manifest, dict) else None
@@ -861,7 +869,15 @@ class OdpsReader(BaseReader):
             raise ValueError(f"ODPS session manifest scan mismatch: {fields}")
         pinned = manifest.get("sessions")
         paths = self._input_path.split(",")
-        if not isinstance(pinned, dict) or set(pinned) != set(paths):
+        if not isinstance(pinned, dict):
+            raise ValueError("ODPS session manifest has incorrect input paths")
+        requested = set(paths)
+        missing = requested.difference(pinned)
+        if missing:
+            raise ValueError(
+                f"ODPS session manifest is missing input paths: {sorted(missing)}"
+            )
+        if not self._allow_manifest_subset and requested != pinned.keys():
             raise ValueError("ODPS session manifest has incorrect input paths")
         seen = set()
         ids_by_path: Dict[str, List[str]] = {}

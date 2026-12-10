@@ -50,15 +50,19 @@ class SharedOdpsSessionTest(unittest.TestCase):
     def get_session(self, req):
         return SimpleNamespace(
             session_id=req.session_id,
-            record_count={"dt=empty": 0, "dt=full": 2}[req.session_id],
+            record_count={"dt=empty": 0, "dt=full": 2, "dt=extra": 3}[req.session_id],
             session_status=SessionStatus.NORMAL,
             expiration_time=int((time.time() + 24 * 3600) * 1000),
             data_schema=SimpleNamespace(data_columns=[SimpleNamespace(name="id")]),
         )
 
-    def reader(self, **kwargs):
+    def reader(self, input_path=None, **kwargs):
         return odps_dataset.OdpsReader(
-            self.path, 2, is_orderby_partition=True, auto_keep_alive=False, **kwargs
+            input_path or self.path,
+            2,
+            is_orderby_partition=True,
+            auto_keep_alive=False,
+            **kwargs,
         )
 
     def owner(self):
@@ -108,6 +112,42 @@ class SharedOdpsSessionTest(unittest.TestCase):
         readers[0].load_state_dict({key: 0})
         with self.assertRaisesRegex(RuntimeError, "Checkpoint conflicts"):
             readers[0].load_state_dict({f"{self.path}#1#other:0": 0, key: 0})
+        self.client.create_read_session.assert_not_called()
+
+    def test_manifest_path_subset(self):
+        table = "odps://project/tables/table"
+        empty, full, extra = [f"{table}/dt={day}" for day in ("empty", "full", "extra")]
+        self.path = ",".join([empty, full, extra])
+        owner = self.create_and_publish().session_manifest()
+        manifest = str(self.manifest)
+        for paths in ([full], [extra, empty]):
+            with self.subTest(paths=paths):
+                self.client.get_read_session.reset_mock()
+                reader = self.reader(
+                    ",".join(paths),
+                    session_manifest=manifest,
+                    allow_manifest_subset=True,
+                )
+                selected = reader.session_manifest()["sessions"]
+                self.assertEqual(list(selected), paths)
+                self.assertEqual(selected, {p: owner["sessions"][p] for p in paths})
+                self.assertEqual(
+                    [
+                        c.args[0].session_id
+                        for c in self.client.get_read_session.call_args_list
+                    ],
+                    [owner["sessions"][p][0]["id"] for p in paths],
+                )
+        self.client.get_read_session.reset_mock()
+        with self.assertRaisesRegex(ValueError, "incorrect input paths"):
+            self.reader(full, session_manifest=manifest)
+        with self.assertRaisesRegex(ValueError, f"{table}/dt=missing"):
+            self.reader(
+                f"{full},{table}/dt=missing",
+                session_manifest=manifest,
+                allow_manifest_subset=True,
+            )
+        self.client.get_read_session.assert_not_called()
         self.client.create_read_session.assert_not_called()
 
     def test_invalid_manifest(self):
@@ -300,6 +340,9 @@ class KeeperMainTest(unittest.TestCase):
             publish.assert_not_called()
             self.assertEqual(
                 keeper.OdpsDataset.call_args.kwargs["session_manifest"], str(path)
+            )
+            self.assertFalse(
+                keeper.OdpsDataset.call_args.kwargs["allow_manifest_subset"]
             )
         keeper.OdpsDataset.reset_mock()
         exc = self._run(*base, "--manifest", str(self.output_dir / "missing.json"))
