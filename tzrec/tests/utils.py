@@ -712,6 +712,18 @@ def create_mock_hard_negative(
     return edge_path, user_path
 
 
+def _mock_num_ids(feature: BaseFeature) -> int:
+    """Return mock ID cardinality, oversubscribing evictable dynamicemb tables."""
+    num_ids = feature.num_embeddings
+    if (
+        hasattr(feature.config, "dynamicemb")
+        and feature.config.HasField("dynamicemb")
+        and feature.config.dynamicemb.score_strategy != "NO_EVICTION"
+    ):
+        return 3 * num_ids
+    return num_ids
+
+
 def build_mock_input_fg_encoded(
     features: List[BaseFeature], user_id: str = "", item_id: str = ""
 ) -> Dict[str, MockInput]:
@@ -723,7 +735,7 @@ def build_mock_input_fg_encoded(
             if feature.is_sparse:
                 inputs[feature.inputs[0]] = SeqIdMockInput(
                     feature.inputs[0],
-                    num_ids=feature.num_embeddings,
+                    num_ids=_mock_num_ids(feature),
                     sequence_length=feature.sequence_length,
                     sequence_delim=feature.sequence_delim,
                 )
@@ -740,7 +752,9 @@ def build_mock_input_fg_encoded(
                     random.random() < 0.5 and feature.inputs[0] not in single_id_fields
                 )
                 inputs[feature.inputs[0]] = IdMockInput(
-                    feature.inputs[0], is_multi=is_multi, num_ids=feature.num_embeddings
+                    feature.inputs[0],
+                    is_multi=is_multi,
+                    num_ids=_mock_num_ids(feature),
                 )
             else:
                 inputs[feature.inputs[0]] = RawMockInput(
@@ -922,6 +936,20 @@ def load_config_for_test(
     """Modify pipeline config for integration tests."""
     pipeline_config = config_util.load_pipeline_config(pipeline_config_path)
     pipeline_config.model_dir = os.path.join(test_dir, "train")
+    if (
+        pipeline_config.train_config.HasField("rocksdb_config")
+        and not pipeline_config.train_config.rocksdb_config.root_dir
+    ):
+        pipeline_config.train_config.rocksdb_config.root_dir = os.path.join(
+            test_dir, "rocksdb"
+        )
+    if (
+        pipeline_config.train_config.HasField("delta_embedding_dump_config")
+        and not pipeline_config.train_config.delta_embedding_dump_config.output_dir
+    ):
+        pipeline_config.train_config.delta_embedding_dump_config.output_dir = (
+            os.path.join(test_dir, "delta_dump")
+        )
     if num_epochs is not None:
         pipeline_config.train_config.num_epochs = num_epochs
     if len(pipeline_config.train_input_path) > 0:
@@ -942,20 +970,29 @@ def load_config_for_test(
     if data_config.fg_mode == FgMode.FG_NONE:
         inputs = build_mock_input_fg_encoded(features, user_id, item_id)
         item_inputs = inputs
+        fg_none_rows = num_rows or data_config.batch_size * num_parts * 4
         pipeline_config.train_input_path, _ = create_mock_data(
             os.path.join(test_dir, "train_data"),
             inputs,
             list(data_config.label_fields),
-            num_rows=num_rows or data_config.batch_size * num_parts * 4,
+            num_rows=fg_none_rows,
             num_parts=num_parts,
             learnable_label=learnable_label,
+        )
+        eval_unique_id = (
+            item_id
+            if item_id in inputs
+            and isinstance(inputs[item_id], IdMockInput)
+            and (inputs[item_id].num_ids or 0) >= fg_none_rows
+            else ""
         )
         pipeline_config.eval_input_path, _ = create_mock_data(
             os.path.join(test_dir, "eval_data"),
             inputs,
             list(data_config.label_fields),
-            num_rows=num_rows or data_config.batch_size * num_parts * 4,
+            num_rows=fg_none_rows,
             num_parts=num_parts,
+            unique_id=eval_unique_id,
             learnable_label=learnable_label,
         )
     else:

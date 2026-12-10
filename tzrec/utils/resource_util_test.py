@@ -98,6 +98,65 @@ class HostMemoryCapacityTest(unittest.TestCase):
             )
         self.assertEqual(got, 16 * GIB)
 
+    @parameterized.expand(
+        [
+            param(
+                "caps_host_ram", files={}, env_limit=64 * GIB, expected_total=64 * GIB
+            ),
+            param(
+                "caps_below_cgroup",
+                files={"/sys/fs/cgroup/memory.max": str(128 * GIB)},
+                env_limit=64 * GIB,
+                expected_total=64 * GIB,
+            ),
+            param(
+                "bounded_by_cgroup",
+                files={"/sys/fs/cgroup/memory.max": str(128 * GIB)},
+                env_limit=256 * GIB,
+                expected_total=128 * GIB,
+            ),
+            param(
+                "bounded_by_host_ram",
+                files={},
+                env_limit=2 << 40,
+                expected_total=1 << 40,
+            ),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_host_memory_limit_bytes_env(self, _, files, env_limit, expected_total):
+        patches = _container(1 << 40, files)
+        with (
+            patches[0],
+            patches[1],
+            mock.patch.dict(os.environ, {"HOST_MEMORY_LIMIT_BYTES": str(env_limit)}),
+        ):
+            got = resource_util.host_memory_capacity_per_rank(
+                local_world_size=4, reserve_percent=0.25
+            )
+        self.assertEqual(got, int(expected_total * 0.75 / 4))
+
+    @parameterized.expand(
+        [
+            param("zero", raw="0"),
+            param("negative", raw="-1"),
+            param("non_integer", raw="64G"),
+            param("empty", raw=""),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_host_memory_limit_bytes_rejects_invalid_values(self, _, raw):
+        patches = _container(1 << 40, {})
+        with (
+            patches[0],
+            patches[1],
+            mock.patch.dict(os.environ, {"HOST_MEMORY_LIMIT_BYTES": raw}),
+            self.assertRaises(ValueError),
+        ):
+            resource_util.host_memory_capacity_per_rank(
+                local_world_size=1, reserve_percent=0.0
+            )
+
 
 class SSDCapacityTest(unittest.TestCase):
     """Per-rank secondary-storage quota under a configured sharing scope."""

@@ -106,6 +106,63 @@ feature_configs {
     --fine_tune_checkpoint {INIT_CKPT_PATH}/model.ckpt-0
     ```
 
+(rocksdb-offloading)=
+
+## RocksDB 分级卸载
+
+当模型稀疏表规模超过单机 GPU HBM 与主机内存（DDR）容量时，可通过 `train_config.rocksdb_config` 将 `DynamicEmb` 表自动卸载到本地 SSD / NVMe（或 Extreme NAS）上的 RocksDB，以更少 GPU 支撑 TB 级超大规模稀疏训练，并兼顾高吞吐：
+
+| 层级           | 存储介质            | 存放内容                                                                          | 核心优化                                                                  |
+| -------------- | ------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| **热层（L1）** | **GPU HBM**         | 高频活跃工作集（`DynamicEmb` 显存缓存）                                           | 融合 GPU 哈希查表，同 FeatureGroup 自动 table fusion                      |
+| **温层（L2）** | **主机 DDR**        | MILP 联合规划的写回 **RowCache**、**ScoreCache**、RocksDB block cache 与 memtable | 冷 key 概率准入、快速 score / 存在性过滤                                  |
+| **冷层（L3）** | **本地 NVMe / SSD** | 按 rank 分片的本地 **RocksDB** 实例（`num_db_shards_per_rank`）                   | 异步写回、原生多线程批量 I/O、`O_DIRECT` 直读、SST 块对齐与自适应后台限速 |
+
+核心特性与约束：
+
+- **自动启用 MILP 联合规划**：配置 `train_config.rocksdb_config` 后自动切换为 [MILP 分片规划](../usage/train.md#milp-planner)，一次性联合优化各表的分片策略、HBM 缓存比例、主机 DDR RowCache 额度与 SSD 容量预算，无需手工调表。
+- **支持淘汰与准入策略**：RocksDB 表目前 `score_strategy` 仅支持 `STEP`、`TIMESTAMP` 和 `LFU`（`NO_EVICTION` 与 `CUSTOMIZED` 留在内存中），同时支持频次准入与概率准入。
+- **全链路闭环**：无缝兼容分布式 checkpoint 保存与续训、`eval` / `predict_checkpoint` 复用恢复期预热的 RowCache、Delta Embedding Dump（含被淘汰 key 的 tombstone），以及 `export` 自动关闭 RowCache 并执行分布式 embedding 导出。
+
+### RocksDB I/O 配置
+
+在 `train_config.rocksdb_config` 下配置。默认使用单库，I/O 线程数按 rank 的 CPU 配额自动确定。`root_dir` 应指向本地盘（NVMe / ESSD）或类 NFS 高性能文件系统（Extreme NAS），切勿使用 OSS 挂载。
+
+```protobuf
+train_config {
+    rocksdb_config {
+        root_dir: "/mnt/local/rocksdb"
+        sst_block_size_bytes: 2048
+        block_align: true
+        use_direct_reads: true
+        io_threads_per_rank: 256
+        num_db_shards_per_rank: 4
+        background_io_base_rate_per_rank_mib_per_sec: 96
+        background_io_max_rate_per_rank_mib_per_sec: 512
+        async_writeback: true
+        score_cache_bytes_per_rank: 1073741824
+        score_cache_bucket_capacity: 4
+        write_buffer_bytes_per_rank: 2147483648
+        block_cache_data_bytes_per_rank: 4294967296
+        enable_row_cache: true
+        row_cache_admit_prob: 0.0625
+    }
+}
+```
+
+- `sst_block_size_bytes`：省略时使用后端默认的 4 KiB。`block_align` 控制 SST 写块对齐。
+- `use_direct_reads`：默认关闭。启用后可指定 `direct_read_alignment_bytes`（例如 `512`），RocksDB 会在工作目录所在挂载上验证显式对齐值；省略时使用 RocksDB 探测结果。
+- `io_threads_per_rank`：同一 rank 的原生批量 I/O 线程总数，也是恢复 checkpoint 时文件读取线程数的上限。省略时根据 CPU 亲和性和本地 rank 数均分 CPU，线程数至少为 4 且不少于 DB 数。
+- `num_db_shards_per_rank`：控制每个 rank 创建的本地 RocksDB 实例数，默认 `1`；同一张表的主记录和淘汰索引位于同一个 DB。
+- `background_io_base_rate_per_rank_mib_per_sec` / `background_io_max_rate_per_rank_mib_per_sec`：单位为 MiB/s，限制同一 rank 内各 DB 的 flush 和 compaction 流量。只设其一时各阶段使用固定速率；两者都省略时不限速；两者都设时会在训练过程中动态调整限速。
+- `async_writeback`：默认关闭。启用后每个 DB 可以有一批待完成的后台写回，planner 会为每个 DB 额外预留一份写回暂存空间。
+- `score_cache_bytes_per_rank`：每个 rank 用于缓存旧 score 和记录存在性的总预算（字节），默认 `0` 表示关闭。
+- `score_cache_bucket_capacity`：每个 ScoreCache 桶的槽数，必须为正整数，默认 `4`。
+- `write_buffer_bytes_per_rank`：每个 rank 内所有 DB 的 memtable 总预算（字节），必须大于 `0`，默认 1 GiB。
+- `block_cache_data_bytes_per_rank`：每个 rank 给数据块留的 block cache 额度（字节），默认 1 GiB。
+- `enable_row_cache`：默认关闭。启用后，MILP 会在各 node 的剩余 DDR 预算内，为卸载到 RocksDB 的表联合规划主机写回行缓存（RowCache）额度，并在计算 checkpoint 恢复的 `import_budget_bytes` 时扣除已分配的 RowCache 内存。`eval` 和 `predict_checkpoint` 模式也会为开启淘汰策略的表启用 RowCache 以复用恢复期预热的热行；`export` 模式会自动关闭 RowCache。
+- `row_cache_admit_prob`：训练写回时，复访冷 key 遇到满桶的概率准入率，取值范围 `[0, 1]`，默认 `0.0625`（1/16）。
+
 ## 从ZCH训练好的模型迁移
 
 如果已有用 `zch{}` 训练好的模型，希望切换到 `dynamicemb{}` 继续训练，可以使用 `tzrec.tools.dynamicemb.zch_to_dynamicemb_convert` 将ZCH checkpoint 转换为 dynamicemb 格式的 checkpoint，下游训练任务直接通过 `--fine_tune_checkpoint` 热启动。
