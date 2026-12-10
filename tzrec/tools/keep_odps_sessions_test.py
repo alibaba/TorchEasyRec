@@ -56,11 +56,11 @@ class SharedOdpsSessionTest(unittest.TestCase):
             data_schema=SimpleNamespace(data_columns=[SimpleNamespace(name="id")]),
         )
 
-    def reader(self, input_path=None, **kwargs):
+    def reader(self, input_path=None, is_orderby_partition=True, **kwargs):
         return odps_dataset.OdpsReader(
             input_path or self.path,
             2,
-            is_orderby_partition=True,
+            is_orderby_partition=is_orderby_partition,
             auto_keep_alive=False,
             **kwargs,
         )
@@ -114,68 +114,67 @@ class SharedOdpsSessionTest(unittest.TestCase):
             readers[0].load_state_dict({f"{self.path}#1#other:0": 0, key: 0})
         self.client.create_read_session.assert_not_called()
 
-    def test_manifest_path_subset(self):
+    def test_manifest_subset(self):
         table = "odps://project/tables/table"
-        empty, full, extra = [f"{table}/dt={day}" for day in ("empty", "full", "extra")]
-        self.path = ",".join([empty, full, extra])
-        owner = self.create_and_publish().session_manifest()["sessions"]
-        manifest = str(self.manifest)
-        for paths in ([full], [extra, empty]):
-            with self.subTest(paths=paths):
-                self.client.get_read_session.reset_mock()
-                reader = self.reader(",".join(paths), session_manifest=manifest)
-                self.assertEqual(
-                    list(reader.session_manifest()["sessions"].items()),
-                    [(p, owner[p]) for p in paths],
-                )
-                self.assertEqual(
-                    [
-                        c.args[0].session_id
-                        for c in self.client.get_read_session.call_args_list
-                    ],
-                    [owner[p][0]["id"] for p in paths],
-                )
-        self.client.get_read_session.reset_mock()
-        with self.assertRaisesRegex(ValueError, f"{table}/dt=missing"):
-            self.reader(f"{full},{table}/dt=missing", session_manifest=manifest)
-        self.client.get_read_session.assert_not_called()
-        self.client.create_read_session.assert_not_called()
-
-    def test_manifest_partition_subset(self):
-        table = "odps://project/tables/table"
-        merged = f"{table}/dt=empty&dt=full"
-        extra = f"{table}/dt=extra"
-        self.path = ",".join([merged, extra])
+        self.path = f"{table}/dt=empty&dt=full,{table}/dt=extra"
         owner = self.create_and_publish().session_manifest()["sessions"]
         entries = {
             entry["partitions"][0]: entry
             for manifest_entries in owner.values()
             for entry in manifest_entries
         }
-        paths = f"{table}/dt=extra&dt=empty"
+        cases = [
+            (f"{table}/dt=full", [(f"{table}/dt=full", [entries["dt=full"]])]),
+            (
+                f"{table}/dt=extra,{table}/dt=empty",
+                [
+                    (f"{table}/dt=extra", [entries["dt=extra"]]),
+                    (f"{table}/dt=empty", [entries["dt=empty"]]),
+                ],
+            ),
+            (
+                f"{table}/dt=extra&dt=empty",
+                [
+                    (
+                        f"{table}/dt=extra&dt=empty",
+                        [entries["dt=extra"], entries["dt=empty"]],
+                    )
+                ],
+            ),
+        ]
+        manifest = str(self.manifest)
+        for paths, expected in cases:
+            with self.subTest(paths=paths):
+                self.client.get_read_session.reset_mock()
+                reader = self.reader(paths, session_manifest=manifest)
+                self.assertEqual(
+                    list(reader.session_manifest()["sessions"].items()), expected
+                )
+                self.assertEqual(
+                    [
+                        c.args[0].session_id
+                        for c in self.client.get_read_session.call_args_list
+                    ],
+                    [entry["id"] for _, selected in expected for entry in selected],
+                )
         self.client.get_read_session.reset_mock()
-        reader = self.reader(paths, session_manifest=str(self.manifest))
-        self.assertEqual(
-            list(reader.session_manifest()["sessions"].items()),
-            [(paths, [entries["dt=extra"], entries["dt=empty"]])],
-        )
-        self.assertEqual(
-            [c.args[0].session_id for c in self.client.get_read_session.call_args_list],
-            [entries["dt=extra"]["id"], entries["dt=empty"]["id"]],
-        )
-        with self.assertRaisesRegex(ValueError, "missing partition dt=missing"):
-            self.reader(f"{table}/dt=missing", session_manifest=str(self.manifest))
+        with self.assertRaisesRegex(ValueError, "missing session"):
+            self.reader(f"{table}/dt=missing", session_manifest=manifest)
+        self.client.get_read_session.assert_not_called()
+        self.client.create_read_session.assert_not_called()
 
-    def test_manifest_partition_ambiguous(self):
-        self.create_and_publish()
-        manifest = json.loads(self.manifest.read_text())
-        duplicate = dict(manifest["sessions"][self.path][0])
-        manifest["sessions"]["odps://project/tables/table/dt=dup"] = [duplicate]
-        self.manifest.write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(
-            ValueError, "multiple sessions for partition dt=empty"
-        ):
-            self.reader(session_manifest=str(self.manifest))
+    def test_manifest_merged_path_needs_exact_match(self):
+        table = "odps://project/tables/table"
+        self.path = f"{table}/dt=empty&dt=full"
+        owner = self.reader(is_orderby_partition=False)
+        odps_dataset._refresh_sessions(owner._sess_id_to_cli, {})
+        keeper._publish(self.manifest, owner)
+        with self.assertRaisesRegex(ValueError, "missing session"):
+            self.reader(
+                f"{table}/dt=empty",
+                is_orderby_partition=False,
+                session_manifest=str(self.manifest),
+            )
 
     def test_invalid_manifest(self):
         self.create_and_publish()
@@ -192,9 +191,9 @@ class SharedOdpsSessionTest(unittest.TestCase):
                 lambda m: m["sessions"].__setitem__(
                     "odps://project/tables/other", m["sessions"].pop(self.path)
                 ),
-                "missing partition",
+                "missing session",
             ),
-            ("count", lambda m: m["sessions"][self.path].pop(), "missing partition"),
+            ("count", lambda m: m["sessions"][self.path].pop(), "missing session"),
             (
                 "id",
                 lambda m: m["sessions"][self.path][0].__setitem__("id", 123),
@@ -206,6 +205,14 @@ class SharedOdpsSessionTest(unittest.TestCase):
                     "id", m["sessions"][self.path][0]["id"]
                 ),
                 "Duplicate ODPS session",
+            ),
+            (
+                "ambiguous",
+                lambda m: m["sessions"].__setitem__(
+                    "odps://project/tables/table/dt=dup",
+                    [dict(m["sessions"][self.path][0])],
+                ),
+                "multiple sessions",
             ),
         ]
         for name, mutate, error in cases:
