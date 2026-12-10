@@ -118,35 +118,26 @@ class SharedOdpsSessionTest(unittest.TestCase):
         table = "odps://project/tables/table"
         empty, full, extra = [f"{table}/dt={day}" for day in ("empty", "full", "extra")]
         self.path = ",".join([empty, full, extra])
-        owner = self.create_and_publish().session_manifest()
+        owner = self.create_and_publish().session_manifest()["sessions"]
         manifest = str(self.manifest)
         for paths in ([full], [extra, empty]):
             with self.subTest(paths=paths):
                 self.client.get_read_session.reset_mock()
-                reader = self.reader(
-                    ",".join(paths),
-                    session_manifest=manifest,
-                    allow_manifest_subset=True,
+                reader = self.reader(",".join(paths), session_manifest=manifest)
+                self.assertEqual(
+                    list(reader.session_manifest()["sessions"].items()),
+                    [(p, owner[p]) for p in paths],
                 )
-                selected = reader.session_manifest()["sessions"]
-                self.assertEqual(list(selected), paths)
-                self.assertEqual(selected, {p: owner["sessions"][p] for p in paths})
                 self.assertEqual(
                     [
                         c.args[0].session_id
                         for c in self.client.get_read_session.call_args_list
                     ],
-                    [owner["sessions"][p][0]["id"] for p in paths],
+                    [owner[p][0]["id"] for p in paths],
                 )
         self.client.get_read_session.reset_mock()
-        with self.assertRaisesRegex(ValueError, "incorrect input paths"):
-            self.reader(full, session_manifest=manifest)
         with self.assertRaisesRegex(ValueError, f"{table}/dt=missing"):
-            self.reader(
-                f"{full},{table}/dt=missing",
-                session_manifest=manifest,
-                allow_manifest_subset=True,
-            )
+            self.reader(f"{full},{table}/dt=missing", session_manifest=manifest)
         self.client.get_read_session.assert_not_called()
         self.client.create_read_session.assert_not_called()
 
@@ -335,16 +326,19 @@ class KeeperMainTest(unittest.TestCase):
             )
             refresh.assert_called_once_with(self.reader._sess_id_to_cli, {})
             publish.reset_mock()
-            path.write_text("{}")
+            path.write_text(
+                json.dumps({"sessions": {self.config.train_input_path: []}})
+            )
             self._run(*base, "--manifest", str(path))
             publish.assert_not_called()
             self.assertEqual(
                 keeper.OdpsDataset.call_args.kwargs["session_manifest"], str(path)
             )
-            self.assertFalse(
-                keeper.OdpsDataset.call_args.kwargs["allow_manifest_subset"]
-            )
         keeper.OdpsDataset.reset_mock()
+        path.write_text(json.dumps({"sessions": {}}))
+        exc = self._run(*base, "--manifest", str(path))
+        self.assertEqual(exc.code, 2)
+        keeper.OdpsDataset.assert_not_called()
         exc = self._run(*base, "--manifest", str(self.output_dir / "missing.json"))
         self.assertEqual(exc.code, 2)
         keeper.OdpsDataset.assert_not_called()

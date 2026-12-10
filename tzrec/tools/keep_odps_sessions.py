@@ -97,6 +97,10 @@ def main() -> None:
         path = args.manifest
         if not path.exists():
             parser.error(f"Missing session manifest {path}")
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        pinned = manifest.get("sessions") if isinstance(manifest, dict) else None
+        if not isinstance(pinned, dict) or set(pinned) != set(paths):
+            parser.error("ODPS session manifest has incorrect input paths")
         session_manifest = str(path)
     else:
         args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -112,7 +116,6 @@ def main() -> None:
         mode=mode,
         auto_keep_alive=False,
         session_manifest=session_manifest,
-        allow_manifest_subset=False,
     )
     reader = dataset._reader
     assert isinstance(reader, OdpsReader)

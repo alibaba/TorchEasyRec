@@ -984,13 +984,7 @@ class OdpsDatasetConfigTest(unittest.TestCase):
         self.assertEqual(m_reader.call_args.kwargs["shuffle"], expected_shuffle)
         self.assertEqual(m_reader.call_args.kwargs["shuffle_buffer_size"], 64)
 
-    @parameterized.expand(
-        [
-            param("train", mode=Mode.TRAIN, allow_subset=True),
-            param("eval", mode=Mode.EVAL, allow_subset=False),
-        ]
-    )
-    def test_session_manifest_env_reaches_reader(self, _name, mode, allow_subset):
+    def test_session_manifest_env_reaches_reader(self):
         data_config = data_pb2.DataConfig(
             batch_size=4,
             dataset_type=data_pb2.DatasetType.OdpsDataset,
@@ -1007,21 +1001,17 @@ class OdpsDatasetConfigTest(unittest.TestCase):
         with (
             mock.patch.object(odps_dataset, "OdpsReader") as m_reader,
             mock.patch.dict(
-                os.environ,
-                {f"TZREC_ODPS_{mode.name}_SESSION_MANIFEST": "/manifest.json"},
+                os.environ, {"TZREC_ODPS_TRAIN_SESSION_MANIFEST": "/manifest.json"}
             ),
         ):
             OdpsDataset(
                 data_config=data_config,
                 features=features,
                 input_path="odps://test_project/tables/test_table/dt=20240319",
-                mode=mode,
+                mode=Mode.TRAIN,
             )
         self.assertEqual(
             m_reader.call_args.kwargs["session_manifest"], "/manifest.json"
-        )
-        self.assertEqual(
-            m_reader.call_args.kwargs["allow_manifest_subset"], allow_subset
         )
 
 
