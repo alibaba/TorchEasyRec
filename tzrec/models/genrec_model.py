@@ -38,7 +38,7 @@ from tzrec.prompt.assembler import (
     INPUT_IDS,
 )
 from tzrec.prompt.hole_keys import HOLE_KEYS
-from tzrec.prompt.types import CompiledPrompt, PromptPlan, ResponseType
+from tzrec.prompt.types import CompiledPrompt, PromptPlan, ResponseType, SlotSeg
 from tzrec.protos.model_pb2 import FeatureGroupConfig, ModelConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils import env_util
@@ -302,6 +302,19 @@ class BaseGenRecModel(BaseModel):
         self.lm.load_state_dict(pretrained.state_dict())
         del pretrained
 
+    def _vocab_weights(self) -> List[nn.Parameter]:
+        """Input and output vocabulary weights, deduplicated when tied."""
+        weights: List[nn.Parameter] = []
+        seen = set()
+        for embeddings in (
+            self.lm.get_input_embeddings(),
+            self.lm.get_output_embeddings(),
+        ):
+            if embeddings is not None and id(embeddings.weight) not in seen:
+                seen.add(id(embeddings.weight))
+                weights.append(embeddings.weight)
+        return weights
+
     def configure_trainable_parameters(self) -> None:
         """Freeze the LM parts ``lm_train_mode`` keeps fixed.
 
@@ -313,12 +326,8 @@ class BaseGenRecModel(BaseModel):
         if self._model_config.common.lm_train_mode != GenRecModelConfig.NEW_TOKENS_ONLY:
             return
         self.lm.requires_grad_(False)
-        for embeddings in (
-            self.lm.get_input_embeddings(),
-            self.lm.get_output_embeddings(),
-        ):
-            if embeddings is not None:
-                embeddings.weight.requires_grad_(True)
+        for weight in self._vocab_weights():
+            weight.requires_grad_(True)
 
     def frozen_vocab_rows(self) -> List[Tuple[nn.Parameter, int]]:
         """Original vocabulary rows the optimizer must keep fixed.
@@ -331,27 +340,7 @@ class BaseGenRecModel(BaseModel):
         if self._model_config.common.lm_train_mode != GenRecModelConfig.NEW_TOKENS_ONLY:
             return []
         base_vocab_size = int(self._prompt.sid_space.base_vocab_size)
-        rows: List[Tuple[nn.Parameter, int]] = []
-        seen = set()
-        for embeddings in (
-            self.lm.get_input_embeddings(),
-            self.lm.get_output_embeddings(),
-        ):
-            if embeddings is None:
-                continue
-            weight = embeddings.weight
-            if id(weight) in seen:
-                continue
-            if weight.shape[0] < base_vocab_size:
-                raise ValueError(
-                    f"{type(self).__name__}: the vocabulary weight has "
-                    f"{weight.shape[0]} rows but the base vocabulary is "
-                    f"{base_vocab_size}; NEW_TOKENS_ONLY cannot protect rows "
-                    f"that do not exist."
-                )
-            seen.add(id(weight))
-            rows.append((weight, base_vocab_size))
-        return rows
+        return [(weight, base_vocab_size) for weight in self._vocab_weights()]
 
 
 def project_slots(
@@ -407,6 +396,14 @@ class GenRecFrontEnd(nn.Module):
                 "the genrec front-end is exported for SID decoding; a "
                 "response_type TOKEN_IDS model has no token-response serving "
                 "path."
+            )
+        if any(
+            isinstance(seg, SlotSeg) and seg.is_token_ids
+            for seg in model._prompt.prompt_plan.segments
+        ):
+            raise ValueError(
+                "the genrec front-end is exported for SID decoding; an "
+                "input_type TOKEN_IDS prompt slot has no serving path."
             )
         if (
             (acc_utils.is_aot() and not acc_utils.use_distributed_embedding())

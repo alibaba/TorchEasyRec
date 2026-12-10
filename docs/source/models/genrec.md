@@ -223,9 +223,13 @@ model_config {
 
 离线预分词时，SID atom 的起始 id 必须以基础 tokenizer 的 `get_vocab_size(with_added_tokens=True)` 为准（即追加 SID token 之前的大小），不要使用骨干模型的 `config.vocab_size`；Qwen 系列两者可能相差数百，偏移取错会让整段 token 落到错误的词表行。`prompt_ids` 为空的样本没有前驱 token，其 response 无法被监督，会被静默跳过；每条样本至少应包含一个 prompt token（例如 BOS）。
 
+`input_type: "TOKEN_IDS"` 仅在 `FG_NONE` 数据上支持训练与评估；与 `response_type: "TOKEN_IDS"` 一样，预测/导出阶段会直接报错（服务链路不会再次校验预分词的越界 id）。需要在线服务时，请改用常规 FG 特征槽位。
+
 #### 新增词表训练与阶段切换
 
 `common.lm_train_mode` 控制 LM 参数的更新范围：`FULL`（默认）更新全部参数；`NEW_TOKENS_ONLY` 冻结 LM 骨干与原始词表行 `[0, base_vocab_size)`，仅更新新增 token 行 `[base_vocab_size, target_vocab_size)`。投影层与稀疏 embedding 不受影响，仍正常训练。旧词表行的梯度在每步更新前被丢弃、权重在每步后恢复，因此可配合 AdamW weight decay、梯度裁剪、梯度累积、GradScaler、DenseEMA 以及断点续训使用。
+
+该模式省下的是骨干网络的优化器状态，不减少词表相关的显存：输入 embedding 与 lm_head 仍整块参与梯度和 AdamW 的两份状态，未绑定权重的模型两者各算一次，wrapper 还额外保存 `[0, base_vocab_size)` 的行快照。以 Qwen 7B/8B 级别为例，这部分可能多占 10–20GB。
 
 阶段式训练使用两个独立作业：Stage 1 配置 `lm_train_mode: NEW_TOKENS_ONLY`，让新增 SID token 的嵌入适配目标任务；Stage 2 将配置改为 `lm_train_mode: FULL`，通过 `--fine_tune_checkpoint <Stage 1 的 model_dir> --ignore_restore_optimizer` 从 Stage 1 的 DCP 权重继续全参训练，无需导出或转换权重。从 `fine_tune_checkpoint` 恢复时学习率调度默认从头开始。
 
