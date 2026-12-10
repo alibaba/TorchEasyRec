@@ -77,7 +77,7 @@ nproc-per-node: 如果是cpu训练，则设置为固定值1
 
 多个训练任务需要读取相同的 MaxCompute 数据时，可以通过独立的 Keeper 任务创建并保活 Read Session，供多个 DLC 共享。
 
-Keeper 和训练任务需使用支持该功能的 tzrec 版本，相同的 ODPS endpoint、quota、列配置和分区读取配置，并挂载同一个 NAS。NAS 需支持硬链接，且训练任务具有 Session Manifest 的读取权限。训练任务挂载 Manifest 时会校验这些配置。
+Keeper 和训练任务需使用支持该功能的 tzrec 版本，相同的 ODPS endpoint、quota、列配置和分区读取配置，并挂载同一个 NAS，训练任务需具有 Session Manifest 的读取权限。训练任务挂载 Manifest 时会校验这些配置。
 
 #### 创建 Keeper 任务
 
@@ -108,7 +108,7 @@ ODPS keeper ready: /mnt/data/odps-sessions/xxx.json
 export TZREC_ODPS_TRAIN_SESSION_MANIFEST=/mnt/data/odps-sessions/xxx.json
 ```
 
-按天训练时，Keeper 的 `--train_input_path` 用逗号列出每个分区的完整路径，例如 `odps://p/tables/t/date=20250101,odps://p/tables/t/date=20250102`。每个训练任务都指向同一份 Manifest，训练的 `--train_input_path` 可选其中一天或多天。tzrec 按训练输入的顺序使用对应的原 Session ID，遇到未收录的路径会报错。路径按完整字符串匹配，全表路径或用 `&` 合并的路径不能用来单独选择其中一天。
+Keeper 的 `--train_input_path` 用逗号列出每个分区的完整路径，例如 `odps://p/tables/t/date=20250101,odps://p/tables/t/date=20250102`。每个训练任务都指向同一份 Manifest，训练任务的 `--train_input_path` 可选其中一天或多天。tzrec 按训练输入的顺序使用对应的原 Session ID，遇到未收录的路径会报错。路径按完整字符串匹配，全表路径或用 `&` 合并的路径不能用来单独选择其中一天。
 
 不同训练任务使用各自的 `--model_dir`。
 
