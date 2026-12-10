@@ -66,6 +66,9 @@ ENV NVIDIA_DRIVER_CAPABILITIES compute,utility
 ARG LD_LIBRARY_PATH
 ENV LD_LIBRARY_PATH ${LD_LIBRARY_PATH}
 
+# Refresh cached library paths after removing the unversioned CUDA symlink.
+RUN ldconfig
+
 ADD requirements /root/requirements
 ADD requirements.txt /root/requirements.txt
 ADD requirements-${DEVICE}.txt /root/requirements-${DEVICE}.txt
