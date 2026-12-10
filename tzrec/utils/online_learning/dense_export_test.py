@@ -56,7 +56,7 @@ from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.tools.online_dense_export import export_online_dense_model
 from tzrec.tools.online_dense_export import main as online_dense_export_main
 from tzrec.utils import checkpoint_util, config_util, misc_util
-from tzrec.utils.online_dense_export_util import (
+from tzrec.utils.online_learning.dense_export import (
     OnlineDenseExportManager,
     _atomic_write_json,
     _make_monotonic_version,
@@ -136,7 +136,7 @@ class _TinyModel(nn.Module):
         self.w = nn.Parameter(torch.zeros(2))
 
 
-_BUILD_PATCHES = "tzrec.utils.online_dense_export_util.{}"
+_BUILD_PATCHES = "tzrec.utils.online_learning.dense_export.{}"
 
 
 def _dummy_pipeline_config() -> EasyRecConfig:
@@ -690,7 +690,7 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                 ),
                 mock.patch.object(OnlineDenseExportManager, "close", recording_close),
                 mock.patch(
-                    "tzrec.utils.online_dense_export_util.weakref.finalize",
+                    "tzrec.utils.online_learning.dense_export.weakref.finalize",
                     side_effect=RuntimeError("finalize boom"),
                 ),
             ):
