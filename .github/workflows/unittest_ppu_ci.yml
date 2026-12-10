@@ -39,7 +39,7 @@ jobs:
             -e TORCHINDUCTOR_CACHE_DIR=/__w/TorchEasyRec/tzrec-ci-cache/inductor \
             -e TZREC_TEST_TIMEOUT_SCALE=4 \
             -v "$WORK_ROOT":/__w \
-            mybigpai-public-registry.cn-beijing.cr.aliyuncs.com/easyrec/tzrec-devel:1.5-ppu \
+            mybigpai-public-registry.cn-beijing.cr.aliyuncs.com/easyrec/tzrec-test:1.6-ppu \
             bash -eo pipefail scripts/ci/ci_test_ppu.sh --scope gpu --capacity 16 --hardware gpu --timeout 82800
       - name: StopDockerContainer
         if: always()
