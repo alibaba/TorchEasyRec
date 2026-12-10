@@ -297,6 +297,8 @@ class GenRecIntegrationTest(unittest.TestCase):
         config.train_config.sparse_optimizer.constant_learning_rate.SetInParent()
         config.train_config.dense_optimizer.adam_optimizer.lr = 0.0001
         config.train_config.dense_optimizer.constant_learning_rate.SetInParent()
+        # exercise the DenseEMA hand-off from a restored Stage 1 into Stage 2
+        config.train_config.dense_optimizer.ema.decay = 0.9
         config.train_config.num_epochs = num_epochs
         config.train_config.save_checkpoints_epochs = 1
         config.train_config.mixed_precision = "BF16"

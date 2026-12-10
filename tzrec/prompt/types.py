@@ -188,6 +188,27 @@ class PromptPlan:
     projected_slots: Tuple[SlotSeg, ...]
     response_type: ResponseType = ResponseType.SID_CODES
 
+    def check_sid_serving(self, action: str) -> None:
+        """Reject a plan that has no path through SID decoding.
+
+        Args:
+            action: what the caller is about to do, e.g. ``"inference"``.
+
+        Raises:
+            ValueError: the response is a token sequence or a body slot carries
+                pre-tokenized ids; neither has a serving path.
+        """
+        if self.response_type is not ResponseType.SID_CODES:
+            raise ValueError(
+                f"token response {action} is not implemented; a response_type "
+                f"TOKEN_IDS model supports training and evaluation only."
+            )
+        if any(isinstance(seg, SlotSeg) and seg.is_token_ids for seg in self.segments):
+            raise ValueError(
+                f"pre-tokenized prompt {action} is not implemented; an "
+                f"input_type TOKEN_IDS model supports training and evaluation only."
+            )
+
 
 @dataclass(frozen=True)
 class ProjectionPlan:
