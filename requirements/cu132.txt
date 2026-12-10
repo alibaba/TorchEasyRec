@@ -1,3 +1,4 @@
+cuda-toolkit[cublas,cudart,curand,nvjitlink]==13.2.2
 dynamicemb @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/dynamicemb/cu132/dynamicemb-0.2.0%2B20261210.4cbd004.cu132-cp311-cp311-linux_x86_64.whl ; python_version=="3.11"
 dynamicemb @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/dynamicemb/cu132/dynamicemb-0.2.0%2B20261210.4cbd004.cu132-cp312-cp312-linux_x86_64.whl ; python_version=="3.12"
 faiss @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/faiss/cu13/faiss-1.16.1%2Bcu13-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; python_version=="3.11"
