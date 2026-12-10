@@ -1462,39 +1462,14 @@ class RankIntegrationTest(unittest.TestCase):
             "tzrec/tests/configs/multi_tower_din_dynamicemb_rocksdb_mock.config"
         )
         nproc = utils._get_nproc_per_node()
-        src_config = config_util.load_pipeline_config(src_config_path)
         rocksdb_features = ("user_id", "id_lfu", "id_ts", "seq_id")
-        table_specs = {
-            feat_cfg.id_feature.feature_name: (
-                feat_cfg.id_feature.dynamicemb.max_capacity,
-                feat_cfg.id_feature.embedding_dim,
-            )
-            for feat_cfg in src_config.feature_configs
-            if feat_cfg.WhichOneof("feature") == "id_feature"
-        }
-        table_specs.update(
-            {
-                feat_cfg.sequence_id_feature.feature_name: (
-                    feat_cfg.sequence_id_feature.dynamicemb.max_capacity,
-                    feat_cfg.sequence_id_feature.embedding_dim,
-                )
-                for feat_cfg in src_config.feature_configs
-                if feat_cfg.WhichOneof("feature") == "sequence_id_feature"
-            }
-        )
-
-        # Cap remaining DDR below one offloaded table's eval HYBRID DDR
-        # (0.75 * max_capacity / nproc * dim * 4B) so MILP offloads all four
-        # tables on any GPU topology while leaving room for host DDR row caches.
-        min_eval_hybrid_ddr = min(
-            int(0.75 * (cap // nproc) * dim * 4)
-            for cap, dim in (table_specs[name] for name in rocksdb_features)
-        )
+        # Leave 1 MiB/rank above RocksDB shared buffers (< 1.5 MiB single-table
+        # eval HYBRID DDR) so MILP offloads all four tables with row caches.
+        src_config = config_util.load_pipeline_config(src_config_path)
         shared = rocksdb_util.shared_storage(
             nproc, src_config.train_config.rocksdb_config
         )
-        host_limit_bytes = nproc * (shared.ddr + min_eval_hybrid_ddr * 3 // 4)
-        env_str = f"HOST_MEMORY_LIMIT_BYTES={host_limit_bytes}"
+        env_str = f"HOST_MEMORY_LIMIT_BYTES={nproc * (shared.ddr + (1 << 20))}"
 
         self.assertTrue(
             utils.test_train_eval(
@@ -1615,13 +1590,10 @@ class RankIntegrationTest(unittest.TestCase):
                 arrays.close()
 
         # Verify RocksDB capacity eviction bounded persisted rows below total
-        # injected unique keys (3 * max_capacity).
+        # injected unique keys (3 * max_capacity = 49152).
         for feat_name in ("user_id", "id_lfu", "seq_id"):
             self.assertGreater(len(exported_tables[f"{feat_name}_emb"]), 0)
-            self.assertLess(
-                len(exported_tables[f"{feat_name}_emb"]),
-                2 * table_specs[feat_name][0],
-            )
+            self.assertLess(len(exported_tables[f"{feat_name}_emb"]), 32768)
 
         predict_export_path = os.path.join(self.test_dir, "predict_export")
         self.assertTrue(
