@@ -112,15 +112,15 @@ feature_configs {
 
 当模型稀疏表规模超过单机 GPU HBM 与主机内存（DDR）容量时，可通过 `train_config.rocksdb_config` 将 `DynamicEmb` 表自动卸载到本地 SSD / NVMe（或 Extreme NAS）上的 RocksDB，以更少 GPU 支撑 TB 级超大规模稀疏训练，并兼顾高吞吐：
 
-| 层级           | 存储介质            | 存放内容                                                                          | 核心优化                                                                            |
-| -------------- | ------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| **热层（L1）** | **GPU HBM**         | 高频活跃工作集（`DynamicEmb` 显存缓存）                                           | 融合 GPU 哈希查表，同 FeatureGroup 自动 table fusion                                |
-| **温层（L2）** | **主机 DDR**        | MILP 联合规划的写回 **RowCache**、**ScoreCache**、RocksDB block cache 与 memtable | 冷 key 概率准入、快速 score / 存在性过滤，受 `HOST_MEMORY_RESERVE_PERCENT` 统一约束 |
-| **冷层（L3）** | **本地 NVMe / SSD** | 按 rank 分片的本地 **RocksDB** 实例（`num_db_shards_per_rank`）                   | 异步写回、原生多线程批量 I/O、`O_DIRECT` 直读、SST 块对齐与自适应后台限速           |
+| 层级           | 存储介质            | 存放内容                                                                          | 核心优化                                                                  |
+| -------------- | ------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| **热层（L1）** | **GPU HBM**         | 高频活跃工作集（`DynamicEmb` 显存缓存）                                           | 融合 GPU 哈希查表，同 FeatureGroup 自动 table fusion                      |
+| **温层（L2）** | **主机 DDR**        | MILP 联合规划的写回 **RowCache**、**ScoreCache**、RocksDB block cache 与 memtable | 冷 key 概率准入、快速 score / 存在性过滤                                  |
+| **冷层（L3）** | **本地 NVMe / SSD** | 按 rank 分片的本地 **RocksDB** 实例（`num_db_shards_per_rank`）                   | 异步写回、原生多线程批量 I/O、`O_DIRECT` 直读、SST 块对齐与自适应后台限速 |
 
 核心特性与约束：
 
-- **自动启用 MILP 联合规划**：配置 `train_config.rocksdb_config` 后自动切换为 [MILP 分片规划](../usage/train.md#milp-planner)，一次性联合优化各表的分片策略、HBM 缓存比例、主机 DDR RowCache 额度与 SSD 容量预算，无需手工调表；训练与 checkpoint 恢复的主机内存预算均按 `HOST_MEMORY_RESERVE_PERCENT` 留出余量。
+- **自动启用 MILP 联合规划**：配置 `train_config.rocksdb_config` 后自动切换为 [MILP 分片规划](../usage/train.md#milp-planner)，一次性联合优化各表的分片策略、HBM 缓存比例、主机 DDR RowCache 额度与 SSD 容量预算，无需手工调表。
 - **支持淘汰与准入策略**：RocksDB 表目前 `score_strategy` 仅支持 `STEP`、`TIMESTAMP` 和 `LFU`（`NO_EVICTION` 与 `CUSTOMIZED` 留在内存中），同时支持频次准入与概率准入。
 - **全链路闭环**：无缝兼容分布式 checkpoint 保存与续训、`eval` / `predict_checkpoint` 复用恢复期预热的 RowCache、Delta Embedding Dump（含被淘汰 key 的 tombstone），以及 `export` 自动关闭 RowCache 并执行分布式 embedding 导出。
 
