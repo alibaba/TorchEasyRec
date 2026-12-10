@@ -846,7 +846,7 @@ class OdpsReader(BaseReader):
         return [partitions]
 
     def _load_session_manifest(self, path: str) -> Dict[str, List[Tuple[str, int]]]:
-        """Load and validate a versioned manifest, then check every session."""
+        """Validate a versioned manifest and check the requested sessions."""
         with open(path, encoding="utf-8") as f:
             manifest = json.load(f)
         version = manifest.get("version") if isinstance(manifest, dict) else None
@@ -860,31 +860,60 @@ class OdpsReader(BaseReader):
             ]
             raise ValueError(f"ODPS session manifest scan mismatch: {fields}")
         pinned = manifest.get("sessions")
-        paths = self._input_path.split(",")
-        if not isinstance(pinned, dict) or set(pinned) != set(paths):
+        if not isinstance(pinned, dict):
             raise ValueError("ODPS session manifest has incorrect input paths")
+        candidates: Dict[
+            Tuple[str, Optional[str], str, Optional[Tuple[str, ...]]],
+            List[Dict[str, Any]],
+        ] = {}
+        for manifest_path, entries in pinned.items():
+            if not isinstance(entries, list):
+                raise ValueError(
+                    f"ODPS session manifest has invalid entries for {manifest_path}"
+                )
+            project, table_name, _, schema = _parse_table_path(manifest_path)
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Invalid ODPS session entry: {entry!r}")
+                ep = entry.get("partitions")
+                if ep is not None and (
+                    not isinstance(ep, list) or not all(isinstance(x, str) for x in ep)
+                ):
+                    raise ValueError(
+                        f"ODPS session manifest partition mismatch: {manifest_path}"
+                    )
+                key = (project, schema, table_name, None if ep is None else tuple(ep))
+                candidates.setdefault(key, []).append(entry)
+        paths = self._input_path.split(",")
         seen = set()
         ids_by_path: Dict[str, List[str]] = {}
         for p in paths:
-            entries = pinned[p]
-            groups = self._partition_groups(p)
-            if not isinstance(entries, list) or len(entries) != len(groups):
-                raise ValueError(
-                    f"ODPS session manifest for {p} must have {len(groups)} "
-                    f"session IDs: {entries!r}"
-                )
+            project, table_name, _, schema = _parse_table_path(p)
             ids = []
-            for entry, group in zip(entries, groups):
-                if not isinstance(entry, dict):
-                    raise ValueError(f"Invalid ODPS session entry: {entry!r}")
-                sid = entry.get("id")
+            for group in self._partition_groups(p):
+                key = (
+                    project,
+                    schema,
+                    table_name,
+                    None if group is None else tuple(group),
+                )
+                matches = candidates.get(key, [])
+                if not matches:
+                    raise ValueError(
+                        f"ODPS session manifest is missing session for {p} "
+                        f"(partitions={group})"
+                    )
+                if len(matches) > 1:
+                    raise ValueError(
+                        f"ODPS session manifest has multiple sessions for {p} "
+                        f"(partitions={group})"
+                    )
+                sid = matches[0].get("id")
                 if not isinstance(sid, str) or not sid:
                     raise ValueError(f"Invalid ODPS session ID: {sid!r}")
                 if sid in seen:
                     raise ValueError(f"Duplicate ODPS session {sid} in {path}")
                 seen.add(sid)
-                if entry.get("partitions") != group:
-                    raise ValueError(f"ODPS session manifest partition mismatch: {p}")
                 ids.append(sid)
             ids_by_path[p] = ids
         sessions: Dict[str, List[Tuple[str, int]]] = {}

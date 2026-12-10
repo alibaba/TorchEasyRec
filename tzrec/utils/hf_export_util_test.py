@@ -20,6 +20,7 @@ from safetensors.torch import load_file
 from torch import nn
 
 from tzrec.prompt.types import ResolvedSidSpace
+from tzrec.utils import checkpoint_util
 from tzrec.utils.checkpoint_util import save_model
 from tzrec.utils.hf_export_util import dcp_to_hf, sid_space_config
 from tzrec.utils.test_util import create_tiny_causal_lm, make_test_dir
@@ -97,6 +98,34 @@ class HfExportUtilTest(unittest.TestCase):
         st = load_file(os.path.join(out_dir, "model.safetensors"))
         self.assertNotIn("lm_head.weight", st)
         self.assertIn("model.embed_tokens.weight", st)
+        back = AutoModelForCausalLM.from_pretrained(out_dir)
+        self.assertEqual(
+            back.lm_head.weight.data_ptr(), back.model.embed_tokens.weight.data_ptr()
+        )
+        for k, v in lm.state_dict().items():
+            self.assertTrue(torch.equal(back.state_dict()[k], v), k)
+
+    def test_dcp_to_hf_round_trip_with_chunked_save(self) -> None:
+        from torch.distributed.checkpoint import FileSystemReader
+        from transformers import AutoModelForCausalLM
+
+        lm = _tied_lm()
+        with mock.patch.object(checkpoint_util, "_DEFAULT_DCP_MAX_CHUNK_BYTES", 1024):
+            ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(lm)))
+
+        meta = (
+            FileSystemReader(os.path.join(ckpt_dir, "model"))
+            .read_metadata()
+            .state_dict_metadata
+        )
+        embed_key = next(k for k in meta if k.endswith("model.embed_tokens.weight"))
+        self.assertGreater(len(meta[embed_key].chunks), 1)
+
+        out_dir = os.path.join(self.test_dir, "hf_out_chunked")
+        dcp_to_hf(ckpt_dir, out_dir, lm.config)
+        with open(os.path.join(out_dir, "config.json"), "w") as f:
+            json.dump(json.loads(lm.config.to_json_string()), f)
+
         back = AutoModelForCausalLM.from_pretrained(out_dir)
         self.assertEqual(
             back.lm_head.weight.data_ptr(), back.model.embed_tokens.weight.data_ptr()

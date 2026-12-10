@@ -91,7 +91,6 @@ from tzrec.utils import (
     dynamicemb_util,
     predict_util,
 )
-from tzrec.utils.delta_embedding_dump import DeltaEmbeddingDumper, DumpDecision
 from tzrec.utils.dist_util import (
     PredictPipelineSparseDist,
     create_train_pipeline,
@@ -105,8 +104,12 @@ from tzrec.utils.filesystem_util import url_to_fs
 from tzrec.utils.hf_export_util import export_hf_assets
 from tzrec.utils.load_class import import_class
 from tzrec.utils.logging_util import ProgressLogger, logger
-from tzrec.utils.online_dense_export_util import OnlineDenseExportManager
-from tzrec.utils.online_learning_util import create_online_learning_handover
+from tzrec.utils.online_learning.delta_embedding_dump import (
+    DeltaEmbeddingDumper,
+    DumpDecision,
+)
+from tzrec.utils.online_learning.dense_export import OnlineDenseExportManager
+from tzrec.utils.online_learning.handover import create_online_learning_handover
 from tzrec.utils.runtime import ShardedModelRuntime
 from tzrec.version import __version__ as tzrec_version
 

@@ -37,3 +37,11 @@ jobs:
           TRITON_CACHE_DIR="$CACHE_ROOT/triton" \
           TORCHINDUCTOR_CACHE_DIR="$CACHE_ROOT/inductor" \
           CUDA_HOME=/usr/local/cuda-13 bash scripts/ci/ci_test.sh --hardware gpu --capacity 2 --timeout 25200
+      - name: Upload failed group logs
+        if: failure() && steps.run_unittest_nightly.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/run_${{ github.run_id }}/tmp/ci-failures/*/*.log
+          retention-days: 14
+          if-no-files-found: ignore

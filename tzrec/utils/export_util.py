@@ -87,7 +87,7 @@ from tzrec.utils.dynamic_embedding_export import (
     get_dynamic_embedding_export,
     get_sharded_dynamic_embedding_export,
 )
-from tzrec.utils.feature_store_uploader import FeatureStoreFullUploader
+from tzrec.utils.feature_store_util import FeatureStoreFullUploader
 from tzrec.utils.filesystem_util import url_to_fs
 from tzrec.utils.fx_util import (
     UNTRACEABLE_MODULES,

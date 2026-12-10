@@ -73,7 +73,7 @@ def create_planner(
     if torch.cuda.is_available():
         topo_kwargs["hbm_cap"] = torch.cuda.get_device_properties(device).total_memory
 
-    host_reserve_percent = float(os.environ.get("HOST_MEMORY_RESERVE_PERCENT", 0.0))
+    host_reserve_percent = float(os.environ.get("HOST_MEMORY_RESERVE_PERCENT", 0.2))
     topo_kwargs["ddr_cap"] = resource_util.host_memory_capacity_per_rank(
         local_world_size=local_world_size,
         reserve_percent=host_reserve_percent,
@@ -97,6 +97,8 @@ def create_planner(
         topo_kwargs["intra_host_bw"] = float(os.environ["INTRA_NODE_BANDWIDTH"])
     if "CROSS_NODE_BANDWIDTH" in os.environ:
         topo_kwargs["inter_host_bw"] = float(os.environ["CROSS_NODE_BANDWIDTH"])
+    if "SSD_MEM_BW" in os.environ:
+        topo_kwargs["ssd_mem_bw"] = float(os.environ["SSD_MEM_BW"])
     topology = Topology(
         local_world_size=local_world_size,
         world_size=dist.get_world_size(),

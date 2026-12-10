@@ -27,7 +27,7 @@ from tzrec.utils.export_util import (
     export_dense_model,
 )
 from tzrec.utils.logging_util import logger
-from tzrec.utils.online_dense_export_util import (
+from tzrec.utils.online_learning.dense_export import (
     CURRENT_JSON,
     VERSIONS_DIR,
     _prune_old_dense_versions,
@@ -52,7 +52,7 @@ def export_online_dense_model(
     """Export and publish one online-learning dense model version.
 
     Offline / manual companion to the in-process online export
-    (tzrec.utils.online_dense_export_util.OnlineDenseExportManager) for
+    (tzrec.utils.online_learning.dense_export.OnlineDenseExportManager) for
     bootstrapping the serving tree: builds the dense model from a checkpoint
     on disk instead of from the live training state. Unlike the in-process
     exporter it flips current.json directly, without waiting on a sparse
