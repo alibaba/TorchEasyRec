@@ -129,41 +129,6 @@ class DumpDecision(IntEnum):
     PAIRED = 2
 
 
-def quantize_delta_embeddings(
-    embeddings: np.ndarray,
-    feature_name: str,
-    table_fqn: str,
-) -> np.ndarray:
-    """Quantize a 2-D FP32 delta embedding chunk to QUint8RowwiseF16.
-
-    Args:
-        embeddings: Two-dimensional float32 array of shape ``(rows, emb_dim)``.
-        feature_name: Feature name label used in error messages.
-        table_fqn: Table FQN used in error messages.
-
-    Returns:
-        Quantized two-dimensional uint8 array including scale/offset trailer.
-    """
-    emb_dim = int(embeddings.shape[1])
-    try:
-        return distributed_quantize_embeddings(
-            embeddings,
-            emb_dim,
-            feature_name,
-            DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0],
-        )
-    except ValueError as e:
-        # quant_util errors address the distributed-export DIST_QUANT
-        # switch; delta dump quantization is toggled by quant_type.
-        raise ValueError(
-            "Delta embedding dump INT8 quantization failed for "
-            f"feature '{feature_name}' (table '{table_fqn}'): {e}. "
-            "Disable delta dump quantization by setting "
-            "delta_embedding_dump_config.quant_type to "
-            "DELTA_EMBEDDING_QUANT_NONE."
-        ) from e
-
-
 def _chunk_rows_for_dim(emb_dim: int, max_rows: int = _FIND_BATCH_ROWS) -> int:
     """Return a row chunk size bounded by both ``max_rows`` and byte ceiling."""
     row_bytes = max(int(emb_dim), 1) * 4
@@ -1400,20 +1365,24 @@ class DeltaEmbeddingDumper:
         """
         if self._quant_type != DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8:
             return chunk
+        emb_dim = int(chunk.embeddings.shape[1])
         if chunk.source == "dynamicemb_evicted":
-            emb_dim = int(chunk.embeddings.shape[1])
             zero_row = quantized_zero_rows.get(emb_dim)
             if zero_row is None:
-                zero_row = quantize_delta_embeddings(
+                zero_row = distributed_quantize_embeddings(
                     np.zeros((1, emb_dim), dtype=np.float32),
+                    emb_dim,
                     chunk.feature_name,
-                    chunk.table_fqn,
+                    DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0],
                 )
                 quantized_zero_rows[emb_dim] = zero_row
             quantized = np.repeat(zero_row, chunk.num_rows, axis=0)
         else:
-            quantized = quantize_delta_embeddings(
-                chunk.embeddings, chunk.feature_name, chunk.table_fqn
+            quantized = distributed_quantize_embeddings(
+                chunk.embeddings,
+                emb_dim,
+                chunk.feature_name,
+                DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0],
             )
         return DeltaChunk(
             feature_name=chunk.feature_name,

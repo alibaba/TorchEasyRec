@@ -115,7 +115,6 @@ from tzrec.utils.online_learning.delta_embedding_dump import (
     _TableShardInfo,
     _TableWeight,
     _validate_table_shard_info,
-    quantize_delta_embeddings,
     validate_delta_embedding_dump_config,
 )
 from tzrec.utils.online_learning.delta_embedding_sink import (
@@ -137,7 +136,11 @@ from tzrec.utils.online_learning.feature_store_util_test import (
     _FakeView,
     _feature_store_config,
 )
-from tzrec.utils.quant_util import dequantize_quint8_rowwise_f16
+from tzrec.utils.quant_util import (
+    DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS,
+    dequantize_quint8_rowwise_f16,
+    distributed_quantize_embeddings,
+)
 from tzrec.utils.test_util import (
     ci_resources,
     gpu_unavailable,
@@ -1574,10 +1577,6 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         for row in emb_lists:
             self.assertEqual(len(row), 6)
             self.assertTrue(all(isinstance(v, int) and 0 <= v <= 255 for v in row))
-        from tzrec.utils.quant_util import (
-            DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS,
-            distributed_quantize_embeddings,
-        )
 
         expected = distributed_quantize_embeddings(
             embeddings,
@@ -1587,20 +1586,6 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         )
         actual = np.array(emb_lists, dtype=np.uint8)
         np.testing.assert_array_equal(actual, expected)
-
-    def test_quant_failure_error_mentions_delta_dump_switch(self):
-        with self.assertRaises(ValueError) as ctx:
-            quantize_delta_embeddings(
-                np.array([[float("nan"), 2.0], [3.0, 4.0]], dtype=np.float32),
-                "user_id",
-                "model.ebc.user_emb",
-            )
-        msg = str(ctx.exception)
-        self.assertIn("Delta embedding dump INT8 quantization failed", msg)
-        self.assertIn("delta_embedding_dump_config.quant_type", msg)
-        self.assertIn("DELTA_EMBEDDING_QUANT_NONE", msg)
-        self.assertIn("user_id", msg)
-        self.assertIn("finite", msg)
 
     def test_static_table_lookup_chunks_large_tables_by_batch_limit(self):
         dumper = _init_stub_dumper(object.__new__(DeltaEmbeddingDumper))
@@ -3484,8 +3469,8 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 3,
             ),
             mock.patch(
-                "tzrec.utils.online_learning.delta_embedding_dump.quantize_delta_embeddings",
-                wraps=quantize_delta_embeddings,
+                "tzrec.utils.online_learning.delta_embedding_dump.distributed_quantize_embeddings",
+                wraps=distributed_quantize_embeddings,
             ) as quant_mock,
         ):
             num_rows = dumper._append_tombstone_chunks(
@@ -3504,8 +3489,11 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         for chunk_a, chunk_b in zip(sink_a.chunks, sink_b.chunks):
             self.assertIs(chunk_a.embeddings, chunk_b.embeddings)
             self.assertTrue(chunk_a.embeddings.flags["C_CONTIGUOUS"])
-        expected = quantize_delta_embeddings(
-            np.zeros((10, 2), dtype=np.float32), "user_id", self._DYN_TABLE_FQN
+        expected = distributed_quantize_embeddings(
+            np.zeros((10, 2), dtype=np.float32),
+            2,
+            "user_id",
+            DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0],
         )
         table = sink_a.to_parquet_table()
         self.assertEqual(table["key_id"].to_pylist(), list(range(10)))
@@ -4152,8 +4140,8 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             ),
             mock.patch.object(dumper, "_collect_dynamic_modules", return_value={}),
             mock.patch(
-                "tzrec.utils.online_learning.delta_embedding_dump.quantize_delta_embeddings",
-                wraps=quantize_delta_embeddings,
+                "tzrec.utils.online_learning.delta_embedding_dump.distributed_quantize_embeddings",
+                wraps=distributed_quantize_embeddings,
             ) as quant_mock,
         ):
             dumper.dump(10)
@@ -4454,8 +4442,11 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         )
         total_rows = 200_000
         emb_dim = 8
-        expected_row = quantize_delta_embeddings(
-            np.zeros((1, emb_dim), dtype=np.float32), "user_id", "model.ebc.dyn"
+        expected_row = distributed_quantize_embeddings(
+            np.zeros((1, emb_dim), dtype=np.float32),
+            emb_dim,
+            "user_id",
+            DISTRIBUTED_SPARSE_SUPPORTED_QUANT_FORMATS[0],
         )[0]
         seen_rows = 0
 
@@ -4489,8 +4480,8 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         dumper.start()
         dumper._begin_step(1)
         with mock.patch(
-            "tzrec.utils.online_learning.delta_embedding_dump.quantize_delta_embeddings",
-            wraps=quantize_delta_embeddings,
+            "tzrec.utils.online_learning.delta_embedding_dump.distributed_quantize_embeddings",
+            wraps=distributed_quantize_embeddings,
         ) as quant_mock:
             num_rows = dumper._append_tombstone_chunks(
                 global_step=1,
