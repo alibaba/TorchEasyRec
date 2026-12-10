@@ -10,12 +10,15 @@
 # limitations under the License.
 
 import argparse
+import errno
 import json
 import os
 import tempfile
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 from tzrec.constant import Mode
 from tzrec.datasets.odps_dataset import (
@@ -33,18 +36,24 @@ from tzrec.utils.logging_util import logger
 
 def _publish(path: Path, reader: OdpsReader) -> None:
     """Publish the session manifest atomically to a new path."""
-    with tempfile.NamedTemporaryFile(
-        mode="w", dir=path.parent, encoding="utf-8", delete=False
-    ) as tmp:
-        try:
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, encoding="utf-8", delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
             json.dump(reader.session_manifest(), tmp, indent=2)
             tmp.write("\n")
             tmp.flush()
             os.fchmod(tmp.fileno(), 0o640)
             os.fsync(tmp.fileno())
-            os.link(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+        if path.exists():
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -97,12 +106,17 @@ def main() -> None:
         path = args.manifest
         if not path.exists():
             parser.error(f"Missing session manifest {path}")
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        pinned = manifest.get("sessions") if isinstance(manifest, dict) else None
+        if not isinstance(pinned, dict) or set(pinned) != set(paths):
+            parser.error("ODPS session manifest has incorrect input paths")
         session_manifest = str(path)
     else:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         _, table_name, _, _ = _parse_table_path(paths[0])
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
-        path = args.output_dir / f"{table_name}.{args.mode}.{timestamp}.json"
+        suffix = uuid.uuid4().hex[:6]
+        path = args.output_dir / f"{table_name}.{args.mode}.{timestamp}-{suffix}.json"
         session_manifest = ""
     features = _create_features(list(config.feature_configs), config.data_config)
     dataset = OdpsDataset(

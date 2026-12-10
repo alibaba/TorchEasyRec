@@ -77,7 +77,7 @@ nproc-per-node: 如果是cpu训练，则设置为固定值1
 
 多个训练任务需要读取相同的 MaxCompute 数据时，可以通过独立的 Keeper 任务创建并保活 Read Session，供多个 DLC 共享。
 
-Keeper 和训练任务需使用支持该功能的 tzrec 版本，相同的 ODPS endpoint、quota、输入路径、列配置和分区读取配置，并挂载同一个 NAS。NAS 需支持硬链接，且训练任务具有 Session Manifest 的读取权限。Manifest 会记录这些配置，训练任务附件时自动校验，不一致会直接报错。
+Keeper 和训练任务需使用支持该功能的 tzrec 版本，相同的 ODPS endpoint、quota、列配置和分区读取配置，并挂载同一个 NAS，训练任务需具有 Session Manifest 的读取权限。训练任务挂载 Manifest 时会校验这些配置。
 
 #### 创建 Keeper 任务
 
@@ -108,13 +108,15 @@ ODPS keeper ready: /mnt/data/odps-sessions/xxx.json
 export TZREC_ODPS_TRAIN_SESSION_MANIFEST=/mnt/data/odps-sessions/xxx.json
 ```
 
-其余训练命令保持不变，不同训练任务使用各自的 `--model_dir`。
+Keeper 的 `--train_input_path` 可以逗号列出每个分区的完整路径，例如 `odps://p/tables/t/date=20250101,odps://p/tables/t/date=20250102`，也可以用 `&` 合并多个分区，例如 `odps://p/tables/t/date=20250101&date=20250102`。每个训练任务都指向同一份 Manifest，训练任务的 `--train_input_path` 可以选择其中一天或多天。开启 `is_orderby_partition` 时，tzrec 按训练输入中分区的顺序，从 Manifest 记录的所有路径中查找对应的单分区 Session；遇到未收录的分区，或同一分区对应多个 Session，会直接报错。未开启 `is_orderby_partition` 或使用无分区的全表路径时，训练路径的表和分区集合必须与 Manifest 中的某条路径一致。
+
+不同训练任务使用各自的 `--model_dir`。
 
 如需共享评估数据，使用 `--mode eval` 启动独立的 Keeper，并设置 `TZREC_ODPS_EVAL_SESSION_MANIFEST`。
 
 #### 恢复 Keeper
 
-如果 Keeper 意外退出且 Session 尚未过期，可以使用原 Manifest 恢复：
+如果 Keeper 意外退出且 Session 尚未过期，可以使用原 Manifest 恢复，恢复时需要提供创建时的完整输入路径集合；创建时若通过 `--train_input_path` 覆盖了配置，恢复时也传入相同的路径：
 
 ```bash
 python -u -m tzrec.tools.keep_odps_sessions \
