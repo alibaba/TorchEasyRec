@@ -218,7 +218,7 @@ class FeatureStoreDeltaSinkTest(unittest.TestCase):
 
         emb_user = np.array([[1.5, -2.5], [3.0, 4.0]], dtype=np.float32)
         emb_tomb = np.zeros((2, 2), dtype=np.float32)
-        emb_b = np.array([[5.0, 6.0]], dtype=np.float32)
+        emb_b = np.array([[5.0, 6.0], [7.0, 8.0], [9.0, 10.0]], dtype=np.float32)
 
         sink.begin_step(10)
         # Tombstone chunk is uploaded but excluded from probes.
@@ -227,13 +227,16 @@ class FeatureStoreDeltaSinkTest(unittest.TestCase):
             _make_chunk([7, 8], emb_user, feature_name="user_id", table_fqn=_USER_TABLE)
         )
         sink.write_chunk(
-            _make_chunk([9], emb_b, feature_name="f_b", table_fqn=_TABLE_B)
+            _make_chunk([9, 10, 11], emb_b, feature_name="f_b", table_fqn=_TABLE_B)
         )
         sink.end_step()
 
-        # Each chunk flushes independently (no cross-chunk window packing).
-        self.assertEqual(view.flush_calls, [[2], [2], [1]])
+        # Each chunk flushes independently in MERGE mode (no cross-chunk packing).
+        self.assertEqual(view.flush_calls, [[2], [2], [2, 1]])
+        self.assertEqual({call["write_mode"] for call in view.calls}, {"MERGE"})
+        self.assertEqual({call["version"] for call in view.calls}, {"model_a@export_1"})
         probes = sink.step_probes()
+        # Capped at _PROBE_SAMPLE_COUNT=4 (2 primaries + 2 fallbacks; key 11 excluded).
         self.assertEqual(
             probes,
             [
@@ -253,6 +256,12 @@ class FeatureStoreDeltaSinkTest(unittest.TestCase):
                     "pk": _REMAPPED_USER,
                     "sk": 8,
                     "crc32": "%08x" % zlib.crc32(emb_user[1].tobytes()),
+                    "encoding": "fp32",
+                },
+                {
+                    "pk": _TABLE_B,
+                    "sk": 10,
+                    "crc32": "%08x" % zlib.crc32(emb_b[1].tobytes()),
                     "encoding": "fp32",
                 },
             ],

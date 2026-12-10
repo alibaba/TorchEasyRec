@@ -719,7 +719,10 @@ def lookup_embeddings_for_publish(
 
     Returns:
         Per-tier (keys, embeddings) chunks and keys missing from all tiers.
-        All returned tensors are on CPU and ready to read.
+        All returned tensors are on CPU, ready to read, and backed by freshly
+        allocated per-call storage (both GPU ``.to("cpu")`` copies and
+        ``RocksDBStorage.find`` outputs are owned per call and never reused by
+        subsequent lookups).
     """
     from dynamicemb.key_value_table import (
         DynamicEmbStorage,

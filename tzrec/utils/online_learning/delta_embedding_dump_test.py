@@ -4647,6 +4647,8 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             ),
             torch.device("cuda:0"),
         )
+        with self.assertRaisesRegex(ValueError, "max_inflight_bytes"):
+            self._build_static_dumper(self._test_dir, max_inflight_bytes=0)
 
     def test_step_backpressure_and_worker_failure_before_slow_abort(self):
         s1_in, s1_go = threading.Event(), threading.Event()
@@ -4761,8 +4763,10 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         dumper._worker.join(timeout=5.0)
 
     def test_start_close_restart_and_cancel_between_sinks(self):
-        # Idempotent start/close and no restart after close.
+        # dump() requires start(); idempotent start/close and no restart after close.
         dumper, _ = self._build_static_dumper(self._test_dir, sinks=[])
+        with self.assertRaisesRegex(RuntimeError, r"start\(\) must be called"):
+            dumper.dump(1)
         dumper.start()
         worker = dumper._worker
         dumper.start()

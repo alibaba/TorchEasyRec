@@ -200,6 +200,7 @@ class ParquetDeltaSink(DeltaChunkSink):
         self._active_step = int(global_step)
 
     def _open_writer(self, global_step: int) -> pq.ParquetWriter:
+        """Lazily open the temporary Parquet writer for ``global_step``."""
         if self._writer is not None:
             return self._writer
         output_path = self.output_path(global_step)
@@ -234,6 +235,7 @@ class ParquetDeltaSink(DeltaChunkSink):
         return writer
 
     def _chunk_to_table(self, global_step: int, chunk: DeltaChunk) -> pa.Table:
+        """Convert one homogeneous ``DeltaChunk`` into a dictionary-encoded table."""
         embeddings = chunk.embeddings
         if embeddings.dtype != self._expected_dtype:
             raise ValueError(
@@ -298,6 +300,7 @@ class ParquetDeltaSink(DeltaChunkSink):
                 if self._world_size <= 1:
                     self._active_step = None
                     return
+                # Multi-rank consumers and readback checks expect all rank shards.
                 writer = self._open_writer(global_step)
                 writer.write_table(self._encoded_schema.empty_table())
             assert self._writer is not None
@@ -462,6 +465,7 @@ class FeatureStoreDeltaSink(DeltaChunkSink):
         self._fallback_probes.clear()
 
     def _on_window_flushed(self, num_rows: int, num_batches: int) -> None:
+        """Record flushed batch counts and emit periodic progress logs."""
         del num_rows
         prev_batches = self._step_batches
         self._step_batches += num_batches

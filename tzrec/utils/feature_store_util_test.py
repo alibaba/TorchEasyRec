@@ -382,8 +382,28 @@ class FeatureStoreWriterTest(unittest.TestCase):
                 )
             ],
         )
-        self.assertEqual(factory.project.create_calls[0]["max_workers"], 8)
-        self.assertEqual(factory.project.create_calls[0]["shard_hash_mode"], "pk_sk")
+        self.assertEqual(
+            factory.project.create_calls,
+            [
+                {
+                    "name": "shared_embeddings",
+                    "entity": FEATURE_STORE_DEFAULT_ENTITY_NAME,
+                    "pk_field_name": feature_store_util.FEATURE_STORE_PK_FIELD,
+                    "sk_field_name": feature_store_util.FEATURE_STORE_SK_FIELD,
+                    "embedding_field_name": (
+                        feature_store_util.FEATURE_STORE_VALUE_FIELD
+                    ),
+                    "pk_field_type": "STRING",
+                    "sk_field_type": "INT64",
+                    "ttl": 1296000,
+                    "shard_count": 20,
+                    "replication_count": 1,
+                    "max_workers": 8,
+                    "embedding_field_type": FEATURE_STORE_EMBEDDING_TYPE_FLOAT,
+                    "shard_hash_mode": "pk_sk",
+                }
+            ],
+        )
         self.assertEqual(created_view.closed, [True])
 
     def test_open_validates_schema_embedding_type_and_sdk_limits(self):
@@ -399,6 +419,12 @@ class FeatureStoreWriterTest(unittest.TestCase):
         writer_ok = self._writer(client_factory=_FakeClientFactory(untyped))
         writer_ok.open()
         writer_ok.close()
+        writer_untyped_uint8 = self._writer(
+            client_factory=_FakeClientFactory(untyped),
+            embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_UINT8,
+        )
+        with self.assertRaisesRegex(RuntimeError, "embedding type mismatch"):
+            writer_untyped_uint8.open()
 
         small_batch_view = _FakeView(batch_size=1)
         writer_small = self._writer(
@@ -423,6 +449,57 @@ class FeatureStoreWriterTest(unittest.TestCase):
         writer = self._writer(client_factory=factory)
         with self.assertRaisesRegex(RuntimeError, r"feature_store_py.*2\.2\.12"):
             writer.open()
+
+    def test_open_non_primary_rank_and_wait_exhaustion(self):
+        # Non-primary rank opens existing view without creating.
+        existing = _FakeView()
+        factory = _FakeClientFactory(existing)
+        writer = self._writer(client_factory=factory, manage_remote_view=False)
+        writer.open()
+        writer.close()
+        self.assertEqual(factory.project.create_calls, [])
+
+        # Non-primary rank still enforces embedding_field_type.
+        wrong_type = _FakeView(embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_FLOAT)
+        writer_bad = self._writer(
+            client_factory=_FakeClientFactory(wrong_type),
+            embedding_field_type=FEATURE_STORE_EMBEDDING_TYPE_UINT8,
+            manage_remote_view=False,
+        )
+        with self.assertRaisesRegex(RuntimeError, "embedding type mismatch"):
+            writer_bad.open()
+
+        # Non-primary rank fails when view remains absent after bounded waits.
+        missing_factory = _FakeClientFactory(None)
+        writer_missing = self._writer(
+            _feature_store_config(max_retries=2, retry_backoff_secs=0),
+            client_factory=missing_factory,
+            manage_remote_view=False,
+        )
+        with self.assertRaisesRegex(RuntimeError, "rank-zero uploader must create it"):
+            writer_missing.open()
+        self.assertEqual(missing_factory.project.create_calls, [])
+        self.assertEqual(len(missing_factory.project.dynamic_get_calls), 3)
+
+        # Wait helper chains the underlying SDK error when retries are exhausted.
+        err_factory = _FakeClientFactory(None, create_error=RuntimeError("race"))
+        err_factory.project.get_dynamic_embedding_feature_view = mock.Mock(
+            side_effect=[
+                None,
+                RuntimeError("sdk poll failed"),
+                RuntimeError("still down"),
+            ]
+        )
+        writer_wait = self._writer(
+            _feature_store_config(max_retries=2, retry_backoff_secs=0),
+            client_factory=err_factory,
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "did not become ready after creation"
+        ) as ctx:
+            writer_wait.open()
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+        self.assertIn("still down", str(ctx.exception.__cause__))
 
     def test_open_recovers_from_concurrent_view_creation(self):
         concurrent_view = _FakeView()
@@ -518,13 +595,13 @@ class FeatureStoreWriterTest(unittest.TestCase):
             return summary
 
         first.write_flush = fail_second_window
-        clock = iter(range(1000, 2000))
+        # Constant clock also verifies strict monotonic ts lower-bound increments.
         writer = self._writer(
             _feature_store_config(
                 upload_batch_size=1, max_retries=2, retry_backoff_secs=0
             ),
             client_factory=_SequencedClientFactory([first, second]),
-            clock_ms=lambda: next(clock),
+            clock_ms=lambda: 1000,
         )
         writer.write_chunk(
             _TABLE_NAME,
@@ -540,6 +617,7 @@ class FeatureStoreWriterTest(unittest.TestCase):
         self.assertEqual(first.closed, [True])
         first_win1_ts = [c["ts"] for c in first.calls[2:4]]
         retry_win1_ts = [c["ts"] for c in second.calls[:2]]
+        self.assertEqual(first_win1_ts, [1002, 1003])
         if refresh_ts:
             self.assertGreater(retry_win1_ts[0], first_win1_ts[-1])
         else:

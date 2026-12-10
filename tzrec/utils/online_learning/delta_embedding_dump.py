@@ -158,12 +158,11 @@ def _distributed_rank_world_size() -> Tuple[int, int]:
 
 def _resolve_dump_config(config: DeltaEmbeddingDumpConfig, field_name: str) -> int:
     """Resolve a positive async dump setting with legacy FeatureStore fallback."""
-    if config.HasField(field_name):
-        value = int(getattr(config, field_name))
-        source = f"delta_embedding_dump_config.{field_name}"
-    elif config.HasField(
-        "feature_store_config"
-    ) and config.feature_store_config.HasField(field_name):
+    if (
+        not config.HasField(field_name)
+        and config.HasField("feature_store_config")
+        and config.feature_store_config.HasField(field_name)
+    ):
         value = int(getattr(config.feature_store_config, field_name))
         source = f"delta_embedding_dump_config.feature_store_config.{field_name}"
     else:
@@ -1191,10 +1190,12 @@ class DeltaEmbeddingDumper:
             return self._completed_step, list(self._completed_probes)
 
     def _raise_if_failed_locked(self) -> None:
+        """Re-raise the latched terminal error while holding ``_condition``."""
         if self._error is not None:
             raise self._error
 
     def _ensure_accepting_locked(self) -> None:
+        """Verify the dumper is started and accepting new steps under the lock."""
         self._raise_if_failed_locked()
         if self._worker is None:
             raise RuntimeError(
@@ -1394,25 +1395,29 @@ class DeltaEmbeddingDumper:
                 isinstance(exc, FeatureStoreUploadAborted)
                 and self._cancel_event.is_set()
             )
-            # Latch terminal failure and release queued/active bytes atomically
-            # before waking producers or running potentially blocking cleanup.
-            with self._condition:
-                self._cancel_locked(
-                    error=None if aborted else exc,
-                    active_chunk_nbytes=chunk_nbytes,
-                )
-            if not aborted:
-                step_ctx = (
-                    f" at global_step={current_step}"
-                    if current_step is not None
-                    else ""
-                )
-                logger.error(
-                    "Delta embedding dump worker failed%s: %s",
-                    step_ctx,
-                    exc,
-                    exc_info=True,
-                )
+            try:
+                if not aborted:
+                    # Log before latching so a woken training thread cannot
+                    # concurrently mutate exc.__traceback__ while formatting it.
+                    step_ctx = (
+                        f" at global_step={current_step}"
+                        if current_step is not None
+                        else ""
+                    )
+                    logger.error(
+                        "Delta embedding dump worker failed%s: %s",
+                        step_ctx,
+                        exc,
+                        exc_info=True,
+                    )
+            finally:
+                # Latch terminal failure and release queued/active bytes
+                # atomically before waking producers or running slow cleanup.
+                with self._condition:
+                    self._cancel_locked(
+                        error=None if aborted else exc,
+                        active_chunk_nbytes=chunk_nbytes,
+                    )
         finally:
             if current_step is not None:
                 for sink in self._sinks:
@@ -2057,10 +2062,13 @@ class DeltaEmbeddingDumper:
         embeddings: torch.Tensor,
         source: str,
     ) -> int:
-        # Lookup tiers return either independent CPU buffers or (on RocksDB
-        # when emb_dim < max_D) a non-contiguous slice of a wider padded block;
-        # .contiguous() stays zero-copy for tight owned CPU tensors and compacts
-        # wider slices so the oversized backing allocation is freed immediately.
+        """Convert lookup tensors into an owned FP32 ``DeltaChunk`` and enqueue it.
+
+        Lookup tiers return either independent CPU buffers or (on RocksDB when
+        ``emb_dim < max_D``) a non-contiguous slice of a wider padded block;
+        ``.contiguous()`` stays zero-copy for tight owned CPU tensors and
+        compacts wider slices so oversized backing storage is freed immediately.
+        """
         key_ids_cpu = key_ids.detach().cpu().to(torch.int64).contiguous()
         if (
             key_ids_cpu.untyped_storage().nbytes()

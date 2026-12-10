@@ -577,6 +577,7 @@ class FeatureStoreWriter:
 
     @staticmethod
     def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
+        """Raise ``FeatureStoreUploadAborted`` if ``cancel_event`` is set."""
         if cancel_event is not None and cancel_event.is_set():
             raise FeatureStoreUploadAborted()
 
@@ -926,6 +927,7 @@ class FeatureStoreFullUploader:
         )
 
     def _on_window_flushed(self, num_rows: int, num_batches: int) -> None:
+        """Accumulate uploaded record counts and log throttled progress."""
         del num_batches
         self._uploaded_records += num_rows
         now = time.monotonic()

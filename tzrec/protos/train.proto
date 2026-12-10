@@ -71,9 +71,9 @@ message FeatureStoreConfig {
     optional string endpoint = 6;
     // Maximum records submitted before each SDK write_flush() completion gate.
     optional uint32 upload_batch_size = 7 [default = 1000];
-    // Total attempts per rank for one step. All retries reuse the version;
-    // each attempt reserves a newer monotonic ts range and fully replays the
-    // rank's delta so incremental readers cannot miss a partial earlier attempt.
+    // Total attempts per upload window. All retries reuse the version; delta
+    // retries allocate a newer monotonic ts range and replay only the failed
+    // window's batches, and exhausting max_retries fails the step terminally.
     optional uint32 max_retries = 8 [default = 3];
     optional uint32 retry_backoff_secs = 9 [default = 5];
     // Legacy alias for delta_embedding_dump_config.shutdown_timeout_secs.
@@ -158,7 +158,8 @@ message DeltaEmbeddingDumpConfig {
     optional bool dump_evicted_tombstones = 7 [default = true];
     // Also write the local per-rank delta parquet files while uploading to
     // FeatureStore (e.g. for the offline readback checker); by default the
-    // delta is handed to the uploader in memory and never touches disk.
+    // delta is streamed through the shared dump worker in memory and never
+    // touches disk.
     optional bool retain_local_dump = 8 [default = false];
     // Fine cadence in training steps: delta dump and FeatureStore upload only,
     // no dense export. Requires paired_dump_interval_steps and must be strictly
