@@ -55,9 +55,6 @@ def _feature_store_config(**overrides) -> FeatureStoreConfig:
         upload_batch_size=2,
         max_retries=1,
         retry_backoff_secs=0,
-        shutdown_timeout_secs=5,
-        max_pending_steps=8,
-        poll_interval_secs=1,
     )
     for name, value in overrides.items():
         setattr(config, name, value)
@@ -312,6 +309,22 @@ class FeatureStoreWriterTest(unittest.TestCase):
         self.assertEqual(settings.region, "cn-env")
         self.assertEqual(settings.upload_format, "ARROW")
         self.assertEqual(settings.feature_view_shard_hash_mode, "pk_sk")
+        for removed_attr in (
+            "max_pending_steps",
+            "shutdown_timeout_secs",
+            "poll_interval_secs",
+        ):
+            self.assertFalse(hasattr(settings, removed_attr))
+        # Legacy worker fields on FeatureStoreConfig remain accepted for
+        # backward compatibility without affecting FeatureStoreUploadSettings.
+        legacy_settings = FeatureStoreUploadSettings.from_proto(
+            _feature_store_config(
+                shutdown_timeout_secs=120,
+                max_pending_steps=16,
+                poll_interval_secs=2,
+            )
+        )
+        self.assertEqual(legacy_settings.project_name, "project_a")
 
         with self.assertRaisesRegex(ValueError, "explicit non-default version"):
             FeatureStoreUploadSettings.from_proto(

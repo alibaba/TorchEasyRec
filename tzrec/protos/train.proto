@@ -76,11 +76,19 @@ message FeatureStoreConfig {
     // rank's delta so incremental readers cannot miss a partial earlier attempt.
     optional uint32 max_retries = 8 [default = 3];
     optional uint32 retry_backoff_secs = 9 [default = 5];
-    // Maximum time normal training shutdown waits for the uploader to drain.
+    // Legacy alias for delta_embedding_dump_config.shutdown_timeout_secs.
+    // Retained for compatibility with existing pipeline configs; prefer setting
+    // delta_embedding_dump_config.shutdown_timeout_secs, which takes precedence
+    // when explicitly set.
     optional uint32 shutdown_timeout_secs = 10 [default = 600];
-    // Apply back-pressure when too many completed dumps await upload; bounds
-    // the per-rank memory retained by pending in-memory deltas.
+    // Legacy alias for delta_embedding_dump_config.max_pending_steps.
+    // Retained for compatibility with existing pipeline configs; prefer setting
+    // delta_embedding_dump_config.max_pending_steps, which takes precedence
+    // when explicitly set.
     optional uint32 max_pending_steps = 11 [default = 32];
+    // Retained for compatibility with existing pipeline configs. The delta dump
+    // worker is event-driven via threading.Condition and no longer polls on a
+    // timer, so this field is accepted but unused at runtime.
     optional uint32 poll_interval_secs = 12 [default = 1];
     // Creation settings used only when feature_view_name does not yet exist.
     optional uint32 feature_view_ttl_secs = 13 [default = 1296000];
@@ -159,6 +167,16 @@ message DeltaEmbeddingDumpConfig {
     // Fine cadence in elapsed minutes; requires paired_dump_interval_minutes
     // and must be strictly smaller than it. Do not mix with the steps fields.
     optional uint32 sparse_dump_interval_minutes = 10;
+    // Maximum number of admitted but not completed dump steps per rank.
+    // Preferred over feature_store_config.max_pending_steps; precedence is
+    // explicit delta_embedding_dump_config value > explicit
+    // feature_store_config value > this default.
+    optional uint32 max_pending_steps = 11 [default = 32];
+    // Maximum time in seconds to drain pending dump operations during normal
+    // shutdown. Preferred over feature_store_config.shutdown_timeout_secs;
+    // precedence is explicit delta_embedding_dump_config value > explicit
+    // feature_store_config value > this default.
+    optional uint32 shutdown_timeout_secs = 12 [default = 600];
 }
 
 // Adds RocksDB-backed dynamicemb candidates to embedding planning. Each rank

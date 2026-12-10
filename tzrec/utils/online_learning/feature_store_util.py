@@ -79,9 +79,6 @@ class FeatureStoreUploadSettings:
     max_workers: int
     max_retries: int
     retry_backoff_secs: int
-    shutdown_timeout_secs: int
-    max_pending_steps: int
-    poll_interval_secs: int
     upload_format: str
     test_mode: bool
 
@@ -119,9 +116,6 @@ class FeatureStoreUploadSettings:
             "upload_batch_size": int(config.upload_batch_size),
             "max_workers": int(config.max_workers),
             "max_retries": int(config.max_retries),
-            "shutdown_timeout_secs": int(config.shutdown_timeout_secs),
-            "max_pending_steps": int(config.max_pending_steps),
-            "poll_interval_secs": int(config.poll_interval_secs),
         }
         for name, value in positive_values.items():
             if value <= 0:
@@ -176,9 +170,6 @@ class FeatureStoreUploadSettings:
             max_workers=positive_values["max_workers"],
             max_retries=positive_values["max_retries"],
             retry_backoff_secs=int(config.retry_backoff_secs),
-            shutdown_timeout_secs=positive_values["shutdown_timeout_secs"],
-            max_pending_steps=positive_values["max_pending_steps"],
-            poll_interval_secs=positive_values["poll_interval_secs"],
             upload_format=upload_format,
             test_mode=bool(config.test_mode),
         )

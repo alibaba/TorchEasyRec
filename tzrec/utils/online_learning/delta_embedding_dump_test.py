@@ -102,9 +102,6 @@ from tzrec.utils.dynamicemb_util import (
 from tzrec.utils.online_learning.delta_embedding_dump import (
     _CONSUMER,
     _DEFAULT_MAX_INFLIGHT_BYTES,
-    _DEFAULT_MAX_PENDING_STEPS,
-    _DEFAULT_POLL_INTERVAL_SECS,
-    _DEFAULT_SHUTDOWN_TIMEOUT_SECS,
     DeltaEmbeddingDumper,
     DumpDecision,
     ModelDeltaTracker,
@@ -171,9 +168,8 @@ def _init_stub_dumper(
     world_size: int = 1,
     quant_type: int = DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_NONE,
     max_inflight_bytes: int = _DEFAULT_MAX_INFLIGHT_BYTES,
-    max_pending_steps: int = _DEFAULT_MAX_PENDING_STEPS,
-    shutdown_timeout_secs: int = _DEFAULT_SHUTDOWN_TIMEOUT_SECS,
-    poll_interval_secs: int = _DEFAULT_POLL_INTERVAL_SECS,
+    max_pending_steps: int = 32,
+    shutdown_timeout_secs: float = 600,
     sinks: List[DeltaChunkSink] | None = None,
 ) -> DeltaEmbeddingDumper:
     """Initialize synchronization/queue fields on a stub dumper test double."""
@@ -206,7 +202,6 @@ def _init_stub_dumper(
     dumper._max_inflight_bytes = max_inflight_bytes
     dumper._max_pending_steps = max_pending_steps
     dumper._shutdown_timeout_secs = shutdown_timeout_secs
-    dumper._poll_interval_secs = poll_interval_secs
     dumper._inflight_steps = 0
     dumper._inflight_bytes = 0
     dumper._active_producer_step = None
@@ -1329,11 +1324,6 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 "tzrec.utils.online_learning.delta_embedding_dump.FeatureStoreDeltaSink"
             ) as sink_cls,
         ):
-            sink_cls.return_value.settings = SimpleNamespace(
-                max_pending_steps=8,
-                shutdown_timeout_secs=5,
-                poll_interval_secs=1,
-            )
             yield sink_cls
 
     @staticmethod
@@ -4338,6 +4328,14 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
         )
         enqueue_error: List[BaseException] = []
         producer_done = threading.Event()
+        producer_waiting = threading.Event()
+        wait_calls: List[tuple] = []
+        orig_wait = dumper._condition.wait
+
+        def recording_wait(*args, **kwargs):
+            wait_calls.append((args, kwargs))
+            producer_waiting.set()
+            return orig_wait(*args, **kwargs)
 
         def blocked_enqueue():
             try:
@@ -4347,18 +4345,23 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             finally:
                 producer_done.set()
 
-        t = threading.Thread(target=blocked_enqueue)
-        t.start()
-        time.sleep(0.05)
-        self.assertFalse(producer_done.is_set())
+        with mock.patch.object(dumper._condition, "wait", side_effect=recording_wait):
+            t = threading.Thread(target=blocked_enqueue)
+            t.start()
+            self.assertTrue(producer_waiting.wait(timeout=5.0))
+            # Acquiring the lock after recording_wait proves the producer has
+            # entered orig_wait() and released the condition lock.
+            with dumper._condition:
+                self.assertFalse(producer_done.is_set())
 
-        # Failing the worker wakes the blocked producer with the worker error.
-        fail_sink.set()
-        sink_release.set()
-        self.assertTrue(producer_done.wait(timeout=5.0))
-        t.join(timeout=5.0)
-        dumper._worker.join(timeout=5.0)
+            # Failing the worker wakes the blocked producer with the worker error.
+            fail_sink.set()
+            sink_release.set()
+            self.assertTrue(producer_done.wait(timeout=5.0))
+            t.join(timeout=5.0)
+            dumper._worker.join(timeout=5.0)
 
+        self.assertEqual(wait_calls, [((), {})])
         self.assertEqual(len(enqueue_error), 1)
         self.assertIsInstance(enqueue_error[0], RuntimeError)
         self.assertIn("worker sink failed", str(enqueue_error[0]))
@@ -4589,6 +4592,436 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
             dumper.dump(1)
         with self.assertRaisesRegex(FeatureStoreUploadError, "writer close failed"):
             dumper.close(raise_on_error=True, drain=True)
+
+    def test_async_config_precedence_compatibility_and_modes(self):
+        from google.protobuf import text_format
+
+        from tzrec.utils.logging_util import logger as tzrec_logger
+
+        def _make_dumper(cfg: DeltaEmbeddingDumpConfig) -> DeltaEmbeddingDumper:
+            fqn = "model.ebc.embedding_bags.user_emb"
+            module = torch.nn.Module()
+            module._table_name_to_config = {
+                "user_emb": EmbeddingBagConfig(
+                    name="user_emb",
+                    num_embeddings=64,
+                    embedding_dim=4,
+                    feature_names=["user_id"],
+                )
+            }
+            module._lookups = []
+            module.module_sharding_plan = {}
+            tracker = mock.MagicMock()
+            tracker.tracked_modules = {"model.ebc": module}
+            tracker.zch_modules = {}
+            tracker.fqn_to_feature_names = {fqn: ["user_id"]}
+            with (
+                mock.patch(
+                    "tzrec.utils.online_learning.delta_embedding_dump.ModelDeltaTracker",
+                    return_value=tracker,
+                ),
+                mock.patch(
+                    "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+                    side_effect=lambda mod_fqn, _mod, t_name: (
+                        f"{mod_fqn}.embedding_bags.{t_name}"
+                    ),
+                ),
+            ):
+                return DeltaEmbeddingDumper(
+                    torch.nn.Module(),
+                    cfg,
+                    self._test_dir,
+                    torch.device("cuda"),
+                )
+
+        # 1. Neither new nor legacy set -> proto defaults (32, 600).
+        dumper_default = _make_dumper(
+            DeltaEmbeddingDumpConfig(paired_dump_interval_steps=1)
+        )
+        self.assertEqual(dumper_default._max_pending_steps, 32)
+        self.assertEqual(dumper_default._shutdown_timeout_secs, 600)
+        self.assertFalse(hasattr(dumper_default, "_poll_interval_secs"))
+
+        # 2. Parquet-only mode accepts new fields directly.
+        dumper_parquet = _make_dumper(
+            DeltaEmbeddingDumpConfig(
+                paired_dump_interval_steps=1,
+                max_pending_steps=6,
+                shutdown_timeout_secs=90,
+            )
+        )
+        self.assertEqual(dumper_parquet._max_pending_steps, 6)
+        self.assertEqual(dumper_parquet._shutdown_timeout_secs, 90)
+        self.assertIsNone(dumper_parquet._feature_store_sink)
+
+        # 3. Legacy FeatureStoreConfig fields alone take effect (including
+        # loading a legacy textproto carrying all three old fields).
+        legacy_cfg = DeltaEmbeddingDumpConfig()
+        text_format.Parse(
+            """
+            paired_dump_interval_steps: 10
+            feature_store_config {
+                region: "cn-test"
+                project_name: "project_a"
+                feature_view_name: "shared_embeddings"
+                version: "model_a@export_1"
+                shutdown_timeout_secs: 120
+                max_pending_steps: 14
+                poll_interval_secs: 3
+            }
+            """,
+            legacy_cfg,
+        )
+        dumper_legacy = _make_dumper(legacy_cfg)
+        self.assertEqual(dumper_legacy._max_pending_steps, 14)
+        self.assertEqual(dumper_legacy._shutdown_timeout_secs, 120)
+        self.assertFalse(hasattr(dumper_legacy._feature_store_sink, "settings"))
+
+        # 4. Both set (different values) -> new fields win and log concise info
+        # without emitting deprecation warnings; same logic for FS-only & dual.
+        for retain_local in (False, True):
+            both_cfg = DeltaEmbeddingDumpConfig(
+                paired_dump_interval_steps=10,
+                retain_local_dump=retain_local,
+                max_pending_steps=12,
+                shutdown_timeout_secs=180,
+                feature_store_config=_feature_store_config(
+                    max_pending_steps=4,
+                    shutdown_timeout_secs=30,
+                ),
+            )
+            with (
+                mock.patch.object(tzrec_logger, "info") as info_mock,
+                mock.patch.object(tzrec_logger, "warning") as warn_mock,
+            ):
+                dumper_both = _make_dumper(both_cfg)
+            self.assertEqual(dumper_both._max_pending_steps, 12)
+            self.assertEqual(dumper_both._shutdown_timeout_secs, 180)
+            warn_mock.assert_not_called()
+            logged = [
+                call.args[0] % call.args[1:]
+                for call in info_mock.call_args_list
+                if "Both delta_embedding_dump_config." in call.args[0]
+            ]
+            self.assertEqual(len(logged), 2)
+            self.assertIn("max_pending_steps (12)", logged[0])
+            self.assertIn("using 12", logged[0])
+            self.assertIn("shutdown_timeout_secs (180)", logged[1])
+            self.assertIn("using 180", logged[1])
+
+        # 5. Explicit new value equal to proto default still overrides legacy.
+        default_override_cfg = DeltaEmbeddingDumpConfig(
+            paired_dump_interval_steps=10,
+            max_pending_steps=32,
+            shutdown_timeout_secs=600,
+            feature_store_config=_feature_store_config(
+                max_pending_steps=5,
+                shutdown_timeout_secs=45,
+            ),
+        )
+        dumper_override = _make_dumper(default_override_cfg)
+        self.assertEqual(dumper_override._max_pending_steps, 32)
+        self.assertEqual(dumper_override._shutdown_timeout_secs, 600)
+
+        # 6. Each field resolves independently across new and legacy configs.
+        mixed_cfg = DeltaEmbeddingDumpConfig(
+            paired_dump_interval_steps=10,
+            max_pending_steps=9,
+            feature_store_config=_feature_store_config(shutdown_timeout_secs=75),
+        )
+        dumper_mixed = _make_dumper(mixed_cfg)
+        self.assertEqual(dumper_mixed._max_pending_steps, 9)
+        self.assertEqual(dumper_mixed._shutdown_timeout_secs, 75)
+
+        # 7. Invalid effective values raise with the exact active config field,
+        # while a valid new override suppresses an invalid legacy value.
+        with self.assertRaisesRegex(
+            ValueError, r"delta_embedding_dump_config\.max_pending_steps must be > 0"
+        ):
+            validate_delta_embedding_dump_config(
+                DeltaEmbeddingDumpConfig(
+                    paired_dump_interval_steps=10, max_pending_steps=0
+                ),
+                torch.device("cuda:0"),
+            )
+        with self.assertRaisesRegex(
+            ValueError,
+            r"delta_embedding_dump_config\.shutdown_timeout_secs must be > 0",
+        ):
+            validate_delta_embedding_dump_config(
+                DeltaEmbeddingDumpConfig(
+                    paired_dump_interval_steps=10, shutdown_timeout_secs=0
+                ),
+                torch.device("cuda:0"),
+            )
+        with self.assertRaisesRegex(
+            ValueError,
+            r"delta_embedding_dump_config\.feature_store_config\."
+            r"max_pending_steps must be > 0",
+        ):
+            validate_delta_embedding_dump_config(
+                DeltaEmbeddingDumpConfig(
+                    paired_dump_interval_steps=10,
+                    feature_store_config=_feature_store_config(max_pending_steps=0),
+                ),
+                torch.device("cuda:0"),
+            )
+        with self.assertRaisesRegex(
+            ValueError,
+            r"delta_embedding_dump_config\.feature_store_config\."
+            r"shutdown_timeout_secs must be > 0",
+        ):
+            validate_delta_embedding_dump_config(
+                DeltaEmbeddingDumpConfig(
+                    paired_dump_interval_steps=10,
+                    feature_store_config=_feature_store_config(shutdown_timeout_secs=0),
+                ),
+                torch.device("cuda:0"),
+            )
+        validate_delta_embedding_dump_config(
+            DeltaEmbeddingDumpConfig(
+                paired_dump_interval_steps=10,
+                max_pending_steps=16,
+                shutdown_timeout_secs=60,
+                feature_store_config=_feature_store_config(
+                    max_pending_steps=0,
+                    shutdown_timeout_secs=0,
+                ),
+            ),
+            torch.device("cuda:0"),
+        )
+
+    def test_event_driven_step_backpressure_and_worker_failure_before_slow_abort(self):
+        # Prove two properties deterministically with Events (zero sleep):
+        # 1. Step-level backpressure in _begin_step wakes via Condition.wait()
+        #    without polling when a step completes.
+        # 2. On worker failure, terminal failure latches and wakes a blocked
+        #    producer BEFORE a slow sink.abort_step() finishes, so the producer
+        #    cannot enqueue another chunk or hang behind cleanup.
+        dumper = _init_stub_dumper(
+            object.__new__(DeltaEmbeddingDumper),
+            max_pending_steps=1,
+        )
+        step1_entered = threading.Event()
+        step1_release = threading.Event()
+        step2_entered = threading.Event()
+        step2_fail = threading.Event()
+        abort_entered = threading.Event()
+        abort_release = threading.Event()
+
+        class _GatedStepSink(DeltaChunkSink):
+            def begin_step(self, global_step: int) -> None:
+                self._step = global_step
+
+            def write_chunk(self, chunk: DeltaChunk) -> None:
+                del chunk
+                if self._step == 1:
+                    step1_entered.set()
+                    step1_release.wait(timeout=5.0)
+                elif self._step == 2:
+                    step2_entered.set()
+                    step2_fail.wait(timeout=5.0)
+                    raise RuntimeError("step 2 boom")
+
+            def end_step(self) -> None:
+                pass
+
+            def abort_step(self) -> None:
+                abort_entered.set()
+                abort_release.wait(timeout=5.0)
+
+        dumper._sinks = [_GatedStepSink()]
+        dumper.start()
+
+        chunk = DeltaChunk(
+            feature_name="user_id",
+            table_fqn="model.ebc.user_emb",
+            source="model_delta_tracker",
+            key_ids=np.array([1], dtype=np.int64),
+            embeddings=np.ones((1, 2), dtype=np.float32),
+        )
+        dumper._begin_step(1)
+        dumper._enqueue_chunk(1, chunk)
+        dumper._end_step(1)
+        self.assertTrue(step1_entered.wait(timeout=5.0))
+
+        # Step 2 must block in _begin_step on event-driven Condition.wait().
+        step2_waiting = threading.Event()
+        step2_admitted = threading.Event()
+        step3_waiting = threading.Event()
+        step3_done = threading.Event()
+        step3_errors: List[BaseException] = []
+        wait_args: List[tuple] = []
+        orig_wait = dumper._condition.wait
+
+        def tracking_wait(*args, **kwargs):
+            wait_args.append((args, kwargs))
+            tname = threading.current_thread().name
+            if tname == "test-producer-step2":
+                step2_waiting.set()
+            elif tname == "test-producer-step3":
+                step3_waiting.set()
+            return orig_wait(*args, **kwargs)
+
+        def submit_step2():
+            dumper._begin_step(2)
+            step2_admitted.set()
+            dumper._enqueue_chunk(2, chunk)
+            dumper._end_step(2)
+
+        def submit_step3():
+            try:
+                dumper._begin_step(3)
+            except BaseException as exc:
+                step3_errors.append(exc)
+            finally:
+                step3_done.set()
+
+        with mock.patch.object(dumper._condition, "wait", side_effect=tracking_wait):
+            t2 = threading.Thread(target=submit_step2, name="test-producer-step2")
+            t2.start()
+            self.assertTrue(step2_waiting.wait(timeout=5.0))
+            with dumper._condition:
+                self.assertFalse(step2_admitted.is_set())
+
+            # Completing step 1 wakes step 2 immediately.
+            step1_release.set()
+            self.assertTrue(step2_admitted.wait(timeout=5.0))
+            t2.join(timeout=5.0)
+            self.assertTrue(step2_entered.wait(timeout=5.0))
+
+            # Step 3 blocks on max_pending_steps=1 while step 2 is active.
+            t3 = threading.Thread(target=submit_step3, name="test-producer-step3")
+            t3.start()
+            self.assertTrue(step3_waiting.wait(timeout=5.0))
+            with dumper._condition:
+                self.assertFalse(step3_done.is_set())
+
+            # Fail step 2 while keeping abort_step() blocked. Producer must wake
+            # up with "step 2 boom" BEFORE abort_release is set.
+            step2_fail.set()
+            self.assertTrue(abort_entered.wait(timeout=5.0))
+            self.assertTrue(step3_done.wait(timeout=5.0))
+            t3.join(timeout=5.0)
+            self.assertEqual(len(step3_errors), 1)
+            self.assertIn("step 2 boom", str(step3_errors[0]))
+            self.assertEqual(dumper._inflight_bytes, 0)
+
+            abort_release.set()
+            dumper._worker.join(timeout=5.0)
+
+        self.assertTrue(all(args == () and kwargs == {} for args, kwargs in wait_args))
+        dumper.close(raise_on_error=False, drain=False)
+
+    def test_event_driven_idle_worker_wakes_on_drain_producer_failure_and_cancel(self):
+        # Idle worker sleeping in _next_queue_item wakes immediately via
+        # Condition.wait() (no polling timeout) on normal drain, producer
+        # failure, and abnormal cancellation.
+        def _run_case(mode: str) -> None:
+            dumper = _init_stub_dumper(object.__new__(DeltaEmbeddingDumper))
+            worker_waiting = threading.Event()
+            wait_args: List[tuple] = []
+            orig_wait = dumper._condition.wait
+
+            def tracking_wait(*args, **kwargs):
+                wait_args.append((args, kwargs))
+                worker_waiting.set()
+                return orig_wait(*args, **kwargs)
+
+            with mock.patch.object(
+                dumper._condition, "wait", side_effect=tracking_wait
+            ):
+                dumper.start()
+                self.assertTrue(worker_waiting.wait(timeout=5.0))
+                with dumper._condition:
+                    self.assertTrue(dumper._worker.is_alive())
+                if mode == "normal_drain":
+                    dumper.close(raise_on_error=True, drain=True)
+                elif mode == "producer_failure":
+                    dumper._begin_step(1)
+                    dumper._fail_from_producer(RuntimeError("producer failed"))
+                    dumper._worker.join(timeout=5.0)
+                else:
+                    dumper.close(raise_on_error=False, drain=False)
+                    dumper._worker.join(timeout=5.0)
+                self.assertFalse(dumper._worker.is_alive())
+            self.assertEqual(wait_args, [((), {})])
+            dumper.close(raise_on_error=False, drain=False)
+
+        for mode in ("normal_drain", "producer_failure", "cancel_close"):
+            with self.subTest(mode=mode):
+                _run_case(mode)
+
+    def test_event_driven_cancel_wakes_blocked_producer(self):
+        dumper = _init_stub_dumper(
+            object.__new__(DeltaEmbeddingDumper),
+            max_pending_steps=1,
+        )
+        sink_entered = threading.Event()
+        sink_release = threading.Event()
+
+        class _BlockingSink(DeltaChunkSink):
+            def begin_step(self, global_step: int) -> None:
+                del global_step
+
+            def write_chunk(self, chunk: DeltaChunk) -> None:
+                del chunk
+                sink_entered.set()
+                sink_release.wait(timeout=5.0)
+
+            def end_step(self) -> None:
+                pass
+
+            def abort_step(self) -> None:
+                pass
+
+        dumper._sinks = [_BlockingSink()]
+        dumper.start()
+        chunk = DeltaChunk(
+            feature_name="user_id",
+            table_fqn="model.ebc.user_emb",
+            source="model_delta_tracker",
+            key_ids=np.array([1], dtype=np.int64),
+            embeddings=np.ones((1, 2), dtype=np.float32),
+        )
+        dumper._begin_step(1)
+        dumper._enqueue_chunk(1, chunk)
+        dumper._end_step(1)
+        self.assertTrue(sink_entered.wait(timeout=5.0))
+
+        producer_waiting = threading.Event()
+        producer_done = threading.Event()
+        producer_errors: List[BaseException] = []
+        orig_wait = dumper._condition.wait
+
+        def tracking_wait(*args, **kwargs):
+            producer_waiting.set()
+            return orig_wait(*args, **kwargs)
+
+        def blocked_step2():
+            try:
+                dumper._begin_step(2)
+            except BaseException as exc:
+                producer_errors.append(exc)
+            finally:
+                producer_done.set()
+
+        with mock.patch.object(dumper._condition, "wait", side_effect=tracking_wait):
+            t = threading.Thread(target=blocked_step2)
+            t.start()
+            self.assertTrue(producer_waiting.wait(timeout=5.0))
+            with dumper._condition:
+                self.assertFalse(producer_done.is_set())
+
+            dumper.close(raise_on_error=False, drain=False)
+            self.assertTrue(producer_done.wait(timeout=5.0))
+            t.join(timeout=5.0)
+
+        self.assertEqual(len(producer_errors), 1)
+        self.assertIsInstance(producer_errors[0], RuntimeError)
+        self.assertIn("closing or aborted", str(producer_errors[0]))
+        sink_release.set()
+        dumper._worker.join(timeout=5.0)
 
 
 if __name__ == "__main__":

@@ -30,7 +30,6 @@ from tzrec.utils.online_learning.feature_store_util import (
     FEATURE_STORE_EMBEDDING_TYPE_UINT8,
     FEATURE_STORE_WRITE_MODE,
     FeatureStoreUploadError,
-    FeatureStoreUploadSettings,
     FeatureStoreWriter,
 )
 
@@ -391,11 +390,6 @@ class FeatureStoreDeltaSink(DeltaChunkSink):
         self._seen_probe_pks: Set[str] = set()
         self._last_step_rows = 0
         self._last_step_probes: List[Dict[str, Any]] = []
-
-    @property
-    def settings(self) -> FeatureStoreUploadSettings:
-        """Return validated FeatureStore upload settings."""
-        return self._settings
 
     def open_for_training(self) -> None:
         """Run the rank-zero view rendezvous and open the SDK handle on startup.
