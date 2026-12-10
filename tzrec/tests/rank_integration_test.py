@@ -19,7 +19,6 @@ from unittest import mock
 
 import numpy as np
 import torch
-from google.protobuf import text_format
 from pyarrow import dataset as ds
 from torch.distributed.checkpoint import load
 
@@ -29,7 +28,6 @@ from tzrec.datasets.dataset import create_dataloader
 from tzrec.datasets.utils import calc_remaining_intervals
 from tzrec.main import _create_features
 from tzrec.optim.optimizer import has_fbgemm_ftrl
-from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.tests import utils
 from tzrec.utils import checkpoint_util, config_util, dynamicemb_util, rocksdb_util
 from tzrec.utils.test_util import (
@@ -1464,209 +1462,28 @@ class RankIntegrationTest(unittest.TestCase):
         rocksdb_root = os.path.join(self.test_dir, "rocksdb")
         model_dir = os.path.join(self.test_dir, "train")
         delta_dir = os.path.join(self.test_dir, "delta_dump")
-        max_capacity = 16384
-        # Each offloaded table is 8192 rows/rank * (1024 * 4B + 16B RowWiseAdagrad)
-        # ~= 32.1 MiB built-in DDR (~24.1 MiB HYBRID at cache_load_factor=0.25).
-        # Capping remaining DDR at 20 MiB/rank (< 24.1 MiB) guarantees MILP
-        # offloads all four tables to RocksDB on any GPU topology while still
-        # leaving ~19 MiB/rank for host DDR row caches.
-        config = EasyRecConfig()
-        text_format.Parse(
-            f"""
-            train_input_path: ""
-            eval_input_path: ""
-            model_dir: "{model_dir}"
-            train_config {{
-                sparse_optimizer {{
-                    adagrad_optimizer {{
-                        lr: 0.01
-                        initial_accumulator_value: 0.1
-                    }}
-                    constant_learning_rate {{}}
-                }}
-                dense_optimizer {{
-                    adam_optimizer {{
-                        lr: 0.001
-                    }}
-                    constant_learning_rate {{}}
-                }}
-                num_steps: 40
-                save_checkpoints_steps: 20
-                log_step_count_steps: 10
-                rocksdb_config {{
-                    root_dir: "{rocksdb_root}"
-                    sst_block_size_bytes: 2048
-                    block_align: true
-                    num_db_shards_per_rank: 2
-                    background_io_base_rate_per_rank_mib_per_sec: 64
-                    background_io_max_rate_per_rank_mib_per_sec: 256
-                    async_writeback: true
-                    score_cache_bytes_per_rank: 4194304
-                    score_cache_bucket_capacity: 4
-                    write_buffer_bytes_per_rank: 33554432
-                    block_cache_data_bytes_per_rank: 16777216
-                    enable_row_cache: true
-                    row_cache_admit_prob: 0.5
-                }}
-                delta_embedding_dump_config {{
-                    paired_dump_interval_steps: 4
-                    output_dir: "{delta_dir}"
-                    dump_evicted_tombstones: true
-                }}
-            }}
-            eval_config {{}}
-            data_config {{
-                batch_size: 512
-                dataset_type: ParquetDataset
-                fg_mode: FG_NONE
-                label_fields: "clk"
-                num_workers: 2
-            }}
-            feature_configs {{
-                id_feature {{
-                    feature_name: "user_id"
-                    expression: "user:user_id"
-                    embedding_dim: 1024
-                    dynamicemb {{
-                        max_capacity: {max_capacity}
-                        cache_load_factor: 0.25
-                        score_strategy: "STEP"
-                        init_capacity_per_rank: 4096
-                        initializer_args {{
-                            mode: "NORMAL"
-                            std_dev: 0.05
-                        }}
-                    }}
-                }}
-            }}
-            feature_configs {{
-                id_feature {{
-                    feature_name: "item_id"
-                    expression: "item:item_id"
-                    num_buckets: 4096
-                    embedding_dim: 16
-                }}
-            }}
-            feature_configs {{
-                id_feature {{
-                    feature_name: "id_mem"
-                    expression: "user:id_mem"
-                    embedding_dim: 16
-                    dynamicemb {{
-                        max_capacity: 4096
-                        score_strategy: "NO_EVICTION"
-                        init_capacity_per_rank: 2048
-                        initializer_args {{
-                            mode: "NORMAL"
-                            std_dev: 0.05
-                        }}
-                    }}
-                }}
-            }}
-            feature_configs {{
-                id_feature {{
-                    feature_name: "id_lfu"
-                    expression: "item:id_lfu"
-                    embedding_dim: 1024
-                    dynamicemb {{
-                        max_capacity: {max_capacity}
-                        cache_load_factor: 0.25
-                        score_strategy: "LFU"
-                        init_capacity_per_rank: 4096
-                        initializer_args {{
-                            mode: "NORMAL"
-                            std_dev: 0.05
-                        }}
-                    }}
-                }}
-            }}
-            feature_configs {{
-                id_feature {{
-                    feature_name: "id_ts"
-                    expression: "user:id_ts"
-                    embedding_dim: 1024
-                    dynamicemb {{
-                        max_capacity: {max_capacity}
-                        cache_load_factor: 0.25
-                        score_strategy: "TIMESTAMP"
-                        init_capacity_per_rank: 4096
-                        frequency_admission_strategy {{
-                            threshold: 2
-                        }}
-                        initializer_args {{
-                            mode: "NORMAL"
-                            std_dev: 0.05
-                        }}
-                    }}
-                }}
-            }}
-            feature_configs {{
-                sequence_id_feature {{
-                    feature_name: "seq_id"
-                    expression: "user:seq_id"
-                    sequence_length: 4
-                    sequence_delim: "|"
-                    embedding_dim: 1024
-                    dynamicemb {{
-                        max_capacity: {max_capacity}
-                        cache_load_factor: 0.25
-                        score_strategy: "STEP"
-                        init_capacity_per_rank: 4096
-                        initializer_args {{
-                            mode: "NORMAL"
-                            std_dev: 0.05
-                        }}
-                    }}
-                }}
-            }}
-            feature_configs {{
-                raw_feature {{
-                    feature_name: "raw_1"
-                    expression: "item:raw_1"
-                }}
-            }}
-            model_config {{
-                feature_groups {{
-                    group_name: "deep"
-                    feature_names: "user_id"
-                    feature_names: "item_id"
-                    feature_names: "id_mem"
-                    feature_names: "id_ts"
-                    feature_names: "raw_1"
-                    group_type: DEEP
-                }}
-                feature_groups {{
-                    group_name: "seq"
-                    feature_names: "id_lfu"
-                    feature_names: "seq_id"
-                    group_type: SEQUENCE
-                }}
-                multi_tower_din {{
-                    towers {{
-                        input: "deep"
-                        mlp {{
-                            hidden_units: [128, 64]
-                        }}
-                    }}
-                    din_towers {{
-                        input: "seq"
-                        attn_mlp {{
-                            hidden_units: [64, 32]
-                        }}
-                    }}
-                    final {{
-                        hidden_units: [32]
-                    }}
-                }}
-                metrics {{
-                    auc {{}}
-                }}
-                losses {{
-                    binary_cross_entropy {{}}
-                }}
-            }}
-            """,
-            config,
+        config = config_util.load_pipeline_config(
+            "tzrec/tests/configs/multi_tower_din_dynamicemb_rocksdb_mock.config"
+        )
+        config.model_dir = model_dir
+        config.train_config.rocksdb_config.root_dir = rocksdb_root
+        config.train_config.delta_embedding_dump_config.output_dir = delta_dir
+
+        max_capacities = {
+            feat_cfg.id_feature.feature_name: (
+                feat_cfg.id_feature.dynamicemb.max_capacity
+            )
+            for feat_cfg in config.feature_configs
+            if feat_cfg.WhichOneof("feature") == "id_feature"
+        }
+        max_capacities.update(
+            {
+                feat_cfg.sequence_id_feature.feature_name: (
+                    feat_cfg.sequence_id_feature.dynamicemb.max_capacity
+                )
+                for feat_cfg in config.feature_configs
+                if feat_cfg.WhichOneof("feature") == "sequence_id_feature"
+            }
         )
 
         features = _create_features(list(config.feature_configs), config.data_config)
@@ -1677,7 +1494,7 @@ class RankIntegrationTest(unittest.TestCase):
         for feat_name in rocksdb_features:
             # Exceed max_capacity so training spills GPU cache to RocksDB,
             # reads back on misses, and triggers maybe_evict_records().
-            inputs[feat_name].num_ids = 3 * max_capacity
+            inputs[feat_name].num_ids = 3 * max_capacities[feat_name]
         config.train_input_path, _ = utils.create_mock_data(
             os.path.join(self.test_dir, "train_data"),
             inputs,
@@ -1696,6 +1513,11 @@ class RankIntegrationTest(unittest.TestCase):
         config_path = os.path.join(self.test_dir, "pipeline.config")
         config_util.save_message(config, config_path)
 
+        # Each offloaded table is 8192 rows/rank * (1024 * 4B + 16B RowWiseAdagrad)
+        # ~= 32.1 MiB built-in DDR (~24.1 MiB HYBRID at cache_load_factor=0.25).
+        # Capping remaining DDR at 20 MiB/rank (< 24.1 MiB) guarantees MILP
+        # offloads all four tables to RocksDB on any GPU topology while still
+        # leaving ~19 MiB/rank for host DDR row caches.
         shared = rocksdb_util.shared_storage(nproc, config.train_config.rocksdb_config)
         host_limit_bytes = nproc * (shared.ddr + (20 << 20))
         env_str = f"HOST_MEMORY_LIMIT_BYTES={host_limit_bytes}"
@@ -1806,12 +1628,12 @@ class RankIntegrationTest(unittest.TestCase):
                 arrays.close()
 
         # Verify RocksDB capacity eviction bounded persisted rows below total
-        # injected unique keys (3 * max_capacity = 49152).
+        # injected unique keys (3 * max_capacity).
         for feat_name in ("user_id", "id_lfu", "seq_id"):
             self.assertGreater(len(exported_tables[f"{feat_name}_emb"]), 0)
             self.assertLess(
                 len(exported_tables[f"{feat_name}_emb"]),
-                2 * max_capacity,
+                2 * max_capacities[feat_name],
             )
 
         predict_export_path = os.path.join(self.test_dir, "predict_export")
