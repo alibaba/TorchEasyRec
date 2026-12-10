@@ -141,6 +141,42 @@ class SharedOdpsSessionTest(unittest.TestCase):
         self.client.get_read_session.assert_not_called()
         self.client.create_read_session.assert_not_called()
 
+    def test_manifest_partition_subset(self):
+        table = "odps://project/tables/table"
+        merged = f"{table}/dt=empty&dt=full"
+        extra = f"{table}/dt=extra"
+        self.path = ",".join([merged, extra])
+        owner = self.create_and_publish().session_manifest()["sessions"]
+        entries = {
+            entry["partitions"][0]: entry
+            for manifest_entries in owner.values()
+            for entry in manifest_entries
+        }
+        paths = f"{table}/dt=extra&dt=empty"
+        self.client.get_read_session.reset_mock()
+        reader = self.reader(paths, session_manifest=str(self.manifest))
+        self.assertEqual(
+            list(reader.session_manifest()["sessions"].items()),
+            [(paths, [entries["dt=extra"], entries["dt=empty"]])],
+        )
+        self.assertEqual(
+            [c.args[0].session_id for c in self.client.get_read_session.call_args_list],
+            [entries["dt=extra"]["id"], entries["dt=empty"]["id"]],
+        )
+        with self.assertRaisesRegex(ValueError, "missing partition dt=missing"):
+            self.reader(f"{table}/dt=missing", session_manifest=str(self.manifest))
+
+    def test_manifest_partition_ambiguous(self):
+        self.create_and_publish()
+        manifest = json.loads(self.manifest.read_text())
+        duplicate = dict(manifest["sessions"][self.path][0])
+        manifest["sessions"]["odps://project/tables/table/dt=dup"] = [duplicate]
+        self.manifest.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(
+            ValueError, "multiple sessions for partition dt=empty"
+        ):
+            self.reader(session_manifest=str(self.manifest))
+
     def test_invalid_manifest(self):
         self.create_and_publish()
         manifest = json.loads(self.manifest.read_text())
@@ -156,9 +192,9 @@ class SharedOdpsSessionTest(unittest.TestCase):
                 lambda m: m["sessions"].__setitem__(
                     "odps://project/tables/other", m["sessions"].pop(self.path)
                 ),
-                "input paths",
+                "missing partition",
             ),
-            ("count", lambda m: m["sessions"][self.path].pop(), "must have 2"),
+            ("count", lambda m: m["sessions"][self.path].pop(), "missing partition"),
             (
                 "id",
                 lambda m: m["sessions"][self.path][0].__setitem__("id", 123),
@@ -170,11 +206,6 @@ class SharedOdpsSessionTest(unittest.TestCase):
                     "id", m["sessions"][self.path][0]["id"]
                 ),
                 "Duplicate ODPS session",
-            ),
-            (
-                "partitions",
-                lambda m: m["sessions"][self.path].reverse(),
-                "partition mismatch",
             ),
         ]
         for name, mutate, error in cases:

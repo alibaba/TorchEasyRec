@@ -108,7 +108,7 @@ ODPS keeper ready: /mnt/data/odps-sessions/xxx.json
 export TZREC_ODPS_TRAIN_SESSION_MANIFEST=/mnt/data/odps-sessions/xxx.json
 ```
 
-Keeper 的 `--train_input_path` 用逗号列出每个分区的完整路径，例如 `odps://p/tables/t/date=20250101,odps://p/tables/t/date=20250102`。每个训练任务都指向同一份 Manifest，训练任务的 `--train_input_path` 可选其中一天或多天。tzrec 按训练输入的顺序使用对应的原 Session ID，遇到未收录的路径会报错。路径按完整字符串匹配，全表路径或用 `&` 合并的路径不能用来单独选择其中一天。
+Keeper 的 `--train_input_path` 可以逗号列出每个分区的完整路径，例如 `odps://p/tables/t/date=20250101,odps://p/tables/t/date=20250102`，也可以用 `&` 合并多个分区，例如 `odps://p/tables/t/date=20250101&date=20250102`。每个训练任务都指向同一份 Manifest，训练任务的 `--train_input_path` 可以选择其中一天或多天。开启 `is_orderby_partition` 时，tzrec 按训练输入中分区的顺序，从 Manifest 记录的所有路径中查找对应的单分区 Session；遇到未收录的分区，或同一分区对应多个 Session，会直接报错。未开启 `is_orderby_partition` 或使用无分区的全表路径时，训练路径必须与 Manifest 中的路径完全一致。
 
 不同训练任务使用各自的 `--model_dir`。
 
@@ -116,7 +116,7 @@ Keeper 的 `--train_input_path` 用逗号列出每个分区的完整路径，例
 
 #### 恢复 Keeper
 
-如果 Keeper 意外退出且 Session 尚未过期，可以使用原 Manifest 恢复。恢复时需要提供创建时的完整输入路径集合；创建时若通过 `--train_input_path` 覆盖了配置，恢复时也传入相同的路径：
+如果 Keeper 意外退出且 Session 尚未过期，可以使用原 Manifest 恢复，恢复时需要提供创建时的完整输入路径集合；创建时若通过 `--train_input_path` 覆盖了配置，恢复时也传入相同的路径：
 
 ```bash
 python -u -m tzrec.tools.keep_odps_sessions \

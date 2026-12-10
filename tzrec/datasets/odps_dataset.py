@@ -845,6 +845,47 @@ class OdpsReader(BaseReader):
             return [[p] for p in partitions]
         return [partitions]
 
+    def _resolve_manifest_entries(
+        self, input_path: str, pinned: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Resolve the pinned session entries for one input path."""
+        project, table_name, partitions, schema = _parse_table_path(input_path)
+        if not self._is_orderby_partition or partitions is None:
+            entries = pinned.get(input_path)
+            if not isinstance(entries, list):
+                raise ValueError(
+                    f"ODPS session manifest is missing input paths: {input_path}"
+                )
+            return entries
+        candidates: Dict[str, List[Dict[str, Any]]] = {}
+        for manifest_path, entries in pinned.items():
+            m_project, m_table_name, _, m_schema = _parse_table_path(manifest_path)
+            if (m_project, m_schema, m_table_name) != (project, schema, table_name):
+                continue
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                entry_partitions = (
+                    entry.get("partitions") if isinstance(entry, dict) else None
+                )
+                if isinstance(entry_partitions, list) and len(entry_partitions) == 1:
+                    candidates.setdefault(entry_partitions[0], []).append(entry)
+        resolved = []
+        for group in self._partition_groups(input_path):
+            matches = candidates.get(group[0], [])
+            if not matches:
+                raise ValueError(
+                    f"ODPS session manifest is missing partition {group[0]} "
+                    f"for {input_path}"
+                )
+            if len(matches) > 1:
+                raise ValueError(
+                    f"ODPS session manifest has multiple sessions for partition "
+                    f"{group[0]} in {input_path}"
+                )
+            resolved.append(matches[0])
+        return resolved
+
     def _load_session_manifest(self, path: str) -> Dict[str, List[Tuple[str, int]]]:
         """Validate a versioned manifest and check the requested sessions."""
         with open(path, encoding="utf-8") as f:
@@ -863,15 +904,10 @@ class OdpsReader(BaseReader):
         paths = self._input_path.split(",")
         if not isinstance(pinned, dict):
             raise ValueError("ODPS session manifest has incorrect input paths")
-        missing = set(paths).difference(pinned)
-        if missing:
-            raise ValueError(
-                f"ODPS session manifest is missing input paths: {sorted(missing)}"
-            )
         seen = set()
         ids_by_path: Dict[str, List[str]] = {}
         for p in paths:
-            entries = pinned[p]
+            entries = self._resolve_manifest_entries(p, pinned)
             groups = self._partition_groups(p)
             if not isinstance(entries, list) or len(entries) != len(groups):
                 raise ValueError(
