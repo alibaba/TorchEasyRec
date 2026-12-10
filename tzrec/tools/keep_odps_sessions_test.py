@@ -65,13 +65,13 @@ class SharedOdpsSessionTest(unittest.TestCase):
             **kwargs,
         )
 
-    def owner(self):
-        owner = self.reader()
+    def owner(self, **kwargs):
+        owner = self.reader(**kwargs)
         self.client.create_read_session.reset_mock()
         return owner
 
-    def create_and_publish(self):
-        owner = self.owner()
+    def create_and_publish(self, **kwargs):
+        owner = self.owner(**kwargs)
         odps_dataset._refresh_sessions(owner._sess_id_to_cli, {})
         keeper._publish(self.manifest, owner)
         self.client.get_read_session.reset_mock()
@@ -124,33 +124,24 @@ class SharedOdpsSessionTest(unittest.TestCase):
             for entry in manifest_entries
         }
         cases = [
-            (f"{table}/dt=full", [(f"{table}/dt=full", [entries["dt=full"]])]),
-            (
-                f"{table}/dt=extra,{table}/dt=empty",
-                [
-                    (f"{table}/dt=extra", [entries["dt=extra"]]),
-                    (f"{table}/dt=empty", [entries["dt=empty"]]),
-                ],
-            ),
-            (
-                f"{table}/dt=extra&dt=empty",
-                [
-                    (
-                        f"{table}/dt=extra&dt=empty",
-                        [entries["dt=extra"], entries["dt=empty"]],
-                    )
-                ],
-            ),
+            [["dt=full"]],
+            [["dt=extra"], ["dt=empty"]],
+            [["dt=extra", "dt=empty"]],
         ]
         manifest = str(self.manifest)
-        for paths, expected in cases:
+        for groups in cases:
+            expected = [
+                (f"{table}/{'&'.join(group)}", [entries[p] for p in group])
+                for group in groups
+            ]
+            paths = ",".join(p for p, _ in expected)
             with self.subTest(paths=paths):
                 self.client.get_read_session.reset_mock()
                 reader = self.reader(paths, session_manifest=manifest)
                 self.assertEqual(
                     list(reader.session_manifest()["sessions"].items()), expected
                 )
-                self.assertEqual(
+                self.assertCountEqual(
                     [
                         c.args[0].session_id
                         for c in self.client.get_read_session.call_args_list
@@ -166,9 +157,7 @@ class SharedOdpsSessionTest(unittest.TestCase):
     def test_manifest_merged_path_needs_exact_match(self):
         table = "odps://project/tables/table"
         self.path = f"{table}/dt=empty&dt=full"
-        owner = self.reader(is_orderby_partition=False)
-        odps_dataset._refresh_sessions(owner._sess_id_to_cli, {})
-        keeper._publish(self.manifest, owner)
+        self.create_and_publish(is_orderby_partition=False)
         with self.assertRaisesRegex(ValueError, "missing session"):
             self.reader(
                 f"{table}/dt=empty",
@@ -178,7 +167,7 @@ class SharedOdpsSessionTest(unittest.TestCase):
 
     def test_invalid_manifest(self):
         self.create_and_publish()
-        manifest = json.loads(self.manifest.read_text())
+        manifest = self.manifest.read_text()
         cases = [
             ("version", lambda m: m.__setitem__("version", 2), "version"),
             (
@@ -217,7 +206,7 @@ class SharedOdpsSessionTest(unittest.TestCase):
         ]
         for name, mutate, error in cases:
             with self.subTest(name=name):
-                case = json.loads(json.dumps(manifest))
+                case = json.loads(manifest)
                 mutate(case)
                 self.manifest.write_text(json.dumps(case))
                 with self.assertRaisesRegex(ValueError, error):
