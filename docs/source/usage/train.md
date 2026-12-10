@@ -225,6 +225,12 @@ export STORAGE_RESERVE_PERCENT=0.5
 export HOST_MEMORY_RESERVE_PERCENT=0.15
 ```
 
+如需在无 cgroup 限制的宿主机上显式限定规划可见的单机主机内存上限，也可设置 `HOST_MEMORY_LIMIT_BYTES`（单位为字节，必须为正整数，与物理/容器内存上限取较小值后再按 `HOST_MEMORY_RESERVE_PERCENT` 和单机 rank 数分配）：
+
+```bash
+export HOST_MEMORY_LIMIT_BYTES=137438953472
+```
+
 ### MILP 分片规划
 
 默认仍使用 DP 规划。设置 `TZREC_PLANNER=milp` 可启用 MILP，同时选择每张表的分片候选和各 shard 的 rank，约束各 rank 的 HBM 用量及各 node 的 DDR、SSD 总用量，并优化最慢 rank 的预计耗时。

@@ -10,6 +10,7 @@
 # limitations under the License.
 
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -18,6 +19,7 @@ from unittest import mock
 
 import numpy as np
 import torch
+from google.protobuf import text_format
 from pyarrow import dataset as ds
 from torch.distributed.checkpoint import load
 
@@ -27,8 +29,9 @@ from tzrec.datasets.dataset import create_dataloader
 from tzrec.datasets.utils import calc_remaining_intervals
 from tzrec.main import _create_features
 from tzrec.optim.optimizer import has_fbgemm_ftrl
+from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.tests import utils
-from tzrec.utils import checkpoint_util, config_util, dynamicemb_util
+from tzrec.utils import checkpoint_util, config_util, dynamicemb_util, rocksdb_util
 from tzrec.utils.test_util import (
     ci_resources,
     cutlass_hstu_unavailable,
@@ -38,6 +41,7 @@ from tzrec.utils.test_util import (
     make_test_dir,
     mark_ci_scope,
     torch_fx_tool_unavailable,
+    tzrec_ext_unavailable,
 )
 
 # Full dtype matrix only in nightly; per-PR runs a fast subset.
@@ -1447,6 +1451,416 @@ class RankIntegrationTest(unittest.TestCase):
                 os.path.join(self.test_dir, "pipeline.config"), self.test_dir
             )
         self.assertTrue(self.success)
+
+    @unittest.skipIf(
+        gpu_unavailable[0]
+        or not dynamicemb_util.has_dynamicemb
+        or tzrec_ext_unavailable[0],
+        "GPU, dynamicemb, or tzrec_ext not available.",
+    )
+    @mark_ci_scope("gpu")
+    def test_multi_tower_din_with_dynamicemb_rocksdb(self):
+        nproc = utils._get_nproc_per_node()
+        rocksdb_root = os.path.join(self.test_dir, "rocksdb")
+        model_dir = os.path.join(self.test_dir, "train")
+        delta_dir = os.path.join(self.test_dir, "delta_dump")
+        max_capacity = 16384
+        # Each offloaded table is 8192 rows/rank * (1024 * 4B + 16B RowWiseAdagrad)
+        # ~= 32.1 MiB built-in DDR (~24.1 MiB HYBRID at cache_load_factor=0.25).
+        # Capping remaining DDR at 20 MiB/rank (< 24.1 MiB) guarantees MILP
+        # offloads all four tables to RocksDB on any GPU topology while still
+        # leaving ~19 MiB/rank for host DDR row caches.
+        config = EasyRecConfig()
+        text_format.Parse(
+            f"""
+            train_input_path: ""
+            eval_input_path: ""
+            model_dir: "{model_dir}"
+            train_config {{
+                sparse_optimizer {{
+                    adagrad_optimizer {{
+                        lr: 0.01
+                        initial_accumulator_value: 0.1
+                    }}
+                    constant_learning_rate {{}}
+                }}
+                dense_optimizer {{
+                    adam_optimizer {{
+                        lr: 0.001
+                    }}
+                    constant_learning_rate {{}}
+                }}
+                num_steps: 40
+                save_checkpoints_steps: 20
+                log_step_count_steps: 10
+                rocksdb_config {{
+                    root_dir: "{rocksdb_root}"
+                    sst_block_size_bytes: 2048
+                    block_align: true
+                    num_db_shards_per_rank: 2
+                    background_io_base_rate_per_rank_mib_per_sec: 64
+                    background_io_max_rate_per_rank_mib_per_sec: 256
+                    async_writeback: true
+                    score_cache_bytes_per_rank: 4194304
+                    score_cache_bucket_capacity: 4
+                    write_buffer_bytes_per_rank: 33554432
+                    block_cache_data_bytes_per_rank: 16777216
+                    enable_row_cache: true
+                    row_cache_admit_prob: 0.5
+                }}
+                delta_embedding_dump_config {{
+                    paired_dump_interval_steps: 4
+                    output_dir: "{delta_dir}"
+                    dump_evicted_tombstones: true
+                }}
+            }}
+            eval_config {{}}
+            data_config {{
+                batch_size: 512
+                dataset_type: ParquetDataset
+                fg_mode: FG_NONE
+                label_fields: "clk"
+                num_workers: 2
+            }}
+            feature_configs {{
+                id_feature {{
+                    feature_name: "user_id"
+                    expression: "user:user_id"
+                    embedding_dim: 1024
+                    dynamicemb {{
+                        max_capacity: {max_capacity}
+                        cache_load_factor: 0.25
+                        score_strategy: "STEP"
+                        init_capacity_per_rank: 4096
+                        initializer_args {{
+                            mode: "NORMAL"
+                            std_dev: 0.05
+                        }}
+                    }}
+                }}
+            }}
+            feature_configs {{
+                id_feature {{
+                    feature_name: "item_id"
+                    expression: "item:item_id"
+                    num_buckets: 4096
+                    embedding_dim: 16
+                }}
+            }}
+            feature_configs {{
+                id_feature {{
+                    feature_name: "id_mem"
+                    expression: "user:id_mem"
+                    embedding_dim: 16
+                    dynamicemb {{
+                        max_capacity: 4096
+                        score_strategy: "NO_EVICTION"
+                        init_capacity_per_rank: 2048
+                        initializer_args {{
+                            mode: "NORMAL"
+                            std_dev: 0.05
+                        }}
+                    }}
+                }}
+            }}
+            feature_configs {{
+                id_feature {{
+                    feature_name: "id_lfu"
+                    expression: "item:id_lfu"
+                    embedding_dim: 1024
+                    dynamicemb {{
+                        max_capacity: {max_capacity}
+                        cache_load_factor: 0.25
+                        score_strategy: "LFU"
+                        init_capacity_per_rank: 4096
+                        initializer_args {{
+                            mode: "NORMAL"
+                            std_dev: 0.05
+                        }}
+                    }}
+                }}
+            }}
+            feature_configs {{
+                id_feature {{
+                    feature_name: "id_ts"
+                    expression: "user:id_ts"
+                    embedding_dim: 1024
+                    dynamicemb {{
+                        max_capacity: {max_capacity}
+                        cache_load_factor: 0.25
+                        score_strategy: "TIMESTAMP"
+                        init_capacity_per_rank: 4096
+                        frequency_admission_strategy {{
+                            threshold: 2
+                        }}
+                        initializer_args {{
+                            mode: "NORMAL"
+                            std_dev: 0.05
+                        }}
+                    }}
+                }}
+            }}
+            feature_configs {{
+                sequence_id_feature {{
+                    feature_name: "seq_id"
+                    expression: "user:seq_id"
+                    sequence_length: 4
+                    sequence_delim: "|"
+                    embedding_dim: 1024
+                    dynamicemb {{
+                        max_capacity: {max_capacity}
+                        cache_load_factor: 0.25
+                        score_strategy: "STEP"
+                        init_capacity_per_rank: 4096
+                        initializer_args {{
+                            mode: "NORMAL"
+                            std_dev: 0.05
+                        }}
+                    }}
+                }}
+            }}
+            feature_configs {{
+                raw_feature {{
+                    feature_name: "raw_1"
+                    expression: "item:raw_1"
+                }}
+            }}
+            model_config {{
+                feature_groups {{
+                    group_name: "deep"
+                    feature_names: "user_id"
+                    feature_names: "item_id"
+                    feature_names: "id_mem"
+                    feature_names: "id_ts"
+                    feature_names: "raw_1"
+                    group_type: DEEP
+                }}
+                feature_groups {{
+                    group_name: "seq"
+                    feature_names: "id_lfu"
+                    feature_names: "seq_id"
+                    group_type: SEQUENCE
+                }}
+                multi_tower_din {{
+                    towers {{
+                        input: "deep"
+                        mlp {{
+                            hidden_units: [128, 64]
+                        }}
+                    }}
+                    din_towers {{
+                        input: "seq"
+                        attn_mlp {{
+                            hidden_units: [64, 32]
+                        }}
+                    }}
+                    final {{
+                        hidden_units: [32]
+                    }}
+                }}
+                metrics {{
+                    auc {{}}
+                }}
+                losses {{
+                    binary_cross_entropy {{}}
+                }}
+            }}
+            """,
+            config,
+        )
+
+        features = _create_features(list(config.feature_configs), config.data_config)
+        inputs = utils.build_mock_input_fg_encoded(
+            features, user_id="user_id", item_id="item_id"
+        )
+        rocksdb_features = ("user_id", "id_lfu", "id_ts", "seq_id")
+        for feat_name in rocksdb_features:
+            # Exceed max_capacity so training spills GPU cache to RocksDB,
+            # reads back on misses, and triggers maybe_evict_records().
+            inputs[feat_name].num_ids = 3 * max_capacity
+        config.train_input_path, _ = utils.create_mock_data(
+            os.path.join(self.test_dir, "train_data"),
+            inputs,
+            list(config.data_config.label_fields),
+            num_rows=65536,
+            num_parts=nproc * 2,
+        )
+        config.eval_input_path, _ = utils.create_mock_data(
+            os.path.join(self.test_dir, "eval_data"),
+            inputs,
+            list(config.data_config.label_fields),
+            num_rows=4096,
+            num_parts=nproc * 2,
+            unique_id="item_id",
+        )
+        config_path = os.path.join(self.test_dir, "pipeline.config")
+        config_util.save_message(config, config_path)
+
+        shared = rocksdb_util.shared_storage(nproc, config.train_config.rocksdb_config)
+        host_limit_bytes = nproc * (shared.ddr + (20 << 20))
+        env_str = f"HOST_MEMORY_LIMIT_BYTES={host_limit_bytes}"
+        run_id = hashlib.sha1(os.path.realpath(model_dir).encode()).hexdigest()[:12]
+
+        def assert_working_dbs_cleaned(stage: str) -> None:
+            for rank in range(nproc):
+                rank_dir = os.path.join(rocksdb_root, run_id, f"rank_{rank}")
+                self.assertTrue(os.path.isdir(rank_dir), f"{stage}: missing {rank_dir}")
+                self.assertEqual(
+                    os.listdir(rank_dir),
+                    [],
+                    f"{stage}: leaked working DB dirs under {rank_dir}",
+                )
+
+        self.assertTrue(
+            utils.test_train_eval(config_path, self.test_dir, env_str=env_str)
+        )
+        with open(os.path.join(self.test_dir, "log_train_eval.txt")) as f:
+            train_log = f.read()
+        offload_lines = [
+            line
+            for line in train_log.splitlines()
+            if "dynamicemb tables offloaded to RocksDB" in line
+        ]
+        self.assertTrue(offload_lines, "expected RocksDB offload log line")
+        offload_line = offload_lines[-1]
+        for feat_name in rocksdb_features:
+            self.assertIn(f"{feat_name}_emb", offload_line)
+        self.assertNotIn("id_mem_emb", offload_line)
+        self.assertIn("row_cache=", offload_line)
+        assert_working_dbs_cleaned("train")
+
+        config.train_config.num_steps = 60
+        config_util.save_message(config, config_path)
+        self.assertTrue(
+            utils.test_train_eval(
+                config_path,
+                self.test_dir,
+                args_str="--continue_train",
+                env_str=env_str,
+            )
+        )
+        checkpoint_path, steps = checkpoint_util.latest_checkpoint(model_dir)
+        assert checkpoint_path is not None
+        self.assertEqual(steps, 59)
+        assert_working_dbs_cleaned("continue_train")
+
+        self.assertTrue(utils.test_eval(config_path, self.test_dir, env_str=env_str))
+        self.assertTrue(os.path.exists(os.path.join(model_dir, "eval_result.txt")))
+        assert_working_dbs_cleaned("eval")
+
+        predict_input_path = os.path.join(self.test_dir, r"eval_data/\*.parquet")
+        predict_ckpt_path = os.path.join(self.test_dir, "predict_ckpt_result")
+        self.assertTrue(
+            utils.test_predict_checkpoint(
+                config_path,
+                predict_input_path=predict_input_path,
+                predict_output_path=predict_ckpt_path,
+                reserved_columns="item_id,clk",
+                output_columns="probs",
+                test_dir=self.test_dir,
+                env_str=env_str,
+            )
+        )
+        assert_working_dbs_cleaned("predict_checkpoint")
+
+        self.assertTrue(utils.test_export(config_path, self.test_dir, env_str=env_str))
+        assert_working_dbs_cleaned("export")
+
+        export_dir = os.path.join(self.test_dir, "export")
+        sparse_dir = os.path.join(export_dir, "sparse")
+        with open(os.path.join(sparse_dir, "sparse_embedding.json")) as f:
+            metadata = json.load(f)
+        dynamic_tables = {
+            name.rsplit(".", 1)[-1]: info
+            for name, info in metadata.items()
+            if info["is_dynamic"]
+        }
+        self.assertEqual(
+            set(dynamic_tables),
+            {f"{name}_emb" for name in (*rocksdb_features, "id_mem")},
+        )
+        key_files = glob.glob(
+            os.path.join(checkpoint_path, "dynamicemb", "*", "*_emb_keys.rank_*")
+        )
+        checkpoint_rows = sum(os.path.getsize(path) // 8 for path in key_files)
+        self.assertEqual(
+            sum(info["shape"][0] for info in dynamic_tables.values()), checkpoint_rows
+        )
+
+        exported_tables = {}
+        dynamic_npz_files = sorted(
+            glob.glob(os.path.join(sparse_dir, "sparse_dynamic_embedding-*.npz"))
+        )
+        part_arrays = [np.load(p) for p in dynamic_npz_files]
+        try:
+            for emb_name, info in dynamic_tables.items():
+                keys = np.concatenate(
+                    [arrays[info["key_name"]] for arrays in part_arrays], axis=0
+                )
+                values = np.concatenate(
+                    [arrays[info["value_name"]] for arrays in part_arrays], axis=0
+                )
+                exported_tables[emb_name] = dict(zip(keys.tolist(), values))
+        finally:
+            for arrays in part_arrays:
+                arrays.close()
+
+        # Verify RocksDB capacity eviction bounded persisted rows below total
+        # injected unique keys (3 * max_capacity = 49152).
+        for feat_name in ("user_id", "id_lfu", "seq_id"):
+            self.assertGreater(len(exported_tables[f"{feat_name}_emb"]), 0)
+            self.assertLess(
+                len(exported_tables[f"{feat_name}_emb"]),
+                2 * max_capacity,
+            )
+
+        predict_export_path = os.path.join(self.test_dir, "predict_export")
+        self.assertTrue(
+            utils.test_predict(
+                scripted_model_path=export_dir,
+                predict_input_path=predict_input_path,
+                predict_output_path=predict_export_path,
+                reserved_columns="item_id,clk",
+                output_columns="probs",
+                test_dir=self.test_dir,
+            )
+        )
+        df_ckpt = (
+            ds.dataset(predict_ckpt_path, format="parquet")
+            .to_table()
+            .to_pandas()
+            .sort_values(by=["item_id"], ignore_index=True)
+        )
+        df_export = (
+            ds.dataset(predict_export_path, format="parquet")
+            .to_table()
+            .to_pandas()
+            .sort_values(by=["item_id"], ignore_index=True)
+        )
+        self.assertTrue(dfs_are_close(df_export, df_ckpt, 1e-5))
+
+        delta_files = glob.glob(os.path.join(delta_dir, "step_*", "*.parquet"))
+        self.assertTrue(delta_files, "expected delta dump parquet shards")
+        delta_df = ds.dataset(delta_files, format="parquet").to_table().to_pandas()
+        rocksdb_emb_names = {f"{name}_emb" for name in rocksdb_features}
+        delta_df["emb_name"] = delta_df["table_fqn"].str.rsplit(".", n=1).str[-1]
+        rocksdb_delta = delta_df[delta_df["emb_name"].isin(rocksdb_emb_names)]
+        self.assertIn("model_delta_tracker", set(rocksdb_delta["source"]))
+        self.assertIn("dynamicemb_evicted", set(rocksdb_delta["source"]))
+        latest_delta = rocksdb_delta.sort_values(by=["global_step"]).drop_duplicates(
+            subset=["emb_name", "key_id"], keep="last"
+        )
+        for row in latest_delta.itertuples(index=False):
+            vec = np.asarray(row.embedding, dtype=np.float32)
+            table = exported_tables[row.emb_name]
+            if row.source == "dynamicemb_evicted":
+                np.testing.assert_array_equal(vec, np.zeros_like(vec))
+                self.assertNotIn(int(row.key_id), table)
+            else:
+                self.assertIn(int(row.key_id), table)
+                np.testing.assert_allclose(vec, table[int(row.key_id)], atol=1e-6)
+
+        self.success = True
 
     @unittest.skipIf(
         gpu_unavailable[0] or not trt_utils.has_tensorrt, "tensorrt not available."
