@@ -1464,12 +1464,14 @@ class RankIntegrationTest(unittest.TestCase):
         nproc = utils._get_nproc_per_node()
         rocksdb_features = ("user_id", "id_lfu", "id_ts", "seq_id")
         # Leave 1 MiB/rank above RocksDB shared buffers (< 1.5 MiB single-table
-        # eval HYBRID DDR) so MILP offloads all four tables with row caches.
+        # eval HYBRID DDR) after the default 20% HOST_MEMORY_RESERVE_PERCENT so
+        # MILP offloads all four tables with row caches.
         src_config = config_util.load_pipeline_config(src_config_path)
         shared = rocksdb_util.shared_storage(
             nproc, src_config.train_config.rocksdb_config
         )
-        env_str = f"HOST_MEMORY_LIMIT_BYTES={nproc * (shared.ddr + (1 << 20))}"
+        host_limit_bytes = int(nproc * (shared.ddr + (1 << 20)) / 0.8) + nproc
+        env_str = f"HOST_MEMORY_LIMIT_BYTES={host_limit_bytes}"
 
         self.assertTrue(
             utils.test_train_eval(
