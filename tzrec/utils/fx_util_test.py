@@ -214,6 +214,33 @@ class KJTPermutationTest(unittest.TestCase):
             torch.testing.assert_close(result, reference)
 
 
+class _DynamicLeaf(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + 1 if bool((x > 0).all()) else x - 1
+
+
+class FxLeafModuleTest(unittest.TestCase):
+    @parameterized.expand([(1.0,), (-1.0,)], name_func=parameterized_name_func)
+    def test_registration_trace_and_script(self, value):
+        self.addCleanup(
+            fx_util.UNTRACEABLE_MODULES.__setitem__,
+            slice(None),
+            fx_util.UNTRACEABLE_MODULES[:],
+        )
+        self.assertIs(fx_util.fx_leaf_module(_DynamicLeaf), _DynamicLeaf)
+        self.assertIs(fx_util.fx_leaf_module(_DynamicLeaf), _DynamicLeaf)
+        self.assertEqual(fx_util.UNTRACEABLE_MODULES.count(_DynamicLeaf.__name__), 1)
+        model = torch.nn.Sequential(_DynamicLeaf())
+        traced = fx_util.symbolic_trace(model)
+        self.assertEqual(
+            [node.target for node in traced.graph.nodes if node.op == "call_module"],
+            ["0"],
+        )
+        x = torch.tensor([value])
+        torch.testing.assert_close(traced(x), model(x))
+        torch.testing.assert_close(torch.jit.script(traced)(x), model(x))
+
+
 class FxAvgCountsTest(unittest.TestCase):
     """The local/global rescaling factors of ``enable_global_average_loss``."""
 

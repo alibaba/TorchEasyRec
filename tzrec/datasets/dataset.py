@@ -19,7 +19,6 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-import torch
 from torch import distributed as dist
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
@@ -33,7 +32,6 @@ from tzrec.datasets.sample_shuffle import (
 )
 from tzrec.datasets.sampler import BaseSampler, TDMSampler
 from tzrec.datasets.utils import (
-    BATCH_GROUP_ID,
     C_NEG_SAMPLE_MASK,
     C_SAMPLE_MASK,
     CAND_POS_LENGTHS,
@@ -400,14 +398,8 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         Returns:
             an instance of Batch.
         """
-        group_col = None
-        if self._enable_batch_group:
-            group_field = self._data_config.batch_group_field
-            group_col = (
-                input_data[group_field]
-                if self._batch_group_field_selected
-                else input_data.pop(group_field)
-            )
+        if self._enable_batch_group and not self._batch_group_field_selected:
+            input_data.pop(self._data_config.batch_group_field)
         # Extract checkpoint info if present
         checkpoint_info = None
         if CKPT_SOURCE_ID in input_data and CKPT_ROW_IDX in input_data:
@@ -471,11 +463,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 batch.reserves = RecordBatchTensor(pa.record_batch(reserved_data))
         else:
             batch = self._data_parser.to_batch(output_data)
-
-        if group_col is not None:
-            batch.additional_infos[BATCH_GROUP_ID] = torch.tensor(
-                int(group_col[0].as_py()), dtype=torch.int64
-            )
 
         if self._prompt_assembler is not None and self._compiled_prompt is not None:
             if self._mode != Mode.PREDICT:

@@ -20,7 +20,6 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import numpy as np
 import pyarrow as pa
-import torch
 from graphlearn.python.nn.pytorch.data import utils
 from parameterized import param, parameterized
 from pyarrow import parquet
@@ -30,7 +29,6 @@ from tzrec.constant import Mode
 from tzrec.datasets.dataset import BaseDataset, BaseReader, create_dataloader
 from tzrec.datasets.utils import (
     BASE_DATA_GROUP,
-    BATCH_GROUP_ID,
     CAND_POS_LENGTHS,
     DATA_TIMESTAMP,
     HARD_NEG_INDICES,
@@ -238,6 +236,9 @@ class DatasetTest(unittest.TestCase):
             (Mode.TRAIN, "group", "BATCH", [4, 4, 4], 2),
             (Mode.TRAIN, "group", "BATCH", [4, 4, 1], 0, False, 0),
             (Mode.TRAIN, "group", "BATCH", [4, 4], 0, False, 2),
+            param(Mode.TRAIN, "group", "BATCH", [4, 4], group_feature=True),
+            param(Mode.EVAL, "group", "BATCH", [4, 4, 1], group_feature=True),
+            param(Mode.PREDICT, "group", "BATCH", [4, 4, 1], group_feature=True),
         ],
         name_func=parameterized_name_func,
     )
@@ -250,13 +251,14 @@ class DatasetTest(unittest.TestCase):
         num_workers=0,
         drop_remainder=True,
         min_batch_size=4,
+        group_feature=False,
     ):
         test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, test_dir)
         group_ids = [10, 20, 10, 20, 10, 20, 20, 20, 10] * max(num_workers, 1)
         data = {"raw_c": list(range(len(group_ids)))}
         active = mode == Mode.TRAIN and bool(group_field)
-        if active and group_field == "group":
+        if (active or group_feature) and group_field == "group":
             data["group"] = group_ids
         if mode != Mode.PREDICT:
             data["label"] = (
@@ -274,7 +276,16 @@ class DatasetTest(unittest.TestCase):
             min_batch_size=min_batch_size,
             shuffle=shuffle_mode != "BATCH",
         )
-        loader = create_dataloader(config, raw_c_features(), path, mode=mode)
+        features = raw_c_features()
+        if group_feature:
+            features += create_features(
+                [
+                    feature_pb2.FeatureConfig(
+                        raw_feature=feature_pb2.RawFeature(feature_name="group")
+                    )
+                ]
+            )
+        loader = create_dataloader(config, features, path, mode=mode)
         if active:
             self.assertFalse(loader.dataset._reader._drop_remainder)
             self.assertEqual(loader.dataset._reader._min_batch_size, 0)
@@ -297,13 +308,13 @@ class DatasetTest(unittest.TestCase):
                         batch.labels["label"].tolist(), [data["label"][i] for i in rows]
                     )
                 if active:
-                    group_id = batch.additional_infos[BATCH_GROUP_ID]
+                    self.assertEqual(len({group_ids[i] for i in rows}), 1)
+                self.assertEqual(batch.additional_infos, {})
+                if group_feature:
                     self.assertEqual(
-                        (group_id.shape, group_id.dtype), ((), torch.int64)
+                        batch.to_dict()["group.values"].flatten().tolist(),
+                        [group_ids[i] for i in rows],
                     )
-                    self.assertEqual({group_ids[i] for i in rows}, {group_id.item()})
-                else:
-                    self.assertNotIn(BATCH_GROUP_ID, batch.additional_infos)
             self.assertEqual([len(b.to_dict()["raw_c.values"]) for b in batches], sizes)
             if active:
                 self.assertIn(8, seen)

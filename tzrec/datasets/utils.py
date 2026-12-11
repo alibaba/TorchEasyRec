@@ -36,7 +36,6 @@ C_NEG_SAMPLE_MASK = "__NEG_SAMPLE_MASK__"
 
 HARD_NEG_INDICES = "hard_neg_indices"
 CAND_POS_LENGTHS = "cand_pos_lengths"
-BATCH_GROUP_ID = "batch_group_id"
 
 # Checkpoint metadata column names injected into RecordBatch
 CKPT_SOURCE_ID = "__ckpt_source_id__"  # string column for checkpoint source identifier
@@ -420,7 +419,7 @@ class GroupBatchBuffer:
             Homogeneous batches with exactly batch_size rows and combined chunks.
 
         Raises:
-            ValueError: If group IDs are missing, null, non-integer, outside int64,
+            ValueError: If group IDs are missing, null, non-integer,
                 or a new group would exceed max_groups.
         """
         if self._group_field not in input_data:
@@ -432,13 +431,6 @@ class GroupBatchBuffer:
                 f"batch_group_field {self._group_field!r} "
                 "must contain non-null integer IDs."
             )
-        if pa.types.is_uint64(group_col.type):
-            try:
-                pc.cast(group_col, pa.int64())
-            except pa.ArrowInvalid as error:
-                raise ValueError(
-                    f"batch_group_field {self._group_field!r} must fit int64."
-                ) from error
         encoded = pc.dictionary_encode(batch[self._group_field])
         keys = encoded.dictionary.to_pylist()
         if len(keys) <= 1:

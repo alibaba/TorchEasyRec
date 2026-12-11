@@ -96,7 +96,7 @@ class DatasetUtilsTest(unittest.TestCase):
         self.assertEqual(len(tails), len(tail_groups))
         self.assertEqual((buffer._buckets, buffer._counts), ({}, {}))
         self.assertEqual(list(buffer.flush()), [])
-        for dtype, value in [(pa.int32(), 2**31 - 1), (pa.uint64(), 2**63 - 1)]:
+        for dtype, value in [(pa.int32(), 2**31 - 1), (pa.uint64(), 2**64 - 1)]:
             data = {"group": pa.array([value] * 4, type=dtype)}
             self.assertEqual(list(buffer.add(data)), [data])
 
@@ -107,7 +107,6 @@ class DatasetUtilsTest(unittest.TestCase):
             ({"group": pa.array([10.0])}, "integer"),
             ({"group": pa.array([True])}, "integer"),
             ({"group": pa.array([10, None])}, "non-null"),
-            ({"group": pa.array([2**63], type=pa.uint64())}, "int64"),
         ],
         name_func=parameterized_name_func,
     )

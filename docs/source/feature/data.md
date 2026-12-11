@@ -362,8 +362,8 @@ pipeline.global-job-parameters: |
 ### batch_group_field
 
 - 分组字段名，默认为空（不分组）；非空时自动在训练（`Mode.TRAIN`）中启用同值组批，不能仅包含空白字符；评估和预测不分组，也不丢弃尾部数据
-- 分组列须为非null整数，取值必须在`int64`范围内，无需声明在`label_fields`中
-- 训练batch通过`batch.additional_infos["batch_group_id"]`提供当前组的标量`int64`张量；此信息仅用于训练，不能替代评估和预测所需的逐样本路由特征或标签
+- 分组列须为非null整数，无需声明在`label_fields`中
+- 若模型需要在训练、评估或推理中读取分组值选塔，可将该列同时配置在`feature_configs`中（如1维`RawFeature`），统一从特征组读取
 - 每个数据读取worker按组凑满`batch_size`行后输出；每轮结束时，`drop_remainder=true`丢弃各组尾批，否则保留行数不小于`max(min_batch_size, 1)`的尾批
 - 不能与`batch_cost_size`同时使用；多rank训练时，任一rank耗尽可用batch后，本轮共同结束，其余rank的剩余数据不再训练
 

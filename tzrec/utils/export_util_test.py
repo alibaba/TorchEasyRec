@@ -20,7 +20,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 from unittest import mock
 
 import numpy as np
@@ -52,6 +52,7 @@ from torchrec.modules.mc_modules import (
 
 from tzrec.acc import utils as acc_utils
 from tzrec.datasets.data_parser import (
+    DataParser,
     _infer_tile_size,
     _pad_hard_search_input_tile_lengths,
 )
@@ -86,6 +87,7 @@ from tzrec.utils import (
     checkpoint_util,
     config_util,
     export_util,
+    fx_util,
     npz_util,
 )
 from tzrec.utils import (
@@ -744,6 +746,149 @@ class HardSearchInputTileDerivedExportTest(unittest.TestCase):
                 raw = serving
             scripted = torch.jit.script(export_util.symbolic_trace(gm))
             torch.testing.assert_close(scripted(raw), expected)
+
+
+class _RoutedTowerLeaf(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.towers = torch.nn.ModuleDict(
+            {str(key): torch.nn.Linear(1, 1) for key in (10, 20, 30)}
+        )
+
+    def forward(self, inputs: List[torch.Tensor], ids: torch.Tensor) -> torch.Tensor:
+        known = torch.zeros_like(ids, dtype=torch.bool)
+        for key in self.towers:
+            known = known | (ids == int(key))
+        output = torch.zeros_like(ids, dtype=torch.float32)
+        for i, (key, tower) in enumerate(self.towers.items()):
+            mask = ids == int(key)
+            if key == "10":
+                mask = mask | ~known
+            rows = mask.nonzero().flatten()
+            if rows.numel() > 0:
+                output = output.index_copy(0, rows, tower(inputs[i][rows]).flatten())
+        return output
+
+
+class _RoutedDenseModel(BaseModule):
+    def __init__(self, features, groups):
+        super().__init__()
+        self.features = features
+        self.embedding_group = EmbeddingGroup(features, groups)
+        self.parser = DataParser(features)
+        self.router = _RoutedTowerLeaf()
+
+    def set_is_inference(self, is_inference):
+        super().set_is_inference(is_inference)
+        if is_inference:
+            del self.router.towers["30"]
+
+    def forward(
+        self, data: Dict[str, torch.Tensor], device: Optional[torch.device] = None
+    ):
+        grouped = self.embedding_group(self.parser.to_batch(data))
+        return {
+            "logits": self.router(
+                [grouped[key] for key in self.router.towers],
+                grouped["route"].flatten().to(torch.int64),
+            )
+        }
+
+
+class FxLeafRoutedExportTest(unittest.TestCase):
+    def test_pruning_tiled_short_circuit_and_mixed_fallback(self):
+        test_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, test_dir)
+        self.addCleanup(
+            fx_util.UNTRACEABLE_MODULES.__setitem__,
+            slice(None),
+            fx_util.UNTRACEABLE_MODULES[:],
+        )
+        fx_util.fx_leaf_module(_RoutedTowerLeaf)
+        if not dist.is_initialized():
+            dist.init_process_group(
+                "gloo", store=dist.HashStore(), world_size=1, rank=0
+            )
+            self.addCleanup(dist.destroy_process_group)
+        configs = [
+            feature_pb2.FeatureConfig(
+                id_feature=feature_pb2.IdFeature(
+                    feature_name="item",
+                    expression="item:item",
+                    num_buckets=4,
+                    embedding_dim=1,
+                )
+            ),
+            feature_pb2.FeatureConfig(
+                raw_feature=feature_pb2.RawFeature(
+                    feature_name="route", expression="user:route"
+                )
+            ),
+        ]
+        groups = [
+            model_pb2.FeatureGroupConfig(
+                group_name=name, feature_names=[feature], group_type=model_pb2.DEEP
+            )
+            for name, feature in zip(
+                ["10", "20", "30", "route"], ["item", "item", "item", "route"]
+            )
+        ]
+        data = {
+            "item.values": torch.zeros(2, dtype=torch.int64),
+            "item.lengths": torch.ones(2, dtype=torch.int32),
+            "route.values": torch.tensor([[10.0], [20.0]]),
+            "batch_size": torch.tensor(1),
+        }
+        device = torch.device("cpu")
+        checkpoint = os.path.join(test_dir, "checkpoint")
+        export_dir = os.path.join(test_dir, "export")
+        with (
+            acc_utils.export_env_scope(use_distributed_embedding=True, input_tile="3"),
+            mock.patch.object(
+                export_util, "create_dense_export_warmup_data", return_value=data
+            ),
+        ):
+            model = _RoutedDenseModel(
+                create_features(configs, fg_mode=FgMode.FG_NONE), groups
+            )
+            init_parameters(model, device)
+            with torch.no_grad():
+                for i, tower in enumerate(model.router.towers.values(), 1):
+                    tower.weight.fill_(i)
+                    tower.bias.fill_(i / 10)
+            self.assertEqual(list(model.router.towers), ["10", "20", "30"])
+            checkpoint_util.save_model(checkpoint, model)
+            towers = copy.deepcopy(model.router.towers)
+            export_dense_model(EasyRecConfig(), model, checkpoint, export_dir, device)
+            self.assertEqual(list(model.router.towers), ["10", "20"])
+        path = os.path.join(export_dir, "scripted_model.pt")
+        scripted = torch.jit.load(path)
+        self.assertFalse(any(".30." in key for key in scripted.state_dict()))
+        with open(os.path.join(export_dir, "dense_meta.json")) as source:
+            metadata = json.load(source)
+        item_key = next(key for key, names in metadata.items() if names)
+        items = torch.arange(4, dtype=torch.float32).view(4, 1)
+        request = {
+            item_key: items,
+            "route.values": torch.tensor([[10.0]]),
+            "batch_size": torch.tensor(4),
+        }
+        expected = towers["10"](items).flatten()
+        with torch.no_grad():
+            dict(scripted.named_parameters())["router.towers.20.weight"].fill_(
+                float("nan")
+            )
+        actual = scripted(request, device)["logits"]
+        self.assertEqual(actual.shape, (4,))
+        self.assertTrue(torch.isfinite(actual).all())
+        torch.testing.assert_close(actual, expected)
+        request["route.values"] = torch.tensor([[10.0], [20.0], [999.0], [20.0]])
+        request["batch_size"] = torch.tensor(1)
+        other = towers["20"](items).flatten()
+        expected = torch.stack([expected[0], other[1], expected[2], other[3]])
+        torch.testing.assert_close(
+            torch.jit.load(path)(request, device)["logits"], expected
+        )
 
 
 class ExportUtilTest(unittest.TestCase):

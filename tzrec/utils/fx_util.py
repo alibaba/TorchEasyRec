@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Type, TypeVar, Union
 
 import torch
 import torch.distributed as dist
@@ -20,6 +20,22 @@ from torchrec.fx import symbolic_trace as _symbolic_trace
 # turn them into Python ints -- so tracing keeps them opaque and TorchScript
 # compiles them whole. Matched by class name.
 UNTRACEABLE_MODULES = ["ComputeJTDictToKJT", "PromptAssembler", "HoleKeyBuilder"]
+
+_M = TypeVar("_M", bound=Type[torch.nn.Module])
+
+
+def fx_leaf_module(cls: _M) -> _M:
+    """Register a module class as an FX leaf compiled whole by TorchScript.
+
+    Args:
+        cls: Module class to register by name.
+
+    Returns:
+        The same class, leaving repeated registrations unchanged.
+    """
+    if cls.__name__ not in UNTRACEABLE_MODULES:
+        UNTRACEABLE_MODULES.append(cls.__name__)
+    return cls
 
 
 @torch.fx.wrap
