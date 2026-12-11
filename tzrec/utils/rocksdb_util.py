@@ -118,7 +118,6 @@ def backend_config(
         "background_io_max_rate_per_rank_mib_per_sec": (
             "background_io_max_rate_mib_per_sec"
         ),
-        "async_writeback": "async_writeback",
         "score_cache_bytes_per_rank": "score_cache_bytes",
         "score_cache_bucket_capacity": "score_cache_bucket_capacity",
         "row_cache_admit_prob": "row_cache_admit_prob",
@@ -142,6 +141,7 @@ def backend_config(
         write_buffer_bytes=config.write_buffer_bytes_per_rank,
         staging_buffer_bytes=STAGING_BUFFER_BYTES,
         import_budget_bytes=import_budget_bytes,
+        async_writeback=config.async_writeback,
         **overrides,
     )
 

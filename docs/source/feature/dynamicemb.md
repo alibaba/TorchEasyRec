@@ -134,17 +134,8 @@ train_config {
         root_dir: "/mnt/local/rocksdb"
         sst_block_size_bytes: 2048
         block_align: true
-        use_direct_reads: true
-        io_threads_per_rank: 256
         num_db_shards_per_rank: 4
-        async_writeback: true
         score_cache_bytes_per_rank: 1073741824
-        score_cache_bucket_capacity: 4
-        write_buffer_bytes_per_rank: 2147483648
-        block_cache_data_bytes_per_rank: 4294967296
-        enable_row_cache: true
-        row_cache_admit_prob: 0.0625
-        enable_prefetch: true
     }
 }
 ```
@@ -154,12 +145,12 @@ train_config {
 - `io_threads_per_rank`：同一 rank 的原生批量 I/O 线程总数，也是恢复 checkpoint 时文件读取线程数的上限。省略时根据 CPU 亲和性和本地 rank 数均分 CPU，线程数至少为 4 且不少于 DB 数。
 - `num_db_shards_per_rank`：控制每个 rank 创建的本地 RocksDB 实例数，默认 `1`；同一张表的主记录和淘汰索引位于同一个 DB。
 - `max_background_jobs_per_rank`：同一 rank 内各 DB 共享的后台 flush 与 compaction 作业总数上限，省略时默认为 `max(4 * num_db_shards_per_rank, 单 rank CPU 数 // 4)`，且需不少于 `2 * num_db_shards_per_rank`。
-- `async_writeback`：默认关闭。启用后每个 DB 可以有一批待完成的后台写回，planner 会为每个 DB 额外预留一份写回暂存空间。
+- `async_writeback`：默认开启（`true`）。启用后每个 DB 可以有一批待完成的后台写回，planner 会为每个 DB 额外预留一份写回暂存空间；设为 `false` 可关闭。
 - `score_cache_bytes_per_rank`：每个 rank 用于缓存旧 score 和记录存在性的总预算（字节），默认 `0` 表示关闭。
 - `score_cache_bucket_capacity`：每个 ScoreCache 桶的槽数，必须为正整数，默认 `4`。
 - `write_buffer_bytes_per_rank`：每个 rank 内所有 DB 的 memtable 总预算（字节），必须大于 `0`，默认 1 GiB。
 - `block_cache_data_bytes_per_rank`：每个 rank 给数据块留的 block cache 额度（字节），默认 1 GiB。
-- `enable_row_cache`：默认关闭。启用后，MILP 会在各 node 的剩余 DDR 预算内，为卸载到 RocksDB 的表联合规划主机写回行缓存（RowCache）额度，并在计算 checkpoint 恢复的 `import_budget_bytes` 时扣除已分配的 RowCache 内存。`eval` 和 `predict_checkpoint` 模式也会为开启淘汰策略的表启用 RowCache 以复用恢复期预热的热行；`export` 模式会自动关闭 RowCache。
+- `enable_row_cache`：默认开启（`true`）。启用后，MILP 会在各 node 的剩余 DDR 预算内，为卸载到 RocksDB 的表联合规划主机写回行缓存（RowCache）额度，并在计算 checkpoint 恢复的 `import_budget_bytes` 时扣除已分配的 RowCache 内存。`eval` 和 `predict_checkpoint` 模式也会为开启淘汰策略的表启用 RowCache 以复用恢复期预热的热行；`export` 模式会自动关闭 RowCache。设为 `false` 可关闭。
 - `row_cache_admit_prob`：训练写回时，复访冷 key 遇到满桶的概率准入率，取值范围 `[0, 1]`，默认 `0.0625`（1/16）。
 - `enable_prefetch`：默认开启（`true`）。在 GPU 训练阶段，基于下一个 batch 已分发的稀疏输入执行只读 GPU 缓存探测，并在后台并发预读 RocksDB 冷行，与当前步的前反向计算重叠；写回、淘汰与导入会自动失效受影响的预取行。设为 `false` 可关闭后台预取。
 

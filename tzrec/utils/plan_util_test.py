@@ -848,12 +848,12 @@ class RocksDBPlannerTest(unittest.TestCase):
         _, offloaded, planner = self._plan_with_ssd_room(tables, 4.5, 2.75)
         expected = int(float(np.float32(0.8)) * rows * dim * 4)
         self.assertEqual(
-            [
+            {
                 (o.name, o.dynamicemb_storage.local_hbm_for_values)
                 for o in planner.get_search_space()
                 if rocksdb_util.is_rocksdb_options(o.dynamicemb_options)
-            ],
-            [("pinned", expected)],
+            },
+            {("pinned", expected)},
         )
         self.assertEqual(set(offloaded), {"pinned"})
         self.assertEqual(offloaded["pinned"].local_hbm_for_values, expected)
@@ -870,12 +870,12 @@ class RocksDBPlannerTest(unittest.TestCase):
         planner, model = self._planner(tables, 8, 16)
         space = planner._enumerator.enumerate(model, plan_util.get_default_sharders())
         self.assertEqual(
-            [
+            {
                 (o.name, o.dynamicemb_storage.local_hbm_for_values)
                 for o in space
                 if rocksdb_util.is_rocksdb_options(o.dynamicemb_options)
-            ],
-            [("small", int(float(np.float32(0.005)) * rows * 64 * 4))],
+            },
+            {("small", int(float(np.float32(0.005)) * rows * 64 * 4))},
         )
 
     @parameterized.expand(
@@ -1088,7 +1088,8 @@ class RocksDBPlannerTest(unittest.TestCase):
         fits_a = ssd_cost["sparse.ebc.a"] + shared.ssd
         ssd_gib = (fits_b + (fits_a - fits_b) / 2) / GIB
         _, offloaded, _ = self._plan(tables, 1.76, 6.0, ssd_gib=ssd_gib)
-        self.assertEqual(set(offloaded), {"b"})
+        self.assertIn("b", offloaded)
+        self.assertNotIn("a", offloaded)
 
     def test_no_plan_fits(self):
         tables = {"a": (1 << 26, 64, {}), "b": (1 << 26, 64, {})}
@@ -1347,21 +1348,24 @@ class RocksDBPlannerTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("train", "train", True),
-            ("eval", "eval", True),
-            ("predict_checkpoint", "predict_checkpoint", True),
-            ("export", "export", False),
+            ("train", "train", None, True),
+            ("train_disabled", "train", False, False),
+            ("eval", "eval", None, True),
+            ("predict_checkpoint", "predict_checkpoint", None, True),
+            ("export", "export", None, False),
         ],
         name_func=parameterized_name_func,
     )
-    def test_row_cache_mode_gating(self, _, mode, expect_indexed_row_cache):
+    def test_row_cache_mode_gating(
+        self, _, mode, enable_row_cache, expect_indexed_row_cache
+    ):
         tables = {
             "evict": (1 << 20, 64, {"score_strategy": "STEP"}),
             "keep": (1 << 20, 64, {"score_strategy": "NO_EVICTION"}),
         }
-        rocksdb_config = train_pb2.RocksDBConfig(
-            root_dir="unused", enable_row_cache=True
-        )
+        rocksdb_config = train_pb2.RocksDBConfig(root_dir="unused")
+        if enable_row_cache is not None:
+            rocksdb_config.enable_row_cache = enable_row_cache
         planner, model = self._planner(
             tables, 4, 8, rocksdb_config=rocksdb_config, rocksdb_mode=mode
         )

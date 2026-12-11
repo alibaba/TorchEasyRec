@@ -711,9 +711,17 @@ class SharedStorageTest(unittest.TestCase):
 
         shared = rocksdb_util.shared_storage(local_world_size=1)
         backend = rocksdb_util.backend_config(1, import_budget_bytes=0)
+        self.assertTrue(backend.async_writeback)
         self.assertEqual(shared.hbm, 0)
-        self.assertEqual(shared.ddr, 9 * (1 << 28))
+        self.assertEqual(shared.ddr, 10 * (1 << 28))
         self.assertEqual(shared.ssd, disk_overheads(backend))
+        sync_cfg = train_pb2.RocksDBConfig(root_dir="/tmp", async_writeback=False)
+        self.assertFalse(
+            rocksdb_util.backend_config(
+                1, import_budget_bytes=0, config=sync_cfg
+            ).async_writeback
+        )
+        self.assertEqual(rocksdb_util.shared_storage(1, sync_cfg).ddr, 9 * (1 << 28))
         tuned = train_pb2.RocksDBConfig(
             root_dir="/tmp",
             num_db_shards_per_rank=2,
@@ -727,7 +735,7 @@ class SharedStorageTest(unittest.TestCase):
         # Each DB has 1500 bytes of score budget, fitting four 12-entry buckets.
         self.assertEqual(
             tuned_storage.ddr,
-            shared.ddr + (3 << 30) + (512 << 20) + 2 * 4 * 12 * 24,
+            shared.ddr + (3 << 30) + (256 << 20) + 2 * 4 * 12 * 24,
         )
         tuned.ClearField("write_buffer_bytes_per_rank")
         self.assertGreater(
@@ -792,7 +800,11 @@ class SharedStorageTest(unittest.TestCase):
         self.assertEqual(backend.direct_read_alignment_bytes, 512)
         self.assertEqual(backend.background_io_base_rate_mib_per_sec, 96)
         self.assertEqual(backend.background_io_max_rate_mib_per_sec, 512)
-        self.assertEqual(sharded.ddr, baseline.ddr)
+        self.assertTrue(backend.async_writeback)
+        self.assertEqual(
+            sharded.ddr,
+            baseline.ddr + 3 * rocksdb_util.STAGING_BUFFER_BYTES,
+        )
         self.assertGreater(sharded.ssd, baseline.ssd)
 
     @parameterized.expand(
