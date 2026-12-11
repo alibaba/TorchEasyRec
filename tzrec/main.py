@@ -731,9 +731,6 @@ def _train_and_evaluate(
                 if prof is not None:
                     prof.step()
 
-            if runtime.rocksdb is not None and runtime.rocksdb.session is not None:
-                runtime.rocksdb.session.drain_prefetch()
-
             if handed_over:
                 break
 
