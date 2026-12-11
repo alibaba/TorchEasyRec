@@ -135,7 +135,6 @@ train_config {
         sst_block_size_bytes: 2048
         block_align: true
         num_db_shards_per_rank: 4
-        score_cache_bytes_per_rank: 1073741824
     }
 }
 ```
@@ -146,7 +145,7 @@ train_config {
 - `num_db_shards_per_rank`：控制每个 rank 创建的本地 RocksDB 实例数，默认 `1`；同一张表的主记录和淘汰索引位于同一个 DB。
 - `max_background_jobs_per_rank`：同一 rank 内各 DB 共享的后台 flush 与 compaction 作业总数上限，省略时默认为 `max(4 * num_db_shards_per_rank, 单 rank CPU 数 // 4)`，且需不少于 `2 * num_db_shards_per_rank`。
 - `async_writeback`：默认开启（`true`）。启用后每个 DB 可以有一批待完成的后台写回，planner 会为每个 DB 额外预留一份写回暂存空间；设为 `false` 可关闭。
-- `score_cache_bytes_per_rank`：每个 rank 用于缓存旧 score 和记录存在性的总预算（字节），默认 `0` 表示关闭。
+- `score_cache_bytes_per_rank`：每个 rank 用于缓存旧 score 和记录存在性的总预算（字节），默认 1 GiB，设为 `0` 表示关闭。
 - `score_cache_bucket_capacity`：每个 ScoreCache 桶的槽数，必须为正整数，默认 `4`。
 - `write_buffer_bytes_per_rank`：每个 rank 内所有 DB 的 memtable 总预算（字节），必须大于 `0`，默认 1 GiB。
 - `block_cache_data_bytes_per_rank`：每个 rank 给数据块留的 block cache 额度（字节），默认 1 GiB。

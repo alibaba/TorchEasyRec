@@ -843,9 +843,9 @@ class RocksDBPlannerTest(unittest.TestCase):
             "pinned": (rows, dim, {"cache_load_factor": 0.8}),
             "custom": (1 << 16, dim, {"score_strategy": "CUSTOMIZED"}),
         }
-        # 2.75 GiB DDR leaves ~0.5 GiB after shared reserve, below the 0.8 GiB
+        # 3.75 GiB DDR leaves ~0.5 GiB after shared reserve, below the 0.8 GiB
         # host partition of a 0.8 HYBRID placement, so "pinned" must offload.
-        _, offloaded, planner = self._plan_with_ssd_room(tables, 4.5, 2.75)
+        _, offloaded, planner = self._plan_with_ssd_room(tables, 4.5, 3.75)
         expected = int(float(np.float32(0.8)) * rows * dim * 4)
         self.assertEqual(
             {
@@ -1069,7 +1069,7 @@ class RocksDBPlannerTest(unittest.TestCase):
         }
         # Construction only needs the model and the candidate space; the
         # capless default keeps the machine-scaled shared reserve in budget.
-        planner, model = self._planner(tables, 1.76, 6.0, ssd_gib=None)
+        planner, model = self._planner(tables, 1.76, 7.0, ssd_gib=None)
         space = planner._enumerator.enumerate(model, plan_util.get_default_sharders())
         ssd_cost = {}
         for fqn in ("sparse.ebc.a", "sparse.ebc.b"):
@@ -1087,7 +1087,7 @@ class RocksDBPlannerTest(unittest.TestCase):
         fits_b = ssd_cost["sparse.ebc.b"] + shared.ssd
         fits_a = ssd_cost["sparse.ebc.a"] + shared.ssd
         ssd_gib = (fits_b + (fits_a - fits_b) / 2) / GIB
-        _, offloaded, _ = self._plan(tables, 1.76, 6.0, ssd_gib=ssd_gib)
+        _, offloaded, _ = self._plan(tables, 1.76, 7.0, ssd_gib=ssd_gib)
         self.assertIn("b", offloaded)
         self.assertNotIn("a", offloaded)
 
@@ -1248,7 +1248,7 @@ class RocksDBPlannerTest(unittest.TestCase):
         _, unmeasured_offloaded, _ = self._plan_with_ssd_room(
             unmeasured,
             2,
-            3.25,
+            4.0,
             rocksdb_config=rocksdb_config,
         )
         self.assertEqual(set(unmeasured_offloaded), {"large", "small"})

@@ -221,7 +221,7 @@ message RocksDBConfig {
     optional bool async_writeback = 12 [default = true];
     // Total writeback score cache budget in bytes across this rank's DBs.
     // Zero disables the cache.
-    optional uint64 score_cache_bytes_per_rank = 13 [default = 0];
+    optional uint64 score_cache_bytes_per_rank = 13 [default = 1073741824];
     // Number of score cache entries in each bucket. Must be positive.
     optional uint32 score_cache_bucket_capacity = 14 [default = 4];
     // Total memtable budget in bytes across this rank's DBs. Must be positive.
