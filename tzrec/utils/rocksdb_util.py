@@ -398,7 +398,12 @@ class RocksDBRuntime:
     def resolve_prefetch_targets(
         self, modules: Any
     ) -> Dict[str, List[_PrefetchTarget]]:
-        """Map pipelined module forward names to this runtime's RocksDB groups."""
+        """Map pipelined module forward names to this runtime's RocksDB groups.
+
+        Inspects ``PipelinedForward`` modules whose ``_lookups`` (unwrapping any
+        ``DistributedDataParallel`` wrappers) expose ``_group_features``,
+        ``_emb_modules``, and ``grouped_configs``.
+        """
         from torch.nn.parallel import DistributedDataParallel
         from torchrec.distributed.train_pipeline.runtime_forwards import (
             PipelinedForward,
@@ -429,6 +434,23 @@ class RocksDBRuntime:
                                 group=group,
                             )
                         )
+        if self.groups and not targets:
+            logger.warning(
+                "RocksDB prefetch resolved 0 targets for %d attached group(s); "
+                "background prefetch will be inactive.",
+                len(self.groups),
+            )
+        elif self._rank == 0 and targets:
+            summary = ", ".join(
+                f"{name}={len(group_targets)}"
+                for name, group_targets in targets.items()
+            )
+            logger.info(
+                "RocksDB prefetch targets resolved (%d/%d groups): %s",
+                sum(len(v) for v in targets.values()),
+                len(self.groups),
+                summary,
+            )
         return targets
 
     def submit_prefetch(
@@ -438,10 +460,13 @@ class RocksDBRuntime:
         targets: List[_PrefetchTarget],
     ) -> None:
         """Submit upcoming sparse features for read-only background prefetch."""
+        grouped_by_lookup: Dict[int, List[Any]] = {}
         for target in targets:
-            features = target.group_features(inputs[target.lookup_index])[
-                target.emb_index
-            ]
+            grouped = grouped_by_lookup.get(target.lookup_index)
+            if grouped is None:
+                grouped = target.group_features(inputs[target.lookup_index])
+                grouped_by_lookup[target.lookup_index] = grouped
+            features = grouped[target.emb_index]
             target.group.tables.submit_prefetch(
                 batch_key,
                 features.values(),

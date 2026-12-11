@@ -10,6 +10,7 @@
 # limitations under the License.
 
 import copy
+import itertools
 import os
 from datetime import timedelta
 from queue import Queue
@@ -269,6 +270,9 @@ class TrainPipelineBase(_TrainPipelineBase):
         _pipeline_backward(losses, self._optimizer)
 
 
+_PREFETCH_PIPELINE_IDS = itertools.count(1)
+
+
 class TrainPipelineSparseDist(_TrainPipelineSparseDist):
     """TorchEasyRec's TrainPipelineSparseDist, make backward support grad scaler."""
 
@@ -295,6 +299,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
             custom_model_fwd
         )
         self._prefetch_targets: Optional[Dict[str, List["_PrefetchTarget"]]] = None
+        self._prefetch_pipeline_id = next(_PREFETCH_PIPELINE_IDS)
         super().__init__(
             model,
             optimizer,
@@ -374,27 +379,29 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
                 self._pipelined_modules
             )
         if self._model.training and len(self.contexts) > 1:
-            next_context = self.contexts[1]
-            self.wait_sparse_data_dist(next_context)
-            requests = next_context.input_dist_tensors_requests
-            next_batch_key = (id(self), next_context.index)
-            stream = None
-            for name, request in requests.items():
-                # Resolve in the same order on all ranks, including empty shards.
-                with self._stream_context(self._data_dist_stream):
-                    inputs = request.wait()
-                requests[name] = NoWait(inputs)
-                targets = self._prefetch_targets.get(name)
-                if not targets:
-                    continue
-                if stream is None:
-                    stream = torch.cuda.current_stream(self._device)
-                stream.wait_stream(self._data_dist_stream)
-                inputs.record_stream(stream)
-                with torch.no_grad(), record_function("## rocksdb prefetch ##"):
-                    self._rocksdb.submit_prefetch(next_batch_key, inputs, targets)
+            with record_function("## rocksdb prefetch ##"):
+                next_context = self.contexts[1]
+                # Every rank must enqueue next-batch values/lengths AllToAll
+                # before forward even if it owns no local RocksDB shards.
+                self.wait_sparse_data_dist(next_context)
+                requests = next_context.input_dist_tensors_requests
+                next_batch_key = (self._prefetch_pipeline_id, next_context.index)
+                stream = None
+                for name, request in requests.items():
+                    targets = self._prefetch_targets.get(name)
+                    if not targets:
+                        continue
+                    with self._stream_context(self._data_dist_stream):
+                        inputs = request.wait()
+                    requests[name] = NoWait(inputs)
+                    if stream is None:
+                        stream = torch.cuda.current_stream(self._device)
+                    stream.wait_stream(self._data_dist_stream)
+                    inputs.record_stream(stream)
+                    with torch.no_grad():
+                        self._rocksdb.submit_prefetch(next_batch_key, inputs, targets)
         forward = self._rocksdb_forward or self._model
-        batch_key = (id(self), self.contexts[0].index)
+        batch_key = (self._prefetch_pipeline_id, self.contexts[0].index)
         with session.prefetch_scope(batch_key):
             return forward(batch)
 
@@ -469,6 +476,8 @@ def create_train_pipeline(
         # pyre-ignore [6]
         return TrainPipelineBase(model, optimizer, model.device)
     else:
+        # All ranks must agree on enabling prefetch because it shifts
+        # wait_sparse_data_dist ahead of forward.
         prefetch_rocksdb = (
             rocksdb
             if (

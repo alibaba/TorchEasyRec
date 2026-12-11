@@ -318,24 +318,29 @@ class RocksDBRuntimeTest(unittest.TestCase):
         runtime = rocksdb_util.RocksDBRuntime(
             self.train_config.rocksdb_config, self.test_dir, "train"
         )
-        feat_offsets = torch.tensor([0, 1], dtype=torch.int64)
-        rocksdb_group = SimpleNamespace(
-            tables=mock.Mock(), feature_offsets=feat_offsets
+        feat_offsets_1 = torch.tensor([0, 1], dtype=torch.int64)
+        feat_offsets_2 = torch.tensor([0, 2], dtype=torch.int64)
+        rocksdb_group_1 = SimpleNamespace(
+            tables=mock.Mock(), feature_offsets=feat_offsets_1
+        )
+        rocksdb_group_2 = SimpleNamespace(
+            tables=mock.Mock(), feature_offsets=feat_offsets_2
         )
         other_group = SimpleNamespace(tables=mock.Mock())
-        runtime.groups = [rocksdb_group]
+        runtime.groups = [rocksdb_group_1, rocksdb_group_2]
 
-        def split_fn(kjt):
-            return [kjt[0], kjt[1], kjt[2]]
+        split_fn = mock.Mock(side_effect=lambda kjt: [kjt[0], kjt[1], kjt[2], kjt[3]])
 
         inner_lookup = SimpleNamespace(
             _group_features=split_fn,
             _emb_modules=[
                 SimpleNamespace(emb_module=other_group),
-                SimpleNamespace(emb_module=rocksdb_group),
-                SimpleNamespace(emb_module=rocksdb_group),
+                SimpleNamespace(emb_module=rocksdb_group_1),
+                SimpleNamespace(emb_module=rocksdb_group_2),
+                SimpleNamespace(emb_module=rocksdb_group_1),
             ],
             grouped_configs=[
+                SimpleNamespace(has_feature_processor=False),
                 SimpleNamespace(has_feature_processor=False),
                 SimpleNamespace(has_feature_processor=False),
                 SimpleNamespace(has_feature_processor=True),
@@ -351,23 +356,43 @@ class RocksDBRuntimeTest(unittest.TestCase):
 
         targets = runtime.resolve_prefetch_targets([pipelined_module, plain_module])
         self.assertEqual(list(targets.keys()), ["ebc"])
-        self.assertEqual(len(targets["ebc"]), 1)
-        self.assertEqual(targets["ebc"][0].lookup_index, 0)
-        self.assertEqual(targets["ebc"][0].emb_index, 1)
-        self.assertIs(targets["ebc"][0].group, rocksdb_group)
-
-        fake_values = torch.tensor([1, 2], dtype=torch.int64)
-        fake_offsets = torch.tensor([0, 2], dtype=torch.int64)
-        fake_kjt = SimpleNamespace(
-            values=lambda: fake_values,
-            offsets=lambda: fake_offsets,
+        self.assertEqual(len(targets["ebc"]), 2)
+        self.assertEqual(
+            [(t.lookup_index, t.emb_index) for t in targets["ebc"]],
+            [(0, 1), (0, 2)],
         )
-        runtime.submit_prefetch("batch-1", [["f0", fake_kjt, "f2"]], targets["ebc"])
-        rocksdb_group.tables.submit_prefetch.assert_called_once_with(
-            "batch-1", fake_values, fake_offsets, feat_offsets
+        self.assertIs(targets["ebc"][0].group, rocksdb_group_1)
+        self.assertIs(targets["ebc"][1].group, rocksdb_group_2)
+
+        with self.assertLogs(rocksdb_util.logger, level="WARNING"):
+            self.assertEqual(runtime.resolve_prefetch_targets([plain_module]), {})
+
+        fake_values_1 = torch.tensor([1, 2], dtype=torch.int64)
+        fake_offsets_1 = torch.tensor([0, 2], dtype=torch.int64)
+        fake_kjt_1 = SimpleNamespace(
+            values=lambda: fake_values_1,
+            offsets=lambda: fake_offsets_1,
+        )
+        fake_values_2 = torch.tensor([3, 4], dtype=torch.int64)
+        fake_offsets_2 = torch.tensor([0, 2], dtype=torch.int64)
+        fake_kjt_2 = SimpleNamespace(
+            values=lambda: fake_values_2,
+            offsets=lambda: fake_offsets_2,
+        )
+        runtime.submit_prefetch(
+            "batch-1", [["f0", fake_kjt_1, fake_kjt_2, "f3"]], targets["ebc"]
+        )
+        split_fn.assert_called_once()
+        rocksdb_group_1.tables.submit_prefetch.assert_called_once_with(
+            "batch-1", fake_values_1, fake_offsets_1, feat_offsets_1
+        )
+        rocksdb_group_2.tables.submit_prefetch.assert_called_once_with(
+            "batch-1", fake_values_2, fake_offsets_2, feat_offsets_2
         )
 
     def test_create_train_pipeline_rocksdb_prefetch_gating_and_forward(self):
+        from contextlib import nullcontext
+
         from torchrec.distributed.types import NoWait, ShardedModule
 
         sharded = mock.Mock(spec=ShardedModule)
@@ -388,24 +413,33 @@ class RocksDBRuntimeTest(unittest.TestCase):
             submit_prefetch=mock.Mock(),
         )
 
-        # Enabled when all conditions hold.
-        pipeline = dist_util.create_train_pipeline(model, optimizer, rocksdb=runtime)
-        self.assertIsInstance(pipeline, dist_util.TrainPipelineSparseDist)
-        self.assertIs(pipeline._rocksdb, runtime)
+        # Enabled when all conditions hold (patched Stream keeps this test CPU-safe).
+        with mock.patch("torch.cuda.Stream", return_value=mock.Mock()):
+            pipeline = dist_util.create_train_pipeline(
+                model, optimizer, rocksdb=runtime
+            )
+            pipeline_2 = dist_util.create_train_pipeline(
+                model, optimizer, rocksdb=runtime
+            )
+            self.assertIsInstance(pipeline, dist_util.TrainPipelineSparseDist)
+            self.assertIs(pipeline._rocksdb, runtime)
+            self.assertGreater(
+                pipeline_2._prefetch_pipeline_id, pipeline._prefetch_pipeline_id
+            )
 
-        # Disabled when enable_prefetch=False, eval (no optimizer), or CPU.
-        disabled_runtime = SimpleNamespace(
-            config=train_pb2.RocksDBConfig(root_dir="/tmp", enable_prefetch=False),
-            session=session,
-        )
-        self.assertIsNone(
-            dist_util.create_train_pipeline(
-                model, optimizer, rocksdb=disabled_runtime
-            )._rocksdb
-        )
-        self.assertIsNone(
-            dist_util.create_train_pipeline(model, None, rocksdb=runtime)._rocksdb
-        )
+            # Disabled when enable_prefetch=False, eval (no optimizer), or CPU.
+            disabled_runtime = SimpleNamespace(
+                config=train_pb2.RocksDBConfig(root_dir="/tmp", enable_prefetch=False),
+                session=session,
+            )
+            self.assertIsNone(
+                dist_util.create_train_pipeline(
+                    model, optimizer, rocksdb=disabled_runtime
+                )._rocksdb
+            )
+            self.assertIsNone(
+                dist_util.create_train_pipeline(model, None, rocksdb=runtime)._rocksdb
+            )
         cpu_model = SimpleNamespace(module=sharded, device=torch.device("cpu"))
         self.assertIsNone(
             dist_util.create_train_pipeline(
@@ -413,15 +447,19 @@ class RocksDBRuntimeTest(unittest.TestCase):
             )._rocksdb
         )
 
-        # Forward resolves all next-context requests in order, submits prefetch for
-        # mapped modules, and wraps current forward in prefetch_scope(contexts[0]).
+        # Forward runs wait_sparse_data_dist on next_context, waits only mapped
+        # RocksDB modules with stream handoff, leaves non-RocksDB requests lazy,
+        # and wraps current forward in prefetch_scope(contexts[0]).
         events = []
         request_0 = mock.Mock()
         inputs_0 = mock.Mock()
         request_0.wait.side_effect = lambda: (events.append("wait:m0"), inputs_0)[1]
         request_1 = mock.Mock()
-        inputs_1 = mock.Mock()
-        request_1.wait.side_effect = lambda: (events.append("wait:m1"), inputs_1)[1]
+        splits_awaitable = mock.Mock()
+        splits_awaitable.wait.side_effect = lambda: (
+            events.append("splits_wait"),
+            [request_0, request_1],
+        )[1]
 
         @rocksdb_util.contextmanager
         def scope(batch_key):
@@ -450,29 +488,37 @@ class RocksDBRuntimeTest(unittest.TestCase):
             SimpleNamespace(index=10, input_dist_tensors_requests={}),
             SimpleNamespace(
                 index=11,
-                input_dist_tensors_requests={"m0": request_0, "m1": request_1},
-                fused_splits_awaitables=[],
-                input_dist_splits_requests={},
+                input_dist_tensors_requests={},
+                fused_splits_awaitables=[(["m0", "m1"], splits_awaitable)],
+                input_dist_splits_requests={"k": "v"},
             ),
         ]
-        pipe._data_dist_stream = None
-        with mock.patch("torch.cuda.current_stream", return_value=mock.Mock()):
+        data_dist_stream = mock.Mock()
+        cur_stream = mock.Mock()
+        pipe._data_dist_stream = data_dist_stream
+        pipe._stream_context = mock.Mock(side_effect=lambda s: nullcontext())
+        with mock.patch("torch.cuda.current_stream", return_value=cur_stream):
             pipe._forward_with_rocksdb_prefetch("batch10")
+        self.assertEqual(pipe.contexts[1].fused_splits_awaitables, [])
+        self.assertEqual(pipe.contexts[1].input_dist_splits_requests, {})
         self.assertIsInstance(
             pipe.contexts[1].input_dist_tensors_requests["m0"], NoWait
         )
-        self.assertIsInstance(
-            pipe.contexts[1].input_dist_tensors_requests["m1"], NoWait
-        )
+        self.assertIs(pipe.contexts[1].input_dist_tensors_requests["m1"], request_1)
+        request_1.wait.assert_not_called()
+        cur_stream.wait_stream.assert_called_once_with(data_dist_stream)
+        inputs_0.record_stream.assert_called_once_with(cur_stream)
+        pipe._stream_context.assert_called_with(data_dist_stream)
+        pid = pipe._prefetch_pipeline_id
         self.assertEqual(
             events,
             [
+                "splits_wait",
                 "wait:m0",
-                ("submit", (id(pipe), 11), inputs_0, ["t0"]),
-                "wait:m1",
-                ("enter", (id(pipe), 10)),
+                ("submit", (pid, 11), inputs_0, ["t0"]),
+                ("enter", (pid, 10)),
                 ("fwd", "batch10"),
-                ("exit", (id(pipe), 10)),
+                ("exit", (pid, 10)),
             ],
         )
 
@@ -547,7 +593,7 @@ class RocksDBRuntimeTest(unittest.TestCase):
                         EmbeddingBagConfig(
                             name="t0",
                             embedding_dim=8,
-                            num_embeddings=64,
+                            num_embeddings=8192,
                             feature_names=["f0"],
                         )
                     ],
@@ -585,7 +631,7 @@ class RocksDBRuntimeTest(unittest.TestCase):
                 )
                 table_options = DynamicEmbTableOptions(
                     dim=8,
-                    max_capacity=32,
+                    max_capacity=2048,
                     index_type=torch.int64,
                     embedding_dtype=torch.float32,
                     device_id=0,
@@ -596,7 +642,7 @@ class RocksDBRuntimeTest(unittest.TestCase):
                         mode=DynamicEmbInitializerMode.CONSTANT, value=0.25
                     ),
                     external_storage=RocksDBStorageFactory(
-                        backend_cfg, "ebc.t0", row_cache_bytes=4 << 10
+                        backend_cfg, "ebc.t0", row_cache_bytes=64 << 10
                     ),
                 )
                 sharder = DynamicEmbeddingBagCollectionSharder(
@@ -631,14 +677,21 @@ class RocksDBRuntimeTest(unittest.TestCase):
                     sharders=[cast(ModuleSharder[nn.Module], sharder)],
                 )
                 runtime.attach(dmp)
-                # Pre-seed distinct cold rows in RocksDB so prefetch serves real
-                # persisted values alongside newly initialized keys and writebacks.
+                # Pre-seed distinct cold rows in RocksDB and touch >4096 keys
+                # across 8 steps so prefetch serves persisted values while
+                # triggering real GPU cache writeback and RocksDB eviction.
                 storage = runtime.groups[0].tables
-                seed_keys = torch.arange(0, 16, dtype=torch.int64, device=device)
+                seed_count = 1024
+                seed_keys = torch.arange(
+                    0, seed_count, dtype=torch.int64, device=device
+                )
                 seed_table_ids = torch.zeros_like(seed_keys)
                 seed_values = torch.linspace(
-                    0.1, 1.6, 16 * storage.max_value_dim(), device=device
-                ).view(16, storage.max_value_dim())
+                    0.1,
+                    1.6,
+                    seed_count * storage.max_value_dim(),
+                    device=device,
+                ).view(seed_count, storage.max_value_dim())
                 seed_scores = torch.ones_like(seed_keys)
                 storage.insert(seed_keys, seed_table_ids, seed_values, seed_scores)
                 runtime.session.db.drain_writes()
@@ -652,16 +705,18 @@ class RocksDBRuntimeTest(unittest.TestCase):
                 opt = CombinedOptimizer([dmp.fused_optimizer, dense_opt])
 
                 batches = []
+                batch_keys = 1024
                 for step in range(8):
                     values = torch.tensor(
-                        [(step * 5 + j) % 24 for j in range(8)], dtype=torch.int64
+                        [(step * 800 + j) % 6400 for j in range(batch_keys)],
+                        dtype=torch.int64,
                     )
                     kjt = KeyedJaggedTensor.from_lengths_sync(
                         keys=["f0"],
                         values=values,
-                        lengths=torch.ones(8, dtype=torch.int64),
+                        lengths=torch.ones(batch_keys, dtype=torch.int64),
                     )
-                    labels = torch.linspace(0.0, 1.0, 8)
+                    labels = torch.linspace(0.0, 1.0, batch_keys)
                     batches.append(_ToyBatch(kjt, labels))
 
                 losses = []
@@ -675,19 +730,20 @@ class RocksDBRuntimeTest(unittest.TestCase):
                     runtime.evict()
                     losses.append(float(loss.detach().cpu()))
                 runtime.session.drain_prefetch()
-                prefetch_calls = runtime.session.metrics.counters.get(
-                    "prefetch_submit_calls", 0
-                )
+                counters = dict(runtime.session.metrics.counters)
                 head_weight = dmp.module.head.weight.detach().cpu().clone()
-                return losses, head_weight, prefetch_calls
+                return losses, head_weight, counters
             finally:
                 runtime.close()
 
         try:
-            losses_off, weights_off, calls_off = _run(False)
-            losses_on, weights_on, calls_on = _run(True)
-            self.assertEqual(calls_off, 0)
-            self.assertGreater(calls_on, 0)
+            losses_off, weights_off, counters_off = _run(False)
+            losses_on, weights_on, counters_on = _run(True)
+            self.assertEqual(counters_off.get("prefetch_submit_calls", 0), 0)
+            self.assertEqual(counters_on.get("prefetch_submit_calls", 0), 7)
+            self.assertGreater(counters_on.get("train_insert_calls", 0), 1)
+            self.assertGreater(counters_on.get("maintenance_deleted", 0), 0)
+            self.assertEqual(len(losses_off), 8)
             self.assertEqual(len(losses_on), 8)
             for a, b in zip(losses_off, losses_on):
                 self.assertAlmostEqual(a, b, places=6)
