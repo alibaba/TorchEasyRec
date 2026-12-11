@@ -869,11 +869,15 @@ def _run_zch_delta_embedding_dump(rank: int, world_size: int, output_dir: str):
         # (interval 10 > 5 steps), mirroring the training loop's forward/dump
         # cadence.
         dumper.start()
-        for step in range(1, 6):
-            model(features).sum().backward()
-            dumper.maybe_dump(step)
-        # Auto-compaction runs on every 4 completed batches; after 5 steps
-        # (curr_batch_idx=5), batches [0, 4) have been compacted.
+        with mock.patch(
+            "tzrec.utils.online_learning.delta_tracker._MIN_COMPACTION_IDS", 1
+        ):
+            for step in range(1, 6):
+                model(features).sum().backward()
+                dumper.maybe_dump(step)
+        # Auto-compaction runs on completed batches once pending IDs reach the
+        # adaptive threshold; after 5 steps (curr_batch_idx=5), batches [0, 4)
+        # have been compacted.
         testcase.assertEqual(
             dumper._tracker.curr_compact_index,
             dumper._tracker.curr_batch_idx - 1,
@@ -1141,7 +1145,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 return_value=tracker,
             ),
             mock.patch(
-                "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+                "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
                 side_effect=lambda module_fqn, _module, table_name: (
                     f"{module_fqn}.embedding_bags.{table_name}"
                 ),
@@ -1424,7 +1428,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             fqn_to_feature_names={"model.ebc.user_emb": ["user_id"]},
             get_unique=lambda _c, **_: {
                 "model.ebc.user_emb": SimpleNamespace(
-                    ids=torch.tensor([4, 2, 0, 3, 1, 2], dtype=torch.int64)
+                    ids=torch.tensor([4, 2, 0, 3, 1], dtype=torch.int64)
                 )
             },
         )
@@ -1456,7 +1460,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         self.assertEqual(num_rows, 5)
         self.assertEqual([c.num_rows for c in sink.chunks], [2, 2, 1])
         table = sink.to_parquet_table()
-        self.assertEqual(table["key_id"].to_pylist(), [0, 1, 2, 3, 4])
+        self.assertEqual(table["key_id"].to_pylist(), [4, 2, 0, 3, 1])
         # Byte cap shrinks chunk size on wide embeddings.
         self.assertEqual(_chunk_rows_for_dim(16, 262144), 262144)
         self.assertEqual(_chunk_rows_for_dim(512, 262144), 32768)
@@ -1998,7 +2002,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         )
 
         with mock.patch(
-            "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+            "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
             side_effect=lambda module_fqn, _module, table_name: (
                 f"{module_fqn}.{table_name}"
             ),
@@ -2068,7 +2072,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 ),
             ),
             mock.patch(
-                "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+                "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
                 side_effect=lambda module_fqn, _module, table_name: (
                     f"{module_fqn}.{table_name}"
                 ),
@@ -2290,7 +2294,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         dumper = object.__new__(DeltaEmbeddingDumper)
         dumper._tracker = SimpleNamespace(tracked_modules={"model.ebc": owner_module})
         with mock.patch(
-            "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+            "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
             side_effect=lambda module_fqn, _module, table_name: (
                 f"{module_fqn}.{table_name}"
             ),
@@ -2337,7 +2341,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         dumper._tracker = SimpleNamespace(tracked_modules={"model.ebc": sharded_module})
         table_fqn = "model.ebc.adgroup_id_emb"
         with mock.patch(
-            "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+            "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
             side_effect=lambda module_fqn, _module, table_name: (
                 f"{module_fqn}.{table_name}"
             ),
@@ -2348,7 +2352,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
 
         dumper._rank = 1
         with mock.patch(
-            "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+            "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
             side_effect=lambda module_fqn, _module, table_name: (
                 f"{module_fqn}.{table_name}"
             ),
@@ -2666,7 +2670,12 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         dumper = self._eviction_dumper(
             DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8 if quantized else None
         )
-        fake_tables = _FakeDynamicTables()
+        fake_tables = _FakeDynamicTables(
+            rows={
+                101: [1.0, 2.0, 20.0],
+                103: [5.0, 6.0, 60.0],
+            }
+        )
         dynamic_module = SimpleNamespace(
             table_names=["dyn_table"],
             tables=fake_tables,
@@ -2690,7 +2699,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 global_step=5,
                 fqn=self._DYN_TABLE_FQN,
                 dynamic_module=dynamic_module,
-                tracker_ids=torch.tensor([103, 101, 102, 101], device="cuda"),
+                tracker_ids=torch.tensor([103, 101, 102], device="cuda"),
                 dump_evicted_tombstones=False,
             )
         dumper._end_step(5)
@@ -2699,7 +2708,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         self.assertEqual(num_rows, 2)
         self.assertEqual(fake_tables.ids.device.type, "cuda")
         dynamic_module.flush.assert_not_called()
-        torch.testing.assert_close(fake_tables.ids.cpu(), torch.tensor([101, 102, 103]))
+        torch.testing.assert_close(fake_tables.ids.cpu(), torch.tensor([103, 101, 102]))
         torch.testing.assert_close(fake_tables.table_ids.cpu(), torch.tensor([0, 0, 0]))
         table = sink.to_parquet_table()
         embeddings = table["embedding"].to_pylist()
@@ -3738,7 +3747,7 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
                 return_value=tracker,
             ),
             mock.patch(
-                "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+                "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
                 side_effect=lambda mod_fqn, _mod, t_name: (
                     f"{mod_fqn}.embedding_bags.{t_name}"
                 ),

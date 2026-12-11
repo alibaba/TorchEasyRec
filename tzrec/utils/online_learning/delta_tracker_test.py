@@ -23,7 +23,11 @@ from torchrec.distributed.embedding_types import (
     ShardedEmbeddingTable,
 )
 from torchrec.distributed.embeddingbag import ShardedEmbeddingBagCollection
-from torchrec.distributed.model_tracker.types import UpdateMode
+from torchrec.distributed.model_tracker.types import (
+    IndexedLookup,
+    UniqueRows,
+    UpdateMode,
+)
 from torchrec.modules.embedding_configs import EmbeddingBagConfig, PoolingType
 from torchrec.modules.mc_modules import MCHManagedCollisionModule
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
@@ -31,9 +35,10 @@ from torchrec.types import DataType
 
 from tzrec.utils.online_learning.delta_embedding_dump import DeltaEmbeddingDumper
 from tzrec.utils.online_learning.delta_tracker import (
-    _COMPACTION_INTERVAL_BATCHES,
+    _COMPACTION_GROWTH_RATIO,
+    _MIN_COMPACTION_IDS,
     ModelDeltaTracker,
-    _load_segmented_unique,
+    _get_segmented_unique,
     _SegmentedDeltaStore,
 )
 from tzrec.utils.test_util import mark_ci_scope, parameterized_name_func
@@ -285,15 +290,15 @@ class ModelDeltaTrackerTest(unittest.TestCase):
         tracker.per_consumer_batch_idx = {"delta": -1}
         tracker.curr_batch_idx = 0
         tracker.store = mock.MagicMock()
-        tracker.store.per_fqn_lookups = {
-            "model.ebc.embedding_bags.shared": [
-                SimpleNamespace(
-                    batch_idx=0,
+        tracker.store.get_unique.side_effect = [
+            {
+                "model.ebc.embedding_bags.shared": UniqueRows(
                     ids=torch.tensor([1, 2]),
                     states=None,
                 )
-            ]
-        }
+            },
+            {},
+        ]
 
         rows = tracker.get_unique("delta")
 
@@ -302,14 +307,18 @@ class ModelDeltaTrackerTest(unittest.TestCase):
             torch.tensor([1, 2]),
         )
         tracker.store.compact.assert_called_once_with(-1, 1)
+        tracker.store.get_unique.assert_called_once_with(from_idx=-1)
         tracker.store.delete.assert_called_once_with(up_to_idx=1)
         self.assertEqual(tracker.per_consumer_batch_idx["delta"], 1)
 
         tracker.step()
-        tracker.store.reset_mock()
+        tracker.store.compact.reset_mock()
+        tracker.store.get_unique.reset_mock()
+        tracker.store.delete.reset_mock()
         rows = tracker.get_unique("delta")
         self.assertEqual(rows, {})
         tracker.store.compact.assert_called_once_with(1, 2)
+        tracker.store.get_unique.assert_called_once_with(from_idx=1)
         tracker.store.delete.assert_called_once_with(up_to_idx=2)
         self.assertEqual(tracker.per_consumer_batch_idx["delta"], 2)
 
@@ -340,24 +349,73 @@ class ModelDeltaTrackerTest(unittest.TestCase):
         self.assertEqual(second_rows, {})
         self.assertEqual(tracker.per_consumer_batch_idx["delta"], 2)
 
-    def test_model_delta_tracker_auto_compacts_on_interval(self):
-        tracker = object.__new__(ModelDeltaTracker)
-        tracker.pause_depth = 0
-        tracker.per_consumer_batch_idx = {"delta": -1}
-        tracker.curr_compact_index = 0
-        tracker.store = mock.MagicMock()
+    def test_model_delta_tracker_auto_compacts_adaptively(self):
+        self.assertGreater(_MIN_COMPACTION_IDS, 0)
+        self.assertGreater(_COMPACTION_GROWTH_RATIO, 0.0)
+        tracker = ModelDeltaTracker(
+            torch.nn.Module(),
+            consumers=["fast", "slow"],
+            delete_on_read=True,
+        )
+        fqn = "model.ebc.embedding_bags.t0"
+        with (
+            mock.patch(
+                "tzrec.utils.online_learning.delta_tracker._MIN_COMPACTION_IDS", 4
+            ),
+            mock.patch(
+                "tzrec.utils.online_learning.delta_tracker._COMPACTION_GROWTH_RATIO",
+                0.5,
+            ),
+        ):
+            # Batch 0 appends 3 IDs (< min threshold 4); batch 1 appends 10 IDs
+            # in-flight, which are excluded until batch 1 completes.
+            tracker.store.append(0, fqn, torch.tensor([1, 2, 3], dtype=torch.int64))
+            tracker.step()
+            tracker.store.append(1, fqn, torch.arange(1, 11, dtype=torch.int64))
+            tracker.trigger_compaction()
+            self.assertEqual(tracker.curr_compact_index, 0)
 
-        tracker.curr_batch_idx = _COMPACTION_INTERVAL_BATCHES - 1
-        tracker.trigger_compaction()
-        tracker.store.compact.assert_not_called()
-        self.assertEqual(tracker.curr_compact_index, 0)
+            # Completing batch 1 brings completed pending IDs to 13 >= 4.
+            tracker.step()
+            with mock.patch.object(
+                tracker.store, "compact", wraps=tracker.store.compact
+            ) as compact_spy:
+                tracker.trigger_compaction()
+                tracker.trigger_compaction()
+                compact_spy.assert_called_once_with(-1, 2)
+            self.assertEqual(tracker.curr_compact_index, 2)
 
-        tracker.curr_batch_idx = _COMPACTION_INTERVAL_BATCHES
-        tracker.trigger_compaction()
-        tracker.trigger_compaction()
+            # History now has 10 unique IDs, so threshold rises to max(4, 0.5*10) = 5.
+            tracker.store.append(
+                2, fqn, torch.tensor([11, 12, 13, 14], dtype=torch.int64)
+            )
+            tracker.step()
+            tracker.trigger_compaction()
+            self.assertEqual(tracker.curr_compact_index, 2)
 
-        tracker.store.compact.assert_called_once_with(-1, _COMPACTION_INTERVAL_BATCHES)
-        self.assertEqual(tracker.curr_compact_index, _COMPACTION_INTERVAL_BATCHES)
+            tracker.store.append(3, fqn, torch.tensor([15], dtype=torch.int64))
+            tracker.step()
+            tracker.trigger_compaction()
+            self.assertEqual(tracker.curr_compact_index, 4)
+
+            # Fast consumer advances start_idx past the old compacted window while
+            # slow consumer retains it; the new active window resets to min_ids=4.
+            tracker.get_unique("fast", sorted_by_indices=False)
+            tracker.step()
+            tracker.store.append(
+                5, fqn, torch.tensor([20, 21, 22, 23], dtype=torch.int64)
+            )
+            tracker.step()
+            tracker.trigger_compaction()
+            self.assertEqual(tracker.curr_compact_index, 6)
+
+            # Reading the remaining consumer deletes all entries and resets counters.
+            slow_rows = tracker.get_unique("slow", sorted_by_indices=True)
+            self.assertEqual(slow_rows[fqn].ids.numel(), 19)
+            assert isinstance(tracker.store, _SegmentedDeltaStore)
+            self.assertFalse(
+                tracker.store.should_compact(0, 10, min_ids=1, growth_ratio=0.5)
+            )
 
     def test_model_delta_tracker_clears_single_consumer(self):
         tracker = object.__new__(ModelDeltaTracker)
@@ -420,6 +478,25 @@ class SegmentedDeltaStoreTest(unittest.TestCase):
             store.per_fqn_lookups["int32_tbl"][0].ids,
             torch.tensor([2, 4], dtype=torch.int32),
         )
+        # Compacted batches [1, 3) are cleared from pending while batch 0 and 3 remain.
+        self.assertTrue(store.should_compact(0, 4, min_ids=3, growth_ratio=0.5))
+        self.assertFalse(store.should_compact(1, 3, min_ids=1, growth_ratio=0.5))
+        store.delete(up_to_idx=3)
+        self.assertTrue(store.should_compact(3, 4, min_ids=1, growth_ratio=0.5))
+        self.assertFalse(store.should_compact(3, 4, min_ids=2, growth_ratio=0.5))
+
+    def test_get_unique_reuses_compacted_singleton_when_unsorted(self):
+        store = _SegmentedDeltaStore(UpdateMode.NONE)
+        unsorted = torch.tensor([5, 1, 3], dtype=torch.int64)
+        store.per_fqn_lookups["t0"] = [
+            IndexedLookup(batch_idx=0, ids=unsorted, states=None, compact=True)
+        ]
+        unsorted_rows = store.get_unique(from_idx=0, sorted_by_indices=False)
+        self.assertIs(unsorted_rows["t0"].ids, unsorted)
+        sorted_rows = store.get_unique(from_idx=0, sorted_by_indices=True)
+        torch.testing.assert_close(
+            sorted_rows["t0"].ids, torch.tensor([1, 3, 5], dtype=torch.int64)
+        )
 
     def test_compact_delegates_non_none_update_mode(self):
         store = _SegmentedDeltaStore(UpdateMode.LAST)
@@ -443,7 +520,7 @@ class SegmentedDeltaStoreTest(unittest.TestCase):
         torch.testing.assert_close(entry.states, torch.tensor([[1.0], [20.0], [30.0]]))
 
     @unittest.skipUnless(
-        torch.cuda.is_available() and _load_segmented_unique() is not None,
+        torch.cuda.is_available() and _get_segmented_unique() is not None,
         "CUDA and dynamicemb are required for segmented_unique.",
     )
     @mark_ci_scope("gpu")
@@ -481,7 +558,7 @@ class SegmentedDeltaStoreTest(unittest.TestCase):
                 "tzrec.utils.online_learning.delta_tracker._MAX_COMPACTION_IDS", 12
             ),
             mock.patch(
-                "tzrec.utils.online_learning.delta_tracker._load_segmented_unique",
+                "tzrec.utils.online_learning.delta_tracker._get_segmented_unique",
                 return_value=mock.Mock(wraps=segmented_unique),
             ) as loader,
         ):
@@ -496,7 +573,7 @@ class SegmentedDeltaStoreTest(unittest.TestCase):
             torch.testing.assert_close(lookups[0].ids.sort().values, expected)
 
     @unittest.skipUnless(
-        torch.cuda.is_available() and _load_segmented_unique() is not None,
+        torch.cuda.is_available() and _get_segmented_unique() is not None,
         "CUDA and dynamicemb are required for segmented_unique.",
     )
     @mark_ci_scope("gpu")
@@ -512,7 +589,7 @@ class SegmentedDeltaStoreTest(unittest.TestCase):
 
         wrapped = mock.Mock(wraps=segmented_unique)
         with mock.patch(
-            "tzrec.utils.online_learning.delta_tracker._load_segmented_unique",
+            "tzrec.utils.online_learning.delta_tracker._get_segmented_unique",
             return_value=wrapped,
         ):
             store.compact(0, 1)
@@ -527,6 +604,7 @@ class SegmentedDeltaStoreTest(unittest.TestCase):
                 cold_ids.untyped_storage().data_ptr(),
                 hot_ids.untyped_storage().data_ptr(),
             )
+            kjt_values.fill_(-999)
             torch.testing.assert_close(
                 cold_ids.sort().values, torch.tensor([1, 5], device=device)
             )
@@ -563,7 +641,7 @@ class SegmentedDeltaStoreTest(unittest.TestCase):
 
         loader_patch = (
             mock.patch(
-                "tzrec.utils.online_learning.delta_tracker._load_segmented_unique",
+                "tzrec.utils.online_learning.delta_tracker._get_segmented_unique",
                 return_value=None,
             )
             if disable_op

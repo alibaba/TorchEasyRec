@@ -61,8 +61,8 @@ from tzrec.utils.online_learning.delta_embedding_sink import (
 )
 from tzrec.utils.online_learning.delta_tracker import (
     ModelDeltaTracker,
-    _embedding_lookups,
-    _embedding_table_fqn,
+    embedding_lookups,
+    embedding_table_fqn,
 )
 from tzrec.utils.quant_util import (
     DISTRIBUTED_SPARSE_QUANT_SCALE_OFFSET_BYTES,
@@ -1184,8 +1184,7 @@ class DeltaEmbeddingDumper:
             Number of rows submitted.
         """
         num_rows = 0
-        # Downstream table lookup paths sort and deduplicate per table, so
-        # skip an extra per-table sort/unique pass inside the tracker.
+        # Downstream table lookups require unique IDs but not sorted order.
         unique_rows_by_fqn = self._tracker.get_unique(
             _CONSUMER, sorted_by_indices=False
         )
@@ -1211,7 +1210,7 @@ class DeltaEmbeddingDumper:
                 continue
             if unique_rows is None or unique_rows.ids.numel() == 0:
                 continue
-            ids = unique_rows.ids.unique(sorted=True)
+            ids = unique_rows.ids
             table_weight = table_weights.get(fqn)
             if table_weight is None:
                 raise KeyError(f"Embedding table {fqn} not found in sharded model.")
@@ -1397,8 +1396,7 @@ class DeltaEmbeddingDumper:
             evicted = self._pop_evicted_key_ids(fqn, dynamic_module, table_name)
             if evicted is not None and evicted.numel() > 0:
                 evicted_ids = evicted.to(dtype=torch.int64).unique(sorted=True)
-                ids = torch.cat([ids.cpu(), evicted_ids])
-        ids = ids.unique(sorted=True)
+                ids = torch.cat([ids.cpu(), evicted_ids]).unique()
         feature_name = _feature_name(self._tracker.fqn_to_feature_names.get(fqn, []))
         chunk_rows = _chunk_rows_for_dim(alloc_dim, _FIND_BATCH_ROWS)
         num_rows = 0
@@ -1516,24 +1514,24 @@ class DeltaEmbeddingDumper:
         table_shard_infos: Dict[str, _TableShardInfo] = {}
         for module_fqn, module in self._tracker.tracked_modules.items():
             for table_name, table_config in module._table_name_to_config.items():
-                table_fqn = _embedding_table_fqn(module_fqn, module, table_name)
+                table_fqn = embedding_table_fqn(module_fqn, module, table_name)
                 table_shard_infos[table_fqn] = _merge_table_shard_info(
                     table_shard_infos.get(table_fqn),
                     _table_shard_info_from_config(table_config),
                 )
-            for lookup in _embedding_lookups(module):
+            for lookup in embedding_lookups(module):
                 for grouped_config in lookup.grouped_configs:
                     for table_config in grouped_config.embedding_tables:
                         table_name = table_config.name
                         if not table_name:
                             continue
-                        table_fqn = _embedding_table_fqn(module_fqn, module, table_name)
+                        table_fqn = embedding_table_fqn(module_fqn, module, table_name)
                         table_shard_infos[table_fqn] = _merge_table_shard_info(
                             table_shard_infos.get(table_fqn),
                             _table_shard_info_from_config(table_config),
                         )
             for table_name, parameter_sharding in module.module_sharding_plan.items():
-                table_fqn = _embedding_table_fqn(module_fqn, module, table_name)
+                table_fqn = embedding_table_fqn(module_fqn, module, table_name)
                 table_shard_infos[table_fqn] = _merge_table_shard_info(
                     table_shard_infos.get(table_fqn),
                     _table_shard_info_from_parameter_sharding(
@@ -1568,9 +1566,9 @@ class DeltaEmbeddingDumper:
         table_weights: Dict[str, _TableWeight] = {}
         table_shard_infos = self._table_shard_infos
         for module_fqn, module in self._tracker.tracked_modules.items():
-            for lookup in _embedding_lookups(module):
+            for lookup in embedding_lookups(module):
                 for table_name, table_value in lookup.named_parameters_by_table():
-                    table_fqn = _embedding_table_fqn(module_fqn, module, table_name)
+                    table_fqn = embedding_table_fqn(module_fqn, module, table_name)
                     table_weights[table_fqn] = _local_table_weight(
                         table_value,
                         table_shard_infos.get(table_fqn),
@@ -1586,7 +1584,7 @@ class DeltaEmbeddingDumper:
         for module_fqn, module in self._tracker.tracked_modules.items():
             for dynamic_module in get_dynamic_emb_module(module):
                 for table_name in cast(List[str], dynamic_module.table_names):
-                    table_fqn = _embedding_table_fqn(module_fqn, module, table_name)
+                    table_fqn = embedding_table_fqn(module_fqn, module, table_name)
                     modules[table_fqn] = dynamic_module
         return modules
 
