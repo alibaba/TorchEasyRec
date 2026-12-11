@@ -10,10 +10,23 @@
 # limitations under the License.
 
 import copy
+import itertools
 import os
 from datetime import timedelta
 from queue import Queue
-from typing import Callable, Dict, Iterator, List, Optional, Tuple, Type, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    Type,
+    Union,
+    cast,
+)
 
 import torch
 from torch import distributed as dist
@@ -45,6 +58,7 @@ from torchrec.distributed.train_pipeline.pipeline_context import In, Out
 from torchrec.distributed.types import (
     Awaitable,
     ModuleSharder,
+    NoWait,
     ShardedModule,
     ShardingEnv,
     ShardingPlan,
@@ -53,6 +67,9 @@ from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 from tzrec.acc import utils as acc_utils
 from tzrec.utils.logging_util import logger
+
+if TYPE_CHECKING:
+    from tzrec.utils.rocksdb_util import RocksDBRuntime, _PrefetchTarget
 
 _DATASET_PROCESS_GROUPS: Dict[Tuple[dist.ProcessGroup, int], dist.ProcessGroup] = {}
 
@@ -253,6 +270,9 @@ class TrainPipelineBase(_TrainPipelineBase):
         _pipeline_backward(losses, self._optimizer)
 
 
+_PREFETCH_PIPELINE_IDS = itertools.count(1)
+
+
 class TrainPipelineSparseDist(_TrainPipelineSparseDist):
     """TorchEasyRec's TrainPipelineSparseDist, make backward support grad scaler."""
 
@@ -272,7 +292,26 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         dmp_collection_sync_interval_batches: Optional[int] = 1,
         enqueue_batch_after_forward: bool = False,
         check_all_workers_data_status: bool = False,
+        rocksdb: Optional["RocksDBRuntime"] = None,
     ) -> None:
+        # All ranks must agree on enabling prefetch because it shifts
+        # wait_sparse_data_dist ahead of forward.
+        prefetch_rocksdb = (
+            rocksdb
+            if (
+                device.type == "cuda"
+                and rocksdb is not None
+                and rocksdb.config.enable_prefetch
+                and rocksdb.session is not None
+            )
+            else None
+        )
+        self._rocksdb = prefetch_rocksdb
+        self._rocksdb_forward: Optional[Callable[..., Tuple[torch.Tensor, Any]]] = (
+            custom_model_fwd
+        )
+        self._prefetch_targets: Optional[Dict[str, List["_PrefetchTarget"]]] = None
+        self._prefetch_pipeline_id = next(_PREFETCH_PIPELINE_IDS)
         super().__init__(
             model,
             optimizer,
@@ -281,7 +320,9 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
             apply_jit,
             context_type,
             pipeline_postproc,
-            custom_model_fwd,
+            self._forward_with_rocksdb_prefetch
+            if prefetch_rocksdb is not None
+            else custom_model_fwd,
             dmp_collection_sync_interval_batches,
             enqueue_batch_after_forward,
         )
@@ -339,11 +380,48 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         """Whether the input is exhausted and its last batch has been processed."""
         return self._dataloader_exhausted and not self.batches
 
+    def _forward_with_rocksdb_prefetch(
+        self, batch: Optional[In]
+    ) -> Tuple[torch.Tensor, Out]:
+        """Submit next-batch cold RocksDB reads and consume this batch's prefetch."""
+        assert self._rocksdb is not None
+        session = self._rocksdb.session
+        if self._prefetch_targets is None:
+            self._prefetch_targets = self._rocksdb.resolve_prefetch_targets(
+                self._pipelined_modules
+            )
+        if len(self.contexts) > 1:
+            with record_function("## rocksdb prefetch ##"):
+                next_context = self.contexts[1]
+                # Every rank must enqueue next-batch values/lengths AllToAll
+                # before forward even if it owns no local RocksDB shards.
+                self.wait_sparse_data_dist(next_context)
+                requests = next_context.input_dist_tensors_requests
+                next_batch_key = (self._prefetch_pipeline_id, next_context.index)
+                stream = None
+                for name, request in requests.items():
+                    targets = self._prefetch_targets.get(name)
+                    if not targets:
+                        continue
+                    with self._stream_context(self._data_dist_stream):
+                        inputs = request.wait()
+                    requests[name] = NoWait(inputs)
+                    if stream is None:
+                        stream = torch.cuda.current_stream(self._device)
+                    stream.wait_stream(self._data_dist_stream)
+                    inputs.record_stream(stream)
+                    with torch.no_grad():
+                        self._rocksdb.submit_prefetch(next_batch_key, inputs, targets)
+        forward = self._rocksdb_forward or self._model
+        batch_key = (self._prefetch_pipeline_id, self.contexts[0].index)
+        with session.prefetch_scope(batch_key):
+            return forward(batch)
+
     def _backward(self, losses: torch.Tensor) -> None:
         _pipeline_backward(losses, self._optimizer)
 
 
-class PredictPipelineSparseDist(_TrainPipelineSparseDist):
+class PredictPipelineSparseDist(TrainPipelineSparseDist):
     """TorchEasyRec's PredictPipelineSparseDist, make predict do not hang."""
 
     def _next_batch(self, dataloader_iter: Iterator[In]) -> Optional[In]:
@@ -377,6 +455,7 @@ def create_train_pipeline(
     model: nn.Module,
     optimizer: Optional[torch.optim.Optimizer] = None,
     check_all_workers_data_status: bool = False,
+    rocksdb: Optional["RocksDBRuntime"] = None,
 ) -> Union[TrainPipelineBase, TrainPipelineSparseDist]:
     """Create TrainPipeline.
 
@@ -385,6 +464,8 @@ def create_train_pipeline(
         optimizer (torch.optim.Optimizer): a KeyedOptimizer.
         check_all_workers_data_status (bool): check data on all workers
             is available or not.
+        rocksdb (Optional[RocksDBRuntime]): optional RocksDB runtime used to
+            overlap read-only background prefetch during training and evaluation.
 
     Return:
         a TrainPipeline.
@@ -414,4 +495,5 @@ def create_train_pipeline(
             model.device,
             execute_all_batches=True,
             check_all_workers_data_status=check_all_workers_data_status,
+            rocksdb=rocksdb,
         )
