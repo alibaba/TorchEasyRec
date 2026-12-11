@@ -472,6 +472,7 @@ class RocksDBRuntime:
                 features.values(),
                 features.offsets(),
                 target.group.feature_offsets,
+                with_opt=target.group.training,
             )
 
     def evict(self) -> None:

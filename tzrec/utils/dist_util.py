@@ -294,7 +294,19 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         check_all_workers_data_status: bool = False,
         rocksdb: Optional["RocksDBRuntime"] = None,
     ) -> None:
-        self._rocksdb = rocksdb
+        # All ranks must agree on enabling prefetch because it shifts
+        # wait_sparse_data_dist ahead of forward.
+        prefetch_rocksdb = (
+            rocksdb
+            if (
+                device.type == "cuda"
+                and rocksdb is not None
+                and rocksdb.config.enable_prefetch
+                and rocksdb.session is not None
+            )
+            else None
+        )
+        self._rocksdb = prefetch_rocksdb
         self._rocksdb_forward: Optional[Callable[..., Tuple[torch.Tensor, Any]]] = (
             custom_model_fwd
         )
@@ -309,7 +321,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
             context_type,
             pipeline_postproc,
             self._forward_with_rocksdb_prefetch
-            if rocksdb is not None
+            if prefetch_rocksdb is not None
             else custom_model_fwd,
             dmp_collection_sync_interval_batches,
             enqueue_batch_after_forward,
@@ -378,7 +390,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
             self._prefetch_targets = self._rocksdb.resolve_prefetch_targets(
                 self._pipelined_modules
             )
-        if self._model.training and len(self.contexts) > 1:
+        if len(self.contexts) > 1:
             with record_function("## rocksdb prefetch ##"):
                 next_context = self.contexts[1]
                 # Every rank must enqueue next-batch values/lengths AllToAll
@@ -409,7 +421,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         _pipeline_backward(losses, self._optimizer)
 
 
-class PredictPipelineSparseDist(_TrainPipelineSparseDist):
+class PredictPipelineSparseDist(TrainPipelineSparseDist):
     """TorchEasyRec's PredictPipelineSparseDist, make predict do not hang."""
 
     def _next_batch(self, dataloader_iter: Iterator[In]) -> Optional[In]:
@@ -453,7 +465,7 @@ def create_train_pipeline(
         check_all_workers_data_status (bool): check data on all workers
             is available or not.
         rocksdb (Optional[RocksDBRuntime]): optional RocksDB runtime used to
-            overlap read-only background prefetch during training.
+            overlap read-only background prefetch during training and evaluation.
 
     Return:
         a TrainPipeline.
@@ -476,19 +488,6 @@ def create_train_pipeline(
         # pyre-ignore [6]
         return TrainPipelineBase(model, optimizer, model.device)
     else:
-        # All ranks must agree on enabling prefetch because it shifts
-        # wait_sparse_data_dist ahead of forward.
-        prefetch_rocksdb = (
-            rocksdb
-            if (
-                optimizer is not None
-                and model.device.type == "cuda"
-                and rocksdb is not None
-                and rocksdb.config.enable_prefetch
-                and rocksdb.session is not None
-            )
-            else None
-        )
         return TrainPipelineSparseDist(
             model,
             # pyre-ignore [6]
@@ -496,5 +495,5 @@ def create_train_pipeline(
             model.device,
             execute_all_batches=True,
             check_all_workers_data_status=check_all_workers_data_status,
-            rocksdb=prefetch_rocksdb,
+            rocksdb=rocksdb,
         )

@@ -321,10 +321,10 @@ class RocksDBRuntimeTest(unittest.TestCase):
         feat_offsets_1 = torch.tensor([0, 1], dtype=torch.int64)
         feat_offsets_2 = torch.tensor([0, 2], dtype=torch.int64)
         rocksdb_group_1 = SimpleNamespace(
-            tables=mock.Mock(), feature_offsets=feat_offsets_1
+            tables=mock.Mock(), feature_offsets=feat_offsets_1, training=True
         )
         rocksdb_group_2 = SimpleNamespace(
-            tables=mock.Mock(), feature_offsets=feat_offsets_2
+            tables=mock.Mock(), feature_offsets=feat_offsets_2, training=False
         )
         other_group = SimpleNamespace(tables=mock.Mock())
         runtime.groups = [rocksdb_group_1, rocksdb_group_2]
@@ -384,10 +384,10 @@ class RocksDBRuntimeTest(unittest.TestCase):
         )
         split_fn.assert_called_once()
         rocksdb_group_1.tables.submit_prefetch.assert_called_once_with(
-            "batch-1", fake_values_1, fake_offsets_1, feat_offsets_1
+            "batch-1", fake_values_1, fake_offsets_1, feat_offsets_1, with_opt=True
         )
         rocksdb_group_2.tables.submit_prefetch.assert_called_once_with(
-            "batch-1", fake_values_2, fake_offsets_2, feat_offsets_2
+            "batch-1", fake_values_2, fake_offsets_2, feat_offsets_2, with_opt=False
         )
 
     def test_create_train_pipeline_rocksdb_prefetch_gating_and_forward(self):
@@ -413,7 +413,7 @@ class RocksDBRuntimeTest(unittest.TestCase):
             submit_prefetch=mock.Mock(),
         )
 
-        # Enabled when all conditions hold (patched Stream keeps this test CPU-safe).
+        # Enabled for train, eval (optimizer=None), and predict on CUDA.
         with mock.patch("torch.cuda.Stream", return_value=mock.Mock()):
             pipeline = dist_util.create_train_pipeline(
                 model, optimizer, rocksdb=runtime
@@ -426,8 +426,18 @@ class RocksDBRuntimeTest(unittest.TestCase):
             self.assertGreater(
                 pipeline_2._prefetch_pipeline_id, pipeline._prefetch_pipeline_id
             )
+            self.assertIs(
+                dist_util.create_train_pipeline(model, None, rocksdb=runtime)._rocksdb,
+                runtime,
+            )
+            self.assertIs(
+                dist_util.PredictPipelineSparseDist(
+                    model, None, model.device, rocksdb=runtime
+                )._rocksdb,
+                runtime,
+            )
 
-            # Disabled when enable_prefetch=False, eval (no optimizer), or CPU.
+            # Disabled when enable_prefetch=False or on CPU.
             disabled_runtime = SimpleNamespace(
                 config=train_pb2.RocksDBConfig(root_dir="/tmp", enable_prefetch=False),
                 session=session,
@@ -438,7 +448,9 @@ class RocksDBRuntimeTest(unittest.TestCase):
                 )._rocksdb
             )
             self.assertIsNone(
-                dist_util.create_train_pipeline(model, None, rocksdb=runtime)._rocksdb
+                dist_util.PredictPipelineSparseDist(
+                    model, None, model.device, rocksdb=disabled_runtime
+                )._rocksdb
             )
         cpu_model = SimpleNamespace(module=sharded, device=torch.device("cpu"))
         self.assertIsNone(
@@ -446,10 +458,15 @@ class RocksDBRuntimeTest(unittest.TestCase):
                 cpu_model, optimizer, rocksdb=runtime
             )._rocksdb
         )
+        self.assertIsNone(
+            dist_util.PredictPipelineSparseDist(
+                cpu_model, None, torch.device("cpu"), rocksdb=runtime
+            )._rocksdb
+        )
 
-        # Forward runs wait_sparse_data_dist on next_context, waits only mapped
-        # RocksDB modules with stream handoff, leaves non-RocksDB requests lazy,
-        # and wraps current forward in prefetch_scope(contexts[0]).
+        # Forward runs wait_sparse_data_dist on next_context (even in eval mode),
+        # waits only mapped RocksDB modules with stream handoff, leaves non-RocksDB
+        # requests lazy, and wraps current forward in prefetch_scope(contexts[0]).
         events = []
         request_0 = mock.Mock()
         inputs_0 = mock.Mock()
@@ -476,13 +493,15 @@ class RocksDBRuntimeTest(unittest.TestCase):
         fwd_fn = mock.Mock(
             side_effect=lambda b: (events.append(("fwd", b)), (torch.tensor(0.0), b))[1]
         )
-        pipe = dist_util.TrainPipelineSparseDist(
-            model,
-            optimizer,
-            torch.device("cpu"),
-            custom_model_fwd=fwd_fn,
-            rocksdb=runtime,
-        )
+        model.training = False
+        with mock.patch("torch.cuda.Stream", return_value=mock.Mock()):
+            pipe = dist_util.TrainPipelineSparseDist(
+                model,
+                optimizer,
+                torch.device("cuda:0"),
+                custom_model_fwd=fwd_fn,
+                rocksdb=runtime,
+            )
         pipe._pipelined_modules = []
         pipe.contexts = [
             SimpleNamespace(index=10, input_dist_tensors_requests={}),
@@ -730,17 +749,82 @@ class RocksDBRuntimeTest(unittest.TestCase):
                     runtime.evict()
                     losses.append(float(loss.detach().cpu()))
                 runtime.session.drain_prefetch()
-                counters = dict(runtime.session.metrics.counters)
+                train_counters = dict(runtime.session.metrics.counters)
                 head_weight = dmp.module.head.weight.detach().cpu().clone()
-                return losses, head_weight, counters
+
+                # Exercise eval and predict pipelines (CopyMode.EMBEDDING,
+                # with_opt=False) over cold + hot keys on the same model.
+                dmp.eval()
+                eval_batches = batches[:4]
+                eval_preds = []
+                with torch.no_grad():
+                    eval_pipe = dist_util.create_train_pipeline(
+                        dmp, None, rocksdb=runtime
+                    )
+                    eval_iter = iter(eval_batches)
+                    while True:
+                        try:
+                            _, pred = eval_pipe.progress(eval_iter)
+                        except StopIteration:
+                            break
+                        eval_preds.append(pred.detach().cpu())
+                after_eval_calls = runtime.session.metrics.counters.get(
+                    "prefetch_submit_calls", 0
+                )
+
+                predict_preds = []
+                with torch.no_grad():
+                    pred_pipe = dist_util.PredictPipelineSparseDist(
+                        dmp, None, device, execute_all_batches=True, rocksdb=runtime
+                    )
+                    pred_iter = iter(eval_batches)
+                    while True:
+                        try:
+                            _, pred = pred_pipe.progress(pred_iter)
+                        except StopIteration:
+                            break
+                        predict_preds.append(pred.detach().cpu())
+                after_predict_calls = runtime.session.metrics.counters.get(
+                    "prefetch_submit_calls", 0
+                )
+                return (
+                    losses,
+                    head_weight,
+                    train_counters,
+                    eval_preds,
+                    after_eval_calls,
+                    predict_preds,
+                    after_predict_calls,
+                )
             finally:
                 runtime.close()
 
         try:
-            losses_off, weights_off, counters_off = _run(False)
-            losses_on, weights_on, counters_on = _run(True)
+            (
+                losses_off,
+                weights_off,
+                counters_off,
+                eval_off,
+                eval_calls_off,
+                pred_off,
+                pred_calls_off,
+            ) = _run(False)
+            (
+                losses_on,
+                weights_on,
+                counters_on,
+                eval_on,
+                eval_calls_on,
+                pred_on,
+                pred_calls_on,
+            ) = _run(True)
+            train_calls_on = counters_on.get("prefetch_submit_calls", 0)
             self.assertEqual(counters_off.get("prefetch_submit_calls", 0), 0)
-            self.assertEqual(counters_on.get("prefetch_submit_calls", 0), 7)
+            self.assertEqual(eval_calls_off, 0)
+            self.assertEqual(pred_calls_off, 0)
+            self.assertEqual(train_calls_on, 7)
+            self.assertEqual(eval_calls_on - train_calls_on, 3)
+            self.assertEqual(pred_calls_on - eval_calls_on, 3)
             self.assertGreater(counters_on.get("train_insert_calls", 0), 1)
             self.assertGreater(counters_on.get("maintenance_deleted", 0), 0)
             self.assertEqual(len(losses_off), 8)
@@ -748,6 +832,14 @@ class RocksDBRuntimeTest(unittest.TestCase):
             for a, b in zip(losses_off, losses_on):
                 self.assertAlmostEqual(a, b, places=6)
             torch.testing.assert_close(weights_on, weights_off, atol=0.0, rtol=0.0)
+            self.assertEqual(len(eval_off), 4)
+            self.assertEqual(len(eval_on), 4)
+            for a, b in zip(eval_off, eval_on):
+                torch.testing.assert_close(b, a, atol=0.0, rtol=0.0)
+            self.assertEqual(len(pred_off), 4)
+            self.assertEqual(len(pred_on), 4)
+            for a, b in zip(pred_off, pred_on):
+                torch.testing.assert_close(b, a, atol=0.0, rtol=0.0)
         finally:
             if started_pg:
                 dist.destroy_process_group()

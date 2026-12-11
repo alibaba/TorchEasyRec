@@ -151,7 +151,7 @@ train_config {
 - `block_cache_data_bytes_per_rank`：每个 rank 给数据块留的 block cache 额度（字节），默认 1 GiB。
 - `enable_row_cache`：默认开启（`true`）。启用后，利用主机剩余 DDR 为卸载到 RocksDB 的表缓存热点行并合并热键写回，以降低磁盘读 I/O 与写放大；`export` 模式会自动关闭。设为 `false` 可关闭。
 - `row_cache_admit_prob`：训练写回时，复访冷 key 遇到满桶的概率准入率，取值范围 `[0, 1]`，默认 `0.0625`（1/16）。
-- `enable_prefetch`：默认开启（`true`）。在 GPU 训练阶段，基于下一个 batch 已分发的稀疏输入执行只读 GPU 缓存探测，并在后台并发预读 RocksDB 冷行，与当前步的前反向计算重叠。设为 `false` 可关闭后台预取。
+- `enable_prefetch`：默认开启（`true`）。在 GPU 训练、`eval` 与 `predict_checkpoint` 阶段，基于下一个 batch 已分发的稀疏输入执行只读 GPU 缓存探测，并在后台并发预读 RocksDB 冷行，与当前步的计算重叠。设为 `false` 可关闭后台预取。
 
 ## 从ZCH训练好的模型迁移
 

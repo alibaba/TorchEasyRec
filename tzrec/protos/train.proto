@@ -234,8 +234,8 @@ message RocksDBConfig {
     // Probability of admitting a revisited cold key into a full row-cache
     // bucket during training writeback. Must be in [0, 1].
     optional double row_cache_admit_prob = 18 [default = 0.0625];
-    // Overlap read-only background RocksDB prefetch for the next training batch
-    // with the current step's forward and backward pass.
+    // Overlap read-only background RocksDB prefetch for the next batch with
+    // the current GPU step during training, evaluation, and checkpoint predict.
     optional bool enable_prefetch = 19 [default = true];
     // Total flush and compaction background jobs across this rank's databases.
     // Unset defaults to max(4 * num_db_shards_per_rank, cpus_per_rank // 4),
