@@ -237,6 +237,9 @@ message RocksDBConfig {
     // Overlap read-only background RocksDB prefetch for the next training batch
     // with the current step's forward and backward pass.
     optional bool enable_prefetch = 19 [default = true];
+    // Total flush and compaction background jobs across this rank's databases.
+    // Unset defaults to max(4 * num_db_shards_per_rank, per_rank_cpus / 4).
+    optional uint32 max_background_jobs_per_rank = 20;
 }
 
 message TrainConfig {

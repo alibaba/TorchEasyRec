@@ -111,6 +111,7 @@ def backend_config(
         "direct_read_alignment_bytes": "direct_read_alignment_bytes",
         "num_db_shards_per_rank": "num_db_shards",
         "io_threads_per_rank": "io_threads",
+        "max_background_jobs_per_rank": "max_background_jobs",
         "background_io_base_rate_per_rank_mib_per_sec": (
             "background_io_base_rate_mib_per_sec"
         ),
@@ -129,6 +130,7 @@ def backend_config(
     }
     num_db_shards = overrides.get("num_db_shards", 1)
     overrides.setdefault("io_threads", max(4, cpus, num_db_shards))
+    overrides.setdefault("max_background_jobs", max(4 * num_db_shards, cpus // 4))
     block_cache_bytes = config.block_cache_data_bytes_per_rank + metadata_bytes_per_rank
     if block_cache_bytes > 0:
         # Floor at RocksDB's 0.5 default; cap at 0.9 to keep >=10% for data blocks.
@@ -140,7 +142,6 @@ def backend_config(
         write_buffer_bytes=config.write_buffer_bytes_per_rank,
         staging_buffer_bytes=STAGING_BUFFER_BYTES,
         import_budget_bytes=import_budget_bytes,
-        max_background_jobs=max(2 * num_db_shards, cpus // 4),
         **overrides,
     )
 

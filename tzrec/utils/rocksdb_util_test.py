@@ -771,9 +771,19 @@ class SharedStorageTest(unittest.TestCase):
                 import_budget_bytes=64 << 20,
                 config=config,
             )
+            override_backend = rocksdb_util.backend_config(
+                1,
+                import_budget_bytes=64 << 20,
+                config=train_pb2.RocksDBConfig(
+                    root_dir="/tmp",
+                    num_db_shards_per_rank=4,
+                    max_background_jobs_per_rank=24,
+                ),
+            )
             sharded = rocksdb_util.shared_storage(1, config)
             baseline = rocksdb_util.shared_storage(1)
-        self.assertEqual(backend.max_background_jobs, 8)
+        self.assertEqual(backend.max_background_jobs, 16)
+        self.assertEqual(override_backend.max_background_jobs, 24)
         self.assertEqual(backend.io_threads, 24)
         self.assertEqual(backend.num_db_shards, 4)
         self.assertEqual(backend.sst_block_size_bytes, 2048)
@@ -802,6 +812,11 @@ class SharedStorageTest(unittest.TestCase):
                 "admit_prob_above_one",
                 {"row_cache_admit_prob": 1.1},
                 "row_cache_admit_prob",
+            ),
+            (
+                "too_few_background_jobs",
+                {"num_db_shards_per_rank": 4, "max_background_jobs_per_rank": 7},
+                "max_background_jobs",
             ),
         ],
         name_func=parameterized_name_func,

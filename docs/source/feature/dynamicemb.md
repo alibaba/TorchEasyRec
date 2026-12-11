@@ -112,11 +112,11 @@ feature_configs {
 
 当模型稀疏表规模超过单机 GPU HBM 与主机内存（DDR）容量时，可通过 `train_config.rocksdb_config` 将 `DynamicEmb` 表自动卸载到本地 SSD / NVMe（或 Extreme NAS）上的 RocksDB，以更少 GPU 支撑 TB 级超大规模稀疏训练，并兼顾高吞吐：
 
-| 层级           | 存储介质            | 存放内容                                                                          | 核心优化                                                                                |
-| -------------- | ------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| **热层（L1）** | **GPU HBM**         | 高频活跃工作集（`DynamicEmb` 显存缓存）                                           | 融合 GPU 哈希查表，同 FeatureGroup 自动 table fusion                                    |
-| **温层（L2）** | **主机 DDR**        | MILP 联合规划的写回 **RowCache**、**ScoreCache**、RocksDB block cache 与 memtable | 冷 key 概率准入、快速 score / 存在性过滤                                                |
-| **冷层（L3）** | **本地 NVMe / SSD** | 按 rank 分片的本地 **RocksDB** 实例（`num_db_shards_per_rank`）                   | 异步写回、只读后台预取、原生多线程批量 I/O、`O_DIRECT` 直读、SST 块对齐与自适应后台限速 |
+| 层级           | 存储介质            | 存放内容                                                                          | 核心优化                                                                 |
+| -------------- | ------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| **热层（L1）** | **GPU HBM**         | 高频活跃工作集（`DynamicEmb` 显存缓存）                                           | 融合 GPU 哈希查表，同 FeatureGroup 自动 table fusion                     |
+| **温层（L2）** | **主机 DDR**        | MILP 联合规划的写回 **RowCache**、**ScoreCache**、RocksDB block cache 与 memtable | 冷 key 概率准入、快速 score / 存在性过滤                                 |
+| **冷层（L3）** | **本地 NVMe / SSD** | 按 rank 分片的本地 **RocksDB** 实例（`num_db_shards_per_rank`）                   | 异步写回、只读后台预取、原生多线程批量 I/O、`O_DIRECT` 直读与 SST 块对齐 |
 
 核心特性与约束：
 
@@ -153,7 +153,7 @@ train_config {
 - `use_direct_reads`：默认关闭。启用后可指定 `direct_read_alignment_bytes`（例如 `512`），RocksDB 会在工作目录所在挂载上验证显式对齐值；省略时使用 RocksDB 探测结果。
 - `io_threads_per_rank`：同一 rank 的原生批量 I/O 线程总数，也是恢复 checkpoint 时文件读取线程数的上限。省略时根据 CPU 亲和性和本地 rank 数均分 CPU，线程数至少为 4 且不少于 DB 数。
 - `num_db_shards_per_rank`：控制每个 rank 创建的本地 RocksDB 实例数，默认 `1`；同一张表的主记录和淘汰索引位于同一个 DB。
-- `background_io_base_rate_per_rank_mib_per_sec` / `background_io_max_rate_per_rank_mib_per_sec`：单位为 MiB/s，限制同一 rank 内各 DB 的 flush 和 compaction 流量。只设其一时各阶段使用固定速率；两者都省略时不限速；两者都设时会在训练过程中动态调整限速。开启预取且使用本地 NVMe 时通常无需设置，仅在多卡共享盘或云盘出现后台 compaction 抢占读带宽时按需开启。
+- `max_background_jobs_per_rank`：同一 rank 内各 DB 共享的后台 flush 与 compaction 作业总数上限，省略时默认为 `max(4 * num_db_shards_per_rank, 单 rank CPU 数 // 4)`，且需不少于 `2 * num_db_shards_per_rank`。
 - `async_writeback`：默认关闭。启用后每个 DB 可以有一批待完成的后台写回，planner 会为每个 DB 额外预留一份写回暂存空间。
 - `score_cache_bytes_per_rank`：每个 rank 用于缓存旧 score 和记录存在性的总预算（字节），默认 `0` 表示关闭。
 - `score_cache_bucket_capacity`：每个 ScoreCache 桶的槽数，必须为正整数，默认 `4`。
