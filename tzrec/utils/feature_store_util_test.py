@@ -88,9 +88,17 @@ class _FakeView:
         self.calls.append(kwargs)
         self._pending_sizes.append(len(kwargs["data"]))
 
-    def write_features_arrow(self, *, batch, version, write_mode, ts):
+    def write_features_arrow(
+        self, *, batch, version, write_mode, ts, initial_load=False
+    ):
         self.arrow_calls.append(
-            {"batch": batch, "version": version, "write_mode": write_mode, "ts": ts}
+            {
+                "batch": batch,
+                "version": version,
+                "write_mode": write_mode,
+                "ts": ts,
+                "initial_load": initial_load,
+            }
         )
         dtype = (
             np.uint8
@@ -447,7 +455,7 @@ class FeatureStoreWriterTest(unittest.TestCase):
             ),
         )
         writer = self._writer(client_factory=factory)
-        with self.assertRaisesRegex(RuntimeError, r"feature_store_py.*2\.2\.12"):
+        with self.assertRaisesRegex(RuntimeError, r"feature_store_py.*2\.2\.17\.dev1"):
             writer.open()
 
     def test_open_non_primary_rank_and_wait_exhaustion(self):
@@ -546,6 +554,7 @@ class FeatureStoreWriterTest(unittest.TestCase):
         np.testing.assert_array_equal([r["embedding"] for r in rows], values)
         if upload_format == "ARROW":
             self.assertEqual(len(view.arrow_calls), 2)
+            self.assertEqual({c["initial_load"] for c in view.arrow_calls}, {False})
         else:
             self.assertEqual(view.arrow_calls, [])
 
@@ -703,6 +712,52 @@ class FeatureStoreWriterTest(unittest.TestCase):
                 )
         self.assertEqual(factory.calls, [])
 
+    def test_write_chunk_fixed_ts_validation_and_retry_reuse(self):
+        first, second = _FakeView(summaries=[{}]), _FakeView()
+        writer = self._writer(
+            _feature_store_config(
+                upload_batch_size=1, max_retries=2, retry_backoff_secs=0
+            ),
+            client_factory=_SequencedClientFactory([first, second]),
+        )
+        ok_keys = np.array([1, 2], dtype=np.int64)
+        ok_vals = np.ones((2, 2), dtype=np.float32)
+
+        for bad_ts in (0, -5, True):
+            with self.assertRaisesRegex(ValueError, "fixed_ts must be a positive int"):
+                writer.write_chunk(
+                    _TABLE_NAME,
+                    ok_keys,
+                    ok_vals,
+                    write_mode=FEATURE_STORE_FULL_WRITE_MODE,
+                    fixed_ts=bad_ts,
+                )
+        with self.assertRaisesRegex(ValueError, "fixed_ts cannot be combined"):
+            writer.write_chunk(
+                _TABLE_NAME,
+                ok_keys,
+                ok_vals,
+                write_mode=FEATURE_STORE_FULL_WRITE_MODE,
+                refresh_ts_on_retry=True,
+                fixed_ts=123456,
+            )
+
+        writer.write_chunk(
+            _TABLE_NAME,
+            ok_keys,
+            ok_vals,
+            write_mode=FEATURE_STORE_FULL_WRITE_MODE,
+            max_in_flight_batches=2,
+            fixed_ts=123456,
+            initial_load=True,
+        )
+        all_calls = first.arrow_calls + second.arrow_calls
+        self.assertEqual(len(first.arrow_calls), 2)
+        self.assertEqual(len(second.arrow_calls), 2)
+        self.assertEqual({c["ts"] for c in all_calls}, {123456})
+        self.assertEqual({c["write_mode"] for c in all_calls}, {"MERGE"})
+        self.assertEqual({c["initial_load"] for c in all_calls}, {True})
+
 
 class FeatureStoreFullUploaderTest(unittest.TestCase):
     def setUp(self):
@@ -750,8 +805,18 @@ class FeatureStoreFullUploaderTest(unittest.TestCase):
         rows = [row for call in view.calls for row in call["data"]]
         np.testing.assert_array_equal([row["key_id"] for row in rows], keys)
         np.testing.assert_array_equal([row["embedding"] for row in rows], values)
-        self.assertEqual({call["write_mode"] for call in view.calls}, {"OVERWRITE"})
+        self.assertEqual({call["write_mode"] for call in view.calls}, {"MERGE"})
         self.assertEqual({call["version"] for call in view.calls}, {"export_1"})
+        timestamps = {call["ts"] for call in view.calls}
+        self.assertEqual(len(timestamps), 1)
+        self.assertGreater(next(iter(timestamps)), 0)
+        if upload_format == "ARROW":
+            self.assertEqual(
+                {call["initial_load"] for call in view.arrow_calls}, {True}
+            )
+        else:
+            self.assertEqual(view.arrow_calls, [])
+            self.assertTrue(all("initial_load" not in call for call in view.calls))
         uploader.close()
         self.assertEqual(view.closed, [True])
 
@@ -805,6 +870,9 @@ class FeatureStoreFullUploaderTest(unittest.TestCase):
         savez_streaming(npz_path, arrays)
         uploader.close()
         self.assertEqual(len(view.arrow_calls), 3)
+        self.assertEqual({call["write_mode"] for call in view.arrow_calls}, {"MERGE"})
+        self.assertEqual({call["initial_load"] for call in view.arrow_calls}, {True})
+        self.assertEqual(len({call["ts"] for call in view.arrow_calls}), 1)
         uploaded_keys = [
             key
             for call in view.arrow_calls
@@ -1026,6 +1094,63 @@ class FeatureStoreFullUploaderTest(unittest.TestCase):
         )
         uploader.close()
         view.activate_version.assert_not_called()
+
+    def test_all_chunks_and_tables_share_one_initial_timestamp(self):
+        other_table = "model.ebc.embedding_bags.item_emb"
+        view = _FakeView()
+        uploader = self._uploader(
+            [view],
+            dimensions={_TABLE_NAME: 2, other_table: 2},
+            upload_batch_size=2,
+            max_in_flight_batches=2,
+        )
+        ticks = iter([1000, 2000, 3000, 4000, 5000])
+        uploader._writer._clock_ms = lambda: next(ticks)
+        uploader.start(total_records=6)
+        uploader.write(
+            _TABLE_NAME,
+            np.array([1, 2, 3], dtype=np.int64),
+            np.ones((3, 2), dtype=np.float32),
+        )
+        uploader.write(
+            _TABLE_NAME,
+            np.array([4], dtype=np.int64),
+            np.ones((1, 2), dtype=np.float32),
+        )
+        uploader.write(
+            other_table,
+            np.array([10, 11], dtype=np.int64),
+            np.ones((2, 2), dtype=np.float32),
+        )
+        uploader.close()
+
+        self.assertEqual(len(view.arrow_calls), 4)
+        self.assertEqual({call["ts"] for call in view.arrow_calls}, {1000})
+        self.assertEqual({call["write_mode"] for call in view.arrow_calls}, {"MERGE"})
+        self.assertEqual({call["initial_load"] for call in view.arrow_calls}, {True})
+
+    def test_initial_load_type_error_fails_fast_with_sdk_version(self):
+        def legacy_write_features_arrow(*, batch, version, write_mode, ts):
+            del batch, version, write_mode, ts
+
+        views = [_FakeView(), _FakeView()]
+        for view in views:
+            view.write_features_arrow = legacy_write_features_arrow
+        uploader = self._uploader(views, max_retries=3, retry_backoff_secs=1)
+        uploader.start(total_records=1)
+        with mock.patch.object(feature_store_util.time, "sleep") as sleep:
+            with self.assertRaisesRegex(
+                TypeError, r"initial_load.*feature_store_py >= 2\.2\.17\.dev1"
+            ) as ctx:
+                uploader.write(
+                    _TABLE_NAME,
+                    np.array([1], dtype=np.int64),
+                    np.ones((1, 2), dtype=np.float32),
+                )
+
+        self.assertIsInstance(ctx.exception.__cause__, TypeError)
+        self.assertEqual(uploader._writer._create_client.call_count, 1)
+        sleep.assert_not_called()
 
 
 if __name__ == "__main__":

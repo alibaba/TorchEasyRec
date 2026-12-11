@@ -30,7 +30,7 @@ FEATURE_STORE_PK_FIELD = "embedding_name"
 FEATURE_STORE_SK_FIELD = "key_id"
 FEATURE_STORE_VALUE_FIELD = "embedding"
 FEATURE_STORE_WRITE_MODE = "MERGE"
-FEATURE_STORE_FULL_WRITE_MODE = "OVERWRITE"
+FEATURE_STORE_FULL_WRITE_MODE = "MERGE"
 FEATURE_STORE_SDK_BATCH_SIZE = 1000
 FEATURE_STORE_UPLOAD_FORMAT_DEFAULT = "ARROW"
 FEATURE_STORE_UPLOAD_FORMATS = ("ARROW", "JSON")
@@ -52,6 +52,7 @@ FEATURE_STORE_DEFAULT_ENTITY_JOIN_ID = "default_dynemb_join_id"
 # JSON payloads stay well within FeatureDB request size limits.
 _MAX_BATCH_BYTES = 8 * 1024 * 1024
 _BATCH_OVERHEAD_BYTES = 4096
+_FEATURE_STORE_MIN_SDK_VERSION = "2.2.17.dev1"
 
 
 class FeatureStoreUploadError(RuntimeError):
@@ -178,11 +179,12 @@ class FeatureStoreUploadSettings:
 class FeatureStoreWriter:
     """Own one SDK handle and upload homogeneous single-table chunks.
 
-    Both full checkpoint export (``OVERWRITE``) and incremental delta upload
-    (``MERGE``) share :meth:`write_chunk`, keeping validation, wire encoding,
-    byte-budget batching, bounded window flushing, and drain-safe retries in
-    one place. Closing drains the SDK handle; reopening preserves the in-memory
-    monotonic timestamp allocator for the lifetime of this writer.
+    Both full checkpoint export (``MERGE`` with ``initial_load=True`` on Arrow
+    and one shared timestamp) and incremental delta upload (``MERGE``) share
+    :meth:`write_chunk`, keeping validation, wire encoding, byte-budget
+    batching, bounded window flushing, and drain-safe retries in one place.
+    Closing drains the SDK handle; reopening preserves the in-memory monotonic
+    timestamp allocator for the lifetime of this writer.
     """
 
     def __init__(
@@ -240,6 +242,8 @@ class FeatureStoreWriter:
         write_mode: str,
         max_in_flight_batches: Optional[int] = None,
         refresh_ts_on_retry: bool = False,
+        fixed_ts: Optional[int] = None,
+        initial_load: bool = False,
         cancel_event: Optional[threading.Event] = None,
         on_window_flushed: Optional[Callable[[int, int], None]] = None,
         context: str = "",
@@ -260,10 +264,15 @@ class FeatureStoreWriter:
             max_in_flight_batches: Maximum HTTP batches submitted before each
                 ``write_flush()`` barrier; defaults to the opened SDK handle's
                 ``max_workers`` when ``None``.
-            refresh_ts_on_retry: When False (full ``OVERWRITE``), retries reuse
-                the window's original timestamps within the unpublished version.
-                When True (delta ``MERGE``), each retry allocates a strictly
-                newer monotonic timestamp range.
+            refresh_ts_on_retry: When False, retries reuse the window's original
+                timestamps within the unpublished version. When True (delta
+                ``MERGE``), each retry allocates a strictly newer monotonic
+                timestamp range.
+            fixed_ts: Optional explicit positive millisecond timestamp shared
+                by every submitted batch (including retries). Cannot be combined
+                with ``refresh_ts_on_retry=True``.
+            initial_load: When True, forward ``initial_load=True`` on Arrow
+                writes for faster bulk version initialization.
             cancel_event: Optional event signalling non-draining cancellation.
             on_window_flushed: Optional callback ``(num_rows, num_batches)``
                 invoked after each window flushes successfully.
@@ -274,13 +283,19 @@ class FeatureStoreWriter:
 
         Raises:
             ValueError: On contract, shape, dtype, dimension, sentinel key,
-                NaN/Inf, or per-row byte-budget violations.
+                NaN/Inf, invalid timestamp configuration, or per-row
+                byte-budget violations.
             FeatureStoreUploadAborted: When ``cancel_event`` is set.
             FeatureStoreUploadError: When a window fails after retries or
                 cannot drain the failed SDK handle before retry.
         """
         if max_in_flight_batches is not None and max_in_flight_batches <= 0:
             raise ValueError("max_in_flight_batches must be > 0")
+        if fixed_ts is not None:
+            if type(fixed_ts) is not int or fixed_ts <= 0:
+                raise ValueError("fixed_ts must be a positive int")
+            if refresh_ts_on_retry:
+                raise ValueError("fixed_ts cannot be combined with refresh_ts_on_retry")
         remapped_fqn = self._validate_chunk(table_fqn, key_ids, embeddings)
         num_rows = int(key_ids.shape[0])
         if num_rows == 0:
@@ -310,6 +325,8 @@ class FeatureStoreWriter:
                 batch_ranges=batch_ranges,
                 write_mode=write_mode,
                 refresh_ts_on_retry=refresh_ts_on_retry,
+                fixed_ts=fixed_ts,
+                initial_load=initial_load,
                 cancel_event=cancel_event,
                 context=context,
             )
@@ -399,13 +416,15 @@ class FeatureStoreWriter:
         embeddings: np.ndarray,
         ts: int,
         write_mode: str,
+        initial_load: bool = False,
     ) -> None:
         """Encode and submit one pre-validated homogeneous HTTP batch.
 
-        In ``feature_store_py`` 2.2.12, both ``write_features_arrow()`` (IPC
-        bytes) and ``write_features()`` (Python lists) serialize synchronously
-        before enqueuing HTTP work, so caller buffers are never retained past
-        this call.
+        In ``feature_store_py`` 2.2.17.dev1, both ``write_features_arrow()``
+        (IPC bytes, supporting ``initial_load=True``) and ``write_features()``
+        (Python lists, without ``initial_load``) serialize synchronously before
+        enqueuing HTTP work, so caller buffers are never retained past this
+        call.
         """
         num_rows = int(key_ids.shape[0])
         if num_rows == 0:
@@ -459,12 +478,29 @@ class FeatureStoreWriter:
                     FEATURE_STORE_VALUE_FIELD,
                 ],
             )
-            view.write_features_arrow(
-                batch=wire_batch,
-                version=self.settings.version,
-                write_mode=write_mode,
-                ts=ts,
-            )
+            if initial_load:
+                try:
+                    view.write_features_arrow(
+                        batch=wire_batch,
+                        version=self.settings.version,
+                        write_mode=write_mode,
+                        ts=ts,
+                        initial_load=True,
+                    )
+                except TypeError as exc:
+                    raise TypeError(
+                        "failed to submit Arrow batch with initial_load=True: "
+                        "ensure feature_store_py supports initial_load; use "
+                        f"feature_store_py >= {_FEATURE_STORE_MIN_SDK_VERSION} "
+                        "as pinned in requirements/runtime.txt"
+                    ) from exc
+            else:
+                view.write_features_arrow(
+                    batch=wire_batch,
+                    version=self.settings.version,
+                    write_mode=write_mode,
+                    ts=ts,
+                )
         else:
             payload = [
                 {
@@ -490,6 +526,8 @@ class FeatureStoreWriter:
         batch_ranges: List[Tuple[int, int]],
         write_mode: str,
         refresh_ts_on_retry: bool,
+        fixed_ts: Optional[int],
+        initial_load: bool,
         cancel_event: Optional[threading.Event],
         context: str,
     ) -> None:
@@ -501,36 +539,41 @@ class FeatureStoreWriter:
         """
         expected_batches = len(batch_ranges)
         expected_records = sum(stop - start for start, stop in batch_ranges)
-        # Full OVERWRITE retries reuse the window's original timestamps within
-        # the unpublished version; delta MERGE retries allocate fresh monotonic
-        # timestamps so later attempts win Next-Ts ordering.
+        # Full initial loads reuse one fixed_ts across all batches/retries;
+        # non-refreshed window retries reuse the window's original timestamps;
+        # delta MERGE retries allocate fresh monotonic timestamps so later
+        # attempts win Next-Ts ordering.
         fixed_range_start: Optional[int] = None
-        if not refresh_ts_on_retry:
+        if fixed_ts is None and not refresh_ts_on_retry:
             fixed_range_start, _ = self.allocate_timestamp_range(expected_batches)
 
         for attempt in range(1, self.settings.max_retries + 1):
             self._check_cancelled(cancel_event)
             try:
                 self.open()
-                if fixed_range_start is not None:
-                    range_start = fixed_range_start
-                else:
-                    range_start, _ = self.allocate_timestamp_range(expected_batches)
+                range_start = 0
+                if fixed_ts is None:
+                    if fixed_range_start is not None:
+                        range_start = fixed_range_start
+                    else:
+                        range_start, _ = self.allocate_timestamp_range(expected_batches)
                 for idx, (b_start, b_stop) in enumerate(batch_ranges):
                     self._check_cancelled(cancel_event)
+                    batch_ts = fixed_ts if fixed_ts is not None else range_start + idx
                     self._submit_batch(
                         remapped_fqn,
                         key_ids[b_start:b_stop],
                         embeddings[b_start:b_stop],
-                        range_start + idx,
+                        batch_ts,
                         write_mode=write_mode,
+                        initial_load=initial_load,
                     )
                 self.flush(
                     expected_records=expected_records,
                     expected_batches=expected_batches,
                 )
                 return
-            except (FeatureStoreUploadAborted, ValueError):
+            except (FeatureStoreUploadAborted, ValueError, TypeError):
                 raise
             except Exception as exc:
                 # Drain all in-flight SDK requests before retrying so stale
@@ -632,7 +675,8 @@ class FeatureStoreWriter:
                 "failed to open or create configured DynamicEmbedding FeatureView: "
                 "ensure feature_store_py supports max_workers, "
                 "embedding_field_type, and shard_hash_mode; use "
-                "feature_store_py >= 2.2.12 as pinned in requirements/runtime.txt"
+                f"feature_store_py >= {_FEATURE_STORE_MIN_SDK_VERSION} "
+                "as pinned in requirements/runtime.txt"
             ) from exc
         self._view = view
         actual_fields = (view.pk_field, view.sk_field, view.embedding_field)
@@ -656,8 +700,8 @@ class FeatureStoreWriter:
                     "no embedding_field_type (a legacy float view, or a "
                     "feature_store_py without typed-embedding support), but the "
                     f"current upload requires {self._embedding_field_type!r}; "
-                    "use FLOAT embeddings, or "
-                    "recreate the feature view with feature_store_py >= 2.2.12"
+                    "use FLOAT embeddings, or recreate the feature view with "
+                    f"feature_store_py >= {_FEATURE_STORE_MIN_SDK_VERSION}"
                 )
         elif actual_field_type != self._embedding_field_type:
             raise RuntimeError(
@@ -859,8 +903,10 @@ class FeatureStoreFullUploader:
 
     A dedicated :class:`FeatureStoreWriter` owns the SDK connection. Each
     :meth:`write` drains before returning, releasing all references to the
-    source chunk. Retried windows reuse their values and timestamps within the
-    explicit unpublished version. This uploader does not activate the version.
+    source chunk. All batches share one initial timestamp allocated at
+    :meth:`start` and use MERGE writes (with ``initial_load=True`` on the Arrow
+    path); retried windows reuse their values and timestamp within the explicit
+    unpublished version. This uploader does not activate the version.
     """
 
     def __init__(
@@ -892,6 +938,7 @@ class FeatureStoreFullUploader:
             embedding_field_type=embedding_field_type,
         )
         self._max_in_flight_batches = max_in_flight_batches
+        self._initial_ts: int = 0
         self._started = False
         self._closed = False
         self._error: Optional[FeatureStoreUploadError] = None
@@ -917,6 +964,7 @@ class FeatureStoreFullUploader:
         except BaseException:
             self._close_writer(suppress_errors=True)
             raise
+        self._initial_ts, _ = self._writer.allocate_timestamp_range(1)
         self._started = True
         self._total_records = total_records
         self._last_progress_time = time.monotonic()
@@ -970,6 +1018,8 @@ class FeatureStoreFullUploader:
                 write_mode=FEATURE_STORE_FULL_WRITE_MODE,
                 max_in_flight_batches=self._max_in_flight_batches,
                 refresh_ts_on_retry=False,
+                fixed_ts=self._initial_ts,
+                initial_load=True,
                 on_window_flushed=self._on_window_flushed,
                 context=" full export",
             )
