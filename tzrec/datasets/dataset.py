@@ -23,6 +23,7 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from tzrec.acc import utils as acc_utils
 from tzrec.constant import Mode
+from tzrec.datasets.data_balance import DataBalanceHandle
 from tzrec.datasets.data_parser import DataParser
 from tzrec.datasets.sample_shuffle import (
     ReadPlan,
@@ -240,6 +241,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
 
         self._reader = None
         self._sample_shuffle: Optional[SampleShuffleHandle] = None
+        self._data_balance: Optional[DataBalanceHandle] = None
 
     def launch_sampler_cluster(
         self,
@@ -348,17 +350,20 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         if self._sampler is not None and not self._sampler_inited:
             self._sampler.init()
             self._sampler_inited = True
+        worker_info = get_worker_info()
+        consumer_id = 0 if worker_info is None else worker_info.id
         if self._sample_shuffle is not None:
-            worker_info = get_worker_info()
-            consumer_id = 0 if worker_info is None else worker_info.id
-            for input_data in self._sample_shuffle.batches(consumer_id):
-                yield self._build_batch(input_data)
-            return
-        worker_id, num_workers, world_size = self.get_worker_info()
-        for input_data in self._reader.to_batches(worker_id, num_workers, world_size):
+            raw_iter = self._sample_shuffle.batches(consumer_id)
+        else:
+            worker_id, num_workers, world_size = self.get_worker_info()
+            raw_iter = self._reader.to_batches(worker_id, num_workers, world_size)
+        if self._data_balance is not None:
+            raw_iter = self._data_balance.balance(consumer_id, raw_iter)
+        for input_data in raw_iter:
             yield self._build_batch(input_data)
-        # pass complete: clear the resume state so later epochs do full passes
-        self._reader.load_state_dict(None)
+        if self._sample_shuffle is None:
+            # pass complete: clear the resume state so later epochs do full passes
+            self._reader.load_state_dict(None)
 
     def _build_batch(self, input_data: Dict[str, pa.Array]) -> Batch:
         """Process input data and build batch.
@@ -979,6 +984,15 @@ def create_dataloader(
             dataset._reader, data_config, num_workers, rank, world_size
         )
         dataset._sample_shuffle = sample_shuffle
+    data_balance = None
+    if mode == Mode.TRAIN and data_config.is_rank_cost_balance:
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            data_balance = DataBalanceHandle(
+                dataset._reader, data_config, num_workers, dist.get_rank()
+            )
+            dataset._data_balance = data_balance
+        else:
+            logger.info("is_rank_cost_balance ignored when world_size <= 1")
 
     if mode == Mode.TRAIN:
         # When in train_and_eval mode, use 2x worker in gl cluster
@@ -1003,6 +1017,13 @@ def create_dataloader(
         in_order=data_config.in_order,
         **kwargs,
     )
+
+    def _stop_services() -> None:
+        if data_balance is not None:
+            data_balance.stop()
+        if sample_shuffle is not None:
+            sample_shuffle.stop()
+
     try:
         # For PyTorch versions 2.6 and above, we initialize the data iterator
         # before beginning the training process to avoid potential CUDA-related
@@ -1011,16 +1032,15 @@ def create_dataloader(
         # Start after workers fork so they inherit no live service state.
         if sample_shuffle is not None:
             sample_shuffle.start()
+        if data_balance is not None:
+            data_balance.start()
     except Exception:
-        if sample_shuffle is not None:
-            sample_shuffle.stop()
+        _stop_services()
         raise
 
     # Bind cleanup to the dataset so a live iterator keeps the service alive.
-    if sample_shuffle is not None:
-        dataloader.close = weakref.finalize(
-            dataset, sample_shuffle.stop
-        )  # pyre-ignore[16]
+    if sample_shuffle is not None or data_balance is not None:
+        dataloader.close = weakref.finalize(dataset, _stop_services)  # pyre-ignore[16]
     # Avoid a loader -> closure -> loader cycle that delays cleanup.
     dataloader_ref = weakref.ref(dataloader)
 

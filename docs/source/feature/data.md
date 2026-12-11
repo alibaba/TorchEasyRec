@@ -359,6 +359,20 @@ pipeline.global-job-parameters: |
   - 对于DlrmHSTU模型，cost列一般可以考虑设置为进入模型的token数 (contextual feature num + uih seq length + cand seq length)
 - 注：需将data_config.batch_size设置得较大一些，来保证有足够的数据裁切够batch_cost_size
 
+### is_rank_cost_balance
+
+- 默认关闭，仅多rank训练生效。按`sample_cost_field`跨rank均衡每步计算量，保持全局样本集合和各rank行数，尾批遵循`drop_remainder`和`min_batch_size`
+- 要求`in_order=true`，不能与`batch_cost_size`同时使用。`sample_cost_field`指定单列：数值取原值，List取元素数，String取字符数；null为0，负值、NaN和无穷大报错
+- 复用各数据源原有读取和打散逻辑；多rank CSV仅支持`BATCH`打散。任一rank读完即结束本轮，分片不均时会丢弃其他rank剩余样本
+- 关闭打散时，可续训数据源支持逐步无损恢复及调整rank/worker数；开启打散时沿用打散续训语义。CSV不支持续训
+- 同卡样本组合会改变，使用batch内负采样时需验证效果
+
+```protobuf
+is_rank_cost_balance: true
+sample_cost_field: "sequence_length"
+in_order: true
+```
+
 ### num_workers
 
 - 每个`proc`上的读数据并发度，`nproc-per-node * num_workers`建议小于单机CPU核数
