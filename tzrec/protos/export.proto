@@ -39,4 +39,9 @@ message ExportConfig {
     optional bool use_dense_ema = 7;
     // Dynamic checkpoint reads and NPZ writes are streamed even when unset.
     optional DynamicEmbeddingExportConfig dynamic_embedding = 8;
+    // Upload all sparse embeddings (static and dynamicemb) to FeatureDB and
+    // omit the local sparse/ directory from the export output.
+    optional bool export_sparse_to_feature_store = 9 [default = false];
+    // Target FeatureStore configuration when export_sparse_to_feature_store is true.
+    optional FeatureStoreConfig feature_store_config = 10;
 }

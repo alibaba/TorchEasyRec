@@ -29,7 +29,7 @@ feature_configs {
 
 ## 分布式 Embedding 导出
 
-配置了 zch 的模型在 `USE_DISTRIBUTED_EMBEDDING=1` 的导出模式下，zch 表会自动转换为dynamic embedding表导出。
+配置了 zch 的模型在 `USE_DISTRIBUTED_EMBEDDING=1` 的导出模式下，zch 表会自动转换为dynamic embedding表导出。注意：zch 表依赖保存在本地 `sparse/` NPZ 中的训练 `default_value` 行，不支持开启 `export_config.export_sparse_to_feature_store: true`（不创建本地 `sparse/` 目录的全量 FeatureDB 导出模式）。
 
 ## 驱逐策略
 

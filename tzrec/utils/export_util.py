@@ -22,7 +22,18 @@ import traceback
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterable
 from queue import Queue
-from typing import Any, Dict, List, Optional, Set, Tuple, Union, cast
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+    cast,
+)
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import numpy as np
@@ -86,6 +97,8 @@ from tzrec.utils.dist_util import init_process_group
 from tzrec.utils.dynamic_embedding_export import (
     get_dynamic_embedding_export,
     get_sharded_dynamic_embedding_export,
+    prepare_dynamic_embedding_upload,
+    sparse_export_chunk_rows,
 )
 from tzrec.utils.feature_store_util import FeatureStoreFullUploader
 from tzrec.utils.filesystem_util import url_to_fs
@@ -187,6 +200,12 @@ def _should_disable_input_tile(
     return _has_candidate_non_user_features(features) is False
 
 
+_EXPORT_SPARSE_FS_MODE_ERR = (
+    "export_sparse_to_feature_store requires "
+    "USE_DISTRIBUTED_EMBEDDING=1 and a non-RTP export"
+)
+
+
 def ensure_input_tile_for_distributed_embedding(
     pipeline_config: Optional[EasyRecConfig] = None,
     model: Optional[nn.Module] = None,
@@ -197,13 +216,13 @@ def ensure_input_tile_for_distributed_embedding(
     """Resolve distributed embedding and INPUT_TILE flags without mutating env.
 
     When ``pipeline_config`` contains any feature configured with ``dynamicemb``
-    and RTP export is not active, automatically resolves
-    ``use_distributed_embedding=True``. For ``BaseGenRecModel`` /
-    ``GenRecFrontEnd``, explicit ``INPUT_TILE=2/3`` is rejected and ``"0"`` is
-    returned so serving sets ``is_input_tile_ = false``. Models or towers that
-    have non-stub features and lack candidate non-user features (e.g. a
-    ``MatchModel`` user tower) also resolve ``"0"`` under distributed
-    embedding instead of forcing ``"3"``.
+    (or enables ``export_config.export_sparse_to_feature_store``) and RTP export
+    is not active, automatically resolves ``use_distributed_embedding=True``.
+    For ``BaseGenRecModel`` / ``GenRecFrontEnd``, explicit ``INPUT_TILE=2/3`` is
+    rejected and ``"0"`` is returned so serving sets ``is_input_tile_ = false``.
+    Models or towers that have non-stub features and lack candidate non-user
+    features (e.g. a ``MatchModel`` user tower) also resolve ``"0"`` under
+    distributed embedding instead of forcing ``"3"``.
 
     Args:
         pipeline_config: Optional pipeline config to inspect for ``dynamicemb``
@@ -219,7 +238,8 @@ def ensure_input_tile_for_distributed_embedding(
 
     Raises:
         ValueError: If a GenRec export receives explicit ``INPUT_TILE=2`` or
-            ``"3"``.
+            ``"3"``, or if ``export_sparse_to_feature_store`` is enabled with
+            RTP export or explicit ``USE_DISTRIBUTED_EMBEDDING=0``.
     """
     use_rtp = env_util.use_rtp()
     if use_distributed_embedding is None:
@@ -228,6 +248,19 @@ def ensure_input_tile_for_distributed_embedding(
     else:
         raw_dist_emb = "1" if use_distributed_embedding else "0"
         resolved_dist_emb = use_distributed_embedding
+
+    if (
+        pipeline_config is not None
+        and pipeline_config.export_config.export_sparse_to_feature_store
+    ):
+        if use_rtp or (raw_dist_emb is not None and not resolved_dist_emb):
+            raise ValueError(_EXPORT_SPARSE_FS_MODE_ERR)
+        if not resolved_dist_emb:
+            logger.info(
+                "export_sparse_to_feature_store is enabled; "
+                "automatically enabling USE_DISTRIBUTED_EMBEDDING=1."
+            )
+            resolved_dist_emb = True
 
     if (
         not resolved_dist_emb
@@ -2023,6 +2056,147 @@ def split_model(
     return sparse_gm, dense_gm, meta_info
 
 
+def _resolve_dense_export_device(
+    pipeline_config: EasyRecConfig,
+) -> Tuple[torch.device, Optional[str]]:
+    """Select the dense export target device and mixed-precision setting."""
+    dense_device = torch.device("cpu")
+    if pipeline_config.model_config.kernel != model_pb2.PYTORCH or acc_utils.is_aot():
+        if not torch.cuda.is_available():
+            raise RuntimeError("TRITON/CUTLASS/AOT dense export requires a CUDA device")
+        dense_device = torch.device("cuda:0")
+        torch.cuda.set_device(dense_device)
+    if acc_utils.is_aot():
+        acc_utils.allow_tf32_for_export(pipeline_config)
+    return dense_device, acc_utils.mixed_precision_for_export(pipeline_config)
+
+
+def _collect_static_sparse_specs(
+    model: nn.Module,
+    dimensions: Mapping[str, int],
+    dynamic_names: Set[str],
+    read_chunk_bytes: int,
+    quant_format: str,
+) -> Dict[str, Tuple[str, Tuple[int, int], torch.dtype]]:
+    """Collect checkpoint keys, shapes, and dtypes for static sparse tables.
+
+    Args:
+        model: Export model before sparse table shrinking.
+        dimensions: Export table FQN to logical embedding dimension.
+        dynamic_names: Export table FQNs handled by dynamic embedding shards.
+        read_chunk_bytes: Per-chunk byte budget for key/value reads.
+        quant_format: Distributed quantization format, or empty for FP32.
+
+    Returns:
+        Mapping ``{export_table_fqn: (state_dict_key, (num_rows, emb_dim), dtype)}``.
+
+    Raises:
+        ValueError: On unsupported tensor types, insufficient chunk budget, or
+            incompatible quantization dimensions.
+    """
+    specs: Dict[str, Tuple[str, Tuple[int, int], torch.dtype]] = {}
+    for name, value in model.state_dict().items():
+        if not name.endswith(".weight"):
+            continue
+        raw_fqn = name[: -len(".weight")]
+        export_name = checkpoint_util.remap_input_tile_user_key(raw_fqn)
+        if export_name not in dimensions or export_name in dynamic_names:
+            continue
+        if isinstance(value, DTensor):
+            raise ValueError("DTensors are not considered yet.")
+        if isinstance(value, ShardedTensor):
+            raise ValueError("ShardedTensor is not supported in single-rank export.")
+        emb_dim = dimensions[export_name]
+        if value.dim() != 2 or int(value.shape[1]) != emb_dim:
+            continue
+        sparse_export_chunk_rows(read_chunk_bytes, emb_dim, export_name)
+        if quant_format:
+            # NOTE: Dry-run on 0 rows validates even embedding_dim before dense export.
+            quant_util.distributed_quantize_embeddings(
+                np.empty((0, emb_dim), dtype=np.float32),
+                emb_dim,
+                export_name,
+                quant_format,
+            )
+        # NOTE: Prefer canonical non-user key over INPUT_TILE=3 user twin.
+        if export_name not in specs or raw_fqn == export_name:
+            specs[export_name] = (
+                name,
+                (int(value.shape[0]), emb_dim),
+                value.dtype,
+            )
+    return specs
+
+
+def _prepare_static_sparse_reader(
+    checkpoint_path: str,
+    static_specs: Mapping[str, Tuple[str, Tuple[int, int], torch.dtype]],
+) -> Optional[checkpoint_util.FileSystemReader]:
+    """Validate static checkpoint keys upfront without materializing host weights."""
+    if not static_specs:
+        return None
+    reader = checkpoint_util.FileSystemReader(os.path.join(checkpoint_path, "model"))
+    # NOTE: 0-stride CPU views avoid meta-tensor PG lookups without allocating rows.
+    placeholder_state = {
+        state_key: torch.empty((), dtype=dtype, device="cpu").expand(shape)
+        for state_key, shape, dtype in static_specs.values()
+    }
+    planner = checkpoint_util.PartialLoadPlanner()
+    planner.set_up_planner(
+        placeholder_state, reader.read_metadata(), is_coordinator=True
+    )
+    planner.create_local_plan()
+    if planner.skipped_keys:
+        raise RuntimeError(
+            "sparse export checkpoint is missing states: "
+            + ", ".join(sorted(planner.skipped_keys))
+        )
+    return reader
+
+
+def _stream_static_sparse_tables(
+    reader: Optional[checkpoint_util.FileSystemReader],
+    static_specs: Mapping[str, Tuple[str, Tuple[int, int], torch.dtype]],
+    read_chunk_bytes: int,
+    quant_format: str,
+    on_values: Callable[[str, np.ndarray, np.ndarray], None],
+) -> None:
+    """Restore one static sparse table at a time on CPU and stream chunks."""
+    if reader is None or not static_specs:
+        return
+    for export_name, (state_key, (num_rows, emb_dim), dtype) in static_specs.items():
+        weight = torch.empty((num_rows, emb_dim), dtype=dtype, device="cpu")
+        planner = checkpoint_util.PartialLoadPlanner()
+        checkpoint_util.load(
+            {state_key: weight},
+            storage_reader=reader,
+            planner=planner,
+        )
+        if planner.skipped_keys:
+            raise RuntimeError(
+                "sparse export checkpoint is missing states: "
+                + ", ".join(sorted(planner.skipped_keys))
+            )
+        chunk_rows = sparse_export_chunk_rows(read_chunk_bytes, emb_dim, export_name)
+        for start in range(0, num_rows, chunk_rows):
+            stop = min(start + chunk_rows, num_rows)
+            keys = np.arange(start, stop, dtype=np.int64)
+            chunk = weight[start:stop]
+            if chunk.dtype != torch.float32:
+                chunk = chunk.to(torch.float32)
+            if quant_format:
+                values = quant_util.distributed_quantize_embeddings(
+                    chunk,
+                    emb_dim=emb_dim,
+                    emb_name=export_name,
+                    quant_format=quant_format,
+                )
+            else:
+                values = np.ascontiguousarray(chunk.numpy(), dtype=np.float32)
+            on_values(export_name, keys, values)
+        del weight
+
+
 def export_distributed_embedding(
     pipeline_config: EasyRecConfig,
     model: BaseModule,
@@ -2039,8 +2213,9 @@ def export_distributed_embedding(
 
     Native dynamic tables are streamed from checkpoint shards. Ordinary sparse
     and ZCH state are restored on CPU and exported before dense graph tracing
-    shrinks their tables. Dynamic embedding settings only tune chunking and
-    optional full upload; all models use this export path.
+    shrinks their tables. When ``export_config.export_sparse_to_feature_store``
+    is enabled, all static and native dynamic sparse tables are uploaded to
+    FeatureStore and the local ``sparse/`` directory is omitted.
 
     Args:
         pipeline_config: Full pipeline configuration.
@@ -2064,7 +2239,8 @@ def export_distributed_embedding(
         raise ValueError("checkpoint path should be specified.")
 
     bag_infos, embedding_infos = _get_sparse_table_to_embedding_info(model)
-    settings = pipeline_config.export_config.dynamic_embedding
+    export_cfg = pipeline_config.export_config
+    settings = export_cfg.dynamic_embedding
     if settings.read_chunk_size_mb <= 0:
         raise ValueError("dynamic_embedding.read_chunk_size_mb must be > 0")
     if settings.upload_max_in_flight_batches <= 0:
@@ -2081,18 +2257,127 @@ def export_distributed_embedding(
         for name, info in infos.items()
         if getattr(info, "use_dynamicemb", False)
     }
+    read_chunk_bytes = int(settings.read_chunk_size_mb) * 1024 * 1024
+    quant_format = acc_utils.distributed_sparse_quant_format()
+    embedding_field_type = "ARRAY<UINT8>" if quant_format else "ARRAY<FLOAT>"
+
+    if export_cfg.export_sparse_to_feature_store:
+        if env_util.use_rtp():
+            raise ValueError(_EXPORT_SPARSE_FS_MODE_ERR)
+        if not export_cfg.HasField("feature_store_config"):
+            raise ValueError(
+                "export_sparse_to_feature_store requires "
+                "export_config.feature_store_config"
+            )
+        if settings.HasField("feature_store_config"):
+            raise ValueError(
+                "Conflicting feature_store_config: configure "
+                "export_config.feature_store_config, not "
+                "export_config.dynamic_embedding.feature_store_config, when "
+                "export_sparse_to_feature_store is enabled"
+            )
+        zch_tables = _get_zch_export_tables(model, dimensions)
+        if zch_tables:
+            raise ValueError(
+                "export_sparse_to_feature_store does not support ZCH tables "
+                "(trained default_value rows require local sparse/ NPZs): "
+                + ", ".join(sorted(zch_tables))
+            )
+        uploader = FeatureStoreFullUploader(
+            export_cfg.feature_store_config,
+            dimensions,
+            embedding_field_type=embedding_field_type,
+            max_in_flight_batches=settings.upload_max_in_flight_batches,
+        )
+        dynamic_row_counts, stream_dynamic = prepare_dynamic_embedding_upload(
+            checkpoint_path,
+            dimensions,
+            read_chunk_bytes=read_chunk_bytes,
+            quant_format=quant_format,
+            on_values=uploader.write,
+        )
+        missing_tables = expected_dynamic - dynamic_row_counts.keys()
+        if missing_tables:
+            raise ValueError(
+                "dynamic embedding checkpoint is missing tables: "
+                + ", ".join(sorted(missing_tables))
+            )
+        dynamic_names = set(dynamic_row_counts) | expected_dynamic
+        static_specs = _collect_static_sparse_specs(
+            model,
+            dimensions,
+            dynamic_names,
+            read_chunk_bytes=read_chunk_bytes,
+            quant_format=quant_format,
+        )
+        missing_static = (set(dimensions) - dynamic_names) - set(static_specs)
+        if missing_static:
+            raise ValueError(
+                "static sparse export is missing tables: "
+                + ", ".join(sorted(missing_static))
+            )
+        static_records = sum(shape[0] for _, shape, _ in static_specs.values())
+        dynamic_records = sum(dynamic_row_counts.values())
+        total_records = static_records + dynamic_records
+        logger.info(
+            "Distributed embedding full FeatureStore export: static_tables=%s "
+            "static_rows=%s dynamic_tables=%s dynamic_rows=%s "
+            "read_chunk_size_mb=%s",
+            len(static_specs),
+            static_records,
+            len(dynamic_row_counts),
+            dynamic_records,
+            settings.read_chunk_size_mb,
+        )
+        dense_device, mixed_precision = _resolve_dense_export_device(pipeline_config)
+        export_dense_model(
+            pipeline_config,
+            model,
+            checkpoint_path,
+            save_dir,
+            dense_device,
+            data_input_path=data_input_path,
+            mixed_precision=mixed_precision,
+        )
+        static_reader = _prepare_static_sparse_reader(checkpoint_path, static_specs)
+        try:
+            uploader.start(total_records=total_records)
+            _stream_static_sparse_tables(
+                static_reader,
+                static_specs,
+                read_chunk_bytes=read_chunk_bytes,
+                quant_format=quant_format,
+                on_values=uploader.write,
+            )
+            stream_dynamic()
+            uploader.close()
+        except BaseException:
+            uploader.close(raise_on_error=False)
+            raise
+        _write_export_metadata(
+            pipeline_config,
+            cast(List[BaseFeature], model.features),
+            save_dir,
+            assets,
+            additional_export_config,
+            config_asset_dir=config_asset_dir,
+        )
+        logger.info("Completed distributed embedding export to %s", save_dir)
+        return
+
+    if export_cfg.HasField("feature_store_config"):
+        logger.info(
+            "Ignoring export_config.feature_store_config because "
+            "export_config.export_sparse_to_feature_store is false."
+        )
     uploader = None
     if settings.HasField("feature_store_config"):
         uploader = FeatureStoreFullUploader(
             settings.feature_store_config,
             dimensions,
-            embedding_field_type="ARRAY<UINT8>"
-            if acc_utils.distributed_sparse_quant_format()
-            else "ARRAY<FLOAT>",
+            embedding_field_type=embedding_field_type,
             max_in_flight_batches=settings.upload_max_in_flight_batches,
         )
-    read_chunk_bytes = int(settings.read_chunk_size_mb) * 1024 * 1024
-    quant_format = acc_utils.distributed_sparse_quant_format()
     sharded_dynamic_arrays: Optional[List[Dict[str, npz_util.StreamingArray]]] = None
     if uploader is not None:
         dynamic_export = get_dynamic_embedding_export(
@@ -2150,20 +2435,7 @@ def export_distributed_embedding(
                 rank=0,
             )
         )
-        dense_device = torch.device("cpu")
-        if (
-            pipeline_config.model_config.kernel != model_pb2.PYTORCH
-            or acc_utils.is_aot()
-        ):
-            if not torch.cuda.is_available():
-                raise RuntimeError(
-                    "TRITON/CUTLASS/AOT dense export requires a CUDA device"
-                )
-            dense_device = torch.device("cuda:0")
-            torch.cuda.set_device(dense_device)
-        if acc_utils.is_aot():
-            acc_utils.allow_tf32_for_export(pipeline_config)
-        mixed_precision = acc_utils.mixed_precision_for_export(pipeline_config)
+        dense_device, mixed_precision = _resolve_dense_export_device(pipeline_config)
         sparse_dir = os.path.join(save_dir, "sparse")
         os.makedirs(sparse_dir, exist_ok=True)
         npz_util.savez_streaming(

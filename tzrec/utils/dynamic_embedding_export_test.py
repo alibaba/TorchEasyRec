@@ -22,6 +22,7 @@ from tzrec.utils import dynamic_embedding_export, quant_util
 from tzrec.utils.dynamic_embedding_export import (
     get_dynamic_embedding_export,
     get_sharded_dynamic_embedding_export,
+    prepare_dynamic_embedding_upload,
 )
 from tzrec.utils.npz_util import savez_streaming
 from tzrec.utils.test_util import make_test_dir, parameterized_name_func
@@ -456,6 +457,81 @@ class DynamicEmbeddingExportTest(unittest.TestCase):
                 part_arrays[part_idx][f"{table_b}.values"].dtype, np.dtype(np.uint8)
             )
             self.assertEqual(part_arrays[part_idx][f"{table_b}.scores"].shape, (0,))
+
+    @parameterized.expand(
+        [("fp32", ""), ("int8", "QUint8RowwiseF16")],
+        name_func=parameterized_name_func,
+    )
+    def test_prepare_dynamic_embedding_upload_single_pass(
+        self, _name: str, quant_format: str
+    ) -> None:
+        keys0 = np.array([10, 11], dtype=np.int64)
+        vals0 = np.array([[1.0, -0.5], [0.25, 2.0]], dtype=np.float32)
+        keys1 = np.array([20], dtype=np.int64)
+        vals1 = np.array([[-1.5, 0.75]], dtype=np.float32)
+        self._write_shard(0, keys0, vals0, world_size=2)
+        self._write_shard(1, keys1, vals1, world_size=2)
+
+        uploaded = []
+        row_counts, stream_fn = prepare_dynamic_embedding_upload(
+            self.test_dir,
+            {self.table: 2},
+            read_chunk_bytes=16,
+            quant_format=quant_format,
+            on_values=lambda name, keys, values: uploaded.append(
+                (name, keys.copy(), values.copy())
+            ),
+        )
+        self.assertEqual(row_counts, {self.table: 3})
+        self.assertEqual(uploaded, [])
+
+        with mock.patch.object(dynamic_embedding_export, "open", wraps=open) as reads:
+            stream_fn()
+
+        opened = [os.path.basename(call.args[0]) for call in reads.call_args_list]
+        self.assertEqual(
+            sorted(opened),
+            [
+                "table_emb_keys.rank_0.world_size_2",
+                "table_emb_keys.rank_1.world_size_2",
+                "table_emb_values.rank_0.world_size_2",
+                "table_emb_values.rank_1.world_size_2",
+            ],
+        )
+        self.assertTrue(all(item[0] == self.table for item in uploaded))
+        actual_keys = np.concatenate([item[1] for item in uploaded])
+        actual_vals = np.concatenate([item[2] for item in uploaded], axis=0)
+        np.testing.assert_array_equal(actual_keys, np.concatenate([keys0, keys1]))
+        expected_vals = np.concatenate([vals0, vals1], axis=0)
+        if quant_format:
+            expected_vals = quant_util.distributed_quantize_embeddings(
+                expected_vals, 2, self.table, quant_format
+            )
+        np.testing.assert_array_equal(actual_vals, expected_vals)
+
+    def test_prepare_dynamic_embedding_upload_validates_up_front(self) -> None:
+        self._write_shard(
+            0,
+            np.array([1], dtype=np.int64),
+            np.array([[1.0, 2.0, 3.0]], dtype=np.float32),
+            world_size=1,
+        )
+        with self.assertRaisesRegex(ValueError, "read_chunk_bytes must be positive"):
+            prepare_dynamic_embedding_upload(
+                self.test_dir, {self.table: 3}, 0, "", lambda *_: None
+            )
+        with self.assertRaisesRegex(ValueError, "cannot fit one key/value row"):
+            prepare_dynamic_embedding_upload(
+                self.test_dir, {self.table: 3}, 16, "", lambda *_: None
+            )
+        with self.assertRaisesRegex(ValueError, "even"):
+            prepare_dynamic_embedding_upload(
+                self.test_dir,
+                {self.table: 3},
+                64,
+                "QUint8RowwiseF16",
+                lambda *_: None,
+            )
 
 
 if __name__ == "__main__":
