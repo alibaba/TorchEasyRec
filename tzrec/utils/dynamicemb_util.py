@@ -135,11 +135,11 @@ class DynamicEmbTableStorage(NamedTuple):
         A RocksDB backing keeps its key map in the database instead. Each slot
         stores a key, digest and score words; each bucket also has a size
         counter. Single-tier storage tracks value rows only when a table can
-        grow (``NO_EVICTION`` or ``init_capacity != max_capacity``); fixed-
-        capacity evicting tables index values directly by hash slot. The
-        GPU-only path and caches also track slot references. A built-in cache
-        keeps only timestamps, while its backing table owns the scores. A
-        NO_EVICTION map has twice as many slots as value rows.
+        grow (``NO_EVICTION`` or a set ``init_capacity`` below
+        ``max_capacity``); fixed-capacity evicting tables index values directly
+        by hash slot. The GPU-only path and caches also track slot references.
+        A built-in cache keeps only timestamps, while its backing table owns the
+        scores. A NO_EVICTION map has twice as many slots as value rows.
 
         RocksDB charges backing metadata to DDR and live records, eviction
         indexes and cache-writeback versions to SSD. Temporary growth before
@@ -879,6 +879,17 @@ try:
             params.pop("ftrl_fused_params", None)
             params["initial_accumulator_value"] = self.initial_accumulator_value
             params.update(self.ftrl_fused_params)
+            opts = self.dynamicemb_options
+            # DynamicEmbStorage enables row indirection group-wide when any member
+            # can grow; isolate growable evicting tables so fixed peers keep
+            # direct slot indexing. TorchRec strips _batch_key after grouping.
+            if (
+                opts is not None
+                and not has_no_eviction(opts.score_strategy)
+                and opts.init_capacity is not None
+                and opts.init_capacity != opts.max_capacity
+            ):
+                params["_batch_key"] = "growable"
             return params
 
     def _dynamicemb_ftrl_fused_params(
