@@ -11,8 +11,10 @@
 
 """Model delta tracking for sparse embedding lookups and ZCH events."""
 
+import functools
+from bisect import bisect_left
 from contextlib import contextmanager
-from typing import Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import torch
 from torch import nn
@@ -24,7 +26,11 @@ from torchrec.distributed.embedding_lookup import (
 )
 from torchrec.distributed.embeddingbag import ShardedEmbeddingBagCollection
 from torchrec.distributed.model_tracker.delta_store import DeltaStoreTrec
-from torchrec.distributed.model_tracker.types import UniqueRows, UpdateMode
+from torchrec.distributed.model_tracker.types import (
+    IndexedLookup,
+    UniqueRows,
+    UpdateMode,
+)
 from torchrec.modules.mc_modules import MCHManagedCollisionModule
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
@@ -35,10 +41,135 @@ from tzrec.utils.zch_util import (
     register_post_zch_event_tracker_fn,
 )
 
+# Cap each batched segmented_unique call at 4M int64 keys (~32 MiB input) to
+# bound transient GPU workspace memory while still covering typical multi-table
+# intervals in one launch.
+_MAX_COMPACTION_IDS = 4 << 20
+# Compact every 4 completed batches to bound uncompacted GPU ID storage without
+# rescanning accumulated IDs on every training step.
+_COMPACTION_INTERVAL_BATCHES = 4
+
 _ShardedEmbeddingModule = Union[
     ShardedEmbeddingCollection, ShardedEmbeddingBagCollection
 ]
 _EmbeddingLookup = Union[GroupedEmbeddingsLookup, GroupedPooledEmbeddingsLookup]
+
+
+@functools.lru_cache(maxsize=1)
+def _load_segmented_unique() -> Optional[Callable[..., Any]]:
+    """Lazily import dynamicemb's GPU segmented_unique if installed."""
+    try:
+        from dynamicemb.batched_dynamicemb_function import segmented_unique
+    except ImportError:
+        return None
+    return segmented_unique
+
+
+class _SegmentedDeltaStore(DeltaStoreTrec):
+    """DeltaStoreTrec that batches CUDA int64 deduplication via segmented_unique."""
+
+    def compact(self, start_idx: int, end_idx: int) -> None:
+        """Compact each table's lookups in ``[start_idx, end_idx)``."""
+        if self.updateMode != UpdateMode.NONE:
+            super().compact(start_idx, end_idx)
+            return
+        assert start_idx < end_idx, (
+            f"start_idx {start_idx} must be smaller than end_idx, but got {end_idx}"
+        )
+        updated: Dict[str, List[IndexedLookup]] = {}
+        pending: List[
+            Tuple[
+                str,
+                List[IndexedLookup],
+                List[IndexedLookup],
+                List[torch.Tensor],
+                int,
+            ]
+        ] = []
+        pending_count = 0
+        segmented_unique: Optional[Callable[..., Any]] = None
+        loaded_segmented_unique = False
+
+        def save(
+            name: str,
+            before: List[IndexedLookup],
+            after: List[IndexedLookup],
+            ids: torch.Tensor,
+        ) -> None:
+            updated[name] = [
+                *before,
+                IndexedLookup(batch_idx=start_idx, ids=ids, states=None, compact=True),
+                *after,
+            ]
+
+        def flush() -> None:
+            nonlocal pending_count
+            if not pending:
+                return
+            assert segmented_unique is not None
+            lengths = [0]
+            chunks: List[torch.Tensor] = []
+            for _, _, _, ids, size in pending:
+                lengths.append(lengths[-1] + size)
+                chunks.extend(ids)
+            flat = (
+                chunks[0]
+                if len(chunks) == 1 and chunks[0].is_contiguous()
+                else torch.cat(chunks)
+            )
+            offsets = torch.tensor(lengths, dtype=torch.int64, device=flat.device)
+            unique_keys, _, _, _, sizes = segmented_unique(flat, offsets)
+            for (name, before, after, _, _), segment in zip(
+                pending, unique_keys.split(sizes.tolist())
+            ):
+                # Clone each segment to release segmented_unique's oversized
+                # output buffer and decouple per-table storage lifetimes.
+                save(name, before, after, segment.clone())
+            pending.clear()
+            pending_count = 0
+
+        for name, lookups in self.per_fqn_lookups.items():
+            batch_indices = [lookup.batch_idx for lookup in lookups]
+            start = bisect_left(batch_indices, start_idx)
+            end = bisect_left(batch_indices, end_idx)
+            if start == end or (
+                end - start == 1 and getattr(lookups[start], "compact", False)
+            ):
+                updated[name] = lookups
+                continue
+            ids = [lookup.ids for lookup in lookups[start:end]]
+            before, after = lookups[:start], lookups[end:]
+            size = sum(t.numel() for t in ids)
+            if size == 0:
+                save(name, before, after, ids[0].new_empty(0))
+                continue
+            first = ids[0]
+            can_segment = (
+                first.is_cuda
+                and first.dtype == torch.int64
+                and size <= _MAX_COMPACTION_IDS
+                and all(
+                    t.device == first.device and t.dtype == first.dtype for t in ids[1:]
+                )
+            )
+            if can_segment and not loaded_segmented_unique:
+                segmented_unique = _load_segmented_unique()
+                loaded_segmented_unique = True
+            if not can_segment or segmented_unique is None:
+                unique_ids = (
+                    first.unique() if len(ids) == 1 else torch.cat(ids).unique()
+                )
+                save(name, before, after, unique_ids)
+                continue
+            if pending and (
+                pending_count + size > _MAX_COMPACTION_IDS
+                or pending[0][3][0].device != first.device
+            ):
+                flush()
+            pending.append((name, before, after, ids, size))
+            pending_count += size
+        flush()
+        self.per_fqn_lookups = updated
 
 
 def _embedding_lookups(
@@ -120,7 +251,7 @@ class ModelDeltaTracker:
         self._zch_fqn_by_mc_module: Dict[int, str] = {}
         self._feature_to_fqn_by_module: Dict[nn.Module, Dict[str, str]] = {}
         self._lookup_bindings: Dict[int, Tuple[List[str], List[str]]] = {}
-        self.store = DeltaStoreTrec(UpdateMode.NONE)
+        self.store: DeltaStoreTrec = _SegmentedDeltaStore(UpdateMode.NONE)
 
         lookup_modules: List[nn.Module] = []
         mc_modules_by_inner: Dict[int, Tuple[nn.Module, Dict[str, nn.Module]]] = {}
@@ -278,7 +409,7 @@ class ModelDeltaTracker:
             self.store.append(
                 batch_idx=self.curr_batch_idx,
                 fqn=table_fqn,
-                ids=torch.cat(ids),
+                ids=ids[0] if len(ids) == 1 else torch.cat(ids),
                 states=None,
             )
 
@@ -361,7 +492,7 @@ class ModelDeltaTracker:
             self.store.append(
                 batch_idx=self.curr_batch_idx,
                 fqn=table_fqn,
-                ids=torch.cat(ids),
+                ids=ids[0] if len(ids) == 1 else torch.cat(ids),
                 states=None,
             )
 
@@ -398,7 +529,7 @@ class ModelDeltaTracker:
             self.store.append(
                 batch_idx=self.curr_batch_idx,
                 fqn=table_fqn,
-                ids=torch.cat(ids),
+                ids=ids[0] if len(ids) == 1 else torch.cat(ids),
                 states=None,
             )
 
@@ -428,7 +559,8 @@ class ModelDeltaTracker:
             consumer: Consumer whose unread IDs should be returned.
             top_percentage: Unused compatibility argument.
             per_table_percentage: Unused compatibility argument.
-            sorted_by_indices: Unused compatibility argument.
+            sorted_by_indices: Whether to sort returned IDs; False reuses
+                already-compacted tensors without re-running per-table unique.
 
         Returns:
             Unique touched rows keyed by table FQN.
@@ -442,19 +574,25 @@ class ModelDeltaTracker:
         index_start = max(self.per_consumer_batch_idx.values())
         if index_start < index_end:
             self.store.compact(index_start, index_end)
+            self.curr_compact_index = max(
+                getattr(self, "curr_compact_index", 0), index_end
+            )
 
         tracker_rows: Dict[str, UniqueRows] = {}
         from_idx = self.per_consumer_batch_idx[consumer]
         for fqn, lookups in self.store.per_fqn_lookups.items():
-            compact_ids = [
-                lookup.ids for lookup in lookups if lookup.batch_idx >= from_idx
-            ]
-            if not compact_ids:
+            unread = [lookup for lookup in lookups if lookup.batch_idx >= from_idx]
+            if not unread:
                 continue
-            tracker_rows[fqn] = UniqueRows(
-                ids=torch.cat(compact_ids).unique(),
-                states=None,
-            )
+            if (
+                not sorted_by_indices
+                and len(unread) == 1
+                and getattr(unread[0], "compact", False)
+            ):
+                ids = unread[0].ids
+            else:
+                ids = torch.cat([lookup.ids for lookup in unread]).unique()
+            tracker_rows[fqn] = UniqueRows(ids=ids, states=None)
 
         self.per_consumer_batch_idx[consumer] = index_end
         if self._delete_on_read:
@@ -466,10 +604,10 @@ class ModelDeltaTracker:
         self.curr_batch_idx += 1
 
     def trigger_compaction(self) -> None:
-        """Compact newly recorded IDs once per completed batch."""
+        """Compact newly recorded IDs once every compaction interval."""
         if self.pause_depth > 0:
             return
-        if self.curr_compact_index >= self.curr_batch_idx:
+        if self.curr_batch_idx - self.curr_compact_index < _COMPACTION_INTERVAL_BATCHES:
             return
         start_idx = max(self.per_consumer_batch_idx.values())
         end_idx = self.curr_batch_idx

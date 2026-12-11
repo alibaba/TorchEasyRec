@@ -866,15 +866,14 @@ def _run_zch_delta_embedding_dump(rank: int, world_size: int, output_dir: str):
         # The tracker records the wrapper-input raw ids on every forward; the
         # second forward's coalesce admits them and the admission hook records
         # them again. maybe_dump advances the tracker step without dumping
-        # (interval 10 > 3 steps), mirroring the training loop's forward/dump
+        # (interval 10 > 5 steps), mirroring the training loop's forward/dump
         # cadence.
         dumper.start()
-        for step in range(1, 4):
+        for step in range(1, 6):
             model(features).sum().backward()
             dumper.maybe_dump(step)
-        # The per-forward post-odist callback keeps every completed batch
-        # compacted; the trailing batch is compacted only by the next forward
-        # or the dump's get_unique.
+        # Auto-compaction runs on every 4 completed batches; after 5 steps
+        # (curr_batch_idx=5), batches [0, 4) have been compacted.
         testcase.assertEqual(
             dumper._tracker.curr_compact_index,
             dumper._tracker.curr_batch_idx - 1,
@@ -1423,7 +1422,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         dumper = _init_stub_dumper(object.__new__(DeltaEmbeddingDumper))
         dumper._tracker = SimpleNamespace(
             fqn_to_feature_names={"model.ebc.user_emb": ["user_id"]},
-            get_unique=lambda _c: {
+            get_unique=lambda _c, **_: {
                 "model.ebc.user_emb": SimpleNamespace(
                     ids=torch.tensor([4, 2, 0, 3, 1, 2], dtype=torch.int64)
                 )
@@ -2221,8 +2220,8 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
     def test_pause_tracking_suppresses_zch_lookup_recording(self):
         tracker = object.__new__(ModelDeltaTracker)
         tracker.pause_depth = 0
-        tracker.curr_batch_idx = 0
-        tracker.curr_compact_index = -1
+        tracker.curr_batch_idx = 4
+        tracker.curr_compact_index = 0
         tracker.per_consumer_batch_idx = {"consumer": -1}
         appended = []
         tracker.store = SimpleNamespace(
@@ -2243,12 +2242,13 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         tracker.trigger_compaction()
         self.assertEqual(appended, ["user_emb", "compact"])
 
+        tracker.curr_batch_idx = 8
         with dumper.pause_tracking():
             tracker.record_zch_lookup(kjt, torch.empty(0), module)
             tracker.trigger_compaction()
         self.assertEqual(appended, ["user_emb", "compact"])
 
-        tracker.curr_batch_idx = 1
+        tracker.curr_batch_idx = 9
         tracker.record_zch_lookup(kjt, torch.empty(0), module)
         self.assertEqual(appended, ["user_emb", "compact", "user_emb"])
 
@@ -2853,7 +2853,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             values=[[0.0, 0.0], [0.0, 0.0]],
         )
         sink = _drain_stub_chunks(dumper, step=5)
-        dumper._tracker.get_unique = lambda consumer: {}
+        dumper._tracker.get_unique = lambda consumer, **_: {}
 
         with mock.patch(
             "tzrec.utils.online_learning.delta_embedding_dump.lookup_embeddings_for_publish",

@@ -1184,7 +1184,11 @@ class DeltaEmbeddingDumper:
             Number of rows submitted.
         """
         num_rows = 0
-        unique_rows_by_fqn = self._tracker.get_unique(_CONSUMER)
+        # Downstream table lookup paths sort and deduplicate per table, so
+        # skip an extra per-table sort/unique pass inside the tracker.
+        unique_rows_by_fqn = self._tracker.get_unique(
+            _CONSUMER, sorted_by_indices=False
+        )
         fqns = list(unique_rows_by_fqn)
         if dump_evicted_tombstones:
             fqns += [fqn for fqn in dynamic_modules if fqn not in unique_rows_by_fqn]

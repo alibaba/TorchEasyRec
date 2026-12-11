@@ -23,14 +23,20 @@ from torchrec.distributed.embedding_types import (
     ShardedEmbeddingTable,
 )
 from torchrec.distributed.embeddingbag import ShardedEmbeddingBagCollection
+from torchrec.distributed.model_tracker.types import UpdateMode
 from torchrec.modules.embedding_configs import EmbeddingBagConfig, PoolingType
 from torchrec.modules.mc_modules import MCHManagedCollisionModule
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 from torchrec.types import DataType
 
 from tzrec.utils.online_learning.delta_embedding_dump import DeltaEmbeddingDumper
-from tzrec.utils.online_learning.delta_tracker import ModelDeltaTracker
-from tzrec.utils.test_util import parameterized_name_func
+from tzrec.utils.online_learning.delta_tracker import (
+    _COMPACTION_INTERVAL_BATCHES,
+    ModelDeltaTracker,
+    _load_segmented_unique,
+    _SegmentedDeltaStore,
+)
+from tzrec.utils.test_util import mark_ci_scope, parameterized_name_func
 
 _SHARED_EBC_INPUT_IDS = [1, 2]
 _SHARED_EC_INPUT_IDS = [5, 6]
@@ -94,6 +100,10 @@ class ModelDeltaTrackerPlainLookupTest(unittest.TestCase):
         self.assertEqual(second.kwargs["fqn"], "ebc.embedding_bags.second")
         torch.testing.assert_close(first.kwargs["ids"], torch.tensor([1, 2, 7]))
         torch.testing.assert_close(second.kwargs["ids"], torch.tensor([3, 4]))
+        self.assertEqual(
+            second.kwargs["ids"].untyped_storage().data_ptr(),
+            self.features.values().untyped_storage().data_ptr(),
+        )
         for call in (first, second):
             self.assertEqual(call.kwargs["batch_idx"], 3)
             self.assertIsNone(call.kwargs["states"])
@@ -330,19 +340,24 @@ class ModelDeltaTrackerTest(unittest.TestCase):
         self.assertEqual(second_rows, {})
         self.assertEqual(tracker.per_consumer_batch_idx["delta"], 2)
 
-    def test_model_delta_tracker_auto_compacts_once_per_batch(self):
+    def test_model_delta_tracker_auto_compacts_on_interval(self):
         tracker = object.__new__(ModelDeltaTracker)
         tracker.pause_depth = 0
         tracker.per_consumer_batch_idx = {"delta": -1}
-        tracker.curr_batch_idx = 2
         tracker.curr_compact_index = 0
         tracker.store = mock.MagicMock()
 
+        tracker.curr_batch_idx = _COMPACTION_INTERVAL_BATCHES - 1
+        tracker.trigger_compaction()
+        tracker.store.compact.assert_not_called()
+        self.assertEqual(tracker.curr_compact_index, 0)
+
+        tracker.curr_batch_idx = _COMPACTION_INTERVAL_BATCHES
         tracker.trigger_compaction()
         tracker.trigger_compaction()
 
-        tracker.store.compact.assert_called_once_with(-1, 2)
-        self.assertEqual(tracker.curr_compact_index, 2)
+        tracker.store.compact.assert_called_once_with(-1, _COMPACTION_INTERVAL_BATCHES)
+        self.assertEqual(tracker.curr_compact_index, _COMPACTION_INTERVAL_BATCHES)
 
     def test_model_delta_tracker_clears_single_consumer(self):
         tracker = object.__new__(ModelDeltaTracker)
@@ -352,6 +367,219 @@ class ModelDeltaTrackerTest(unittest.TestCase):
         tracker.clear("delta")
 
         tracker.store.delete.assert_called_once_with()
+
+    def test_get_unique_sorted_by_indices_flag_and_multi_consumer(self):
+        tracker = ModelDeltaTracker(
+            torch.nn.Module(),
+            consumers=["fast", "slow"],
+            delete_on_read=True,
+        )
+        fqn = "model.ebc.embedding_bags.t0"
+        tracker.store.append(0, fqn, torch.tensor([3, 1, 3], dtype=torch.int64))
+        tracker.step()
+        tracker.store.append(1, fqn, torch.tensor([2, 1], dtype=torch.int64))
+
+        fast_unsorted = tracker.get_unique("fast", sorted_by_indices=False)
+        self.assertEqual(sorted(fast_unsorted[fqn].ids.tolist()), [1, 2, 3])
+        self.assertEqual(tracker.curr_compact_index, 2)
+
+        tracker.step()
+        tracker.store.append(2, fqn, torch.tensor([4, 2], dtype=torch.int64))
+        slow_sorted = tracker.get_unique("slow", sorted_by_indices=True)
+        torch.testing.assert_close(
+            slow_sorted[fqn].ids, torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+        )
+        fast_next = tracker.get_unique("fast", sorted_by_indices=False)
+        torch.testing.assert_close(
+            fast_next[fqn].ids, torch.tensor([2, 4], dtype=torch.int64)
+        )
+        self.assertEqual(tracker.store.per_fqn_lookups[fqn], [])
+
+
+class SegmentedDeltaStoreTest(unittest.TestCase):
+    def test_compact_cpu_preserves_boundaries_and_marks_compact(self):
+        store = _SegmentedDeltaStore(UpdateMode.NONE)
+        store.append(0, "t0", torch.tensor([9, 9], dtype=torch.int64))
+        store.append(1, "t0", torch.tensor([3, 1, 3], dtype=torch.int64))
+        store.append(2, "t0", torch.tensor([2, 1], dtype=torch.int64))
+        store.append(3, "t0", torch.tensor([8], dtype=torch.int64))
+        store.append(1, "empty_tbl", torch.empty(0, dtype=torch.int64))
+        store.append(1, "int32_tbl", torch.tensor([4, 2, 4], dtype=torch.int32))
+
+        store.compact(1, 3)
+
+        t0_lookups = store.per_fqn_lookups["t0"]
+        self.assertEqual([x.batch_idx for x in t0_lookups], [0, 1, 3])
+        self.assertTrue(t0_lookups[1].compact)
+        torch.testing.assert_close(
+            t0_lookups[1].ids, torch.tensor([1, 2, 3], dtype=torch.int64)
+        )
+        self.assertEqual(store.per_fqn_lookups["empty_tbl"][0].ids.numel(), 0)
+        self.assertTrue(store.per_fqn_lookups["empty_tbl"][0].compact)
+        torch.testing.assert_close(
+            store.per_fqn_lookups["int32_tbl"][0].ids,
+            torch.tensor([2, 4], dtype=torch.int32),
+        )
+
+    def test_compact_delegates_non_none_update_mode(self):
+        store = _SegmentedDeltaStore(UpdateMode.LAST)
+        store.append(
+            0,
+            "t0",
+            torch.tensor([1, 2], dtype=torch.int64),
+            states=torch.tensor([[1.0], [2.0]]),
+        )
+        store.append(
+            1,
+            "t0",
+            torch.tensor([2, 3], dtype=torch.int64),
+            states=torch.tensor([[20.0], [30.0]]),
+        )
+        store.compact(0, 2)
+        entry = store.per_fqn_lookups["t0"][0]
+        torch.testing.assert_close(
+            entry.ids, torch.tensor([1, 2, 3], dtype=torch.int64)
+        )
+        torch.testing.assert_close(entry.states, torch.tensor([[1.0], [20.0], [30.0]]))
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and _load_segmented_unique() is not None,
+        "CUDA and dynamicemb are required for segmented_unique.",
+    )
+    @mark_ci_scope("gpu")
+    def test_cuda_segmented_compaction_matches_per_table_unique_and_batches(self):
+        from dynamicemb.batched_dynamicemb_function import segmented_unique
+
+        device = torch.device("cuda:0")
+        store = _SegmentedDeltaStore(UpdateMode.NONE)
+        int64_min = torch.iinfo(torch.int64).min
+        int64_max = torch.iinfo(torch.int64).max
+        table_batches = {
+            "t_extreme": [
+                torch.tensor([int64_min, -1, 0, int64_max, -1], device=device),
+                torch.tensor([0, 42, int64_min], device=device),
+            ],
+            "t_single_raw": [
+                torch.tensor([7, 3, 7, 3], device=device),
+            ],
+            "t_empty": [
+                torch.empty(0, dtype=torch.int64, device=device),
+                torch.empty(0, dtype=torch.int64, device=device),
+            ],
+            "t_second_group": [
+                torch.tensor([10, 20, 10], device=device),
+                torch.tensor([30, 20, 40], device=device),
+            ],
+        }
+        for name, tensors in table_batches.items():
+            for batch_idx, tensor in enumerate(tensors):
+                store.append(batch_idx, name, tensor)
+
+        # Force two segmented_unique flushes (limit 12 < total 18 keys).
+        with (
+            mock.patch(
+                "tzrec.utils.online_learning.delta_tracker._MAX_COMPACTION_IDS", 12
+            ),
+            mock.patch(
+                "tzrec.utils.online_learning.delta_tracker._load_segmented_unique",
+                return_value=mock.Mock(wraps=segmented_unique),
+            ) as loader,
+        ):
+            store.compact(0, 2)
+            self.assertEqual(loader.return_value.call_count, 2)
+
+        for name, tensors in table_batches.items():
+            lookups = store.per_fqn_lookups[name]
+            self.assertEqual(len(lookups), 1)
+            self.assertTrue(lookups[0].compact)
+            expected = torch.cat(tensors).unique()
+            torch.testing.assert_close(lookups[0].ids.sort().values, expected)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and _load_segmented_unique() is not None,
+        "CUDA and dynamicemb are required for segmented_unique.",
+    )
+    @mark_ci_scope("gpu")
+    def test_cuda_compaction_detaches_view_and_skips_compacted_singleton(self):
+        from dynamicemb.batched_dynamicemb_function import segmented_unique
+
+        device = torch.device("cuda:0")
+        kjt_values = torch.tensor([5, 1, 5, 9, 9, 2], dtype=torch.int64, device=device)
+        view_a, view_b = torch.split(kjt_values, [3, 3])
+        store = _SegmentedDeltaStore(UpdateMode.NONE)
+        store.append(0, "cold", view_a)
+        store.append(0, "hot", view_b)
+
+        wrapped = mock.Mock(wraps=segmented_unique)
+        with mock.patch(
+            "tzrec.utils.online_learning.delta_tracker._load_segmented_unique",
+            return_value=wrapped,
+        ):
+            store.compact(0, 1)
+            self.assertEqual(wrapped.call_count, 1)
+            cold_ids = store.per_fqn_lookups["cold"][0].ids
+            hot_ids = store.per_fqn_lookups["hot"][0].ids
+            self.assertNotEqual(
+                cold_ids.untyped_storage().data_ptr(),
+                kjt_values.untyped_storage().data_ptr(),
+            )
+            self.assertNotEqual(
+                cold_ids.untyped_storage().data_ptr(),
+                hot_ids.untyped_storage().data_ptr(),
+            )
+            torch.testing.assert_close(
+                cold_ids.sort().values, torch.tensor([1, 5], device=device)
+            )
+
+            # Second compaction with no new lookups skips already-compacted singletons.
+            store.compact(0, 2)
+            self.assertEqual(wrapped.call_count, 1)
+
+            # Unsorted get_unique reuses the compacted tensor directly on CUDA.
+            tracker = ModelDeltaTracker(
+                torch.nn.Module(), consumers=["delta"], delete_on_read=True
+            )
+            tracker.store = store
+            tracker.curr_batch_idx = 1
+            rows = tracker.get_unique("delta", sorted_by_indices=False)
+            self.assertIs(rows["cold"].ids, cold_ids)
+            self.assertEqual(wrapped.call_count, 1)
+
+    @parameterized.expand(
+        [
+            ("oversized_table", torch.int64, 3, False),
+            ("int32_dtype", torch.int32, 1024, False),
+            ("missing_segmented_unique", torch.int64, 1024, True),
+        ],
+        name_func=parameterized_name_func,
+    )
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required.")
+    @mark_ci_scope("gpu")
+    def test_cuda_fallback_paths(self, _, dtype, max_ids, disable_op):
+        device = torch.device("cuda:0")
+        store = _SegmentedDeltaStore(UpdateMode.NONE)
+        store.append(0, "t0", torch.tensor([4, 1, 4, 2], dtype=dtype, device=device))
+        store.append(1, "t0", torch.tensor([2, 3], dtype=dtype, device=device))
+
+        loader_patch = (
+            mock.patch(
+                "tzrec.utils.online_learning.delta_tracker._load_segmented_unique",
+                return_value=None,
+            )
+            if disable_op
+            else mock.patch(
+                "tzrec.utils.online_learning.delta_tracker._MAX_COMPACTION_IDS",
+                max_ids,
+            )
+        )
+        with loader_patch:
+            store.compact(0, 2)
+
+        entry = store.per_fqn_lookups["t0"][0]
+        self.assertTrue(entry.compact)
+        torch.testing.assert_close(
+            entry.ids, torch.tensor([1, 2, 3, 4], dtype=dtype, device=device)
+        )
 
 
 if __name__ == "__main__":
