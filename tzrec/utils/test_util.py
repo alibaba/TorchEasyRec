@@ -68,6 +68,10 @@ flash_attn_unavailable: Tuple[bool, str] = (
     importlib.util.find_spec("flash_attn") is None,
     "flash_attn wheel is not installed (required for GenRec packed attention)",
 )
+tzrec_ext_unavailable: Tuple[bool, str] = (
+    importlib.util.find_spec("tzrec_ext") is None,
+    "tzrec_ext wheel is not installed (required for RocksDB backend)",
+)
 
 
 def get_compare_tolerance(

@@ -28,7 +28,7 @@ from tzrec.tools.online_dense_export import (
     _prune_old_dense_versions,
     export_online_dense_model,
 )
-from tzrec.utils.online_dense_export_util import _max_kept_versions
+from tzrec.utils.online_learning.dense_export import _max_kept_versions
 
 
 class OnlineDenseExportTest(unittest.TestCase):
