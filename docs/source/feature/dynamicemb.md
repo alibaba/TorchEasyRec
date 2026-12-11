@@ -150,7 +150,7 @@ train_config {
 - `score_cache_bucket_capacity`：每个 ScoreCache 桶的槽数，必须为正整数，默认 `4`。
 - `write_buffer_bytes_per_rank`：每个 rank 内所有 DB 的 memtable 总预算（字节），必须大于 `0`，默认 1 GiB。
 - `block_cache_data_bytes_per_rank`：每个 rank 给数据块留的 block cache 额度（字节），默认 1 GiB。
-- `enable_row_cache`：默认开启（`true`）。启用后，MILP 会在各 node 的剩余 DDR 预算内，为卸载到 RocksDB 的表联合规划主机写回行缓存（RowCache）额度，并在计算 checkpoint 恢复的 `import_budget_bytes` 时扣除已分配的 RowCache 内存。`eval` 和 `predict_checkpoint` 模式也会为开启淘汰策略的表启用 RowCache 以复用恢复期预热的热行；`export` 模式会自动关闭 RowCache。设为 `false` 可关闭。
+- `enable_row_cache`：默认开启（`true`）。启用后，利用主机剩余 DDR 为卸载到 RocksDB 的表缓存热点行并合并热键写回，以降低磁盘读 I/O 与写放大；`export` 模式会自动关闭。设为 `false` 可关闭。
 - `row_cache_admit_prob`：训练写回时，复访冷 key 遇到满桶的概率准入率，取值范围 `[0, 1]`，默认 `0.0625`（1/16）。
 - `enable_prefetch`：默认开启（`true`）。在 GPU 训练阶段，基于下一个 batch 已分发的稀疏输入执行只读 GPU 缓存探测，并在后台并发预读 RocksDB 冷行，与当前步的前反向计算重叠；写回、淘汰与导入会自动失效受影响的预取行。设为 `false` 可关闭后台预取。
 
