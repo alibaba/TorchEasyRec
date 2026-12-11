@@ -36,7 +36,7 @@ from torchrec.distributed.types import (
     KeyValueParams,
     PipelineType,
 )
-from torchrec.modules.embedding_configs import DATA_TYPE_NUM_BITS
+from torchrec.modules.embedding_configs import DATA_TYPE_NUM_BITS, DataType
 
 from tzrec.utils.dynamicemb_util import DynamicEmbTableStorage
 
@@ -187,6 +187,12 @@ class EmbeddingStorageEstimator(ShardEstimator):
                 key_value_params=key_value_params,
                 kv_cache_load_factor=kv_cache_load_factor,
                 use_virtual_table=use_virtual_table,
+                weight_init_on_cpu=bool(
+                    sharder_data.fused_params.get("weight_init_on_cpu", False)
+                ),
+                quantized_weight_dtype=constraints.quantized_weight_dtype
+                if constraints
+                else None,
                 dynamicemb_options=dynamicemb_options,
                 dynamicemb_storage=getattr(sharding_option, "dynamicemb_storage", None),
             )
@@ -219,6 +225,8 @@ def calculate_shard_storages(
     use_virtual_table: bool = False,
     dynamicemb_options=None,
     dynamicemb_storage: Optional[DynamicEmbTableStorage] = None,
+    weight_init_on_cpu: bool = False,
+    quantized_weight_dtype: Optional[DataType] = None,
 ) -> List[Storage]:
     """Calculates estimated storage sizes.
 
@@ -255,6 +263,8 @@ def calculate_shard_storages(
         dynamicemb_options (DynamicEmbTableOptions): dynamic embedding options.
         dynamicemb_storage (DynamicEmbTableStorage): per-shard capacities and
             table storage costs of the DynamicEmb candidate.
+        weight_init_on_cpu (bool): initialize TBE weights in host memory.
+        quantized_weight_dtype (Optional[DataType]): planned TBE weight precision.
 
     Returns:
         List[Storage]: storage object for each device in topology.
@@ -309,4 +319,6 @@ def calculate_shard_storages(
             key_value_params=key_value_params,
             kv_cache_load_factor=kv_cache_load_factor,
             use_virtual_table=use_virtual_table,
+            weight_init_on_cpu=weight_init_on_cpu,
+            quantized_weight_dtype=quantized_weight_dtype,
         )

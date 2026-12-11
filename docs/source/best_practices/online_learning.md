@@ -57,7 +57,7 @@ bizdate=$[yyyymmdd-1] prev=$[yyyymmdd-2] next=$[yyyymmdd] next_day=$[yyyy-mm-dd]
 dlc submit pytorchjob \
     --name=online_train_daily_${bizdate} \
     --command='set -e
-        pip install tzrec[cu130]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+        pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
         ODPS_ENDPOINT=http://service.<region>.maxcompute.aliyun-inc.com/api \
         torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
             --nnodes=$WORLD_SIZE --nproc-per-node=$NPROC_PER_NODE --node_rank=$RANK \
@@ -72,7 +72,7 @@ dlc submit pytorchjob \
     --priority=1 \
     --job_max_running_time_minutes=1440 \
     --workers=<节点数> \
-    --worker_image=dsw-registry-vpc.<region>.cr.aliyuncs.com/pai/torcheasyrec:1.5.0-pytorch2.14.0-gpu-py311-cu130-ubuntu22.04 \
+    --worker_image=dsw-registry-vpc.<region>.cr.aliyuncs.com/pai/torcheasyrec:1.6.0-pytorch2.15.0-gpu-py312-cu132-ubuntu22.04 \
     --driver=580.126.09 \
     --worker_spec=<GPU 机型> \
     --enable_credential=true \
@@ -87,7 +87,7 @@ dlc submit pytorchjob \
 dlc submit pytorchjob \
     --name=online_full_export_${bizdate} \
     --command='set -e
-        pip install tzrec[cu130]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+        pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
         ODPS_ENDPOINT=http://service.<region>.maxcompute.aliyun-inc.com/api \
         USE_DISTRIBUTED_EMBEDDING=1 \
         torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
@@ -101,7 +101,7 @@ dlc submit pytorchjob \
     --priority=1 \
     --job_max_running_time_minutes=1440 \
     --workers=<节点数> \
-    --worker_image=dsw-registry-vpc.<region>.cr.aliyuncs.com/pai/torcheasyrec:1.5.0-pytorch2.14.0-gpu-py311-cu130-ubuntu22.04 \
+    --worker_image=dsw-registry-vpc.<region>.cr.aliyuncs.com/pai/torcheasyrec:1.6.0-pytorch2.15.0-gpu-py312-cu132-ubuntu22.04 \
     --driver=580.126.09 \
     --worker_spec=<GPU 机型> \
     --enable_credential=true \
@@ -141,7 +141,7 @@ data_config {
 dlc submit pytorchjob \
     --name=online_train_stream_${bizdate} \
     --command='set -e
-        pip install tzrec[cu130]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+        pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
         START_MS=$(( $(date -d "${next_day} 00:00:00 +0800" +%s) * 1000 ))
         USE_DISTRIBUTED_EMBEDDING=1 \
         ONLINE_DENSE_EXPORT=1 \
@@ -163,7 +163,7 @@ dlc submit pytorchjob \
     --priority=1 \
     --job_max_running_time_minutes=4320 \
     --workers=<节点数> \
-    --worker_image=dsw-registry-vpc.<region>.cr.aliyuncs.com/pai/torcheasyrec:1.5.0-pytorch2.14.0-gpu-py311-cu130-ubuntu22.04 \
+    --worker_image=dsw-registry-vpc.<region>.cr.aliyuncs.com/pai/torcheasyrec:1.6.0-pytorch2.15.0-gpu-py312-cu132-ubuntu22.04 \
     --driver=580.126.09 \
     --worker_spec=<GPU 机型> \
     --enable_credential=true \

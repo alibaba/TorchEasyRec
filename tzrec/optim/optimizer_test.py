@@ -272,6 +272,29 @@ class SparseInitAccumulatorValueTest(unittest.TestCase):
     def tearDown(self):
         set_sparse_init_accumulator_value(0.0)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cpu_weight_initialization_keeps_accumulator_on_device(self):
+        set_sparse_init_accumulator_value(0.1)
+        emb = SplitTableBatchedEmbeddingBagsCodegen(
+            embedding_specs=[
+                (
+                    self._NUM_EMBEDDINGS,
+                    self._EMBEDDING_DIM,
+                    EmbeddingLocation.DEVICE,
+                    ComputeDevice.CUDA,
+                )
+            ],
+            optimizer=EmbOptimType.EXACT_ADAGRAD,
+            learning_rate=0.01,
+            weight_init_on_cpu=True,
+        )
+        self.assertEqual(emb.weights_dev.device.type, "cpu")
+        self.assertTrue(emb.weights_offsets.is_cuda)
+        self.assertTrue(emb.momentum1_dev.is_cuda)
+        torch.testing.assert_close(
+            emb.momentum1_dev, torch.full_like(emb.momentum1_dev, 0.1)
+        )
+
     def _build_tbe(self, optimizer, value, prefix="momentum1"):
         set_sparse_init_accumulator_value(value, prefix)
         return SplitTableBatchedEmbeddingBagsCodegen(

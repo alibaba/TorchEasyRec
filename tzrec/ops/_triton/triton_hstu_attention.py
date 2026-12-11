@@ -252,8 +252,8 @@ def _hstu_attn_fwd_one_block(  # noqa: C901
     q,
     K,
     V,
-    K_block_ptr,
-    V_block_ptr,
+    stride_kn,
+    stride_vn,
     offset_kh,
     offset_vh,
     seq_start,
@@ -284,7 +284,12 @@ def _hstu_attn_fwd_one_block(  # noqa: C901
         # tma can only be loaded in one order, use trans afterwards
         qk = tl.dot(q, tl.trans(k), allow_tf32=ALLOW_TF32) * alpha
     else:
-        k = tl.load(K_block_ptr, boundary_check=(1,), padding_option="zero")
+        rows = seq_start + offs_n
+        valid = offs_n < seq_len
+        k_ptrs = (
+            K + offset_kh + rows[:, None] * stride_kn + tl.arange(0, BLOCK_D_Q)[None, :]
+        )
+        k = tl.trans(tl.load(k_ptrs, mask=valid[:, None], other=0.0))
         qk = tl.dot(q, k, allow_tf32=ALLOW_TF32) * alpha
     invalid_mask = offs_m[:, None] == offs_n[None, :]
     max_ids = seq_len
@@ -332,7 +337,10 @@ def _hstu_attn_fwd_one_block(  # noqa: C901
             [(seq_start + start_n).to(tl.int32), offset_vh.to(tl.int32)],
         )
     else:
-        v = tl.load(V_block_ptr, boundary_check=(0,), padding_option="zero")
+        v_ptrs = (
+            V + offset_vh + rows[:, None] * stride_vn + tl.arange(0, BLOCK_D_V)[None, :]
+        )
+        v = tl.load(v_ptrs, mask=valid[:, None], other=0.0)
     silu = silu.to(v.dtype)
     return tl.dot(silu, v, allow_tf32=ALLOW_TF32)
 
@@ -399,46 +407,18 @@ def _hstu_attn_fwd_compute(  # noqa C901
         offs_m = start_m + tl.arange(0, BLOCK_M)
         offs_n = tl.arange(0, BLOCK_N)
 
-        Q_block_ptr = None
-        K_block_ptr = None
-        V_block_ptr = None
         if not ENABLE_TMA:
             if IS_DELTA_Q:
-                Q_block_ptr = tl.make_block_ptr(
-                    base=Q + off_h * stride_qh + off_z * DeltaSize * stride_qm,
-                    shape=(DeltaSize, BLOCK_D_Q),
-                    strides=(stride_qm, 1),
-                    offsets=(start_m_delta, 0),
-                    block_shape=(BLOCK_M, BLOCK_D_Q),
-                    order=(1, 0),
-                )
+                q_rows = off_z * DeltaSize + start_m_delta + tl.arange(0, BLOCK_M)
             else:
-                Q_block_ptr = tl.make_block_ptr(
-                    base=Q + off_h * stride_qh + seq_start * stride_qm,
-                    shape=(seq_len, BLOCK_D_Q),
-                    strides=(stride_qm, 1),
-                    offsets=(start_m, 0),
-                    block_shape=(BLOCK_M, BLOCK_D_Q),
-                    order=(1, 0),
-                )
-            q = tl.load(Q_block_ptr, boundary_check=(0,), padding_option="zero")
-
-            K_block_ptr = tl.make_block_ptr(
-                base=K + off_h * stride_kh + seq_start * stride_kn,
-                shape=(BLOCK_D_Q, seq_len),
-                strides=(1, stride_kn),
-                offsets=(0, 0),
-                block_shape=(BLOCK_D_Q, BLOCK_N),
-                order=(0, 1),
+                q_rows = seq_start + offs_m
+            q_ptrs = (
+                Q
+                + off_h * stride_qh
+                + q_rows[:, None] * stride_qm
+                + tl.arange(0, BLOCK_D_Q)[None, :]
             )
-            V_block_ptr = tl.make_block_ptr(
-                base=V + off_h * stride_vh + seq_start * stride_vn,
-                shape=(seq_len, BLOCK_D_V),
-                strides=(stride_vn, 1),
-                offsets=(0, 0),
-                block_shape=(BLOCK_N, BLOCK_D_V),
-                order=(1, 0),
-            )
+            q = tl.load(q_ptrs, mask=(offs_m < seq_len)[:, None], other=0.0)
         else:
             if IS_DELTA_Q:
                 q = Q.load(
@@ -485,11 +465,6 @@ def _hstu_attn_fwd_compute(  # noqa C901
             low = 0
             high = seq_len
 
-        if low > 0:
-            if not ENABLE_TMA:
-                K_block_ptr = tl.advance(K_block_ptr, (0, low))
-                V_block_ptr = tl.advance(V_block_ptr, (low, 0))
-        end_n = low
         for start_n in range(low, high, BLOCK_N):
             acc += _hstu_attn_fwd_one_block(
                 start_n=start_n,
@@ -499,8 +474,8 @@ def _hstu_attn_fwd_compute(  # noqa C901
                 q=q,
                 K=K,
                 V=V,
-                K_block_ptr=K_block_ptr,
-                V_block_ptr=V_block_ptr,
+                stride_kn=stride_kn,
+                stride_vn=stride_vn,
                 offset_kh=off_h * stride_kh,
                 offset_vh=off_h * stride_vh,
                 seq_start=seq_start,
@@ -520,20 +495,12 @@ def _hstu_attn_fwd_compute(  # noqa C901
                 BLOCK_N=BLOCK_N,
                 ENABLE_TMA=ENABLE_TMA,
             )
-            if not ENABLE_TMA:
-                K_block_ptr = tl.advance(K_block_ptr, (0, BLOCK_N))
-                V_block_ptr = tl.advance(V_block_ptr, (BLOCK_N, 0))
-            end_n += BLOCK_N
 
         if HAS_MULTIPLE_TARGETS and CAUSAL:
             # pyre-ignore[61]
             if uih_end < start_m:
                 low_delta = start_m
                 high_delta = start_m + BLOCK_M
-                offset = (low_delta - end_n).to(tl.int32)
-                if not ENABLE_TMA:
-                    K_block_ptr = tl.advance(K_block_ptr, (0, offset))
-                    V_block_ptr = tl.advance(V_block_ptr, (offset, 0))
                 for start_delta in tl.range(
                     low_delta, high_delta, BLOCK_N, num_stages=0
                 ):
@@ -545,8 +512,8 @@ def _hstu_attn_fwd_compute(  # noqa C901
                         q=q,
                         K=K,
                         V=V,
-                        K_block_ptr=K_block_ptr,
-                        V_block_ptr=V_block_ptr,
+                        stride_kn=stride_kn,
+                        stride_vn=stride_vn,
                         offset_kh=off_h * stride_kh,
                         offset_vh=off_h * stride_vh,
                         seq_start=seq_start,
@@ -566,9 +533,6 @@ def _hstu_attn_fwd_compute(  # noqa C901
                         BLOCK_N=BLOCK_N,
                         ENABLE_TMA=ENABLE_TMA,
                     )
-                    if not ENABLE_TMA:
-                        K_block_ptr = tl.advance(K_block_ptr, (0, BLOCK_N))
-                        V_block_ptr = tl.advance(V_block_ptr, (BLOCK_N, 0))
         # Don't use TMA in Jagged case since we don't want to overwrite
         # the output of another sequence
         if IS_DELTA_Q:

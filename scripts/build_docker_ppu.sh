@@ -7,8 +7,8 @@ set -eo pipefail
 
 REGISTRY=mybigpai-public-registry.cn-beijing.cr.aliyuncs.com/easyrec
 REPO_NAME=tzrec-test
-DOCKER_TAG=1.5
-DOCKER_TAG_SUFFIX=-u5
+DOCKER_TAG=1.6
+DOCKER_TAG_SUFFIX=
 BASE_IMAGE=ais-hpn-acr-wulan-registry.cn-wulanchabu.cr.aliyuncs.com/eic/pfed-runtime:2.13.0-ubuntu24.04-cuda13.0-py312-eic-ppu202610070948
 PPU_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
 

@@ -42,8 +42,12 @@ ADD requirements-ppu.txt /root/requirements-ppu.txt
 # requirements-ppu.txt is only the include file). The build may pass a local
 # PIP_MIRROR for speed; reset pip.conf and the pip env to the canonical mirror so the
 # shipped image never points at it.
+# The unused TPU client pins a Google API client that requires protobuf 3.
+# Resolve the vendor image's remaining NumPy and protobuf consumers together.
 RUN cd /root && \
-    pip install -r requirements-ppu.txt --extra-index-url ${PPU_PIP_INDEX} && \
+    pip uninstall -y cloud-tpu-client && \
+    pip install -r requirements-ppu.txt --extra-index-url ${PPU_PIP_INDEX} \
+        --only-binary=grpcio-tools numba "google-api-core>=2" "google-api-python-client>=2" && \
     pip cache purge && \
     grep -h ' @ ' requirements/ppu.txt requirements/runtime.txt > /tmp/urlpins.txt && \
     pip download --no-deps -r /tmp/urlpins.txt -d /tmp/wheels && \
