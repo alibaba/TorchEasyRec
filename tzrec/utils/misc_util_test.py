@@ -9,10 +9,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import random
+import shlex
+import shutil
+import sys
 import unittest
 
-from tzrec.utils.misc_util import random_name
+from tzrec.utils.misc_util import random_name, run_cmd
+from tzrec.utils.test_util import make_test_dir
 
 
 class MiscUtilTest(unittest.TestCase):
@@ -24,3 +29,13 @@ class MiscUtilTest(unittest.TestCase):
         self.assertEqual(len({s.lower() for s in names}), len(names))
         self.assertTrue(all(len(s) == 8 and s.isascii() and s.isalnum() for s in names))
         self.assertEqual(len(random_name(16)), 16)
+
+    def test_run_cmd_handles_non_utf8_output(self):
+        test_dir = make_test_dir("misc_util_")
+        self.addCleanup(shutil.rmtree, test_dir, ignore_errors=True)
+        log_file = os.path.join(test_dir, "cmd.log")
+        script = "import sys; sys.stdout.buffer.write(b'bad\\x80byte\\n'); sys.exit(1)"
+        cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+        self.assertFalse(run_cmd(cmd, log_file))
+        with open(log_file, "rb") as f:
+            self.assertIn(b"\x80", f.read())
