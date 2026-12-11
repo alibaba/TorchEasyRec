@@ -52,9 +52,9 @@ CPU版本 镜像地址:
 | `-cu130`（默认） | 580.65.06 | `sm_75 / 80 / 86 / 90 / 100 / 120`    | 是       |
 
 - **CUDA 12.6** 镜像覆盖 Maxwell (M40)、Pascal (P100)、Volta (V100)、Turing (T4)、
-  Ampere (A10/A30/A100)、Ada (L4/L20/L40)、Hopper (H100) 等 CC 5.0–9.0 的卡，
+  Ampere (A10/A30/A100)、Ada (L4/L20/L40)、Hopper (H20) 等 CC 5.0–9.0 的卡，
   不支持 Blackwell。驱动要求最低，老机器优先选它。
-- **CUDA 12.9** 镜像覆盖 CC 7.5–12.0，含 Blackwell (B100/B200)，且只需 550 驱动；
+- **CUDA 12.9** 镜像覆盖 CC 7.5–12.0，含 Blackwell，且只需 550 驱动；
   驱动升不到 580、又要用 Blackwell 或新版工具链时选它。
 - **CUDA 13.0** 镜像与 cu129 覆盖相同的架构，另预装 torch-tensorrt 2.13 /
   TensorRT 11.0，用于 TRT 导出与推理，但需要 580 驱动。
