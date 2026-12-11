@@ -146,8 +146,8 @@ class _SegmentedDeltaStore(DeltaStoreTrec):
         self,
         start_idx: int,
         end_idx: int,
-        min_ids: int = _MIN_COMPACTION_IDS,
-        growth_ratio: float = _COMPACTION_GROWTH_RATIO,
+        min_ids: Optional[int] = None,
+        growth_ratio: Optional[float] = None,
     ) -> bool:
         """Return whether pending IDs in ``[start_idx, end_idx)`` warrant compaction."""
         pending_num_ids = sum(
@@ -157,6 +157,10 @@ class _SegmentedDeltaStore(DeltaStoreTrec):
         )
         if pending_num_ids == 0:
             return False
+        if min_ids is None:
+            min_ids = _MIN_COMPACTION_IDS
+        if growth_ratio is None:
+            growth_ratio = _COMPACTION_GROWTH_RATIO
         compacted_num_ids = (
             self._compacted_num_ids if start_idx == self._compacted_start_idx else 0
         )
@@ -282,8 +286,10 @@ class _SegmentedDeltaStore(DeltaStoreTrec):
 
         Args:
             from_idx: Lower bound (inclusive) on ``batch_idx`` to read.
-            sorted_by_indices: Whether to sort returned IDs; False reuses
-                already-compacted singleton tensors without re-running unique.
+            sorted_by_indices: Whether to sort returned IDs. When False, reuses
+                the stored tensor directly when the unread window is a single
+                compacted entry (callers must treat returned IDs as read-only);
+                multi-entry windows still deduplicate via ``torch.cat().unique()``.
 
         Returns:
             Unique touched rows keyed by table FQN.
@@ -388,7 +394,7 @@ class ModelDeltaTracker:
         self._zch_fqn_by_mc_module: Dict[int, str] = {}
         self._feature_to_fqn_by_module: Dict[nn.Module, Dict[str, str]] = {}
         self._lookup_bindings: Dict[int, Tuple[List[str], List[str]]] = {}
-        self.store: DeltaStoreTrec = _SegmentedDeltaStore(UpdateMode.NONE)
+        self.store: _SegmentedDeltaStore = _SegmentedDeltaStore(UpdateMode.NONE)
 
         lookup_modules: List[nn.Module] = []
         mc_modules_by_inner: Dict[int, Tuple[nn.Module, Dict[str, nn.Module]]] = {}
@@ -697,8 +703,10 @@ class ModelDeltaTracker:
             consumer: Consumer whose unread IDs should be returned.
             top_percentage: Unused compatibility argument.
             per_table_percentage: Unused compatibility argument.
-            sorted_by_indices: Whether to sort returned IDs; False reuses
-                already-compacted tensors without re-running per-table unique.
+            sorted_by_indices: Whether to sort returned IDs. When False, reuses
+                the stored tensor directly when the unread window is a single
+                compacted entry (callers must treat returned IDs as read-only);
+                multi-entry windows still deduplicate via ``torch.cat().unique()``.
 
         Returns:
             Unique touched rows keyed by table FQN.
@@ -712,18 +720,12 @@ class ModelDeltaTracker:
         start_idx = max(self.per_consumer_batch_idx.values())
         if start_idx < end_idx:
             self.store.compact(start_idx, end_idx)
-            self.curr_compact_index = max(
-                getattr(self, "curr_compact_index", 0), end_idx
-            )
+            self.curr_compact_index = max(self.curr_compact_index, end_idx)
 
-        from_idx = self.per_consumer_batch_idx[consumer]
-        if isinstance(self.store, _SegmentedDeltaStore):
-            tracker_rows = self.store.get_unique(
-                from_idx=from_idx,
-                sorted_by_indices=bool(sorted_by_indices),
-            )
-        else:
-            tracker_rows = self.store.get_unique(from_idx=from_idx)
+        tracker_rows = self.store.get_unique(
+            from_idx=self.per_consumer_batch_idx[consumer],
+            sorted_by_indices=bool(sorted_by_indices),
+        )
 
         self.per_consumer_batch_idx[consumer] = end_idx
         if self._delete_on_read:
@@ -742,14 +744,7 @@ class ModelDeltaTracker:
         end_idx = self.curr_batch_idx
         if start_idx >= end_idx or self.curr_compact_index >= end_idx:
             return
-        if isinstance(
-            self.store, _SegmentedDeltaStore
-        ) and not self.store.should_compact(
-            start_idx,
-            end_idx,
-            min_ids=_MIN_COMPACTION_IDS,
-            growth_ratio=_COMPACTION_GROWTH_RATIO,
-        ):
+        if not self.store.should_compact(start_idx, end_idx):
             return
         self.store.compact(start_idx, end_idx)
         self.curr_compact_index = end_idx

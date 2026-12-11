@@ -1424,13 +1424,19 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
 
     def test_static_table_lookup_chunks_large_tables_by_batch_limit(self):
         dumper = _init_stub_dumper(object.__new__(DeltaEmbeddingDumper))
-        dumper._tracker = SimpleNamespace(
-            fqn_to_feature_names={"model.ebc.user_emb": ["user_id"]},
-            get_unique=lambda _c, **_: {
+        sorted_flags = []
+
+        def fake_get_unique(_consumer, **kwargs):
+            sorted_flags.append(kwargs.get("sorted_by_indices"))
+            return {
                 "model.ebc.user_emb": SimpleNamespace(
                     ids=torch.tensor([4, 2, 0, 3, 1], dtype=torch.int64)
                 )
-            },
+            }
+
+        dumper._tracker = SimpleNamespace(
+            fqn_to_feature_names={"model.ebc.user_emb": ["user_id"]},
+            get_unique=fake_get_unique,
         )
         weight = torch.arange(10, dtype=torch.float32).reshape(5, 2)
         table_weights = {
@@ -1457,6 +1463,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             )
         dumper._end_step(7)
         dumper.close()
+        self.assertEqual(sorted_flags, [False])
         self.assertEqual(num_rows, 5)
         self.assertEqual([c.num_rows for c in sink.chunks], [2, 2, 1])
         table = sink.to_parquet_table()
@@ -2231,6 +2238,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         tracker.store = SimpleNamespace(
             append=lambda batch_idx, fqn, ids, states: appended.append(fqn),
             compact=lambda start_idx, end_idx: appended.append("compact"),
+            should_compact=lambda start_idx, end_idx: True,
         )
         module = torch.nn.Module()
         tracker._feature_to_fqn_by_module = {module: {"user_id": "user_emb"}}

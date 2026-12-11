@@ -35,8 +35,6 @@ from torchrec.types import DataType
 
 from tzrec.utils.online_learning.delta_embedding_dump import DeltaEmbeddingDumper
 from tzrec.utils.online_learning.delta_tracker import (
-    _COMPACTION_GROWTH_RATIO,
-    _MIN_COMPACTION_IDS,
     ModelDeltaTracker,
     _get_segmented_unique,
     _SegmentedDeltaStore,
@@ -289,6 +287,7 @@ class ModelDeltaTrackerTest(unittest.TestCase):
         tracker._delete_on_read = True
         tracker.per_consumer_batch_idx = {"delta": -1}
         tracker.curr_batch_idx = 0
+        tracker.curr_compact_index = 0
         tracker.store = mock.MagicMock()
         tracker.store.get_unique.side_effect = [
             {
@@ -307,7 +306,9 @@ class ModelDeltaTrackerTest(unittest.TestCase):
             torch.tensor([1, 2]),
         )
         tracker.store.compact.assert_called_once_with(-1, 1)
-        tracker.store.get_unique.assert_called_once_with(from_idx=-1)
+        tracker.store.get_unique.assert_called_once_with(
+            from_idx=-1, sorted_by_indices=True
+        )
         tracker.store.delete.assert_called_once_with(up_to_idx=1)
         self.assertEqual(tracker.per_consumer_batch_idx["delta"], 1)
 
@@ -318,7 +319,9 @@ class ModelDeltaTrackerTest(unittest.TestCase):
         rows = tracker.get_unique("delta")
         self.assertEqual(rows, {})
         tracker.store.compact.assert_called_once_with(1, 2)
-        tracker.store.get_unique.assert_called_once_with(from_idx=1)
+        tracker.store.get_unique.assert_called_once_with(
+            from_idx=1, sorted_by_indices=True
+        )
         tracker.store.delete.assert_called_once_with(up_to_idx=2)
         self.assertEqual(tracker.per_consumer_batch_idx["delta"], 2)
 
@@ -350,8 +353,6 @@ class ModelDeltaTrackerTest(unittest.TestCase):
         self.assertEqual(tracker.per_consumer_batch_idx["delta"], 2)
 
     def test_model_delta_tracker_auto_compacts_adaptively(self):
-        self.assertGreater(_MIN_COMPACTION_IDS, 0)
-        self.assertGreater(_COMPACTION_GROWTH_RATIO, 0.0)
         tracker = ModelDeltaTracker(
             torch.nn.Module(),
             consumers=["fast", "slow"],
@@ -409,13 +410,12 @@ class ModelDeltaTrackerTest(unittest.TestCase):
             tracker.trigger_compaction()
             self.assertEqual(tracker.curr_compact_index, 6)
 
-            # Reading the remaining consumer deletes all entries and resets counters.
+            # slow reads both windows and deletes up to fast's cursor (batch 5).
             slow_rows = tracker.get_unique("slow", sorted_by_indices=True)
             self.assertEqual(slow_rows[fqn].ids.numel(), 19)
-            assert isinstance(tracker.store, _SegmentedDeltaStore)
-            self.assertFalse(
-                tracker.store.should_compact(0, 10, min_ids=1, growth_ratio=0.5)
-            )
+            fast_tail = tracker.get_unique("fast", sorted_by_indices=False)
+            self.assertEqual(fast_tail[fqn].ids.numel(), 4)
+            self.assertEqual(tracker.store.per_fqn_lookups[fqn], [])
 
     def test_model_delta_tracker_clears_single_consumer(self):
         tracker = object.__new__(ModelDeltaTracker)
@@ -484,6 +484,20 @@ class SegmentedDeltaStoreTest(unittest.TestCase):
         store.delete(up_to_idx=3)
         self.assertTrue(store.should_compact(3, 4, min_ids=1, growth_ratio=0.5))
         self.assertFalse(store.should_compact(3, 4, min_ids=2, growth_ratio=0.5))
+
+    def test_delete_all_resets_compacted_and_pending_counters(self):
+        store = _SegmentedDeltaStore(UpdateMode.NONE)
+        store.append(0, "t0", torch.arange(10, dtype=torch.int64))
+        store.compact(0, 1)
+        # Compacted history has 10 unique IDs -> threshold = max(4, 0.5*10) = 5.
+        store.append(1, "t0", torch.arange(10, 14, dtype=torch.int64))
+        self.assertFalse(store.should_compact(0, 2, min_ids=4, growth_ratio=0.5))
+
+        store.delete()
+        self.assertFalse(store.should_compact(0, 10, min_ids=1, growth_ratio=0.5))
+        # After full reset, compacted history is 0 so threshold returns to min_ids=4.
+        store.append(1, "t0", torch.arange(10, 14, dtype=torch.int64))
+        self.assertTrue(store.should_compact(0, 2, min_ids=4, growth_ratio=0.5))
 
     def test_get_unique_reuses_compacted_singleton_when_unsorted(self):
         store = _SegmentedDeltaStore(UpdateMode.NONE)
@@ -622,6 +636,75 @@ class SegmentedDeltaStoreTest(unittest.TestCase):
             rows = tracker.get_unique("delta", sorted_by_indices=False)
             self.assertIs(rows["cold"].ids, cold_ids)
             self.assertEqual(wrapped.call_count, 1)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and _get_segmented_unique() is not None,
+        "CUDA and dynamicemb are required for segmented_unique.",
+    )
+    @mark_ci_scope("gpu")
+    def test_cuda_single_tensor_fast_path_and_non_contiguous_fallback(self):
+        from dynamicemb.batched_dynamicemb_function import segmented_unique
+
+        device = torch.device("cuda:0")
+        seen_inputs: list[torch.Tensor] = []
+
+        def spy_segmented_unique(keys, offsets):
+            seen_inputs.append(keys)
+            return segmented_unique(keys, offsets)
+
+        # Contiguous single-table lookup skips torch.cat and passes the view directly.
+        base = torch.tensor([9, 3, 9, 1, 3, 7], dtype=torch.int64, device=device)
+        contiguous_view = base[:4]
+        store = _SegmentedDeltaStore(UpdateMode.NONE)
+        store.append(0, "t_single", contiguous_view)
+        with (
+            mock.patch(
+                "tzrec.utils.online_learning.delta_tracker._get_segmented_unique",
+                return_value=spy_segmented_unique,
+            ),
+            mock.patch(
+                "tzrec.utils.online_learning.delta_tracker.torch.cat",
+                wraps=torch.cat,
+            ) as cat_spy,
+        ):
+            store.compact(0, 1)
+            cat_spy.assert_not_called()
+        self.assertEqual(len(seen_inputs), 1)
+        self.assertEqual(seen_inputs[0].data_ptr(), contiguous_view.data_ptr())
+        compacted = store.per_fqn_lookups["t_single"][0].ids
+        self.assertNotEqual(
+            compacted.untyped_storage().data_ptr(),
+            base.untyped_storage().data_ptr(),
+        )
+        torch.testing.assert_close(
+            compacted.sort().values, torch.tensor([1, 3, 9], device=device)
+        )
+
+        # Non-contiguous single-tensor slice falls back to torch.cat before kernel.
+        seen_inputs.clear()
+        strided_view = base[::2]
+        self.assertFalse(strided_view.is_contiguous())
+        store_strided = _SegmentedDeltaStore(UpdateMode.NONE)
+        store_strided.append(0, "t_strided", strided_view)
+        with (
+            mock.patch(
+                "tzrec.utils.online_learning.delta_tracker._get_segmented_unique",
+                return_value=spy_segmented_unique,
+            ),
+            mock.patch(
+                "tzrec.utils.online_learning.delta_tracker.torch.cat",
+                wraps=torch.cat,
+            ) as cat_spy,
+        ):
+            store_strided.compact(0, 1)
+            cat_spy.assert_called_once()
+        self.assertEqual(len(seen_inputs), 1)
+        self.assertTrue(seen_inputs[0].is_contiguous())
+        self.assertNotEqual(seen_inputs[0].data_ptr(), strided_view.data_ptr())
+        torch.testing.assert_close(
+            store_strided.per_fqn_lookups["t_strided"][0].ids.sort().values,
+            torch.tensor([3, 9], device=device),
+        )
 
     @parameterized.expand(
         [
