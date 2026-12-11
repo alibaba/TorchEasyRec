@@ -402,7 +402,7 @@ class FeatureStoreWriter:
     ) -> None:
         """Encode and submit one pre-validated homogeneous HTTP batch.
 
-        In ``feature_store_py`` 2.2.12, both ``write_features_arrow()`` (IPC
+        In ``feature_store_py`` 2.2.17, both ``write_features_arrow()`` (IPC
         bytes) and ``write_features()`` (Python lists) serialize synchronously
         before enqueuing HTTP work, so caller buffers are never retained past
         this call.
@@ -632,7 +632,7 @@ class FeatureStoreWriter:
                 "failed to open or create configured DynamicEmbedding FeatureView: "
                 "ensure feature_store_py supports max_workers, "
                 "embedding_field_type, and shard_hash_mode; use "
-                "feature_store_py >= 2.2.12 as pinned in requirements/runtime.txt"
+                "feature_store_py >= 2.2.17 as pinned in requirements/runtime.txt"
             ) from exc
         self._view = view
         actual_fields = (view.pk_field, view.sk_field, view.embedding_field)
@@ -657,7 +657,7 @@ class FeatureStoreWriter:
                     "feature_store_py without typed-embedding support), but the "
                     f"current upload requires {self._embedding_field_type!r}; "
                     "use FLOAT embeddings, or "
-                    "recreate the feature view with feature_store_py >= 2.2.12"
+                    "recreate the feature view with feature_store_py >= 2.2.17"
                 )
         elif actual_field_type != self._embedding_field_type:
             raise RuntimeError(
