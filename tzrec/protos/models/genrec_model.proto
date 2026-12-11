@@ -10,6 +10,12 @@ message GenRecModelConfig {
         FP16 = 2;
     }
 
+    // Which LM parameters a training step updates.
+    enum LMTrainMode {
+        FULL = 0;
+        NEW_TOKENS_ONLY = 1;
+    }
+
     // Label value outside the supervised span.
     optional int32 ignore_index = 1 [default = -100];
 
@@ -24,6 +30,11 @@ message GenRecModelConfig {
     optional ParamDtype lm_parameter_dtype = 4 [default = FP32];
 
     optional string attn_kernel = 5 [default = "sdpa"];
+
+    // FULL updates every LM parameter; NEW_TOKENS_ONLY freezes the LM backbone
+    // and the original vocabulary rows [0, base_vocab_size), updating only
+    // newly appended tokens [base_vocab_size, target_vocab_size).
+    optional LMTrainMode lm_train_mode = 6 [default = FULL];
 }
 
 message GenRecCausalLMModel {

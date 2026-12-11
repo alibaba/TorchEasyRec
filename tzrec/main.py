@@ -1001,7 +1001,11 @@ def train_and_evaluate(
         part_optim_cls, part_optim_kwargs, part_optim_regex_patterns = (
             optimizer_builder.create_part_optimizer(train_config.dense_optimizer)
         )
-        dense_params = dict(in_backward_optimizer_filter(model.named_parameters()))
+        dense_params = {
+            name: param
+            for name, param in in_backward_optimizer_filter(model.named_parameters())
+            if param.requires_grad
+        }
         remaining_params, part_optim_params = (
             optimizer_builder.group_param_by_regex_pattern(
                 dense_params,
@@ -1071,18 +1075,25 @@ def train_and_evaluate(
 
         lr_schedulers = [sparse_lr, dense_lr, *part_lrs]
         if ckpt_path is not None:
+            restore_dense_ema = (
+                dense_ema
+                if restore_from_model_dir and not ignore_restore_optimizer
+                else None
+            )
             runtime.checkpoints.restore(
                 ckpt_path,
                 model,
                 None if ignore_restore_optimizer else optimizer,
                 train_config.fine_tune_ckpt_param_map,
-                dense_ema=dense_ema,
+                dense_ema=restore_dense_ema,
                 lr_schedulers=(
                     lr_schedulers
                     if restore_from_model_dir and not ignore_restore_lr_scheduler
                     else None
                 ),
             )
+            if dense_ema is not None and restore_dense_ema is None:
+                dense_ema.reset()
             if runtime.rocksdb is not None:
                 runtime.rocksdb.refresh_background_io_rate()
             if not restore_from_model_dir:

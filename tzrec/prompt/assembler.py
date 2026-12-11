@@ -29,7 +29,6 @@ from tzrec.prompt.types import (
     FillMode,
     PromptPlan,
     ResolvedSidSpace,
-    ResponseType,
     SlotSeg,
     Static,
 )
@@ -83,6 +82,50 @@ def batch_device(batch: Dict[str, torch.Tensor]) -> torch.device:
     return torch.device("cpu")
 
 
+def _validate_token_column(
+    batch: Dict[str, torch.Tensor],
+    seg: SlotSeg,
+    sid_space: ResolvedSidSpace,
+    subject: str,
+    limit_name: str,
+) -> None:
+    """Reject one token-id column the model cannot score."""
+    name = seg.feature_names[0]
+    if name + ".values" not in batch or name + ".lengths" not in batch:
+        raise ValueError(f"{subject} must be a list<int> column of LM token ids.")
+    # a body TOKEN_IDS slot is value_dim 1 and a token response is a jagged
+    # label, so the parser's multi-value key_lengths is never needed here
+    lengths, values = batch[name + ".lengths"], batch[name + ".values"]
+    if values.dtype not in (
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError(
+            f"{subject} carries {values.dtype} token ids; it must be an integer "
+            f"list<int> column."
+        )
+    max_length = int(lengths.max()) if lengths.numel() else 0
+    limit = seg.width.num_positions
+    assert limit is not None
+    if max_length > limit:
+        raise ValueError(
+            f"{subject} has a row of {max_length} tokens but {limit_name} is {limit}."
+        )
+    if values.numel():
+        lo, hi = int(values.min()), int(values.max())
+        content_vocab_size = sid_space.content_vocab_size
+        if lo < 0 or hi >= content_vocab_size:
+            raise ValueError(
+                f"{subject} carries token ids in [{lo}, {hi}], outside the "
+                f"content vocabulary [0, {content_vocab_size}); a token id may "
+                f"name a base word or a SID atom, not vocab padding "
+                f"rows or the projected-position sentinel."
+            )
+
+
 def validate_response_tokens(
     batch: Dict[str, torch.Tensor],
     prompt_plan: PromptPlan,
@@ -103,48 +146,41 @@ def validate_response_tokens(
         ValueError: a response is not a sequence column, is longer than its
             declared ceiling, or carries a token id that is not content.
     """
-    if prompt_plan.response_type is not ResponseType.TOKEN_IDS:
-        return
-    content_vocab_size = sid_space.content_vocab_size
     for seg in prompt_plan.response_segments:
-        if not isinstance(seg, SlotSeg):
-            continue
-        name = seg.feature_names[0]
-        if name + ".values" not in batch or name + ".lengths" not in batch:
-            raise ValueError(
-                f"response [{name}] must be a list<int> label column when "
-                f"response_type is TOKEN_IDS."
+        if isinstance(seg, SlotSeg) and seg.is_token_ids:
+            name = seg.feature_names[0]
+            _validate_token_column(
+                batch, seg, sid_space, f"response [{name}]", "response_max_length"
             )
-        lengths, values = batch[name + ".lengths"], batch[name + ".values"]
-        if values.dtype not in (
-            torch.uint8,
-            torch.int8,
-            torch.int16,
-            torch.int32,
-            torch.int64,
-        ):
-            raise ValueError(
-                f"response [{name}] carries {values.dtype} token ids; a "
-                f"response_type TOKEN_IDS response must be an integer "
-                f"list<int> label column."
+
+
+def validate_prompt_tokens(
+    batch: Dict[str, torch.Tensor],
+    prompt_plan: PromptPlan,
+    sid_space: ResolvedSidSpace,
+) -> None:
+    """Reject pre-tokenized prompt ids the model cannot score.
+
+    Runs on the host in the collator, outside the exported graph. A body slot
+    with ``input_type TOKEN_IDS`` carries arbitrary pre-tokenized ids, so
+    neither its length nor its ids can be proven by the plan. SID code columns
+    are left alone; the codebook fixes them.
+
+    Args:
+        batch: the parsed batch, keyed ``{feature}.values`` / ``.lengths``.
+        prompt_plan: the compiled plan naming the token-id slots.
+        sid_space: the resolved token space the ids must fall inside.
+
+    Raises:
+        ValueError: a token-id column is not a sequence, is longer than its
+            declared ceiling, or carries an id that is not content.
+    """
+    for seg in prompt_plan.segments:
+        if isinstance(seg, SlotSeg) and seg.is_token_ids:
+            name = seg.feature_names[0]
+            _validate_token_column(
+                batch, seg, sid_space, f"prompt slot [{name}]", "sequence_length"
             )
-        max_length = int(lengths.max()) if lengths.numel() else 0
-        limit = seg.width.num_positions
-        assert limit is not None
-        if max_length > limit:
-            raise ValueError(
-                f"response [{name}] has a row of {max_length} tokens but "
-                f"response_max_length is {limit}."
-            )
-        if values.numel():
-            lo, hi = int(values.min()), int(values.max())
-            if lo < 0 or hi >= content_vocab_size:
-                raise ValueError(
-                    f"response [{name}] carries token ids in [{lo}, {hi}], "
-                    f"outside the content vocabulary [0, {content_vocab_size}); "
-                    f"a token response may name base words or SID atoms, not "
-                    f"vocab padding rows or the projected-position sentinel."
-                )
 
 
 def _destinations(

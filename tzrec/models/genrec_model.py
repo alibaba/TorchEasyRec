@@ -21,6 +21,7 @@ import inspect
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
+import torch.nn.functional as F
 import torchmetrics
 from torch import nn
 from transformers import AutoConfig, AutoModelForCausalLM
@@ -38,7 +39,7 @@ from tzrec.prompt.assembler import (
     INPUT_IDS,
 )
 from tzrec.prompt.hole_keys import HOLE_KEYS
-from tzrec.prompt.types import CompiledPrompt, PromptPlan, ResponseType
+from tzrec.prompt.types import CompiledPrompt, PromptPlan
 from tzrec.protos.model_pb2 import FeatureGroupConfig, ModelConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils import env_util
@@ -85,6 +86,230 @@ def _fx_wrapped_genrec_loss(
     return (loss * weights).sum() / weights.sum()
 
 
+def _split_parameter(
+    state_dict: Dict[str, Any],
+    key: str,
+    expected_shape: Tuple[int, ...],
+    base: nn.Parameter,
+    new: nn.Parameter,
+    strict: bool,
+    missing_keys: List[str],
+    error_msgs: List[str],
+) -> None:
+    """Copy one checkpoint tensor into its frozen base and trainable new halves."""
+    tensor = state_dict.pop(key, None)
+    if tensor is None:
+        if strict:
+            missing_keys.append(key)
+        return
+    if tuple(tensor.shape) != expected_shape:
+        error_msgs.append(
+            f"size mismatch for {key}: copying a param with shape "
+            f"{tuple(tensor.shape)} from checkpoint, the shape in current model "
+            f"is {expected_shape}."
+        )
+        return
+    with torch.no_grad():
+        split = base.shape[0]
+        base.copy_(tensor[:split])
+        new.copy_(tensor[split:])
+
+
+class _SplitVocabEmbedding(nn.Module):
+    """An embedding whose old and new vocabulary rows are separate parameters.
+
+    Only ``new_weight`` asks for gradients, so DDP, the optimizer and its state
+    never see the frozen base rows. The module still serializes as one standard
+    ``weight`` tensor, keeping the checkpoint HF-compatible.
+
+    Args:
+        embedding: the embedding to split.
+        base_vocab_size: rows kept in ``base_weight``.
+    """
+
+    def __init__(self, embedding: nn.Embedding, base_vocab_size: int) -> None:
+        super().__init__()
+        if (
+            embedding.max_norm is not None
+            or embedding.scale_grad_by_freq
+            or embedding.sparse
+        ):
+            raise ValueError(
+                "_SplitVocabEmbedding needs a plain embedding, got max_norm="
+                f"{embedding.max_norm}, scale_grad_by_freq="
+                f"{embedding.scale_grad_by_freq}, sparse={embedding.sparse}."
+            )
+        if not 0 < base_vocab_size < embedding.num_embeddings:
+            raise ValueError(
+                f"_SplitVocabEmbedding: base_vocab_size {base_vocab_size} must "
+                f"be inside (0, {embedding.num_embeddings})."
+            )
+        self.num_embeddings = embedding.num_embeddings
+        self.embedding_dim = embedding.embedding_dim
+        self.padding_idx = embedding.padding_idx
+        self._base = base_vocab_size
+        weight = embedding.weight
+        self.base_weight = nn.Parameter(
+            weight[:base_vocab_size].detach().clone(), requires_grad=False
+        )
+        self.new_weight = nn.Parameter(
+            weight[base_vocab_size:].detach().clone(), requires_grad=True
+        )
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Embed ids through the half that owns each row."""
+        base_ids = input_ids.clamp(max=self._base - 1)
+        new_ids = (input_ids - self._base).clamp(min=0)
+        new_padding_idx = None
+        if self.padding_idx is not None and self.padding_idx >= self._base:
+            new_padding_idx = self.padding_idx - self._base
+        base_out = F.embedding(base_ids, self.base_weight)
+        new_out = F.embedding(new_ids, self.new_weight, padding_idx=new_padding_idx)
+        return torch.where((input_ids >= self._base).unsqueeze(-1), new_out, base_out)
+
+    def _save_to_state_dict(
+        self, destination: Dict[str, Any], prefix: str, keep_vars: bool
+    ) -> None:
+        weight = torch.cat((self.base_weight, self.new_weight), dim=0)
+        destination[prefix + "weight"] = weight if keep_vars else weight.detach()
+
+    def _load_from_state_dict(
+        self,
+        state_dict: Dict[str, Any],
+        prefix: str,
+        local_metadata: Dict[str, Any],
+        strict: bool,
+        missing_keys: List[str],
+        unexpected_keys: List[str],
+        error_msgs: List[str],
+    ) -> None:
+        _split_parameter(
+            state_dict,
+            prefix + "weight",
+            (self.num_embeddings, self.embedding_dim),
+            self.base_weight,
+            self.new_weight,
+            strict,
+            missing_keys,
+            error_msgs,
+        )
+
+
+class _SplitVocabLinear(nn.Module):
+    """A vocabulary projection whose old and new rows are separate parameters.
+
+    A tied projection reads the split input embedding through an unregistered
+    tuple, so it adds no duplicate parameter while the two still share storage
+    after a device or dtype move.
+
+    Args:
+        linear: the output projection to split.
+        base_vocab_size: rows kept in ``base_weight``.
+        tied_embedding: the split input embedding whose weights this projection
+            shares, or None when the two are untied.
+    """
+
+    def __init__(
+        self,
+        linear: nn.Linear,
+        base_vocab_size: int,
+        tied_embedding: Optional[_SplitVocabEmbedding] = None,
+    ) -> None:
+        super().__init__()
+        if not 0 < base_vocab_size < linear.out_features:
+            raise ValueError(
+                f"_SplitVocabLinear: base_vocab_size {base_vocab_size} must be "
+                f"inside (0, {linear.out_features})."
+            )
+        self.in_features = linear.in_features
+        self.out_features = linear.out_features
+        self._base = base_vocab_size
+        # a tuple keeps the shared embedding out of _modules, so DMP moves the
+        # parameters once and state_dict/optimizer do not see them twice
+        self._tied = (tied_embedding,) if tied_embedding is not None else None
+        if tied_embedding is None:
+            self.base_weight = nn.Parameter(
+                linear.weight[:base_vocab_size].detach().clone(),
+                requires_grad=False,
+            )
+            self.new_weight = nn.Parameter(
+                linear.weight[base_vocab_size:].detach().clone(),
+                requires_grad=True,
+            )
+        self.base_bias: Optional[nn.Parameter] = None
+        self.new_bias: Optional[nn.Parameter] = None
+        if linear.bias is not None:
+            self.base_bias = nn.Parameter(
+                linear.bias[:base_vocab_size].detach().clone(),
+                requires_grad=False,
+            )
+            self.new_bias = nn.Parameter(
+                linear.bias[base_vocab_size:].detach().clone(),
+                requires_grad=True,
+            )
+        else:
+            self.bias = None
+
+    def _weights(self) -> Tuple[nn.Parameter, nn.Parameter]:
+        """The base and new weight halves, shared when the projection is tied."""
+        if self._tied is not None:
+            embedding = self._tied[0]
+            return embedding.base_weight, embedding.new_weight
+        return self.base_weight, self.new_weight
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Project through both halves and concatenate the logits."""
+        base_weight, new_weight = self._weights()
+        base_logits = F.linear(x, base_weight, self.base_bias)
+        new_logits = F.linear(x, new_weight, self.new_bias)
+        return torch.cat((base_logits, new_logits), dim=-1)
+
+    def _save_to_state_dict(
+        self, destination: Dict[str, Any], prefix: str, keep_vars: bool
+    ) -> None:
+        base_weight, new_weight = self._weights()
+        weight = torch.cat((base_weight, new_weight), dim=0)
+        destination[prefix + "weight"] = weight if keep_vars else weight.detach()
+        if self.base_bias is not None:
+            assert self.new_bias is not None
+            bias = torch.cat((self.base_bias, self.new_bias), dim=0)
+            destination[prefix + "bias"] = bias if keep_vars else bias.detach()
+
+    def _load_from_state_dict(
+        self,
+        state_dict: Dict[str, Any],
+        prefix: str,
+        local_metadata: Dict[str, Any],
+        strict: bool,
+        missing_keys: List[str],
+        unexpected_keys: List[str],
+        error_msgs: List[str],
+    ) -> None:
+        base_weight, new_weight = self._weights()
+        _split_parameter(
+            state_dict,
+            prefix + "weight",
+            (self.out_features, self.in_features),
+            base_weight,
+            new_weight,
+            strict,
+            missing_keys,
+            error_msgs,
+        )
+        if self.base_bias is not None:
+            assert self.new_bias is not None
+            _split_parameter(
+                state_dict,
+                prefix + "bias",
+                (self.out_features,),
+                self.base_bias,
+                self.new_bias,
+                strict,
+                missing_keys,
+                error_msgs,
+            )
+
+
 class BaseGenRecModel(BaseModel):
     """An HF backbone driven by a compiled prompt.
 
@@ -129,6 +354,7 @@ class BaseGenRecModel(BaseModel):
         self.lm.resize_token_embeddings(
             compiled_prompt.sid_space.target_vocab_size, mean_resizing=False
         )
+        self._apply_lm_train_mode()
         self.init_input()
 
     def init_input(self) -> None:
@@ -302,6 +528,40 @@ class BaseGenRecModel(BaseModel):
         self.lm.load_state_dict(pretrained.state_dict())
         del pretrained
 
+    def _apply_lm_train_mode(self) -> None:
+        """Split the vocabulary projections under NEW_TOKENS_ONLY.
+
+        The base rows become a frozen parameter and the appended rows a
+        trainable one, so only the new rows get gradients, DDP buckets and
+        optimizer state.
+        """
+        if self._model_config.common.lm_train_mode != GenRecModelConfig.NEW_TOKENS_ONLY:
+            return
+        for setter in ("set_input_embeddings", "set_output_embeddings"):
+            if not hasattr(self.lm, setter):
+                raise ValueError(
+                    f"{type(self).__name__}: {type(self.lm).__name__} has no "
+                    f"{setter}, which NEW_TOKENS_ONLY needs to split the "
+                    f"vocabulary."
+                )
+        input_embeddings = self.lm.get_input_embeddings()
+        output_embeddings = self.lm.get_output_embeddings()
+        tied = (
+            output_embeddings is not None
+            and output_embeddings.weight is input_embeddings.weight
+        )
+        base_vocab_size = int(self._prompt.sid_space.base_vocab_size)
+        self.lm.requires_grad_(False)
+        split_input = _SplitVocabEmbedding(input_embeddings, base_vocab_size)
+        self.lm.set_input_embeddings(split_input)
+        if output_embeddings is not None:
+            split_output = _SplitVocabLinear(
+                output_embeddings,
+                base_vocab_size,
+                tied_embedding=split_input if tied else None,
+            )
+            self.lm.set_output_embeddings(split_output)
+
 
 def project_slots(
     embedding_group: EmbeddingGroup,
@@ -351,12 +611,7 @@ class GenRecFrontEnd(nn.Module):
 
     def __init__(self, model: BaseGenRecModel) -> None:
         super().__init__()
-        if model._prompt.prompt_plan.response_type is not ResponseType.SID_CODES:
-            raise ValueError(
-                "the genrec front-end is exported for SID decoding; a "
-                "response_type TOKEN_IDS model has no token-response serving "
-                "path."
-            )
+        model._prompt.prompt_plan.check_sid_serving("export")
         if (
             (acc_utils.is_aot() and not acc_utils.use_distributed_embedding())
             or acc_utils.is_trt()

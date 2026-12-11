@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from tokenizers import Tokenizer
 
-from tzrec.features.feature import BaseFeature
+from tzrec.features.feature import BaseFeature, FgMode
 from tzrec.prompt.types import (
     CompiledPrompt,
     FillMode,
@@ -205,6 +205,48 @@ def _check_inline_member(
                 "FG needs and which leaves every code as it is. Drop it, or give "
                 "the feature an embedding_dim to project it instead."
             )
+
+
+def _check_token_ids_member(member: BaseFeature) -> None:
+    """Reject a member whose values cannot be pre-tokenized LM token ids."""
+    if not isinstance(member.config, feature_pb2.IdFeature):
+        raise ValueError(
+            f"prompt slot member [{member.name}] must be a sequence_id_feature for "
+            f"input_type TOKEN_IDS; a pre-tokenized slot carries a list<int> "
+            f"sequence, not text."
+        )
+    if member.fg_mode != FgMode.FG_NONE:
+        raise ValueError(
+            f"prompt slot member [{member.name}] runs in fg_mode "
+            f"{member.fg_mode}; input_type TOKEN_IDS is supported only with "
+            f"FG_NONE, where the input column is already the token id sequence."
+        )
+    if member.value_dim != 1:
+        raise ValueError(
+            f"prompt slot member [{member.name}] declares value_dim "
+            f"{member.value_dim}; an input_type TOKEN_IDS sequence carries one "
+            f"token id per item, so its value_dim must be 1."
+        )
+    if not member.sequence_length:
+        raise ValueError(
+            f"prompt slot member [{member.name}] has no positive sequence_length; "
+            f"input_type TOKEN_IDS needs it as the per-row token ceiling."
+        )
+    id_space = [
+        name
+        for name in ("hash_bucket_size", "num_buckets", "zch", "dynamicemb")
+        if member.config.HasField(name)
+    ] + [
+        name
+        for name in ("vocab_list", "vocab_dict", "vocab_file")
+        if len(getattr(member.config, name)) > 0
+    ]
+    if id_space:
+        raise ValueError(
+            f"prompt slot member [{member.name}] declares an id space "
+            f"({', '.join(id_space)}); input_type TOKEN_IDS values are final LM "
+            f"token ids and take no bucketize or vocabulary config."
+        )
 
 
 def _render_sid_tokens(sid_space: SidSpace) -> List[str]:
@@ -480,6 +522,30 @@ def compile_prompt(
                 f"prompt slot [{name}] is INLINE -- one sequence feature with no "
                 f"embedding -- so it has no group to project; drop its projection."
             )
+        if not slot.HasField("input_type"):
+            continue
+        if slot.input_type not in ("SID_CODES", "TOKEN_IDS"):
+            raise ValueError(
+                f"prompt slot [{name}] input_type must be SID_CODES or TOKEN_IDS, "
+                f"got {slot.input_type!r}."
+            )
+        if name in response_slot_names:
+            raise ValueError(
+                f"response slot [{name}] is governed by "
+                f"prompt_config.response_type; drop its input_type."
+            )
+        if fill_modes_by_slot_name[name] is not FillMode.INLINE:
+            raise ValueError(
+                f"prompt slot [{name}] declares input_type but is not INLINE; "
+                f"input_type is only meaningful on an INLINE slot."
+            )
+        if isinstance(members[name][0].config, feature_pb2.TokenizeFeature):
+            raise ValueError(
+                f"prompt slot [{name}] names a tokenize_feature, which already "
+                f"renders a token sequence; drop its input_type."
+            )
+        if slot.input_type == "TOKEN_IDS":
+            _check_token_ids_member(members[name][0])
 
     tok = Tokenizer.from_file(cfg.tokenizer_path)
     base_vocab_size = tok.get_vocab_size(with_added_tokens=True)
@@ -494,7 +560,16 @@ def compile_prompt(
     for name, slot in resolved_slots_by_name.items():
         group_type = group_types_by_slot_name[name]
         fill_mode = fill_modes_by_slot_name[name]
-        if fill_mode is FillMode.INLINE and name not in response_slot_names:
+        is_token_ids = (
+            response_type is ResponseType.TOKEN_IDS
+            if name in response_slot_names
+            else slot.input_type == "TOKEN_IDS"
+        )
+        if (
+            fill_mode is FillMode.INLINE
+            and name not in response_slot_names
+            and slot.input_type != "TOKEN_IDS"
+        ):
             _check_inline_member(members[name][0], cfg, sid_space)
         if name in response_slot_names:
             if response_type is ResponseType.TOKEN_IDS:
@@ -505,7 +580,11 @@ def compile_prompt(
                 id_shift = sid_space.base_vocab_size
         else:
             width = _slot_width(members[name], group_type, fill_mode)
-            id_shift = _id_shift(members[name], fill_mode, sid_space.base_vocab_size)
+            id_shift = (
+                0
+                if is_token_ids
+                else _id_shift(members[name], fill_mode, sid_space.base_vocab_size)
+            )
         segs[name] = SlotSeg(
             slot_id=slot_ids[name],
             name=name,
@@ -517,6 +596,7 @@ def compile_prompt(
             fill=fill_mode,
             width=width,
             id_shift=id_shift,
+            is_token_ids=is_token_ids,
         )
 
     body = _build_template_segments(body_runs, body_names, segs, tok)

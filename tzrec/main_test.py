@@ -996,6 +996,56 @@ class MainTest(unittest.TestCase):
                 [os.path.join(model_dir, f"model.ckpt-{num_steps - 1}")],
             )
 
+    @parameterized.expand(
+        [
+            ("continue_train", True, False, True),
+            ("ignore_optimizer", True, True, False),
+            ("fine_tune", False, False, False),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_dense_ema_restore_follows_the_checkpoint_kind(
+        self,
+        _name: str,
+        restore_from_model_dir: bool,
+        ignore_optimizer: bool,
+        restored: bool,
+    ) -> None:
+        """A fine-tune or weights-only restore starts EMA over the new weights."""
+        ckpt_dir = os.path.join(self.test_dir, "model.ckpt-0")
+        os.makedirs(ckpt_dir)
+        manager = mock.Mock()
+        manager.latest_checkpoint.return_value = (
+            (ckpt_dir, 0) if restore_from_model_dir else (None, -1)
+        )
+        manager.restore_dataloader_state.return_value = None
+        config = _train_config(
+            num_steps=2,
+            dense_optimizer=DenseOptimizer(ema=EMAConfig()),
+        )
+
+        with (
+            self._mock_train_entry(manager, config),
+            mock.patch("tzrec.main.DenseEMA") as ema,
+            mock.patch("tzrec.main._train_and_evaluate"),
+        ):
+            train_and_evaluate(
+                "pipeline.config",
+                continue_train=restore_from_model_dir,
+                fine_tune_checkpoint=None if restore_from_model_dir else ckpt_dir,
+                ignore_restore_optimizer=ignore_optimizer,
+            )
+
+        manager.restore.assert_called_once()
+        dense_ema = ema.return_value
+        self.assertIs(
+            manager.restore.call_args.kwargs["dense_ema"], dense_ema if restored else None
+        )
+        if restored:
+            dense_ema.reset.assert_not_called()
+        else:
+            dense_ema.reset.assert_called_once_with()
+
 
 class KafkaOffsetLogTest(unittest.TestCase):
     """Cumulative Kafka offset logging from trained batches."""
