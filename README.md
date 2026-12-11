@@ -38,8 +38,9 @@ TorchEasyRec implements state-of-the-art deep learning models for recommendation
 ### Scalability
 
 - **Distributed Training** - Hybrid data/model parallelism via TorchRec
-- **Large Embeddings** - Row-wise, column-wise, table-wise sharding
-- **Zero-Collision Hash** - Large scale Dynamic embedding with eviction policies (LFU/LRU)
+- **Dynamic Embeddings** - Zero-collision [DynamicEmb](docs/source/feature/dynamicemb.md) with real-time admission and eviction (`STEP` / `TIMESTAMP` / `LFU`)
+- **3-Tier SSD Offloading** - Scale terabyte-level embeddings across **GPU HBM → Host DDR (RowCache) → Local SSD ([RocksDB](docs/source/feature/dynamicemb.md#rocksdb-%E5%88%86%E7%BA%A7%E5%8D%B8%E8%BD%BD))** on far fewer GPUs
+- **MILP Sharding Planner** - [Automated joint optimization](docs/source/usage/train.md#milp-%E5%88%86%E7%89%87%E8%A7%84%E5%88%92) of sharding strategy, rank placement, and HBM/DDR/SSD budgets to minimize slowest-rank latency
 - **Mixed Precision** - FP16/BF16 training support
 
 ### Production

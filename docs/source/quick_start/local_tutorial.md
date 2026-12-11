@@ -53,10 +53,10 @@ CPU版本 镜像地址:
 | `-cu132`（默认） | 580.65.06 | `sm_75 / 80 / 86 / 90 / 100 / 120`    | 是       |
 
 - **CUDA 12.6** 镜像覆盖 Maxwell (M40)、Pascal (P100)、Volta (V100)、Turing (T4)、
-  Ampere (A10/A30/A100)、Ada (L4/L20/L40)、Hopper (H100) 等 CC 5.0–9.0 的卡，
+  Ampere (A10/A30/A100)、Ada (L4/L20/L40)、Hopper (H20) 等 CC 5.0–9.0 的卡，
   不支持 Blackwell。驱动要求最低，老机器优先选它。
-- **CUDA 13.2** 镜像覆盖 CC 7.5–12.0，含 Blackwell (B100/B200)，另预装 torch-tensorrt 2.15 /
-  TensorRT 11.4，用于 TRT 导出与推理，但需要 580 驱动。
+- **CUDA 13.2** 镜像覆盖 CC 7.5–12.0，另预装 torch-tensorrt 2.15 / TensorRT 11.4，
+  用于 TRT 导出与推理，但需要 580 驱动。
 
 注：fbgemm_gpu 等算子库的 wheel 不含 PTX，显卡架构不在上表时无法 JIT 回退，请按卡选择镜像。
 驱动低于所选镜像要求时，可改用低一档的镜像，或为 cu132 镜像设置

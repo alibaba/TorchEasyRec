@@ -447,7 +447,7 @@ class FeatureStoreWriterTest(unittest.TestCase):
             ),
         )
         writer = self._writer(client_factory=factory)
-        with self.assertRaisesRegex(RuntimeError, r"feature_store_py.*2\.2\.12"):
+        with self.assertRaisesRegex(RuntimeError, r"feature_store_py.*2\.2\.17"):
             writer.open()
 
     def test_open_non_primary_rank_and_wait_exhaustion(self):
