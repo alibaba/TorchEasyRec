@@ -43,7 +43,6 @@ from torchrec.distributed.embedding_types import (
 )
 from torchrec.distributed.embeddingbag import (
     EmbeddingBagCollectionSharder,
-    ShardedEmbeddingBagCollection,
 )
 from torchrec.distributed.mc_embeddingbag import (
     ManagedCollisionEmbeddingBagCollectionSharder,
@@ -867,15 +866,18 @@ def _run_zch_delta_embedding_dump(rank: int, world_size: int, output_dir: str):
         # The tracker records the wrapper-input raw ids on every forward; the
         # second forward's coalesce admits them and the admission hook records
         # them again. maybe_dump advances the tracker step without dumping
-        # (interval 10 > 3 steps), mirroring the training loop's forward/dump
+        # (interval 10 > 5 steps), mirroring the training loop's forward/dump
         # cadence.
         dumper.start()
-        for step in range(1, 4):
-            model(features).sum().backward()
-            dumper.maybe_dump(step)
-        # The per-forward post-odist callback keeps every completed batch
-        # compacted; the trailing batch is compacted only by the next forward
-        # or the dump's get_unique.
+        with mock.patch(
+            "tzrec.utils.online_learning.delta_tracker._MIN_COMPACTION_IDS", 1
+        ):
+            for step in range(1, 6):
+                model(features).sum().backward()
+                dumper.maybe_dump(step)
+        # Auto-compaction runs on completed batches once pending IDs reach the
+        # adaptive threshold; after 5 steps (curr_batch_idx=5), batches [0, 4)
+        # have been compacted.
         testcase.assertEqual(
             dumper._tracker.curr_compact_index,
             dumper._tracker.curr_batch_idx - 1,
@@ -1026,189 +1028,6 @@ def _run_zch_lifecycle_delta_embedding_dump(
         torch.distributed.barrier()
 
 
-class ModelDeltaTrackerPlainLookupTest(unittest.TestCase):
-    def setUp(self):
-        self.emb_module = nn.Module()
-        self.config = GroupedEmbeddingConfig(
-            data_type=DataType.FP32,
-            pooling=PoolingType.SUM,
-            is_weighted=False,
-            has_feature_processor=False,
-            compute_kernel=EmbeddingComputeKernel.FUSED,
-            embedding_tables=[
-                ShardedEmbeddingTable(
-                    name=table_name,
-                    num_embeddings=16,
-                    embedding_dim=4,
-                    local_rows=16,
-                    local_cols=4,
-                    feature_names=feature_names,
-                )
-                for table_name, feature_names in (
-                    ("first", ["shared", "extra"]),
-                    ("second", ["shared"]),
-                )
-            ],
-        )
-        self.lookup = mock.Mock(spec=GroupedPooledEmbeddingsLookup)
-        self.lookup.grouped_configs = [self.config]
-        self.lookup._emb_modules = [self.emb_module]
-        self.lookup.optim_state_tracker_fn = None
-        self.module = mock.Mock(spec=ShardedEmbeddingBagCollection)
-        self.module._module_fqn = "ebc"
-        self.module._table_name_to_config = {
-            table.name: table for table in self.config.embedding_tables
-        }
-        self.module._lookups = [self.lookup]
-        self.model = mock.Mock(spec=nn.Module)
-        self.model.named_modules.return_value = [("ebc", self.module)]
-        self.features = KeyedJaggedTensor.from_lengths_sync(
-            keys=["shared", "extra", "shared"],
-            values=torch.tensor([1, 2, 7, 3, 4]),
-            lengths=torch.tensor([2, 1, 2]),
-        )
-
-    def test_plain_lookup_groups_ids_by_table(self):
-        tracker = ModelDeltaTracker(self.model)
-        tracker.curr_batch_idx = 3
-        tracker.store = mock.Mock()
-
-        tracker.record_plain_lookup(self.features, torch.empty(0), self.emb_module)
-
-        self.lookup.register_optim_state_tracker_fn.assert_called_once_with(
-            tracker.record_plain_lookup
-        )
-        self.assertEqual(tracker.store.append.call_count, 2)
-        first, second = tracker.store.append.call_args_list
-        self.assertEqual(first.kwargs["fqn"], "ebc.embedding_bags.first")
-        self.assertEqual(second.kwargs["fqn"], "ebc.embedding_bags.second")
-        torch.testing.assert_close(first.kwargs["ids"], torch.tensor([1, 2, 7]))
-        torch.testing.assert_close(second.kwargs["ids"], torch.tensor([3, 4]))
-        for call in (first, second):
-            self.assertEqual(call.kwargs["batch_idx"], 3)
-            self.assertIsNone(call.kwargs["states"])
-
-    @parameterized.expand(
-        [
-            ("reordered", ["extra", "shared", "shared"]),
-            ("renamed", ["shared", "other", "shared"]),
-            ("missing", ["shared", "extra"]),
-        ],
-        name_func=parameterized_name_func,
-    )
-    def test_plain_lookup_rejects_mismatched_keys(self, _, keys):
-        tracker = ModelDeltaTracker(self.model)
-        tracker.store = mock.Mock()
-        features = KeyedJaggedTensor.from_lengths_sync(
-            keys=keys,
-            values=torch.arange(len(keys)),
-            lengths=torch.ones(len(keys), dtype=torch.int64),
-        )
-
-        with self.assertRaisesRegex(ValueError, "feature keys .*expected"):
-            tracker.record_plain_lookup(features, torch.empty(0), self.emb_module)
-
-        tracker.store.append.assert_not_called()
-
-    def test_plain_lookup_rejects_unbound_module(self):
-        tracker = ModelDeltaTracker(self.model)
-        tracker.store = mock.Mock()
-
-        with self.assertRaisesRegex(ValueError, "Unrecognized embedding lookup module"):
-            tracker.record_plain_lookup(self.features, torch.empty(0), nn.Module())
-
-        tracker.store.append.assert_not_called()
-
-    @parameterized.expand([(0, 1), (1, 0)], name_func=parameterized_name_func)
-    def test_init_rejects_config_lookup_module_count_mismatch(
-        self, configs, lookup_modules
-    ):
-        self.lookup.grouped_configs = [self.config] * configs
-        self.lookup._emb_modules = [self.emb_module] * lookup_modules
-
-        with self.assertRaisesRegex(
-            ValueError, "ebc has .*embedding lookup modules but .*configs"
-        ):
-            ModelDeltaTracker(self.model)
-
-        self.lookup.register_optim_state_tracker_fn.assert_not_called()
-
-    def test_init_warns_when_replacing_plain_lookup_tracker(self):
-        first_tracker = ModelDeltaTracker(self.model)
-        self.lookup.optim_state_tracker_fn = first_tracker.record_plain_lookup
-
-        with self.assertLogs(level="WARNING") as logs:
-            second_tracker = ModelDeltaTracker(self.model)
-
-        self.assertIn(
-            "Replacing an existing plain lookup tracker under ebc", logs.output[0]
-        )
-        self.lookup.register_optim_state_tracker_fn.assert_called_with(
-            second_tracker.record_plain_lookup
-        )
-
-    @parameterized.expand([(2,), (3,)], name_func=parameterized_name_func)
-    def test_init_rejects_shared_managed_collision_feature(self, table_count):
-        self.module._table_name_to_config = {
-            f"table_{i}": EmbeddingBagConfig(
-                name=f"table_{i}",
-                num_embeddings=16,
-                embedding_dim=4,
-                feature_names=["shared"],
-            )
-            for i in range(table_count)
-        }
-        wrapper = mock.Mock(spec=nn.Module)
-        wrapper.register_post_lookup_tracker_fn = mock.Mock()
-        zch_tables = [
-            SimpleNamespace(
-                inner=self.module,
-                wrapper=wrapper,
-                table_name=table_name,
-                mc_module=mock.Mock(spec=MCHManagedCollisionModule),
-            )
-            for table_name in self.module._table_name_to_config
-        ]
-
-        with (
-            mock.patch(
-                "tzrec.utils.online_learning.delta_embedding_dump.iter_zch_tables",
-                return_value=zch_tables,
-            ),
-            self.assertRaisesRegex(
-                ValueError,
-                "feature 'shared' shared by managed collision tables "
-                "ebc.embedding_bags.table_0 and ebc.embedding_bags.table_1",
-            ),
-        ):
-            ModelDeltaTracker(self.model)
-
-        wrapper.register_post_lookup_tracker_fn.assert_not_called()
-        self.lookup.register_optim_state_tracker_fn.assert_not_called()
-
-    def test_pause_tracking_suppresses_plain_lookups_and_resumes_after_error(self):
-        tracker = ModelDeltaTracker(self.model)
-        tracker.store = mock.Mock()
-        dumper = object.__new__(DeltaEmbeddingDumper)
-        dumper._tracker = tracker
-
-        with self.assertRaisesRegex(RuntimeError, "paused forward failed"):
-            with dumper.pause_tracking():
-                with dumper.pause_tracking():
-                    tracker.record_plain_lookup(
-                        self.features, torch.empty(0), self.emb_module
-                    )
-                tracker.record_plain_lookup(
-                    self.features, torch.empty(0), self.emb_module
-                )
-                raise RuntimeError("paused forward failed")
-
-        tracker.store.append.assert_not_called()
-        self.assertEqual(tracker.pause_depth, 0)
-        tracker.record_plain_lookup(self.features, torch.empty(0), self.emb_module)
-        self.assertEqual(tracker.store.append.call_count, 2)
-
-
 class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
     def test_missing_config_skips_runtime_validation(self):
         with mock.patch.dict(os.environ, {"WORLD_SIZE": "2"}):
@@ -1326,7 +1145,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 return_value=tracker,
             ),
             mock.patch(
-                "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+                "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
                 side_effect=lambda module_fqn, _module, table_name: (
                     f"{module_fqn}.embedding_bags.{table_name}"
                 ),
@@ -1605,13 +1424,19 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
 
     def test_static_table_lookup_chunks_large_tables_by_batch_limit(self):
         dumper = _init_stub_dumper(object.__new__(DeltaEmbeddingDumper))
+        sorted_flags = []
+
+        def fake_get_unique(_consumer, **kwargs):
+            sorted_flags.append(kwargs.get("sorted_by_indices"))
+            return {
+                "model.ebc.user_emb": SimpleNamespace(
+                    ids=torch.tensor([4, 2, 0, 3, 1], dtype=torch.int64)
+                )
+            }
+
         dumper._tracker = SimpleNamespace(
             fqn_to_feature_names={"model.ebc.user_emb": ["user_id"]},
-            get_unique=lambda _c: {
-                "model.ebc.user_emb": SimpleNamespace(
-                    ids=torch.tensor([4, 2, 0, 3, 1, 2], dtype=torch.int64)
-                )
-            },
+            get_unique=fake_get_unique,
         )
         weight = torch.arange(10, dtype=torch.float32).reshape(5, 2)
         table_weights = {
@@ -1638,10 +1463,11 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             )
         dumper._end_step(7)
         dumper.close()
+        self.assertEqual(sorted_flags, [False])
         self.assertEqual(num_rows, 5)
         self.assertEqual([c.num_rows for c in sink.chunks], [2, 2, 1])
         table = sink.to_parquet_table()
-        self.assertEqual(table["key_id"].to_pylist(), [0, 1, 2, 3, 4])
+        self.assertEqual(table["key_id"].to_pylist(), [4, 2, 0, 3, 1])
         # Byte cap shrinks chunk size on wide embeddings.
         self.assertEqual(_chunk_rows_for_dim(16, 262144), 262144)
         self.assertEqual(_chunk_rows_for_dim(512, 262144), 32768)
@@ -2156,139 +1982,6 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         self.assertIsNone(stepped._sparse_interval_secs)
         self.assertIsNone(stepped._next_sparse_time)
 
-    def test_zch_lookup_records_same_table_name_by_owner_fqn(self):
-        tracker = object.__new__(ModelDeltaTracker)
-        tracker.pause_depth = 0
-        ebc_module = torch.nn.Module()
-        ec_module = torch.nn.Module()
-        ebc_fqn = "model.ebc.embedding_bags.shared"
-        ec_fqn = "model.ec.embeddings.shared"
-        tracker._feature_to_fqn_by_module = {
-            ebc_module: {"deep_feature": ebc_fqn},
-            ec_module: {"sequence_feature": ec_fqn},
-        }
-        tracker.fqn_to_feature_names = {
-            ebc_fqn: ["deep_feature"],
-            ec_fqn: ["sequence_feature"],
-        }
-        tracker.curr_batch_idx = 3
-        tracker.store = mock.MagicMock()
-
-        ebc_features = KeyedJaggedTensor.from_offsets_sync(
-            keys=["deep_feature"],
-            values=torch.tensor([1, 2]),
-            offsets=torch.tensor([0, 2]),
-        )
-        ec_features = KeyedJaggedTensor.from_offsets_sync(
-            keys=["sequence_feature"],
-            values=torch.tensor([5, 6]),
-            offsets=torch.tensor([0, 2]),
-        )
-        tracker.record_zch_lookup(ebc_features, torch.empty(0), ebc_module)
-        tracker.record_zch_lookup(ec_features, torch.empty(0), ec_module)
-
-        self.assertEqual(tracker.store.append.call_count, 2)
-        ebc_call, ec_call = tracker.store.append.call_args_list
-        self.assertEqual(ebc_call.kwargs["fqn"], ebc_fqn)
-        torch.testing.assert_close(
-            ebc_call.kwargs["ids"], torch.tensor(_SHARED_EBC_INPUT_IDS)
-        )
-        self.assertEqual(ec_call.kwargs["fqn"], ec_fqn)
-        torch.testing.assert_close(
-            ec_call.kwargs["ids"], torch.tensor(_SHARED_EC_INPUT_IDS)
-        )
-        self.assertEqual(
-            tracker.fqn_to_feature_names,
-            {
-                ebc_fqn: ["deep_feature"],
-                ec_fqn: ["sequence_feature"],
-            },
-        )
-
-    def test_model_delta_tracker_advances_consumer_cursor_and_deletes_read_ids(self):
-        tracker = object.__new__(ModelDeltaTracker)
-        tracker._delete_on_read = True
-        tracker.per_consumer_batch_idx = {"delta": -1}
-        tracker.curr_batch_idx = 0
-        tracker.store = mock.MagicMock()
-        tracker.store.per_fqn_lookups = {
-            "model.ebc.embedding_bags.shared": [
-                SimpleNamespace(
-                    batch_idx=0,
-                    ids=torch.tensor([1, 2]),
-                    states=None,
-                )
-            ]
-        }
-
-        rows = tracker.get_unique("delta")
-
-        torch.testing.assert_close(
-            rows["model.ebc.embedding_bags.shared"].ids,
-            torch.tensor([1, 2]),
-        )
-        tracker.store.compact.assert_called_once_with(-1, 1)
-        tracker.store.delete.assert_called_once_with(up_to_idx=1)
-        self.assertEqual(tracker.per_consumer_batch_idx["delta"], 1)
-
-        tracker.step()
-        tracker.store.reset_mock()
-        rows = tracker.get_unique("delta")
-        self.assertEqual(rows, {})
-        tracker.store.compact.assert_called_once_with(1, 2)
-        tracker.store.delete.assert_called_once_with(up_to_idx=2)
-        self.assertEqual(tracker.per_consumer_batch_idx["delta"], 2)
-
-    def test_model_delta_tracker_skips_empty_table_in_later_interval(self):
-        tracker = ModelDeltaTracker(
-            torch.nn.Module(),
-            consumers=["delta"],
-            delete_on_read=True,
-        )
-        table_fqn = "model.ebc.embedding_bags.shared"
-        tracker.store.append(
-            batch_idx=0,
-            fqn=table_fqn,
-            ids=torch.tensor([2, 1, 2]),
-            states=None,
-        )
-
-        first_rows = tracker.get_unique("delta")
-        torch.testing.assert_close(
-            first_rows[table_fqn].ids,
-            torch.tensor([1, 2]),
-        )
-        self.assertEqual(tracker.store.per_fqn_lookups[table_fqn], [])
-
-        tracker.step()
-        second_rows = tracker.get_unique("delta")
-
-        self.assertEqual(second_rows, {})
-        self.assertEqual(tracker.per_consumer_batch_idx["delta"], 2)
-
-    def test_model_delta_tracker_auto_compacts_once_per_batch(self):
-        tracker = object.__new__(ModelDeltaTracker)
-        tracker.pause_depth = 0
-        tracker.per_consumer_batch_idx = {"delta": -1}
-        tracker.curr_batch_idx = 2
-        tracker.curr_compact_index = 0
-        tracker.store = mock.MagicMock()
-
-        tracker.trigger_compaction()
-        tracker.trigger_compaction()
-
-        tracker.store.compact.assert_called_once_with(-1, 2)
-        self.assertEqual(tracker.curr_compact_index, 2)
-
-    def test_model_delta_tracker_clears_single_consumer(self):
-        tracker = object.__new__(ModelDeltaTracker)
-        tracker.per_consumer_batch_idx = {"delta": -1}
-        tracker.store = mock.MagicMock()
-
-        tracker.clear("delta")
-
-        tracker.store.delete.assert_called_once_with()
-
     def test_collect_table_weights_uses_owner_fqn_keys(self):
         ebc_module = torch.nn.Module()
         ec_module = torch.nn.Module()
@@ -2316,7 +2009,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         )
 
         with mock.patch(
-            "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+            "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
             side_effect=lambda module_fqn, _module, table_name: (
                 f"{module_fqn}.{table_name}"
             ),
@@ -2386,7 +2079,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 ),
             ),
             mock.patch(
-                "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+                "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
                 side_effect=lambda module_fqn, _module, table_name: (
                     f"{module_fqn}.{table_name}"
                 ),
@@ -2538,13 +2231,14 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
     def test_pause_tracking_suppresses_zch_lookup_recording(self):
         tracker = object.__new__(ModelDeltaTracker)
         tracker.pause_depth = 0
-        tracker.curr_batch_idx = 0
-        tracker.curr_compact_index = -1
+        tracker.curr_batch_idx = 4
+        tracker.curr_compact_index = 0
         tracker.per_consumer_batch_idx = {"consumer": -1}
         appended = []
         tracker.store = SimpleNamespace(
             append=lambda batch_idx, fqn, ids, states: appended.append(fqn),
             compact=lambda start_idx, end_idx: appended.append("compact"),
+            should_compact=lambda start_idx, end_idx: True,
         )
         module = torch.nn.Module()
         tracker._feature_to_fqn_by_module = {module: {"user_id": "user_emb"}}
@@ -2560,12 +2254,13 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         tracker.trigger_compaction()
         self.assertEqual(appended, ["user_emb", "compact"])
 
+        tracker.curr_batch_idx = 8
         with dumper.pause_tracking():
             tracker.record_zch_lookup(kjt, torch.empty(0), module)
             tracker.trigger_compaction()
         self.assertEqual(appended, ["user_emb", "compact"])
 
-        tracker.curr_batch_idx = 1
+        tracker.curr_batch_idx = 9
         tracker.record_zch_lookup(kjt, torch.empty(0), module)
         self.assertEqual(appended, ["user_emb", "compact", "user_emb"])
 
@@ -2607,7 +2302,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         dumper = object.__new__(DeltaEmbeddingDumper)
         dumper._tracker = SimpleNamespace(tracked_modules={"model.ebc": owner_module})
         with mock.patch(
-            "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+            "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
             side_effect=lambda module_fqn, _module, table_name: (
                 f"{module_fqn}.{table_name}"
             ),
@@ -2654,7 +2349,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         dumper._tracker = SimpleNamespace(tracked_modules={"model.ebc": sharded_module})
         table_fqn = "model.ebc.adgroup_id_emb"
         with mock.patch(
-            "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+            "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
             side_effect=lambda module_fqn, _module, table_name: (
                 f"{module_fqn}.{table_name}"
             ),
@@ -2665,7 +2360,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
 
         dumper._rank = 1
         with mock.patch(
-            "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+            "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
             side_effect=lambda module_fqn, _module, table_name: (
                 f"{module_fqn}.{table_name}"
             ),
@@ -2983,7 +2678,12 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         dumper = self._eviction_dumper(
             DeltaEmbeddingQuantType.DELTA_EMBEDDING_QUANT_INT8 if quantized else None
         )
-        fake_tables = _FakeDynamicTables()
+        fake_tables = _FakeDynamicTables(
+            rows={
+                101: [1.0, 2.0, 20.0],
+                103: [5.0, 6.0, 60.0],
+            }
+        )
         dynamic_module = SimpleNamespace(
             table_names=["dyn_table"],
             tables=fake_tables,
@@ -3007,7 +2707,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
                 global_step=5,
                 fqn=self._DYN_TABLE_FQN,
                 dynamic_module=dynamic_module,
-                tracker_ids=torch.tensor([103, 101, 102, 101], device="cuda"),
+                tracker_ids=torch.tensor([103, 101, 102], device="cuda"),
                 dump_evicted_tombstones=False,
             )
         dumper._end_step(5)
@@ -3016,7 +2716,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
         self.assertEqual(num_rows, 2)
         self.assertEqual(fake_tables.ids.device.type, "cuda")
         dynamic_module.flush.assert_not_called()
-        torch.testing.assert_close(fake_tables.ids.cpu(), torch.tensor([101, 102, 103]))
+        torch.testing.assert_close(fake_tables.ids.cpu(), torch.tensor([103, 101, 102]))
         torch.testing.assert_close(fake_tables.table_ids.cpu(), torch.tensor([0, 0, 0]))
         table = sink.to_parquet_table()
         embeddings = table["embedding"].to_pylist()
@@ -3170,7 +2870,7 @@ class DeltaEmbeddingDumpValidationTest(unittest.TestCase):
             values=[[0.0, 0.0], [0.0, 0.0]],
         )
         sink = _drain_stub_chunks(dumper, step=5)
-        dumper._tracker.get_unique = lambda consumer: {}
+        dumper._tracker.get_unique = lambda consumer, **_: {}
 
         with mock.patch(
             "tzrec.utils.online_learning.delta_embedding_dump.lookup_embeddings_for_publish",
@@ -4055,7 +3755,7 @@ class DeltaEmbeddingDumperAsyncTest(unittest.TestCase):
                 return_value=tracker,
             ),
             mock.patch(
-                "tzrec.utils.online_learning.delta_embedding_dump._embedding_table_fqn",
+                "tzrec.utils.online_learning.delta_embedding_dump.embedding_table_fqn",
                 side_effect=lambda mod_fqn, _mod, t_name: (
                     f"{mod_fqn}.embedding_bags.{t_name}"
                 ),
