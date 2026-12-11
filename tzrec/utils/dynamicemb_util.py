@@ -134,10 +134,12 @@ class DynamicEmbTableStorage(NamedTuple):
         Built-in tiers keep their key maps on HBM, including the host tier.
         A RocksDB backing keeps its key map in the database instead. Each slot
         stores a key, digest and score words; each bucket also has a size
-        counter. Single-tier storage tracks value rows, and the GPU-only path
-        and caches also track slot references. A built-in cache keeps only
-        timestamps, while its backing table owns the scores. A NO_EVICTION map
-        has twice as many slots as value rows.
+        counter. Single-tier storage tracks value rows only when a table can
+        grow (``NO_EVICTION`` or ``init_capacity != max_capacity``); fixed-
+        capacity evicting tables index values directly by hash slot. The
+        GPU-only path and caches also track slot references. A built-in cache
+        keeps only timestamps, while its backing table owns the scores. A
+        NO_EVICTION map has twice as many slots as value rows.
 
         RocksDB charges backing metadata to DDR and live records, eviction
         indexes and cache-writeback versions to SSD. Temporary growth before
@@ -183,11 +185,14 @@ class DynamicEmbTableStorage(NamedTuple):
             if ratio == 1
             else min(int(ratio * shard_rows * row_bytes), full_bytes - 1)
         )
+        value_rows = no_eviction or (
+            options.init_capacity is not None and options.init_capacity != shard_rows
+        )
         full_index = _keymap_bytes(
             shard_rows * (2 if no_eviction else 1),
             width,
             score_words,
-            value_rows=True,
+            value_rows=value_rows,
             ref_counter=ratio == 1,
         )
 
