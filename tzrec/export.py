@@ -64,6 +64,7 @@ if __name__ == "__main__":
         help='edit pipeline config str, example: {"model_dir":"experiments/",'
         '"feature_configs[0].raw_feature.boundaries":[4,5,6,7]}',
     )
+    parser.add_argument("--calibration_path", help="Post-training calibration JSON")
     args, extra_args = parser.parse_known_args()
 
     additional_export_config = (
@@ -80,4 +81,5 @@ if __name__ == "__main__":
         additional_export_config=additional_export_config,
         item_input_path=args.item_input_path,
         edit_config_json=args.edit_config_json,
+        calibration_path=args.calibration_path,
     )

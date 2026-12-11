@@ -107,8 +107,11 @@ if __name__ == "__main__":
         default=None,
         help="total predict steps limit.",
     )
+    parser.add_argument("--calibration_path", help="Post-training calibration JSON")
     args, extra_args = parser.parse_known_args()
 
+    if args.calibration_path is not None and args.scripted_model_path is not None:
+        parser.error("--calibration_path is only supported for checkpoint prediction.")
     if args.pipeline_config_path is not None:
         predict_checkpoint(
             pipeline_config_path=args.pipeline_config_path,
@@ -123,6 +126,7 @@ if __name__ == "__main__":
             writer_type=args.writer_type,
             edit_config_json=args.edit_config_json,
             predict_steps=args.predict_steps,
+            calibration_path=args.calibration_path,
         )
     elif args.scripted_model_path is not None:
         predict(

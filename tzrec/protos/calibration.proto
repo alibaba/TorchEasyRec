@@ -1,0 +1,40 @@
+syntax = "proto2";
+package tzrec.protos;
+
+import "google/protobuf/any.proto";
+
+message CalibrationConfig {
+    repeated CalibratorConfig calibrators = 1;
+}
+
+message CalibratorConfig {
+    required string prediction_name = 1;
+    required string label_name = 2;
+    optional string output_name = 3;
+    optional string task_space_indicator_label = 4;
+
+    oneof calibrator {
+        SmoothedIsotonicCalibration smoothed_isotonic = 10;
+        CustomCalibrator custom_calibrator = 11;
+    }
+}
+
+message SmoothedIsotonicCalibration {
+    optional uint32 num_bins = 1 [default = 4096];
+}
+
+message CustomCalibrator {
+    required string class_path = 1;
+    optional google.protobuf.Any config = 2;
+}
+
+// Mirror the fields needed to register custom Any descriptors before parsing.
+message CalibrationPreloadConfig {
+    message Target {
+        message Custom {
+            optional string class_path = 1;
+        }
+        optional Custom custom_calibrator = 11;
+    }
+    repeated Target calibrators = 1;
+}

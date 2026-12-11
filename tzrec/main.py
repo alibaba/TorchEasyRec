@@ -37,6 +37,7 @@ from torchrec.optim.keyed import CombinedOptimizer, KeyedOptimizerWrapper
 from torchrec.optim.optimizers import SGD, in_backward_optimizer_filter
 
 from tzrec.acc import utils as acc_utils
+from tzrec.calibration.artifact import load_prediction_calibrator
 from tzrec.constant import (
     TARGET_REPEAT_INTERLEAVE_KEY,
     TENSORBOARD_SUMMARIES,
@@ -68,6 +69,7 @@ from tzrec.models.model import (
     ScriptWrapper,
     TrainWrapper,
 )
+from tzrec.models.sid_model import BaseSidModel
 from tzrec.models.tdm import TDM, TDMEmbedding
 from tzrec.modules.embedding import EmbeddingGroup
 from tzrec.ops import Kernel
@@ -95,6 +97,7 @@ from tzrec.utils.dist_util import (
     PredictPipelineSparseDist,
     create_train_pipeline,
     init_process_group,
+    rank_errors,
 )
 from tzrec.utils.export_util import (
     ensure_input_tile_for_distributed_embedding,
@@ -1260,6 +1263,7 @@ def export(
     additional_export_config: Optional[Dict[str, Union[bool, str]]] = None,
     item_input_path: Optional[str] = None,
     edit_config_json: Optional[str] = None,
+    calibration_path: Optional[str] = None,
 ) -> None:
     """Export a EasyRec model.
 
@@ -1275,6 +1279,7 @@ def export(
             predict-mode dataloader input path. When set, the item tower
             reads from this path instead of ``train_input_path``.
         edit_config_json (str, optional): edit pipeline config json str.
+        calibration_path: Optional post-training calibration JSON.
     """
     is_rank_zero = int(os.environ.get("RANK", 0)) == 0
 
@@ -1348,6 +1353,12 @@ def export(
         model.set_is_inference(True)
         model = InferWrapper(model)
 
+    if calibration_path is not None and isinstance(
+        model.model, (MatchModel, TDM, BaseGenRecModel, BaseSidModel)
+    ):
+        raise ValueError(
+            f"Calibration export does not support {type(model.model).__name__}."
+        )
     if isinstance(model.model, MatchModel):
         for name, module in model.model.named_children():
             if isinstance(module, MatchTower) or isinstance(module, MatchTowerWoEG):
@@ -1473,6 +1484,7 @@ def export(
             additional_export_config=additional_export_config,
             use_distributed_embedding=use_dist_emb,
             input_tile=model_input_tile,
+            calibration_path=calibration_path,
         )
 
 
@@ -1890,6 +1902,7 @@ def predict_checkpoint(
     writer_type: Optional[str] = None,
     edit_config_json: Optional[str] = None,
     predict_steps: Optional[int] = None,
+    calibration_path: Optional[str] = None,
 ) -> None:
     """Predict a EasyRec checkpoint model.
 
@@ -1908,6 +1921,7 @@ def predict_checkpoint(
             dataset_type in data_config.
         edit_config_json (str, optional): edit pipeline config json str.
         predict_steps (int, optional): total predict steps limit.
+        calibration_path: Optional post-training calibration JSON.
     """
     reserved_cols: Optional[List[str]] = None
     output_cols: Optional[List[str]] = None
@@ -1972,6 +1986,12 @@ def predict_checkpoint(
         [],
         compiled_prompt=compiled_prompt,
     )
+    if calibration_path is not None and isinstance(
+        model, (MatchModel, TDM, BaseGenRecModel, BaseSidModel)
+    ):
+        raise ValueError(
+            f"Checkpoint calibration does not support {type(model).__name__}."
+        )
     model.set_is_inference(True)
     model = PredictWrapper(
         model,
@@ -2008,6 +2028,15 @@ def predict_checkpoint(
             )
         else:
             raise ValueError("Predict checkpoint path should be specified.")
+
+        if calibration_path is not None:
+            calibrator, _ = load_prediction_calibrator(
+                calibration_path, distributed=True
+            )
+            with rank_errors("Place checkpoint prediction calibrator"):
+                wrapper = model.module
+                assert isinstance(wrapper, PredictWrapper)
+                wrapper.prediction_calibrator = calibrator.to(model.device).eval()
 
         pred_queue: Queue[
             Optional[Tuple[Dict[str, torch.Tensor], RecordBatchTensor]]

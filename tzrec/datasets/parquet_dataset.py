@@ -15,6 +15,7 @@ import sys
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import pyarrow as pa
@@ -192,23 +193,28 @@ class ParquetReader(BaseReader):
         self._rebalance = rebalance
 
         self._ordered_cols = None
-        self._input_files = list_input_files(self._input_path, self._pg)
-        if len(self._input_files) == 0:
-            raise RuntimeError(f"No parquet files exist in {self._input_path}.")
+        with (
+            dist_util.rank_errors("Open Parquet input", self._pg)
+            if self._pg is not None
+            else nullcontext()
+        ):
+            self._input_files = list_input_files(self._input_path, self._pg)
+            if len(self._input_files) == 0:
+                raise RuntimeError(f"No parquet files exist in {self._input_path}.")
 
-        parquet_file = parquet.ParquetFile(self._input_files[0])
-        if self._selected_cols:
-            fields = []
-            self._ordered_cols = []
-            for field in parquet_file.schema_arrow:
-                # pyre-ignore [58]
-                if field.name in selected_cols:
-                    fields.append(field)
-                    self._ordered_cols.append(field.name)
-            self._schema = pa.schema(fields)
-        else:
-            self._schema = parquet_file.schema_arrow
-        parquet_file.close()
+            parquet_file = parquet.ParquetFile(self._input_files[0])
+            if self._selected_cols:
+                fields = []
+                self._ordered_cols = []
+                for field in parquet_file.schema_arrow:
+                    # pyre-ignore [58]
+                    if field.name in selected_cols:
+                        fields.append(field)
+                        self._ordered_cols.append(field.name)
+                self._schema = pa.schema(fields)
+            else:
+                self._schema = parquet_file.schema_arrow
+            parquet_file.close()
 
         rank = self._rank
         world_size = self._world_size
@@ -218,12 +224,18 @@ class ParquetReader(BaseReader):
         parquet_metas_per_rank = {}
         self._num_rows = []
         if self._rebalance:
-            with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
-                for k, v in executor.map(
-                    _get_metadata,
-                    self._input_files[rank::world_size],
-                ):
-                    parquet_metas_per_rank[k] = v
+            with (
+                dist_util.rank_errors("Read Parquet metadata", self._pg)
+                if self._pg is not None
+                else nullcontext()
+            ):
+                with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
+                    for k, v in executor.map(
+                        _get_metadata,
+                        self._input_files[rank::world_size],
+                    ):
+                        parquet_metas_per_rank[k] = v
+
             if self._pg is not None:
                 parquet_metas_list: List[Any] = [None] * world_size
                 dist.all_gather_object(

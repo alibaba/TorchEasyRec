@@ -61,6 +61,16 @@ from tzrec.acc import utils as acc_utils
 from tzrec.acc.aot_utils import export_model_aot, export_unified_model_aot
 from tzrec.acc.fx_graph_opt import optimize_fx_graph
 from tzrec.acc.trt_utils import export_model_trt
+from tzrec.calibration.artifact import (
+    ARTIFACT_NAME,
+    calibration_export_errors,
+    load_prediction_calibrator,
+    publish_json,
+)
+from tzrec.calibration.prediction_calibrator import (
+    PredictionCalibrator,
+    append_calibration,
+)
 from tzrec.constant import TARGET_REPEAT_INTERLEAVE_KEY, Mode
 from tzrec.datasets.data_parser import (
     _infer_tile_size,
@@ -319,6 +329,7 @@ def export_model(
     data_input_path: Optional[str] = None,
     use_distributed_embedding: Optional[bool] = None,
     input_tile: Optional[str] = None,
+    calibration_path: Optional[str] = None,
 ) -> None:
     """Export an EasyRec model, or a sub-module of a model in PipelineConfig.
 
@@ -339,6 +350,7 @@ def export_model(
         use_distributed_embedding: Optional explicit distributed-embedding
             override.
         input_tile: Optional explicit ``INPUT_TILE`` override.
+        calibration_path: Optional post-training calibration JSON.
 
     Raises:
         ValueError: If ``dlrm_hstu``/``ultra_hstu`` is missing ``cand_seq_pk``,
@@ -356,6 +368,14 @@ def export_model(
         )
 
     use_rtp = env_util.use_rtp()
+    if calibration_path is not None:
+        if use_rtp or acc_utils.is_trt():
+            backend = "RTP" if use_rtp else "TensorRT"
+            raise ValueError(f"Calibration export does not support {backend}.")
+        if any(os.path.basename(asset) == ARTIFACT_NAME for asset in assets or []):
+            raise ValueError(
+                f"Export asset conflicts with the reserved {ARTIFACT_NAME}."
+            )
     use_dist_embedding, resolved_input_tile = (
         ensure_input_tile_for_distributed_embedding(
             pipeline_config,
@@ -424,6 +444,7 @@ def export_model(
                 additional_export_config=additional_export_config,
                 data_input_path=data_input_path,
                 config_asset_dir=config_asset_dir,
+                calibration_path=calibration_path,
             )
             if use_local_cache_dir:
                 if use_rtp and dist.is_initialized():
@@ -487,6 +508,7 @@ def export_model_normal(
     data_input_path: Optional[str] = None,
     use_local_cache_dir: bool = False,
     config_asset_dir: Optional[str] = None,
+    calibration_path: Optional[str] = None,
     **kwargs: Any,
 ) -> None:
     """Export an EasyRec model on a single rank.
@@ -506,6 +528,7 @@ def export_model_normal(
         config_asset_dir: Optional final asset directory written into exported
             ``pipeline.config`` feature configs when ``save_dir`` is a temporary
             remote-upload cache directory.
+        calibration_path: Optional post-training calibration JSON.
         **kwargs: Ignored extra keyword arguments for dispatcher compatibility.
     """
     del use_local_cache_dir, kwargs
@@ -588,72 +611,91 @@ def export_model_normal(
         model = model.cuda()
 
     model.eval()
+    calibrator = None
+    calibration_json = ""
+    if calibration_path is not None:
+        calibrator, calibration_json = load_prediction_calibrator(calibration_path)
+        calibrator.to("cuda:0" if acc_utils.is_cuda_export() else "cpu")
 
     data = batch.to_dict(sparse_dtype=torch.int64)
     mixed_precision = acc_utils.mixed_precision_for_export(pipeline_config)
     autocast_dtype = acc_utils.mixed_precision_to_dtype(mixed_precision)
-    if acc_utils.is_trt() or acc_utils.is_aot():
-        data = OrderedDict(sorted(data.items()))
-        # no_grad: avoid retaining activations that OOM AOTI autotune.
-        with (
-            torch.no_grad(),
-            torch.amp.autocast(
-                device_type="cuda",
-                dtype=autocast_dtype,
-                enabled=autocast_dtype is not None,
-            ),
-        ):
-            result = model(data, "cuda:0")
-        result_info = {k: (v.size(), v.dtype) for k, v in result.items()}
-        logger.info(f"Model Outputs: {result_info}")
-        del result
-        torch.cuda.empty_cache()
-        if acc_utils.is_trt():
-            sparse, dense, meta_info = split_model(data, model, save_dir)
-            export_model_trt(
-                sparse,
-                dense,
-                data,
-                save_dir,
-                mixed_precision=mixed_precision,
-            )
-        elif acc_utils.is_unified_aot():
-            export_unified_model_aot(
-                model, data, save_dir, mixed_precision=mixed_precision
-            )
+    backend = "AOTInductor" if acc_utils.is_aot() else "TorchScript"
+    with calibration_export_errors(calibration_json, backend):
+        if acc_utils.is_trt() or acc_utils.is_aot():
+            data = OrderedDict(sorted(data.items()))
+            # no_grad: avoid retaining activations that OOM AOTI autotune.
+            with (
+                torch.no_grad(),
+                torch.amp.autocast(
+                    device_type="cuda",
+                    dtype=autocast_dtype,
+                    enabled=autocast_dtype is not None,
+                ),
+            ):
+                result = model(data, "cuda:0")
+                if calibrator is not None:
+                    result = calibrator(result)
+            result_info = {k: (v.size(), v.dtype) for k, v in result.items()}
+            logger.info(f"Model Outputs: {result_info}")
+            del result
+            torch.cuda.empty_cache()
+            if acc_utils.is_trt():
+                sparse, dense, meta_info = split_model(data, model, save_dir)
+                export_model_trt(
+                    sparse,
+                    dense,
+                    data,
+                    save_dir,
+                    mixed_precision=mixed_precision,
+                )
+            elif acc_utils.is_unified_aot():
+                export_unified_model_aot(
+                    model,
+                    data,
+                    save_dir,
+                    mixed_precision=mixed_precision,
+                    calibrator=calibrator,
+                )
+            else:
+                sparse, dense, meta_info = split_model(data, model, save_dir)
+                if calibrator is not None:
+                    append_calibration(cast(torch.fx.GraphModule, dense), calibrator)
+                export_model_aot(
+                    sparse,
+                    dense,
+                    data,
+                    meta_info,
+                    save_dir,
+                    mixed_precision=mixed_precision,
+                )
         else:
-            sparse, dense, meta_info = split_model(data, model, save_dir)
-            export_model_aot(
-                sparse,
-                dense,
-                data,
-                meta_info,
-                save_dir,
-                mixed_precision=mixed_precision,
+            result = model(data)
+            if calibrator is not None:
+                result = calibrator(result)
+            result_info = {k: (v.size(), v.dtype) for k, v in result.items()}
+            logger.info(f"Model Outputs: {result_info}")
+
+            gm = symbolic_trace(model)
+            if calibrator is not None:
+                append_calibration(gm, calibrator)
+            with open(os.path.join(save_dir, "gm.code"), "w") as f:
+                f.write(gm.code)
+
+            user_input_keys, item_input_keys = _collect_normal_export_tile_input_keys(
+                features
             )
-    else:
-        result = model(data)
-        result_info = {k: (v.size(), v.dtype) for k, v in result.items()}
-        logger.info(f"Model Outputs: {result_info}")
+            opt_gm = optimize_fx_graph(
+                gm,
+                emit_jit_anchors=True,
+                user_input_keys=user_input_keys,
+                item_input_keys=item_input_keys,
+            )
+            with open(os.path.join(save_dir, "gm_opt.code"), "w") as f:
+                f.write(opt_gm.code)
 
-        gm = symbolic_trace(model)
-        with open(os.path.join(save_dir, "gm.code"), "w") as f:
-            f.write(gm.code)
-
-        user_input_keys, item_input_keys = _collect_normal_export_tile_input_keys(
-            features
-        )
-        opt_gm = optimize_fx_graph(
-            gm,
-            emit_jit_anchors=True,
-            user_input_keys=user_input_keys,
-            item_input_keys=item_input_keys,
-        )
-        with open(os.path.join(save_dir, "gm_opt.code"), "w") as f:
-            f.write(opt_gm.code)
-
-        scripted_model = torch.jit.script(opt_gm)
-        scripted_model.save(os.path.join(save_dir, "scripted_model.pt"))
+            scripted_model = torch.jit.script(opt_gm)
+            scripted_model.save(os.path.join(save_dir, "scripted_model.pt"))
 
     _write_export_metadata(
         pipeline_config,
@@ -663,6 +705,8 @@ def export_model_normal(
         additional_export_config,
         config_asset_dir=config_asset_dir,
     )
+    if calibration_json:
+        publish_json(os.path.join(save_dir, ARTIFACT_NAME), calibration_json)
 
 
 def _rewrite_feature_asset_dir(
@@ -2033,6 +2077,7 @@ def export_distributed_embedding(
     additional_export_config: Optional[Dict[str, Union[bool, str]]] = None,
     data_input_path: Optional[str] = None,
     config_asset_dir: Optional[str] = None,
+    calibration_path: Optional[str] = None,
     **kwargs: Any,
 ) -> None:
     """Export dense and sparse artifacts for distributed embedding serving.
@@ -2055,6 +2100,7 @@ def export_distributed_embedding(
         config_asset_dir: Optional final asset directory written into exported
             ``pipeline.config`` feature configs when ``save_dir`` is a temporary
             remote-upload cache directory.
+        calibration_path: Optional post-training calibration JSON.
         **kwargs: Ignored extra keyword arguments for dispatcher compatibility.
     """
     del use_local_cache_dir, kwargs
@@ -2062,6 +2108,11 @@ def export_distributed_embedding(
         return
     if not checkpoint_path:
         raise ValueError("checkpoint path should be specified.")
+
+    calibrator = None
+    calibration_json = ""
+    if calibration_path is not None:
+        calibrator, calibration_json = load_prediction_calibrator(calibration_path)
 
     bag_infos, embedding_infos = _get_sparse_table_to_embedding_info(model)
     settings = pipeline_config.export_config.dynamic_embedding
@@ -2169,15 +2220,18 @@ def export_distributed_embedding(
         npz_util.savez_streaming(
             os.path.join(sparse_dir, "sparse_embeddings-00-of-01.npz"), sparse_arrays
         )
-        export_dense_model(
-            pipeline_config,
-            model,
-            checkpoint_path,
-            save_dir,
-            dense_device,
-            data_input_path=data_input_path,
-            mixed_precision=mixed_precision,
-        )
+        backend = "AOTInductor" if acc_utils.is_aot() else "TorchScript"
+        with calibration_export_errors(calibration_json, backend):
+            export_dense_model(
+                pipeline_config,
+                model,
+                checkpoint_path,
+                save_dir,
+                dense_device,
+                data_input_path=data_input_path,
+                mixed_precision=mixed_precision,
+                calibrator=calibrator,
+            )
         if uploader is not None:
             zch_tables = {
                 name
@@ -2225,6 +2279,8 @@ def export_distributed_embedding(
         additional_export_config,
         config_asset_dir=config_asset_dir,
     )
+    if calibration_json:
+        publish_json(os.path.join(save_dir, ARTIFACT_NAME), calibration_json)
     logger.info("Completed distributed embedding export to %s", save_dir)
 
 
@@ -2451,6 +2507,7 @@ def _run_dense_graph_sanity_check(
     data: Dict[str, torch.Tensor],
     device: torch.device,
     mixed_precision: Optional[str] = None,
+    calibrator: Optional[PredictionCalibrator] = None,
 ) -> Tuple[Dict[str, KeyedTensor], Dict[str, JaggedTensor]]:
     """Run the pre-surgery graph once before scripting or AOTI export.
 
@@ -2474,7 +2531,11 @@ def _run_dense_graph_sanity_check(
             enabled=autocast_dtype is not None,
         ),
     ):
-        _SparseMarkCapture(capture_gm, sparse_kts, seq_jts).run(data, device)
+        predictions = _SparseMarkCapture(capture_gm, sparse_kts, seq_jts).run(
+            data, device
+        )
+        if calibrator is not None:
+            calibrator(predictions)
     return sparse_kts, seq_jts
 
 
@@ -2938,6 +2999,7 @@ def finalize_dense_export(
     dense_graph_config: Dict[str, Any],
     dense_model_traced: Optional[torch.fx.GraphModule] = None,
     mixed_precision: Optional[str] = None,
+    calibrator: Optional[PredictionCalibrator] = None,
 ) -> torch.fx.GraphModule:
     """Sanity-check and script or AOTI-compile a dense graph carrying final weights.
 
@@ -2966,6 +3028,7 @@ def finalize_dense_export(
         dense_graph_config: dense_meta config from build_dense_graph_module.
         dense_model_traced: pre-traced ``gm`` to export/script; traced here if None.
         mixed_precision: optional ``"BF16"``, ``"FP16"``, or None.
+        calibrator: Optional transform moved to the device after checkpoint restore.
 
     Returns:
         The traced module, so a caller can reuse it across exports without
@@ -2978,11 +3041,23 @@ def finalize_dense_export(
     is_aot = acc_utils.is_aot()
     if is_aot:
         sparse_kts, seq_jts = _run_dense_graph_sanity_check(
-            model, full_graph, gm, data, device, mixed_precision=mixed_precision
+            model,
+            full_graph,
+            gm,
+            data,
+            device,
+            mixed_precision=mixed_precision,
+            calibrator=calibrator,
         )
     else:
         _run_dense_graph_sanity_check(
-            model, full_graph, gm, data, device, mixed_precision=mixed_precision
+            model,
+            full_graph,
+            gm,
+            data,
+            device,
+            mixed_precision=mixed_precision,
+            calibrator=calibrator,
         )
         sparse_kts, seq_jts = {}, {}
 
@@ -2998,6 +3073,9 @@ def finalize_dense_export(
         if isinstance(dense_model_traced, torch.fx.GraphModule):
             eliminate_dense_dead_code(dense_model_traced.graph)
             dense_model_traced.recompile()
+
+    if calibrator is not None:
+        append_calibration(dense_model_traced, calibrator)
 
     if is_aot:
         aot_utils.export_distributed_dense_model_aot(
@@ -3039,6 +3117,7 @@ def export_dense_model(
     device: torch.device,
     data_input_path: Optional[str] = None,
     mixed_precision: Optional[str] = None,
+    calibrator: Optional[PredictionCalibrator] = None,
 ) -> None:
     """Export only the dense model from a checkpoint on ``device``.
 
@@ -3050,6 +3129,7 @@ def export_dense_model(
         device: Target device for graph building, restoration, and export.
         data_input_path: Optional override path for warm-up batch reading.
         mixed_precision: Optional mixed precision mode for dense AOTI export.
+        calibrator: Optional calibration module for the final serving outputs.
     """
     if not checkpoint_path:
         raise ValueError("checkpoint path should be specified.")
@@ -3075,6 +3155,8 @@ def export_dense_model(
         ),
         load_dynamicemb=False,
     )
+    if calibrator is not None:
+        calibrator.to(device)
     finalize_dense_export(
         model,
         full_graph,
@@ -3084,6 +3166,7 @@ def export_dense_model(
         save_dir,
         dense_graph_config,
         mixed_precision=mixed_precision,
+        calibrator=calibrator,
     )
 
 
