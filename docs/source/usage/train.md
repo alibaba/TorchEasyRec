@@ -217,21 +217,24 @@ export NCCL_P2P_LEVEL=PHB
 export STORAGE_RESERVE_PERCENT=0.5
 ```
 
-主机内存（DDR）的规划预算由 `HOST_MEMORY_RESERVE_PERCENT` 控制，默认值为 `0`，不额外扣除预留比例。`STORAGE_RESERVE_PERCENT` 控制的是 HBM 侧预留，不能调整 DDR 预算。
+主机内存（DDR）的规划预算由 `HOST_MEMORY_RESERVE_PERCENT` 控制，默认值为 `0.2`，为数据读取、特征处理、pinned memory 与系统进程等开销预留 20% 规划余量。`STORAGE_RESERVE_PERCENT` 控制的是 HBM 侧预留，不能调整 DDR 预算。
 
-未设置此变量且没有容器内存限制时，DDR 预算保持原来的物理内存均分行为。需要为数据读取、特征处理和 pinned memory 等开销预留规划余量时，可显式配置，例如预留 15%：
+如需按机型显式调整预留比例（设为 `0` 表示不额外扣除预留比例），可配置：
 
 ```bash
 export HOST_MEMORY_RESERVE_PERCENT=0.15
 ```
 
+(milp-planner)=
+
 ### MILP 分片规划
 
-默认仍使用 DP 规划。设置 `TZREC_PLANNER=milp` 可启用 MILP，同时选择每张表的分片候选和各 shard 的 rank，约束各 rank 的 HBM 用量及各 node 的 DDR、SSD 总用量，并优化最慢 rank 的预计耗时。
+面对大表众多、静态表与 `DynamicEmb` 混排或需要跨存储分级卸载的场景，传统启发式 / DP 规划容易产生单卡长尾瓶颈或资源利用不均。TorchEasyRec 提供基于混合整数线性规划（MILP）的单阶段全局分片规划器，在严格满足多级硬件资源约束的前提下，直接求得端到端吞吐最优的分片与放置方案：
 
-启用 `train_config.rocksdb_config` 的 RocksDB 后端后，自动使用 MILP。训练和 checkpoint 恢复的主机内存预算均按 `HOST_MEMORY_RESERVE_PERCENT` 留出余量。
-
-RocksDB 表目前score_strategy仅支持`STEP`、`TIMESTAMP` 和 `LFU`。
+- **全局联合寻优**：单阶段同时求解每张表的分片方式、计算内核、各 shard 放置的 rank，以及 `DynamicEmb` 的 HBM 缓存比例与主机 DDR RowCache 额度，避免分阶段贪心导致的次优解。
+- **消除最慢 rank 瓶颈**：以最慢 rank 的预计通信与查表耗时为目标直接优化，有效均衡多卡 / 多机负载。
+- **多级存储硬约束**：统一约束各 rank 的 GPU HBM 用量及各 node 的主机 DDR、本地 SSD 总用量，自动遵循 `STORAGE_RESERVE_PERCENT` 与 `HOST_MEMORY_RESERVE_PERCENT` 预留比例。
+- **开箱即用**：默认仍使用 DP 规划；设置 `TZREC_PLANNER=milp` 即可启用，配置 `train_config.rocksdb_config` 启用 [RocksDB 分级卸载](../feature/dynamicemb.md#rocksdb-offloading) 后也会自动切换至 MILP。
 
 ```bash
 export TZREC_PLANNER=milp
@@ -239,51 +242,10 @@ export TZREC_MILP_TIME_LIMIT_SECONDS=60.0
 export TZREC_MILP_RELATIVE_GAP=0.001
 ```
 
-- `TZREC_MILP_TIME_LIMIT_SECONDS`：求解器时间预算（秒），默认 `60.0`，必须为正有限数。
-- `TZREC_MILP_RELATIVE_GAP`：预计性能成本的相对最优性容差，默认 0.001（0.1%）。
-
-支持动态表的 `row_wise` 和静态表的 `data_parallel`、`row_wise`、`table_wise`、`column_wise`、`table_row_wise`、`table_column_wise`，保留后两种分片及依赖表的同 host 放置约束。暂不支持 `grid_shard`。
-
-MILP 的求解器超时默认 60 秒，不包含候选枚举、建模与结果校验，求解器退出也可能略超预算。
-
-#### RocksDB I/O 配置
-
-在 `train_config.rocksdb_config` 下配置。默认使用单库，I/O 线程数按 rank 的 CPU 配额自动确定。
-
-```protobuf
-rocksdb_config {
-    root_dir: "/mnt/local/rocksdb"
-    sst_block_size_bytes: 2048
-    block_align: true
-    use_direct_reads: true
-    io_threads_per_rank: 256
-    num_db_shards_per_rank: 4
-    background_io_base_rate_per_rank_mib_per_sec: 96
-    background_io_max_rate_per_rank_mib_per_sec: 512
-    async_writeback: true
-    score_cache_bytes_per_rank: 1073741824
-    score_cache_bucket_capacity: 4
-    write_buffer_bytes_per_rank: 2147483648
-    block_cache_data_bytes_per_rank: 4294967296
-    enable_row_cache: true
-    row_cache_admit_prob: 0.0625
-    enable_prefetch: true
-}
-```
-
-- `sst_block_size_bytes` 省略时使用后端默认的 4 KiB。`block_align` 控制 SST 写块对齐。
-- `use_direct_reads` 默认关闭。启用后可指定 `direct_read_alignment_bytes`，例如 512。RocksDB 在工作目录所在挂载上验证显式对齐值。省略时使用 RocksDB 探测结果。
-- `io_threads_per_rank` 是同一 rank 的原生批量 I/O 线程总数，也是恢复 checkpoint 时文件读取线程数的上限。省略时根据 CPU 亲和性和本地 rank 数均分 CPU，线程数至少为 4 且不少于 DB 数。
-- `num_db_shards_per_rank` 控制 DB 数，同一张表的主记录和淘汰索引位于同一个 DB。
-- 两个后台限速字段都以 MiB/s 为单位，限制同一 rank 内各 DB 的 flush 和 compaction 流量。只设基础档或只设最高档时，各阶段都使用所设的固定速率。两者都省略时，不启用后台限速。两个值都设时，会在训练过程中动态调整限速。
-- `async_writeback` 默认关闭。启用后，每个 DB 可以有一批待完成的写回，planner 会为每个 DB 额外预留一份写回暂存空间。
-- `score_cache_bytes_per_rank` 是每个 rank 用于缓存旧 score 和记录存在性的总预算，单位为字节，默认 `0` 表示关闭。
-- `score_cache_bucket_capacity` 是每个 ScoreCache 桶的槽数，必须为正整数，默认 `4`。
-- `write_buffer_bytes_per_rank` 是每个 rank 内所有 DB 的 memtable 总预算，单位为字节，必须大于 `0`，默认 1 GiB。
-- `block_cache_data_bytes_per_rank` 是每个 rank 给数据块留的 block cache 额度，单位为字节，默认 1 GiB。
-- `enable_row_cache` 默认关闭。启用后，MILP 会在各 node 的剩余 DDR 预算内，为卸载到 RocksDB 的表联合规划主机写回行缓存（RowCache）额度，并在计算 checkpoint 恢复的 `import_budget_bytes` 时扣除已分配的 RowCache 内存。`eval` 和 `predict_checkpoint` 模式也会为开启淘汰策略的表启用 RowCache 以复用恢复期预热的热行；`export` 模式会自动关闭 RowCache。
-- `row_cache_admit_prob` 是训练写回时，复访冷 key 遇到满桶的概率准入率，取值范围 `[0, 1]`，默认 `0.0625`（1/16）。
-- `enable_prefetch` 默认开启（`true`）。在 GPU 训练阶段，基于下一个 batch 已分发的稀疏输入执行只读 GPU 缓存探测，并在后台并发预读 RocksDB 冷行，与当前步的前反向计算重叠；写回、淘汰与导入会自动失效受影响的预取行。设为 `false` 可关闭后台预取。
+- `TZREC_MILP_TIME_LIMIT_SECONDS`：求解器时间预算（秒），默认 `60.0`，必须为正有限数。该超时不包含候选枚举、建模与结果校验，求解器退出也可能略超预算。
+- `TZREC_MILP_RELATIVE_GAP`：预计性能成本的相对最优性容差，默认 `0.001`（0.1%）。
+- **支持的分片类型**：支持动态表的 `row_wise` 和静态表的 `data_parallel`、`row_wise`、`table_wise`、`column_wise`、`table_row_wise`、`table_column_wise`，保留后两种分片及依赖表的同 host 放置约束；暂不支持 `grid_shard`。
+- **RocksDB 分级卸载与 I/O 配置**：详见 [Dynamic Embedding · RocksDB 分级卸载](../feature/dynamicemb.md#rocksdb-offloading)。
 
 (embedding-sharding-constraints)=
 
