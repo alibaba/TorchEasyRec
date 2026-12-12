@@ -1491,7 +1491,7 @@ class RankIntegrationTest(unittest.TestCase):
         run_id = hashlib.sha1(os.path.realpath(model_dir).encode()).hexdigest()[:12]
 
         def assert_rocksdb_stage(stage: str, log_name: str) -> None:
-            with open(os.path.join(self.test_dir, log_name)) as f:
+            with open(os.path.join(self.test_dir, log_name), errors="replace") as f:
                 stage_log = f.read()
             offload_lines = [
                 line
