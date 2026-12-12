@@ -12,6 +12,7 @@
 
 import math
 import os
+import shutil
 import tempfile
 import unittest
 from collections import OrderedDict
@@ -21,6 +22,7 @@ import numpy as np
 import pyarrow as pa
 from graphlearn.python.nn.pytorch.data import utils
 from parameterized import param, parameterized
+from pyarrow import parquet
 from torch.utils.data import DataLoader
 
 from tzrec.constant import Mode
@@ -35,6 +37,7 @@ from tzrec.datasets.utils import (
 from tzrec.features.feature import BaseFeature, create_features
 from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
+from tzrec.tests.utils import raw_c_features, sample_data_config
 from tzrec.utils.test_util import (
     ci_resources,
     create_genrec_test_prompt,
@@ -201,6 +204,123 @@ class DatasetTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, error):
             create_dataloader(data_config, [], "", mode=Mode.TRAIN)
+
+    @parameterized.expand(
+        [
+            ("group", "batch_group_field", "  "),
+            ("group", "max_batch_groups", 0),
+            ("group", "batch_cost_size", 8),
+            ("group", "min_batch_size", 5),
+            ("", "min_batch_size", 5),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_batch_group_config_validation(self, group_field, field, value):
+        config = data_pb2.DataConfig(
+            batch_size=4,
+            batch_group_field=group_field,
+            dataset_type=data_pb2.ParquetDataset,
+        )
+        setattr(config, field, value)
+        with self.assertRaisesRegex(ValueError, field):
+            create_dataloader(config, raw_c_features(), "", mode=Mode.TRAIN)
+
+    @parameterized.expand(
+        [
+            (Mode.TRAIN, "group", "BATCH", [4, 4]),
+            (Mode.TRAIN, "label", "BATCH", [4, 4]),
+            (Mode.TRAIN, "group", "SAMPLE_WINDOW", [4, 4]),
+            (Mode.TRAIN, "", "BATCH", [4, 4]),
+            (Mode.EVAL, "group", "BATCH", [4, 4, 1]),
+            (Mode.PREDICT, "group", "BATCH", [4, 4, 1]),
+            (Mode.TRAIN, "group", "BATCH", [4, 4, 4], 2),
+            (Mode.TRAIN, "group", "BATCH", [4, 4, 1], 0, False, 0),
+            (Mode.TRAIN, "group", "BATCH", [4, 4], 0, False, 2),
+            param(Mode.TRAIN, "group", "BATCH", [4, 4], group_feature=True),
+            param(Mode.EVAL, "group", "BATCH", [4, 4, 1], group_feature=True),
+            param(Mode.PREDICT, "group", "BATCH", [4, 4, 1], group_feature=True),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_batch_group(
+        self,
+        mode,
+        group_field,
+        shuffle_mode,
+        sizes,
+        num_workers=0,
+        drop_remainder=True,
+        min_batch_size=4,
+        group_feature=False,
+    ):
+        test_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, test_dir)
+        group_ids = [10, 20, 10, 20, 10, 20, 20, 20, 10] * max(num_workers, 1)
+        data = {"raw_c": list(range(len(group_ids)))}
+        active = mode == Mode.TRAIN and bool(group_field)
+        if (active or group_feature) and group_field == "group":
+            data["group"] = group_ids
+        if mode != Mode.PREDICT:
+            data["label"] = (
+                group_ids if group_field == "label" else [i % 2 for i in data["raw_c"]]
+            )
+        path = os.path.join(test_dir, "data.parquet")
+        parquet.write_table(pa.table(data), path)
+        config = sample_data_config(
+            data_pb2.ParquetDataset,
+            shuffle_mode,
+            num_workers,
+            batch_size=4,
+            batch_group_field=group_field,
+            drop_remainder=drop_remainder,
+            min_batch_size=min_batch_size,
+            shuffle=shuffle_mode != "BATCH",
+        )
+        features = raw_c_features()
+        if group_feature:
+            features += create_features(
+                [
+                    feature_pb2.FeatureConfig(
+                        raw_feature=feature_pb2.RawFeature(feature_name="group")
+                    )
+                ]
+            )
+        loader = create_dataloader(config, features, path, mode=mode)
+        if active:
+            self.assertFalse(loader.dataset._reader._drop_remainder)
+            self.assertEqual(loader.dataset._reader._min_batch_size, 0)
+        if loader.dataset._sample_shuffle is not None:
+            self.addCleanup(loader.close)
+        for _ in range(2):
+            seen = []
+            iterator = loader.get_iterator()
+            if num_workers:
+                self.assertEqual(loader.num_workers, num_workers)
+                self.addCleanup(iterator._shutdown_workers)
+            batches = list(iterator)
+            for batch in batches:
+                rows = batch.to_dict()["raw_c.values"].flatten().int().tolist()
+                seen.extend(rows)
+                if mode == Mode.PREDICT:
+                    self.assertEqual(batch.labels, {})
+                else:
+                    self.assertEqual(
+                        batch.labels["label"].tolist(), [data["label"][i] for i in rows]
+                    )
+                if active:
+                    self.assertEqual(len({group_ids[i] for i in rows}), 1)
+                self.assertEqual(batch.additional_infos, {})
+                if group_feature:
+                    self.assertEqual(
+                        batch.to_dict()["group.values"].flatten().tolist(),
+                        [group_ids[i] for i in rows],
+                    )
+            self.assertEqual([len(b.to_dict()["raw_c.values"]) for b in batches], sizes)
+            if active:
+                self.assertIn(8, seen)
+                self.assertEqual(len(set(seen)), sum(sizes))
+            else:
+                self.assertEqual(seen, list(range(sum(sizes))))
 
     @parameterized.expand([[False], [True]])
     def test_dataset(self, need_shuffle):

@@ -12,7 +12,7 @@
 import glob
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -380,6 +380,114 @@ class SequenceDenseData(ParsedData):
 
     values: npt.NDArray
     seq_lengths: npt.NDArray
+
+
+class GroupBatchBuffer:
+    """Accumulate homogeneous batches and apply tail limits at the end of a pass.
+
+    Args:
+        batch_size: Number of rows in each emitted batch.
+        group_field: Column used to group rows.
+        max_groups: Maximum number of distinct groups per buffer.
+        drop_remainder: Whether to discard all incomplete group batches.
+        min_batch_size: Minimum number of rows in an emitted tail batch.
+    """
+
+    def __init__(
+        self,
+        batch_size: int,
+        group_field: str,
+        max_groups: int = 16,
+        drop_remainder: bool = False,
+        min_batch_size: int = 0,
+    ) -> None:
+        self._batch_size = batch_size
+        self._group_field = group_field
+        self._max_groups = max_groups
+        self._drop_remainder = drop_remainder
+        self._min_batch_size = min_batch_size
+        self._buckets: Dict[Any, List[pa.RecordBatch]] = {}
+        self._counts: Dict[Any, int] = {}
+
+    def add(self, input_data: Dict[str, pa.Array]) -> Iterator[Dict[str, pa.Array]]:
+        """Buffer raw columns and yield every newly completed group batch.
+
+        Args:
+            input_data: Raw columns, including the grouping column.
+
+        Yields:
+            Homogeneous batches with exactly batch_size rows and combined chunks.
+
+        Raises:
+            ValueError: If group IDs are missing, null, non-integer,
+                or a new group would exceed max_groups.
+        """
+        if self._group_field not in input_data:
+            raise ValueError(f"batch_group_field {self._group_field!r} is missing.")
+        batch = pa.record_batch(input_data)
+        group_col = batch[self._group_field]
+        if not pa.types.is_integer(group_col.type) or group_col.null_count:
+            raise ValueError(
+                f"batch_group_field {self._group_field!r} "
+                "must contain non-null integer IDs."
+            )
+        encoded = pc.dictionary_encode(batch[self._group_field])
+        keys = encoded.dictionary.to_pylist()
+        if len(keys) <= 1:
+            counts = [len(batch)] * len(keys)
+        else:
+            codes = encoded.indices.to_numpy()
+            order = np.argsort(codes, kind="stable")
+            batch = batch.take(pa.array(order))
+            counts = np.bincount(codes).tolist()
+
+        offset = 0
+        for key, count in zip(keys, counts):
+            if key not in self._buckets:
+                if len(self._buckets) >= self._max_groups:
+                    raise ValueError(
+                        f"batch_group_field {self._group_field!r} exceeds "
+                        f"max_batch_groups={self._max_groups}; check for a "
+                        "high-cardinality column or increase max_batch_groups."
+                    )
+                self._buckets[key] = []
+                self._counts[key] = 0
+            self._buckets[key].append(
+                batch if len(keys) == 1 else batch.slice(offset, count)
+            )
+            offset += count
+            self._counts[key] += count
+            if self._counts[key] >= self._batch_size:
+                table = pa.Table.from_batches(self._buckets[key])
+                full_rows = self._counts[key] // self._batch_size * self._batch_size
+                self._buckets[key] = table.slice(full_rows).to_batches()
+                self._counts[key] -= full_rows
+                for start in range(0, full_rows, self._batch_size):
+                    full_batch = table.slice(start, self._batch_size)
+                    yield {
+                        name: column.combine_chunks()
+                        for name, column in zip(
+                            full_batch.column_names, full_batch.columns
+                        )
+                    }
+
+    def flush(self) -> Iterator[Dict[str, pa.Array]]:
+        """Yield eligible group remainders and clear the buffer for the next pass.
+
+        Yields:
+            Homogeneous tail batches satisfying drop_remainder and min_batch_size.
+        """
+        for key, batches in self._buckets.items():
+            if not self._drop_remainder and self._counts[key] >= max(
+                self._min_batch_size, 1
+            ):
+                table = pa.Table.from_batches(batches)
+                yield {
+                    name: column.combine_chunks()
+                    for name, column in zip(table.column_names, table.columns)
+                }
+        self._buckets.clear()
+        self._counts.clear()
 
 
 class RecordBatchTensor:

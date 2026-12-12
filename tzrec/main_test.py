@@ -274,6 +274,7 @@ class MainTest(unittest.TestCase):
         manager,
         train_config: Optional[TrainConfig] = None,
         model_dir: Optional[str] = None,
+        data_config: Optional[DataConfig] = None,
     ) -> Iterator[SimpleNamespace]:
         """Mock the data, model and optimizer builders for training entry tests."""
         if train_config is None:
@@ -287,6 +288,7 @@ class MainTest(unittest.TestCase):
             train_input_path="train",
             eval_input_path="",
             train_config=train_config,
+            data_config=data_config,
         )
         os.makedirs(config.model_dir, exist_ok=True)
         wrapped_model = mock.Mock()
@@ -334,6 +336,24 @@ class MainTest(unittest.TestCase):
                 dumper=dumper,
                 save_config=save_config,
             )
+
+    @parameterized.expand(
+        [
+            (DataConfig(), False),
+            (DataConfig(batch_cost_size=8), True),
+            (DataConfig(batch_group_field="group"), True),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_train_entry_checks_worker_data_status(self, data_config, expected):
+        manager = mock.Mock()
+        manager.latest_checkpoint.return_value = (None, -1)
+        with (
+            self._mock_train_entry(manager, data_config=data_config),
+            mock.patch("tzrec.main._train_and_evaluate") as loop,
+        ):
+            train_and_evaluate("pipeline.config")
+        self.assertIs(loop.call_args.kwargs["check_all_workers_data_status"], expected)
 
     def test_train_entry_restores_before_starting_dumper(self) -> None:
         manager = mock.Mock()

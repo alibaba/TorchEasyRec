@@ -22,7 +22,10 @@ from parameterized import param, parameterized
 from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor, KeyedTensor
 
 from tzrec.datasets.utils import (
+    CKPT_ROW_IDX,
+    CKPT_SOURCE_ID,
     Batch,
+    GroupBatchBuffer,
     _normalize_type_str,
     batch_to_dict,
     build_sampler_input,
@@ -42,6 +45,75 @@ from tzrec.utils.test_util import (
 
 
 class DatasetUtilsTest(unittest.TestCase):
+    @parameterized.expand(
+        [
+            (False, 0, [10, 20]),
+            (False, 1, [10, 20]),
+            (False, 2, [10]),
+            (False, 4, []),
+            (True, 0, []),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_group_batch_buffer(self, drop_remainder, min_batch_size, tail_groups):
+        buffer = GroupBatchBuffer(4, "group", 2, drop_remainder, min_batch_size)
+        source = pa.record_batch(
+            {
+                "group": [10, 10, 20, 10, 20, 20, 10, 20, 20],
+                "value": range(9),
+                "list": [[i, i + 1] for i in range(9)],
+                CKPT_SOURCE_ID: [f"source-{i % 2}" for i in range(9)],
+                CKPT_ROW_IDX: range(9),
+            }
+        )
+        batches = []
+        for offset, size in [(0, 2), (2, 0), (2, 4), (6, 3)]:
+            chunk = source.slice(offset, size)
+            batches.extend(buffer.add(dict(zip(chunk.schema.names, chunk.columns))))
+            self.assertEqual(len(batches), 2 if offset == 6 else 0)
+        for batch, rows in zip(batches, ([0, 1, 3, 6], [2, 4, 5, 7])):
+            self.assertTrue(
+                all(isinstance(column, pa.Array) for column in batch.values())
+            )
+            self.assertTrue(pa.record_batch(batch).equals(source.take(pa.array(rows))))
+            self.assertEqual(len(set(batch["group"].to_pylist())), 1)
+        self.assertEqual(buffer._counts, {10: 0, 20: 1})
+        chunk = source.take(pa.array([0] * 4))
+        self.assertEqual(
+            len(list(buffer.add(dict(zip(chunk.schema.names, chunk.columns))))), 1
+        )
+        with self.assertRaisesRegex(ValueError, "max_batch_groups=2"):
+            list(buffer.add({"group": pa.array([30])}))
+        chunk = source.slice(0, 1)
+        for _ in range(2):
+            self.assertEqual(
+                list(buffer.add(dict(zip(chunk.schema.names, chunk.columns)))), []
+            )
+        tails = list(buffer.flush())
+        for batch, group in zip(tails, tail_groups):
+            rows = [0, 0] if group == 10 else [8]
+            self.assertTrue(pa.record_batch(batch).equals(source.take(pa.array(rows))))
+        self.assertEqual(len(tails), len(tail_groups))
+        self.assertEqual((buffer._buckets, buffer._counts), ({}, {}))
+        self.assertEqual(list(buffer.flush()), [])
+        for dtype, value in [(pa.int32(), 2**31 - 1), (pa.uint64(), 2**64 - 1)]:
+            data = {"group": pa.array([value] * 4, type=dtype)}
+            self.assertEqual(list(buffer.add(data)), [data])
+
+    @parameterized.expand(
+        [
+            ({}, "missing"),
+            ({"group": pa.array(["10"])}, "integer"),
+            ({"group": pa.array([10.0])}, "integer"),
+            ({"group": pa.array([True])}, "integer"),
+            ({"group": pa.array([10, None])}, "non-null"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_group_batch_buffer_invalid_ids(self, data, error):
+        with self.assertRaisesRegex(ValueError, f"batch_group_field 'group'.*{error}"):
+            list(GroupBatchBuffer(4, "group").add(data))
+
     @staticmethod
     def _rank_batches(
         rows: List[int],
