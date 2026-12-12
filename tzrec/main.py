@@ -92,7 +92,6 @@ from tzrec.utils import (
     dynamicemb_util,
     predict_util,
 )
-from tzrec.utils.delta_embedding_dump import DeltaEmbeddingDumper, DumpDecision
 from tzrec.utils.dist_util import (
     PredictPipelineSparseDist,
     create_train_pipeline,
@@ -106,8 +105,12 @@ from tzrec.utils.filesystem_util import url_to_fs
 from tzrec.utils.hf_export_util import export_hf_assets
 from tzrec.utils.load_class import import_class
 from tzrec.utils.logging_util import ProgressLogger, logger
-from tzrec.utils.online_dense_export_util import OnlineDenseExportManager
-from tzrec.utils.online_learning_util import create_online_learning_handover
+from tzrec.utils.online_learning.delta_embedding_dump import (
+    DeltaEmbeddingDumper,
+    DumpDecision,
+)
+from tzrec.utils.online_learning.dense_export import OnlineDenseExportManager
+from tzrec.utils.online_learning.handover import create_online_learning_handover
 from tzrec.utils.runtime import ShardedModelRuntime
 from tzrec.version import __version__ as tzrec_version
 
@@ -246,6 +249,7 @@ def _evaluate(
     eval_summary_writer: Optional[SummaryWriter] = None,
     global_epoch: Optional[int] = None,
     check_all_workers_data_status: bool = False,
+    rocksdb: Optional[Any] = None,
 ) -> Dict[str, torch.Tensor]:
     """Evaluate the model."""
     is_rank_zero = int(os.environ.get("RANK", 0)) == 0
@@ -257,6 +261,7 @@ def _evaluate(
         check_all_workers_data_status=(
             check_all_workers_data_status or is_finite_kafka_replay(eval_reader)
         ),
+        rocksdb=rocksdb,
     )
 
     use_step = eval_config.num_steps and eval_config.num_steps > 0
@@ -592,6 +597,7 @@ def _train_and_evaluate(
                     eval_summary_writer=eval_summary_writer,
                     global_epoch=epoch,
                     check_all_workers_data_status=check_all_workers_data_status,
+                    rocksdb=runtime.rocksdb,
                 )
             model.train()
 
@@ -639,6 +645,7 @@ def _train_and_evaluate(
                     check_all_workers_data_status
                     or is_finite_kafka_replay(train_reader)
                 ),
+                rocksdb=runtime.rocksdb,
             )
             if plogger is not None:
                 plogger.set_description(f"Training Epoch {i_epoch}")
@@ -1266,6 +1273,7 @@ def evaluate(
                 global_step=global_step,
                 eval_summary_writer=summary_writer,
                 check_all_workers_data_status=check_all_workers_data_status,
+                rocksdb=runtime.rocksdb,
             )
         if is_local_rank_zero:
             logger.info("Evaluate Finished.")
@@ -2072,6 +2080,7 @@ def predict_checkpoint(
             None,
             model.device,
             execute_all_batches=True,
+            rocksdb=runtime.rocksdb,
         )
         iterator = predict_dataloader.get_iterator()  # pyre-ignore[16]
         step_iter = range(predict_steps) if predict_steps else itertools.count(0)

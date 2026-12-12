@@ -71,16 +71,24 @@ message FeatureStoreConfig {
     optional string endpoint = 6;
     // Maximum records submitted before each SDK write_flush() completion gate.
     optional uint32 upload_batch_size = 7 [default = 1000];
-    // Total attempts per rank for one step. All retries reuse the version;
-    // each attempt reserves a newer monotonic ts range and fully replays the
-    // rank's delta so incremental readers cannot miss a partial earlier attempt.
+    // Total attempts per upload window. All retries reuse the version; delta
+    // retries allocate a newer monotonic ts range and replay only the failed
+    // window's batches, and exhausting max_retries fails the step terminally.
     optional uint32 max_retries = 8 [default = 3];
     optional uint32 retry_backoff_secs = 9 [default = 5];
-    // Maximum time normal training shutdown waits for the uploader to drain.
+    // Legacy alias for delta_embedding_dump_config.shutdown_timeout_secs.
+    // Retained for compatibility with existing pipeline configs; prefer setting
+    // delta_embedding_dump_config.shutdown_timeout_secs, which takes precedence
+    // when explicitly set.
     optional uint32 shutdown_timeout_secs = 10 [default = 600];
-    // Apply back-pressure when too many completed dumps await upload; bounds
-    // the per-rank memory retained by pending in-memory deltas.
+    // Legacy alias for delta_embedding_dump_config.max_pending_steps.
+    // Retained for compatibility with existing pipeline configs; prefer setting
+    // delta_embedding_dump_config.max_pending_steps, which takes precedence
+    // when explicitly set.
     optional uint32 max_pending_steps = 11 [default = 32];
+    // Retained for compatibility with existing pipeline configs. The delta dump
+    // worker is event-driven via threading.Condition and no longer polls on a
+    // timer, so this field is accepted but unused at runtime.
     optional uint32 poll_interval_secs = 12 [default = 1];
     // Creation settings used only when feature_view_name does not yet exist.
     optional uint32 feature_view_ttl_secs = 13 [default = 1296000];
@@ -150,7 +158,8 @@ message DeltaEmbeddingDumpConfig {
     optional bool dump_evicted_tombstones = 7 [default = true];
     // Also write the local per-rank delta parquet files while uploading to
     // FeatureStore (e.g. for the offline readback checker); by default the
-    // delta is handed to the uploader in memory and never touches disk.
+    // delta is streamed through the shared dump worker in memory and never
+    // touches disk.
     optional bool retain_local_dump = 8 [default = false];
     // Fine cadence in training steps: delta dump and FeatureStore upload only,
     // no dense export. Requires paired_dump_interval_steps and must be strictly
@@ -159,6 +168,16 @@ message DeltaEmbeddingDumpConfig {
     // Fine cadence in elapsed minutes; requires paired_dump_interval_minutes
     // and must be strictly smaller than it. Do not mix with the steps fields.
     optional uint32 sparse_dump_interval_minutes = 10;
+    // Maximum number of admitted but not completed dump steps per rank.
+    // Preferred over feature_store_config.max_pending_steps; precedence is
+    // explicit delta_embedding_dump_config value > explicit
+    // feature_store_config value > this default.
+    optional uint32 max_pending_steps = 11 [default = 32];
+    // Maximum time in seconds to drain pending dump operations during normal
+    // shutdown. Preferred over feature_store_config.shutdown_timeout_secs;
+    // precedence is explicit delta_embedding_dump_config value > explicit
+    // feature_store_config value > this default.
+    optional uint32 shutdown_timeout_secs = 12 [default = 600];
 }
 
 // Adds RocksDB-backed dynamicemb candidates to embedding planning. Each rank
@@ -199,10 +218,10 @@ message RocksDBConfig {
     // that fixed rate. Omitting both rates leaves background I/O unlimited.
     optional uint64 background_io_max_rate_per_rank_mib_per_sec = 11;
     // Allow one pending background write batch per database.
-    optional bool async_writeback = 12 [default = false];
+    optional bool async_writeback = 12 [default = true];
     // Total writeback score cache budget in bytes across this rank's DBs.
     // Zero disables the cache.
-    optional uint64 score_cache_bytes_per_rank = 13 [default = 0];
+    optional uint64 score_cache_bytes_per_rank = 13 [default = 1073741824];
     // Number of score cache entries in each bucket. Must be positive.
     optional uint32 score_cache_bucket_capacity = 14 [default = 4];
     // Total memtable budget in bytes across this rank's DBs. Must be positive.
@@ -211,10 +230,17 @@ message RocksDBConfig {
     // adds the estimated SST metadata capacity.
     optional uint64 block_cache_data_bytes_per_rank = 16 [default = 1073741824];
     // Enable MILP-planned host DDR row caching for RocksDB-backed tables.
-    optional bool enable_row_cache = 17 [default = false];
+    optional bool enable_row_cache = 17 [default = true];
     // Probability of admitting a revisited cold key into a full row-cache
     // bucket during training writeback. Must be in [0, 1].
     optional double row_cache_admit_prob = 18 [default = 0.0625];
+    // Overlap read-only background RocksDB prefetch for the next batch with
+    // the current GPU step during training, evaluation, and checkpoint predict.
+    optional bool enable_prefetch = 19 [default = true];
+    // Total flush and compaction background jobs across this rank's databases.
+    // Unset defaults to max(4 * num_db_shards_per_rank, cpus_per_rank // 4),
+    // where cpus_per_rank is the process CPU affinity floor-divided by local ranks.
+    optional uint32 max_background_jobs_per_rank = 20;
 }
 
 message TrainConfig {

@@ -22,7 +22,7 @@ from transformers import AutoModelForCausalLM
 
 from tzrec.modules.genrec.backbone import mcore_backbone
 from tzrec.prompt.types import ResolvedSidSpace
-from tzrec.utils import lm_checkpoint_util
+from tzrec.utils import checkpoint_util, lm_checkpoint_util
 from tzrec.utils.checkpoint_util import save_model
 from tzrec.utils.hf_export_util import dcp_to_hf, sid_space_config
 from tzrec.utils.test_util import create_tiny_causal_lm, make_test_dir
@@ -102,6 +102,23 @@ class HfExportUtilTest(unittest.TestCase):
 
     def test_dcp_to_hf_round_trip_drops_tied_head(self) -> None:
         dcp_to_hf(self._save_ckpt(), self.out_dir, self.lm.config)
+        self._assert_hf_export()
+
+    def test_dcp_to_hf_round_trip_with_chunked_save(self) -> None:
+        from torch.distributed.checkpoint import FileSystemReader
+
+        with mock.patch.object(checkpoint_util, "_DEFAULT_DCP_MAX_CHUNK_BYTES", 1024):
+            ckpt_dir = self._save_ckpt()
+
+        meta = (
+            FileSystemReader(os.path.join(ckpt_dir, "model"))
+            .read_metadata()
+            .state_dict_metadata
+        )
+        embed_key = next(k for k in meta if k.endswith("model.embed_tokens.weight"))
+        self.assertGreater(len(meta[embed_key].chunks), 1)
+
+        dcp_to_hf(ckpt_dir, self.out_dir, self.lm.config)
         self._assert_hf_export()
 
     def test_dcp_to_hf_refuses_keys_from_two_prefixes(self) -> None:

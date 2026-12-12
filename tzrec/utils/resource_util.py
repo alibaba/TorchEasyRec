@@ -23,7 +23,7 @@ import psutil
 
 
 def _container_memory_limit_bytes() -> int:
-    """Physical RAM capped by a finite container (cgroup) limit.
+    """Physical RAM capped by cgroup and optional ``HOST_MEMORY_LIMIT_BYTES``.
 
     Inside a container psutil reports the node's RAM, not the container's
     limit, so a budget sized by it can exceed what the container may use.
@@ -41,6 +41,19 @@ def _container_memory_limit_bytes() -> int:
         if limit.isdigit():
             total = min(total, int(limit))
             break
+    env_limit = os.environ.get("HOST_MEMORY_LIMIT_BYTES")
+    if env_limit is not None:
+        try:
+            limit_bytes = int(env_limit.strip())
+        except ValueError as err:
+            raise ValueError(
+                f"HOST_MEMORY_LIMIT_BYTES must be a positive integer, got {env_limit!r}"
+            ) from err
+        if limit_bytes <= 0:
+            raise ValueError(
+                f"HOST_MEMORY_LIMIT_BYTES must be positive, got {limit_bytes}"
+            )
+        total = min(total, limit_bytes)
     return total
 
 
