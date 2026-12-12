@@ -17,19 +17,20 @@ the response; a family subclass owns its forward and decode path.
 slots, exported like any tzrec model beside the LM's HuggingFace weights.
 """
 
-import inspect
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torchmetrics
 from torch import nn
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import PretrainedConfig
 
 from tzrec.acc import utils as acc_utils
 from tzrec.datasets.utils import Batch
 from tzrec.features.feature import BaseFeature
 from tzrec.models.model import BaseModel
 from tzrec.modules.embedding import EmbeddingGroup
+from tzrec.modules.genrec.backbone import create_backbone_adapter
+from tzrec.modules.genrec.backbone.base_backbone import BackboneAdapter
 from tzrec.modules.prompt_projection import PromptProjection
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
@@ -40,23 +41,9 @@ from tzrec.prompt.assembler import (
 from tzrec.prompt.hole_keys import HOLE_KEYS
 from tzrec.prompt.types import CompiledPrompt, PromptPlan, ResponseType
 from tzrec.protos.model_pb2 import FeatureGroupConfig, ModelConfig
-from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils import env_util
-from tzrec.utils.logging_util import logger
 
 SLOT_EMBEDS = "slot_embeds"
-
-_PARAM_DTYPE: Dict[int, torch.dtype] = {
-    GenRecModelConfig.FP32: torch.float32,
-    GenRecModelConfig.BF16: torch.bfloat16,
-    GenRecModelConfig.FP16: torch.float16,
-}
-
-_REQUIRED_LM_ATTRS: Tuple[str, ...] = (
-    "get_input_embeddings",
-    "get_output_embeddings",
-    "resize_token_embeddings",
-)
 
 
 @torch.fx.wrap
@@ -86,7 +73,7 @@ def _fx_wrapped_genrec_loss(
 
 
 class BaseGenRecModel(BaseModel):
-    """An HF backbone driven by a compiled prompt.
+    """A causal-LM backbone (HF or MCore) driven by a compiled prompt.
 
     Args:
         model_config: the model oneof.
@@ -115,19 +102,9 @@ class BaseGenRecModel(BaseModel):
         self._prompt = compiled_prompt
         cfg = self._model_config
 
-        self.lm: nn.Module
-        self._attn_kernel: str
-        # the forward picks its layout from this: only the varlen kernel reads
-        # cu_seq_lens, so every other kernel has to be handed padded rows
-        self._attn_kernel = cfg.common.attn_kernel
-        self.init_backbone(
-            cfg.hf_model_name_or_path,
-            cfg.common.lm_parameter_dtype,
-            cfg.common.attn_kernel,
-        )
-        # Every run replaces this initialization from pretrained or DCP weights.
-        self.lm.resize_token_embeddings(
-            compiled_prompt.sid_space.target_vocab_size, mean_resizing=False
+        self._backbone_adapter: BackboneAdapter = create_backbone_adapter(cfg.common)
+        self.lm: nn.Module = self._backbone_adapter.build(
+            cfg.hf_model_name_or_path, self._prompt.sid_space.target_vocab_size
         )
         self.init_input()
 
@@ -138,59 +115,11 @@ class BaseGenRecModel(BaseModel):
         )
         self.init_projections()
 
-    def init_backbone(
-        self,
-        hf_model_name_or_path: str,
-        lm_parameter_dtype: int,
-        attn_kernel: str,
-    ) -> None:
-        """Assign ``self.lm`` from config, so HF weights load only on cold start.
-
-        Args:
-            hf_model_name_or_path: hub id or local directory naming the
-                architecture and cold-start weights.
-            lm_parameter_dtype: dtype of the LM parameters.
-            attn_kernel: transformers attn_implementation name.
-        """
-        config = AutoConfig.from_pretrained(hf_model_name_or_path)
-        self.lm = AutoModelForCausalLM.from_config(
-            config,
-            attn_implementation=attn_kernel,
-            torch_dtype=_PARAM_DTYPE[lm_parameter_dtype],
-        )
-        self._check_backbone_interfaces(hf_model_name_or_path)
-
-    def _check_backbone_interfaces(self, hf_model_name_or_path: str) -> None:
-        """Reject a backbone this model cannot drive.
-
-        Args:
-            hf_model_name_or_path: what named the architecture, for the message.
-
-        Raises:
-            ValueError: the backbone lacks an interface the forward or the
-                banded decode needs.
-        """
-        missing = [name for name in _REQUIRED_LM_ATTRS if not hasattr(self.lm, name)]
-        for name in ("vocab_size", "hidden_size"):
-            if not hasattr(self.lm.config, name):
-                missing.append(f"config.{name}")
-        if "logits_to_keep" not in inspect.signature(type(self.lm).forward).parameters:
-            missing.append("forward(logits_to_keep)")
-        if missing:
-            raise ValueError(
-                f"{type(self).__name__}: {hf_model_name_or_path} builds "
-                f"{type(self.lm).__name__}, which is missing {sorted(missing)}."
-            )
-
     def init_projections(self) -> None:
-        """One module per resolved id, aligned with ``prompt_plan.projected_slots``.
-
-        Slots sharing a ``projection_name`` share a module by reference, so
-        they must agree on ``group_total_dim``.
-        """
+        """Build one projection module per projection_name in the prompt."""
         prompt_plan = self._prompt.prompt_plan
         projection_plan = self._prompt.projection_plan
-        hidden_size = int(self.lm.config.hidden_size)
+        hidden_size = int(self.hf_config.hidden_size)
 
         modules_by_id: Dict[str, PromptProjection] = {}
         in_dims: Dict[str, int] = {}
@@ -213,9 +142,15 @@ class BaseGenRecModel(BaseModel):
         self.projections = nn.ModuleDict(modules_by_id)
         self._slot_projections = aligned_modules
 
-    def hf_backbone(self) -> nn.Module:
-        """The HF module export and checkpointing reach for."""
-        return self.lm
+    @property
+    def hf_config(self) -> PretrainedConfig:
+        """Return the HF configuration used for weight conversion and export."""
+        return self._backbone_adapter.hf_config(self.lm)
+
+    @property
+    def cross_backend_restore_target(self) -> Tuple[BackboneAdapter, nn.Module]:
+        """Expose ``(backbone_adapter, lm)`` for duck-typed cross-backend restore."""
+        return self._backbone_adapter, self.lm
 
     def build_input(self, batch: Batch) -> torch.Tensor:
         """Build packed LM input embeddings and fill projected positions.
@@ -227,7 +162,7 @@ class BaseGenRecModel(BaseModel):
             ``(total_tokens, hidden_size)``.
         """
         ids = batch.additional_infos[INPUT_IDS]
-        embeds = self.lm.get_input_embeddings()(ids)
+        embeds = self._backbone_adapter.input_embeddings(self.lm)(ids)
         if not self._prompt.prompt_plan.projected_slots:
             return embeds
         projected = project_slots(
@@ -293,14 +228,9 @@ class BaseGenRecModel(BaseModel):
 
     def init_from_pretrained(self) -> None:
         """Load HF weights once, on a cold start only."""
-        source = self._model_config.hf_model_name_or_path
-        logger.info(f"loading pretrained weights from [{source}].")
-        pretrained = AutoModelForCausalLM.from_pretrained(source)
-        pretrained.resize_token_embeddings(
-            self._prompt.sid_space.target_vocab_size, mean_resizing=True
+        self._backbone_adapter.load_pretrained(
+            self.lm, self._model_config.hf_model_name_or_path
         )
-        self.lm.load_state_dict(pretrained.state_dict())
-        del pretrained
 
 
 def project_slots(
@@ -374,7 +304,7 @@ class GenRecFrontEnd(nn.Module):
         self._slot_projections = list(model._slot_projections)
         self._prompt = model._prompt
         self._features = list(model.features)
-        self._hidden_size = int(model.lm.config.hidden_size)
+        self._hidden_size = int(model.hf_config.hidden_size)
 
     @property
     def features(self) -> List[BaseFeature]:

@@ -21,10 +21,10 @@ from torch import nn
 from tzrec.datasets.utils import Batch
 from tzrec.models.genrec_causal_lm_model import (
     GenRecCausalLMModel,
-    _left_pad,
-    _padded_sdpa_attention,
     generate_codes,
 )
+from tzrec.modules.genrec.backbone.hf_backbone import HFVarlenBackboneAdapter
+from tzrec.modules.genrec.shared_prefix_attention import build_shared_prefix_layout
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
     INPUT_IDS,
@@ -45,32 +45,6 @@ from tzrec.utils.test_util import (
     nv_gpu_unavailable,
     parameterized_name_func,
 )
-
-
-class PaddedForwardTest(unittest.TestCase):
-    """The layout every kernel but the varlen one is given."""
-
-    def test_packs_rows_of_different_lengths(self) -> None:
-        embeds = torch.arange(18, dtype=torch.float32).reshape(9, 2)
-        padded, mask = _left_pad(embeds, torch.tensor([0, 4, 9]), 7)
-
-        self.assertEqual(padded.shape, (2, 7, 2))
-        self.assertEqual(
-            mask.tolist(),
-            [[0, 0, 0, 1, 1, 1, 1], [0, 0, 1, 1, 1, 1, 1]],
-        )
-        torch.testing.assert_close(padded[0, 3:], embeds[:4])
-        torch.testing.assert_close(padded[1, 2:], embeds[4:])
-        torch.testing.assert_close(padded[0, :3], torch.zeros(3, 2))
-        torch.testing.assert_close(padded[1, :2], torch.zeros(2, 2))
-        torch.testing.assert_close(padded[:, -1], torch.stack([embeds[3], embeds[8]]))
-
-    def test_padded_sdpa_attention_disables_cudnn(self) -> None:
-        with mock.patch(
-            "tzrec.models.genrec_causal_lm_model.sdpa_attention_forward",
-            side_effect=lambda *args, **kwargs: torch.backends.cuda.cudnn_sdp_enabled(),
-        ):
-            self.assertFalse(_padded_sdpa_attention())
 
 
 class _CapturingLM(nn.Module):
@@ -107,7 +81,9 @@ def _stub_model(lm: Optional[nn.Module] = None) -> GenRecCausalLMModel:
     model = GenRecCausalLMModel.__new__(GenRecCausalLMModel)
     nn.Module.__init__(model)
     model.lm = _CapturingLM() if lm is None else lm
-    model._attn_kernel = "flash_attention_2"
+    model._backbone_adapter = HFVarlenBackboneAdapter(
+        torch.float32, "flash_attention_2"
+    )
     return model
 
 
@@ -347,15 +323,14 @@ class LayoutInvarianceTest(unittest.TestCase):
         return model.to(device).eval(), compiled_prompt
 
     def test_layout_of_two_targets_one_target_and_none(self) -> None:
-        model, _ = self._eval_model(
-            "qwen2", "sdpa", torch.device("cpu"), GenRecModelConfig.FP32
-        )
         # rows: 2-token prompt + 2 SIDs, 4-token prompt + 1 SID, 3-token prompt
-        layout = model._build_multi_target_sid_layout(
+        layout = build_shared_prefix_layout(
             torch.tensor([0, 8, 15, 18], dtype=torch.int32),
             torch.tensor([6, 3, 0]),
             num_tokens=18,
+            num_levels=3,
         )
+        self.assertEqual(layout.row_cu_seqlens.tolist(), [0, 8, 15, 18])
         self.assertEqual(
             layout.position_ids.tolist(),
             [0, 1, 2, 3, 4, 2, 3, 4] + [0, 1, 2, 3, 4, 5, 6] + [0, 1, 2],
@@ -619,7 +594,7 @@ class LayoutInvarianceTest(unittest.TestCase):
     def test_flash_targets_match_independent_rows(self, model_type: str) -> None:
         # the varlen kernel keeps every batch packed, so nothing may pad
         with mock.patch(
-            "tzrec.models.genrec_causal_lm_model._left_pad",
+            "tzrec.modules.genrec.shared_prefix_attention.left_pad",
             side_effect=AssertionError("padded backbone"),
         ):
             self._assert_targets_match_independent_rows(
@@ -674,7 +649,7 @@ class TokenResponseTest(unittest.TestCase):
         # a packed kernel must not pad: every row arrives already joined
         if attn_kernel == "flash_attention_2":
             with mock.patch(
-                "tzrec.models.genrec_causal_lm_model._left_pad",
+                "tzrec.modules.genrec.shared_prefix_attention.left_pad",
                 side_effect=AssertionError("padded backbone"),
             ):
                 predictions = model.predict(batch)
