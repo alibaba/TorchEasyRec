@@ -155,16 +155,8 @@ class HFBackboneAdapter(BackboneAdapter):
         del pretrained
 
     def load_hf_state(self, lm: nn.Module, state: Dict[str, torch.Tensor]) -> None:
-        """Load a CPU HF state dict into ``lm``, filling tied heads if absent."""
-        loaded = dict(state)
-        if getattr(lm.config, "tie_word_embeddings", False):
-            tied = getattr(lm, "_tied_weights_keys", None) or {}
-            for key in tied:
-                src = (
-                    tied[key] if isinstance(tied, dict) else "model.embed_tokens.weight"
-                )
-                loaded.setdefault(key, loaded[src])
-        lm.load_state_dict(loaded, strict=True)
+        """Load the complete HF state returned by Megatron-Bridge."""
+        lm.load_state_dict(state, strict=True)
 
     @staticmethod
     def _forward_base_with_attention(

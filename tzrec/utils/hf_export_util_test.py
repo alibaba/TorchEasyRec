@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 
 import torch
+from parameterized import parameterized
 from safetensors.torch import load_file
 from torch import nn
 from transformers import AutoModelForCausalLM
@@ -25,7 +26,11 @@ from tzrec.prompt.types import ResolvedSidSpace
 from tzrec.utils import checkpoint_util, lm_checkpoint_util
 from tzrec.utils.checkpoint_util import save_model
 from tzrec.utils.hf_export_util import dcp_to_hf, sid_space_config
-from tzrec.utils.test_util import create_tiny_causal_lm, make_test_dir
+from tzrec.utils.test_util import (
+    create_tiny_causal_lm,
+    make_test_dir,
+    parameterized_name_func,
+)
 
 
 def _space(bundle_uuid):
@@ -158,12 +163,11 @@ class HfExportUtilTest(unittest.TestCase):
             {"model.lm." + k for k in self.lm.state_dict()},
         )
 
-    def test_dcp_to_hf_refuses_a_mismatched_architecture(self) -> None:
+    @parameterized.expand([(1,), (4,)], name_func=parameterized_name_func)
+    def test_dcp_to_hf_refuses_mismatched_depth(self, depth) -> None:
         ckpt_dir = self._save_ckpt()
-        # deepen the architecture so the checkpoint can no longer fill it; a
-        # width change would leave the key names intact and convert happily
         cfg = self.lm.config.to_dict()
-        cfg["num_hidden_layers"] = 4
+        cfg["num_hidden_layers"] = depth
         cfg.pop("layer_types", None)
         with self.assertRaisesRegex(RuntimeError, "Refusing to write"):
             dcp_to_hf(

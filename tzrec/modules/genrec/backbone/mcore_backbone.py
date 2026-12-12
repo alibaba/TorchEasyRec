@@ -12,8 +12,6 @@
 """Megatron-Core backbone strategy, packed attention, and HF weight bridge."""
 
 import copy
-import functools
-from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple, Union, cast
 
 import torch
@@ -33,20 +31,6 @@ from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig, MCoreConfig
 from tzrec.utils.logging_util import logger
 
 _MCORE_ATTN_KERNELS = ("flash_attention_2", "flash_attention_3")
-
-
-@functools.lru_cache(maxsize=1)
-def _genrec_packed_seq_params_cls() -> Any:
-    """Build a ``PackedSeqParams`` subclass lazily to keep megatron optional."""
-    from megatron.core.packed_seq_params import PackedSeqParams
-
-    @dataclass
-    class GenRecPackedSeqParams(PackedSeqParams):
-        genrec_angles: Optional[torch.Tensor] = None
-        genrec_mscale: float = 1.0
-        genrec_layout: Optional[SharedPrefixLayout] = None
-
-    return GenRecPackedSeqParams
 
 
 @torch.no_grad()
@@ -106,7 +90,6 @@ class MCoreSharedPrefixFlashAttention(torch.nn.Module):
             cp_group=self.cp_group,
         ).squeeze(1)
 
-        layout: Optional[SharedPrefixLayout] = params.genrec_layout
         return shared_prefix_flash_attention(
             query,
             key,
@@ -116,7 +99,7 @@ class MCoreSharedPrefixFlashAttention(torch.nn.Module):
             max_seqlen_q=params.max_seqlen_q,
             max_seqlen_k=params.max_seqlen_kv,
             attn_kernel=self.attn_kernel,
-            kv_indices=None if layout is None else layout.kv_indices,
+            kv_indices=params.genrec_kv_indices,
             dropout_p=self.config.attention_dropout if self.training else 0.0,
         )
 
@@ -298,19 +281,22 @@ class MCoreBackboneAdapter(BackboneAdapter):
         cu_seqlens_k: torch.Tensor,
         max_seqlen: int,
         keep: torch.Tensor,
-        layout: Optional[SharedPrefixLayout] = None,
+        kv_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """Pass RoPE and optional shared-prefix indices to each attention layer."""
+        from megatron.core.packed_seq_params import PackedSeqParams
+
         rotary = lm.rotary_emb
-        params = _genrec_packed_seq_params_cls()(
+        params = PackedSeqParams(
             qkv_format="thd",
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_kv=cu_seqlens_k,
             max_seqlen_q=max_seqlen,
             max_seqlen_kv=max_seqlen,
-            genrec_angles=packed_rotary_angles(rotary, embeds, position_ids),
-            genrec_mscale=rotary.attention_scaling,
-            genrec_layout=layout,
         )
+        params.genrec_angles = packed_rotary_angles(rotary, embeds, position_ids)
+        params.genrec_mscale = rotary.attention_scaling
+        params.genrec_kv_indices = kv_indices
         hidden = lm.decoder(
             hidden_states=embeds.unsqueeze(1),
             attention_mask=None,
@@ -353,7 +339,7 @@ class MCoreBackboneAdapter(BackboneAdapter):
             layout.cu_seqlens_k,
             layout.max_seqlen,
             layout.score_indices.flatten(),
-            layout=layout,
+            kv_indices=layout.kv_indices,
         )
 
     def load_pretrained(self, lm: nn.Module, source: str) -> None:
@@ -401,16 +387,7 @@ class MCoreBackboneAdapter(BackboneAdapter):
         from megatron.bridge.models.hf_pretrained import PreTrainedCausalLM
         from megatron.bridge.models.hf_pretrained.state import StateDict
 
-        weights = StateDict(state)
-
-        class InMemoryCausalLM(PreTrainedCausalLM):
-            """Expose the DCP tensors through Bridge's dictionary-backed state."""
-
-            @property
-            def state(self) -> StateDict:
-                """Return the existing tensor references."""
-                return weights
-
-        source = InMemoryCausalLM()
+        source = PreTrainedCausalLM()
         source.config = lm.hf_config
+        source._state_dict_accessor = StateDict(state)
         AutoBridge(source).load_hf_weights([lm])

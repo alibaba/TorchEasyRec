@@ -12,6 +12,7 @@
 """Read HF or MCore backbone weights for checkpoint restore and HF export."""
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Optional, Set, Tuple
 
@@ -68,6 +69,12 @@ def _match_keys(
     return key_map
 
 
+def _layer_ids(keys: Iterable[str], prefix: str = "") -> Set[int]:
+    """Collect HF or MCore decoder layers under the selected backbone only."""
+    layer = re.compile(re.escape(prefix) + r"(?:model|decoder)\.layers\.(\d+)\.")
+    return {int(m[1]) for key in keys if (m := layer.match(key))}
+
+
 def detect_lm_backend(
     metadata: Dict[str, Any], hf_keys: Optional[Iterable[str]] = None
 ) -> Optional["GenRecModelConfig.LMBackend"]:
@@ -110,6 +117,14 @@ class LMCheckpointReader:
             raise RuntimeError(
                 f"Checkpoint [{self.path}] cannot map {len(target_shapes)} backbone "
                 "keys to one prefix. Refusing to write a partially-loaded HF model."
+            )
+        key, stored_key = next(iter(key_map.items()))
+        prefix = stored_key.removesuffix(key)
+        extra = _layer_ids(self.metadata, prefix) - _layer_ids(target_shapes)
+        if extra:
+            raise RuntimeError(
+                f"Checkpoint [{self.path}] has extra LM layers {sorted(extra)}. "
+                "Refusing to write a truncated model."
             )
         drifted = [
             (key, shape, tuple(self.metadata[key_map[key]].size))

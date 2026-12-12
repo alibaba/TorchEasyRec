@@ -22,7 +22,7 @@ from torchrec.optim.keyed import CombinedOptimizer, KeyedOptimizerWrapper
 
 from tzrec.optim.optimizer import TZRecOptimizer
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
-from tzrec.utils import lm_checkpoint_util
+from tzrec.utils import checkpoint_util, lm_checkpoint_util
 from tzrec.utils.lm_checkpoint_util import (
     CrossBackendLMRestorer,
     LMCheckpointReader,
@@ -39,10 +39,8 @@ class LMCheckpointUtilTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.test_dir, True)
         self.lm = create_tiny_causal_lm(64, tie_word_embeddings=True)
         self.model = nn.ModuleDict({"lm": self.lm})
-        self.model.cross_backend_restore_target = (
-            SimpleNamespace(backend=GenRecModelConfig.HUGGING_FACE),
-            self.lm,
-        )
+        self.adapter = SimpleNamespace(backend=GenRecModelConfig.HUGGING_FACE)
+        self.model.cross_backend_restore_target = self.adapter, self.lm
 
     def test_detect_dcp_lm_backend(self) -> None:
         hf = self.model.state_dict()
@@ -95,6 +93,22 @@ class LMCheckpointUtilTest(unittest.TestCase):
             read.assert_called_once_with("model")
             with self.assertRaisesRegex(ValueError, "LM key remapping"):
                 create(self.model, "model", "", False, {"lm.x": "old"})
+
+    def test_cross_backend_rejects_pending_gradients(self) -> None:
+        dense = KeyedOptimizerWrapper(
+            dict(self.model.named_parameters()), torch.optim.Adam
+        )
+        optimizer = TZRecOptimizer(dense, gradient_accumulation_steps=2)
+        next(self.lm.parameters()).sum().backward()
+        optimizer.step()
+        with mock.patch.object(checkpoint_util, "has_dynamicemb", False):
+            checkpoint_util.save_model(self.test_dir, self.model, optimizer)
+        self.adapter.backend = GenRecModelConfig.MEGATRON_CORE
+        with (
+            mock.patch.object(CrossBackendLMRestorer, "restore_lm"),
+            self.assertRaisesRegex(ValueError, "pending gradients"),
+        ):
+            checkpoint_util.restore_model(self.test_dir, self.model, optimizer)
 
     def test_reset_lm_optimizer_state_preserves_other_parameters(self) -> None:
         params = {

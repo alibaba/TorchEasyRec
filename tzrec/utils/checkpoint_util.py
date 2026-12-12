@@ -1030,8 +1030,9 @@ def restore_model(
     """Restore model state.
 
     Cross-backend GenRec conversion requires complete, shape-matched LM weights
-    even when error_on_missing_keys is False. Parameter remapping and partial
-    restore remain available for non-LM weights and same-backend checkpoints.
+    even when error_on_missing_keys is False. Restore optimizer state only at
+    an accumulation boundary when switching backends. Parameter remapping and
+    partial restore remain available for non-LM and same-backend weights.
 
     Args:
         checkpoint_dir (str): easyrec model checkpoint dir.
@@ -1125,6 +1126,13 @@ def restore_model(
                 else optimizer.state_dict()
             )
             load(state_dict, checkpoint_id=optim_ckpt_path, planner=planner)
+            if lm_restorer is not None and state_dict.get("accumulation", {}).get(
+                "position"
+            ):
+                raise ValueError(
+                    "Cannot switch LM backends with pending gradients. "
+                    "Use a checkpoint saved after a complete optimizer step."
+                )
             optimizer.load_state_dict(state_dict)
             if lm_restorer is not None:
                 lm_restorer.reset_lm_optimizer_state(optimizer)
