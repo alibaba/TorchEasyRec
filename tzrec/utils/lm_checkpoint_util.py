@@ -12,6 +12,7 @@
 """Read HF or MCore backbone weights for checkpoint restore and HF export."""
 
 import os
+from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Optional, Set, Tuple
 
 import torch
@@ -28,7 +29,8 @@ from transformers import PretrainedConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils.state_dict_util import strip_dmp_prefix
 
-_MCORE_KEY_ANCHORS: Tuple[str, ...] = (
+_HF_KEY_ANCHORS = ("model.embed_tokens.weight", "model.norm.weight")
+_MCORE_KEY_ANCHORS = (
     "embedding.word_embeddings.weight",
     "decoder.final_layernorm.weight",
 )
@@ -66,35 +68,38 @@ def _match_keys(
     return key_map
 
 
+def detect_lm_backend(
+    metadata: Dict[str, Any], hf_keys: Optional[Iterable[str]] = None
+) -> Optional["GenRecModelConfig.LMBackend"]:
+    """Identify a single HF or MCore backbone in the selected DCP keys."""
+    hf = _match_keys(metadata, _HF_KEY_ANCHORS) is not None
+    mcore = _match_keys(metadata, _MCORE_KEY_ANCHORS) is not None
+    if not hf and not mcore and hf_keys is not None:
+        hf = _match_keys(metadata, hf_keys) is not None
+    if hf == mcore:
+        return None
+    return GenRecModelConfig.HUGGING_FACE if hf else GenRecModelConfig.MEGATRON_CORE
+
+
 def is_mcore_checkpoint(ckpt_dir: str) -> bool:
-    """Return True when ``<ckpt_dir>/model`` carries Megatron-Core LM anchors."""
-    model_ckpt = os.path.join(ckpt_dir, "model")
-    if not os.path.exists(model_ckpt):
-        return False
-    return _match_keys(_read_metadata(model_ckpt), _MCORE_KEY_ANCHORS) is not None
+    """Check whether distributed export needs MCore process groups."""
+    path = os.path.join(ckpt_dir, "model")
+    return os.path.exists(path) and (
+        detect_lm_backend(_read_metadata(path)) == GenRecModelConfig.MEGATRON_CORE
+    )
 
 
-class LMCheckpoint:
-    """Reuse DCP metadata and an HF weight schema within one restore or export."""
+class LMCheckpointReader:
+    """Read LM tensors from one DCP directory, optionally scoped to a live LM."""
 
-    def __init__(self, path: str, config: PretrainedConfig) -> None:
-        from tzrec.modules.genrec.backbone.hf_backbone import hf_meta_skeleton
-
+    def __init__(self, path: str, lm_prefixes: Tuple[str, ...] = ()) -> None:
         self.path = path
-        self.config = config
         self.metadata = _read_metadata(path)
-        model = hf_meta_skeleton(config)
-        self.hf_shapes = {k: tuple(v.shape) for k, v in model.state_dict().items()}
-        self.tied_keys = (
-            set(getattr(model, "_tied_weights_keys", None) or ())
-            if config.tie_word_embeddings
-            else set()
-        )
-        self.backend: Optional["GenRecModelConfig.LMBackend"] = None
-        if _match_keys(self.metadata, set(self.hf_shapes) - self.tied_keys) is not None:
-            self.backend = GenRecModelConfig.HUGGING_FACE
-        elif _match_keys(self.metadata, _MCORE_KEY_ANCHORS) is not None:
-            self.backend = GenRecModelConfig.MEGATRON_CORE
+        if lm_prefixes:
+            self.metadata = {
+                k: v for k, v in self.metadata.items() if k.startswith(lm_prefixes)
+            }
+        self.backend = detect_lm_backend(self.metadata)
 
     def _load_state(
         self, target_shapes: Dict[str, Tuple[int, ...]]
@@ -120,21 +125,44 @@ class LMCheckpoint:
         state = _load_keys(self.path, set(key_map.values()))
         return {key: state[ck] for key, ck in key_map.items()}
 
-    def load_hf(self) -> Dict[str, torch.Tensor]:
-        """Return CPU HF weights, converting MCore tensors through Bridge if needed."""
+    def load_hf(
+        self, config: PretrainedConfig, *, drop_tied: bool = False
+    ) -> Dict[str, torch.Tensor]:
+        """Load complete HF weights on rank 0, omitting tied heads for export."""
+        from tzrec.modules.genrec.backbone.hf_backbone import hf_meta_skeleton
+
         if self.backend == GenRecModelConfig.MEGATRON_CORE:
             from tzrec.modules.genrec.backbone.mcore_backbone import (
                 export_hf_from_loader,
             )
 
-            return export_hf_from_loader(self.config, self._load_state)
-        # DenseEMA omits tied parameters; ordinary model checkpoints may store both.
-        shapes = {
-            k: v
-            for k, v in self.hf_shapes.items()
-            if k not in self.tied_keys or _match_keys(self.metadata, (k,)) is not None
-        }
-        return self._load_state(shapes)
+            state = export_hf_from_loader(config, self._load_state)
+            if not drop_tied or not config.tie_word_embeddings:
+                return state
+            tied = hf_meta_skeleton(config)._tied_weights_keys or ()
+        else:
+            model = hf_meta_skeleton(config)
+            tied = (
+                (model._tied_weights_keys or ()) if config.tie_word_embeddings else ()
+            )
+            shapes = {k: tuple(v.shape) for k, v in model.state_dict().items()}
+            # DenseEMA deduplicates tied parameters.
+            for key in tied:
+                if _match_keys(self.metadata, (key,)) is None:
+                    shapes.pop(key, None)
+            if (
+                self.backend is None
+                and detect_lm_backend(self.metadata, shapes) is None
+            ):
+                raise RuntimeError(
+                    f"Unknown LM backend in [{self.path}]. "
+                    "Refusing to write HF weights."
+                )
+            state = self._load_state(shapes)
+        if drop_tied:
+            for key in tied:
+                state.pop(key, None)
+        return state
 
 
 def _find_restore_target(
@@ -144,25 +172,10 @@ def _find_restore_target(
     for name, mod in model.named_modules():
         target = getattr(mod, "cross_backend_restore_target", None)
         if target is not None:
-            ops, lm = target
+            adapter, lm = target
             lm_name = f"{name}.lm" if name else "lm"
-            return ops, lm, (f"{lm_name}.", f"{strip_dmp_prefix(lm_name)}.")
+            return adapter, lm, (f"{lm_name}.", f"{strip_dmp_prefix(lm_name)}.")
     return None
-
-
-def _is_cross_backend(
-    live_backend: "GenRecModelConfig.LMBackend",
-    ckpt_keys: Set[str],
-    lm_prefixes: Tuple[str, ...],
-) -> bool:
-    """Detect HF <-> MCore mismatch from DCP metadata keys alone."""
-    if not any(k.startswith(lm_prefixes) for k in ckpt_keys):
-        return False
-    ckpt_is_mcore = any(
-        all(f"{prefix}{anchor}" in ckpt_keys for anchor in _MCORE_KEY_ANCHORS)
-        for prefix in lm_prefixes
-    )
-    return ckpt_is_mcore != (live_backend == GenRecModelConfig.MEGATRON_CORE)
 
 
 def _reset_lm_optimizer_state(
@@ -179,47 +192,48 @@ def _reset_lm_optimizer_state(
             optimizer.state.pop(param, None)
 
 
-class CrossBackendLMRestore:
-    """Plan object active only when checkpoint and live LM backends differ."""
+@dataclass
+class CrossBackendLMRestorer:
+    """Convert the LM while leaving other parameters to PartialLoadPlanner."""
 
-    def __init__(
-        self,
-        ops: Any,
-        lm: nn.Module,
-        lm_prefixes: Tuple[str, ...],
-        checkpoint: LMCheckpoint,
-    ) -> None:
-        self._ops = ops
-        self._lm = lm
-        self._lm_prefixes = lm_prefixes
-        self._checkpoint = checkpoint
+    _adapter: Any
+    _lm: nn.Module
+    _lm_prefixes: Tuple[str, ...]
+    _checkpoint: LMCheckpointReader
 
     @classmethod
-    def plan(
+    def create_if_needed(
         cls,
         model: nn.Module,
         model_ckpt: str,
         dense_ema_ckpt: str,
         use_dense_ema: bool,
-    ) -> Optional["CrossBackendLMRestore"]:
-        """Return a restore plan when checkpoint and live LM backends differ."""
+        ckpt_param_map: Dict[str, str],
+    ) -> Optional["CrossBackendLMRestorer"]:
+        """Use normal DCP restore for same-backend and non-LM checkpoints."""
         found = _find_restore_target(model)
         if found is None:
             return None
-        ops, lm, lm_prefixes = found
-        if not _is_cross_backend(
-            ops.backend, set(_read_metadata(model_ckpt)), lm_prefixes
-        ):
+        adapter, lm, prefixes = found
+        reader = LMCheckpointReader(model_ckpt, prefixes)
+        if not reader.metadata or reader.backend == adapter.backend:
             return None
-        lm_path = (
-            dense_ema_ckpt
-            if (use_dense_ema and os.path.exists(dense_ema_ckpt))
-            else model_ckpt
-        )
-        return cls(ops, lm, lm_prefixes, LMCheckpoint(lm_path, ops.hf_config(lm)))
+        if reader.backend is None:
+            # A partial same-backend checkpoint may lack the identifying keys.
+            live_keys = {prefix + k for k in lm.state_dict() for prefix in prefixes}
+            if reader.metadata.keys() <= {ckpt_param_map.get(k, k) for k in live_keys}:
+                return None
+            raise RuntimeError(f"Unknown LM backend in [{model_ckpt}].")
+        if any(key.startswith(prefixes) for key in ckpt_param_map):
+            raise ValueError(
+                "Cross-backend LM conversion does not support LM key remapping."
+            )
+        if use_dense_ema and os.path.exists(dense_ema_ckpt):
+            reader = LMCheckpointReader(dense_ema_ckpt, prefixes)
+        return cls(adapter, lm, prefixes, reader)
 
-    def exclude(self, state: Dict[str, Any]) -> Dict[str, Any]:
-        """Filter LM keys out of a state dict handled by normal DCP loading."""
+    def exclude_lm_state(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Leave only non-LM keys for the ordinary DCP planner."""
         return {k: v for k, v in state.items() if not k.startswith(self._lm_prefixes)}
 
     def describe(self) -> str:
@@ -229,10 +243,10 @@ class CrossBackendLMRestore:
             if self._checkpoint.backend is not None
             else "UNKNOWN"
         )
-        live_name = GenRecModelConfig.LMBackend.Name(self._ops.backend)
+        live_name = GenRecModelConfig.LMBackend.Name(self._adapter.backend)
         return f"checkpoint={ckpt_name}, current={live_name}"
 
-    def load_lm(self) -> None:
+    def restore_lm(self) -> None:
         """Convert LM weights on rank 0 via Megatron-Bridge and broadcast."""
         from tzrec.modules.genrec.backbone import mcore_backbone
 
@@ -241,13 +255,13 @@ class CrossBackendLMRestore:
             mcore_backbone.ensure_single_rank_mpu()
 
         if not dist.is_initialized() or dist.get_rank() == 0:
-            hf_state = self._checkpoint.load_hf()
-            self._ops.load_hf_state(self._lm, hf_state)
+            hf_state = self._checkpoint.load_hf(self._adapter.hf_config(self._lm))
+            self._adapter.load_hf_state(self._lm, hf_state)
 
         if dist.is_initialized() and dist.get_world_size() > 1:
             for tensor in (*self._lm.parameters(), *self._lm.buffers()):
                 dist.broadcast(tensor.data, src=0)
 
-    def reset_optimizer(self, optimizer: optim.Optimizer) -> None:
+    def reset_lm_optimizer_state(self, optimizer: optim.Optimizer) -> None:
         """Reset optimizer states for LM parameters while keeping sparse/projection."""
         _reset_lm_optimizer_state(optimizer, set(self._lm.parameters()))

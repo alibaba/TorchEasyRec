@@ -260,7 +260,7 @@ class GenRecIntegrationTest(unittest.TestCase):
             self.assertTrue(
                 utils.test_predict_checkpoint(
                     trained,
-                    os.path.join(predict_input_dir, "*.parquet"),
+                    os.path.join(predict_input_dir, r"\*.parquet"),
                     predict_dir,
                     "answer",
                     "generated_sids",

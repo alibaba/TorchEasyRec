@@ -431,7 +431,12 @@ class BaseGenRecModelTest(unittest.TestCase):
 
         mcore_ckpt = os.path.join(self.test_dir, "mcore_ckpt")
         hf_ckpt = os.path.join(self.test_dir, "hf_ckpt")
-        with mock.patch("tzrec.utils.checkpoint_util.has_dynamicemb", False):
+        with (
+            mock.patch("tzrec.utils.checkpoint_util.has_dynamicemb", False),
+            mock.patch(
+                "tzrec.utils.checkpoint_util._DEFAULT_DCP_MAX_CHUNK_BYTES", 1024
+            ),
+        ):
             save_model(mcore_ckpt, mcore_wrapped, mcore_opt, dense_ema=mcore_ema)
 
             # 1. MCore DCP -> HF (with stale peek_batch optimizer state & EMA).

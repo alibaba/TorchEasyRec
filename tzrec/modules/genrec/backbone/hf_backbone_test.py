@@ -15,29 +15,29 @@ from unittest import mock
 
 import torch
 
-from tzrec.modules.genrec.backbone import create_backbone_ops
+from tzrec.modules.genrec.backbone import create_backbone_adapter
 from tzrec.modules.genrec.backbone.hf_backbone import (
-    HFPaddedBackboneOps,
-    HFVarlenBackboneOps,
+    HFPaddedBackboneAdapter,
+    HFVarlenBackboneAdapter,
     _padded_sdpa_attention,
 )
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 
 
-class HFBackboneOpsTest(unittest.TestCase):
-    """CPU unit tests for HF BackboneOps selection and guards."""
+class HFBackboneAdapterTest(unittest.TestCase):
+    """CPU unit tests for HF BackboneAdapter selection and guards."""
 
     def test_factory_selects_varlen_or_padded_and_rejects_fa3(self) -> None:
         self.assertIsInstance(
-            create_backbone_ops(GenRecModelConfig(attn_kernel="flash_attention_2")),
-            HFVarlenBackboneOps,
+            create_backbone_adapter(GenRecModelConfig(attn_kernel="flash_attention_2")),
+            HFVarlenBackboneAdapter,
         )
         self.assertIsInstance(
-            create_backbone_ops(GenRecModelConfig(attn_kernel="sdpa")),
-            HFPaddedBackboneOps,
+            create_backbone_adapter(GenRecModelConfig(attn_kernel="sdpa")),
+            HFPaddedBackboneAdapter,
         )
         with self.assertRaisesRegex(ValueError, "flash_attention_3"):
-            create_backbone_ops(GenRecModelConfig(attn_kernel="flash_attention_3"))
+            create_backbone_adapter(GenRecModelConfig(attn_kernel="flash_attention_3"))
 
     def test_padded_sdpa_attention_disables_cudnn(self) -> None:
         with mock.patch(
@@ -47,11 +47,11 @@ class HFBackboneOpsTest(unittest.TestCase):
             self.assertFalse(_padded_sdpa_attention())
 
     def test_varlen_shared_prefix_rejects_sliding_window_and_softcap(self) -> None:
-        ops = HFVarlenBackboneOps(torch.float32)
+        adapter = HFVarlenBackboneAdapter(torch.float32, "flash_attention_2")
         for attr, val in (("use_sliding_window", True), ("attn_logit_softcapping", 30)):
             lm = SimpleNamespace(config=SimpleNamespace(**{attr: val}))
             with self.assertRaisesRegex(ValueError, "sliding-window"):
-                ops.shared_prefix_logits(lm, torch.zeros(1, 4), mock.Mock())
+                adapter.shared_prefix_logits(lm, torch.zeros(1, 4), mock.Mock())
 
 
 if __name__ == "__main__":

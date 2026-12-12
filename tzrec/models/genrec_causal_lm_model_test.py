@@ -23,7 +23,7 @@ from tzrec.models.genrec_causal_lm_model import (
     GenRecCausalLMModel,
     generate_codes,
 )
-from tzrec.modules.genrec.backbone.hf_backbone import HFVarlenBackboneOps
+from tzrec.modules.genrec.backbone.hf_backbone import HFVarlenBackboneAdapter
 from tzrec.modules.genrec.shared_prefix_attention import build_shared_prefix_layout
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
@@ -81,7 +81,9 @@ def _stub_model(lm: Optional[nn.Module] = None) -> GenRecCausalLMModel:
     model = GenRecCausalLMModel.__new__(GenRecCausalLMModel)
     nn.Module.__init__(model)
     model.lm = _CapturingLM() if lm is None else lm
-    model._backbone = HFVarlenBackboneOps(torch.float32)
+    model._backbone_adapter = HFVarlenBackboneAdapter(
+        torch.float32, "flash_attention_2"
+    )
     return model
 
 

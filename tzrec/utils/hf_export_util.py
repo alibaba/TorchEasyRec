@@ -23,7 +23,7 @@ from transformers import GenerationConfig, PretrainedConfig
 from tzrec.prompt.compile import save_tokenizer_dir
 from tzrec.prompt.types import CompiledPrompt, ResolvedSidSpace
 from tzrec.utils.filesystem_util import url_to_fs
-from tzrec.utils.lm_checkpoint_util import LMCheckpoint
+from tzrec.utils.lm_checkpoint_util import LMCheckpointReader
 
 SERVING_ARCH = "GenRecForCausalLM"
 SERVING_MODEL_TYPE = "genrec"
@@ -32,7 +32,7 @@ SERVING_MODEL_TYPE = "genrec"
 def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
     """Write the LM backbone of a DCP checkpoint as ``model.safetensors``.
 
-    Delegates key/shape validation and MCore->HF conversion to ``LMCheckpoint``.
+    Delegates key/shape validation and MCore->HF conversion to ``LMCheckpointReader``.
     No config is written: the caller composes the one ``config.json`` the export
     carries.
 
@@ -45,11 +45,7 @@ def dcp_to_hf(ckpt_dir: str, out_dir: str, config: PretrainedConfig) -> None:
     if not os.path.exists(model_ckpt_path):
         raise RuntimeError(f"dcp_to_hf: model DCP dir [{model_ckpt_path}] not exists.")
 
-    checkpoint = LMCheckpoint(model_ckpt_path, config)
-    mapped = checkpoint.load_hf()
-
-    # from_pretrained re-ties them.
-    mapped = {k: v for k, v in mapped.items() if k not in checkpoint.tied_keys}
+    mapped = LMCheckpointReader(model_ckpt_path).load_hf(config, drop_tied=True)
     mapped = {k: v.contiguous() for k, v in mapped.items()}  # save_file rejects views
     os.makedirs(out_dir, exist_ok=True)
     save_file(mapped, os.path.join(out_dir, "model.safetensors"))

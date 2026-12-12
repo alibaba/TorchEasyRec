@@ -26,7 +26,7 @@ from transformers import (
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
 from tzrec.modules.genrec import shared_prefix_attention
-from tzrec.modules.genrec.backbone.base_backbone import BackboneOps
+from tzrec.modules.genrec.backbone.base_backbone import BackboneAdapter
 from tzrec.modules.genrec.shared_prefix_attention import (
     SharedPrefixLayout,
     packed_position_ids,
@@ -35,7 +35,7 @@ from tzrec.modules.genrec.shared_prefix_attention import (
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils.logging_util import logger
 
-SHARED_PREFIX_ATTENTION = "genrec_shared_prefix_fa2"
+SHARED_PREFIX_ATTENTION = "genrec_shared_prefix_varlen"
 PADDED_SDPA_ATTENTION = "genrec_padded_sdpa"
 
 
@@ -49,9 +49,10 @@ def _hf_shared_prefix_attention(
     dropout: float = 0.0,
     *,
     multi_target_layout: SharedPrefixLayout,
+    attn_kernel: str,
     **kwargs: Any,
 ) -> Tuple[torch.Tensor, None]:
-    """Run one FA2 varlen call over shared-prefix and target segments for HF."""
+    """Run one varlen call over shared-prefix and target segments for HF."""
     del module, attention_mask, kwargs
     layout = multi_target_layout
     output = shared_prefix_flash_attention(
@@ -65,6 +66,7 @@ def _hf_shared_prefix_attention(
         kv_indices=layout.kv_indices,
         dropout_p=dropout,
         softmax_scale=scaling,
+        attn_kernel=attn_kernel,
     )
     return output.unsqueeze(0), None
 
@@ -89,7 +91,7 @@ def hf_meta_skeleton(config: PretrainedConfig) -> Any:
         return AutoModelForCausalLM.from_config(config)
 
 
-class HFBackboneOps(BackboneOps):
+class HFBackboneAdapter(BackboneAdapter):
     """Shared lifecycle implementation for HuggingFace causal LMs."""
 
     backend = GenRecModelConfig.HUGGING_FACE
@@ -171,7 +173,7 @@ class HFBackboneOps(BackboneOps):
         inputs_embeds: torch.Tensor,
         position_ids: torch.Tensor,
         attention_mask: Optional[torch.Tensor],
-        layout: SharedPrefixLayout,
+        **kwargs: Any,
     ) -> torch.Tensor:
         previous_attention = lm.config._attn_implementation
         lm.set_attn_implementation(attention)
@@ -181,17 +183,14 @@ class HFBackboneOps(BackboneOps):
                 attention_mask={"full_attention": attention_mask},
                 position_ids=position_ids,
                 use_cache=False,
-                multi_target_layout=layout,
+                **kwargs,
             ).last_hidden_state
         finally:
             lm.set_attn_implementation(previous_attention)
 
 
-class HFVarlenBackboneOps(HFBackboneOps):
-    """Packed FlashAttention-2 strategy for HuggingFace backbones."""
-
-    def __init__(self, param_dtype: torch.dtype) -> None:
-        super().__init__(param_dtype, "flash_attention_2")
+class HFVarlenBackboneAdapter(HFBackboneAdapter):
+    """Packed variable-length attention for HuggingFace backbones."""
 
     def causal_logits(
         self,
@@ -201,7 +200,7 @@ class HFVarlenBackboneOps(HFBackboneOps):
         max_seqlen: int,
         keep: torch.Tensor,
     ) -> torch.Tensor:
-        """Run native HF packed FA2 forward and score ``keep`` positions."""
+        """Run native HF packed forward and score ``keep`` positions."""
         position_ids = packed_position_ids(cu_seqlens, embeds.shape[0]).unsqueeze(0)
         flash_cu = cu_seqlens.to(torch.int32)
         outputs = lm(
@@ -223,12 +222,12 @@ class HFVarlenBackboneOps(HFBackboneOps):
         embeds: torch.Tensor,
         layout: SharedPrefixLayout,
     ) -> torch.Tensor:
-        """Run packed FA2 shared-prefix forward and score target positions."""
+        """Run packed shared-prefix forward and score target positions."""
         if getattr(lm.config, "use_sliding_window", False) or getattr(
             lm.config, "attn_logit_softcapping", None
         ):
             raise ValueError(
-                "HF flash_attention_2 shared-prefix multi-target does not support "
+                f"HF {self._attn_kernel} shared-prefix multi-target does not support "
                 "sliding-window attention or attn_logit_softcapping."
             )
         hidden = self._forward_base_with_attention(
@@ -237,12 +236,13 @@ class HFVarlenBackboneOps(HFBackboneOps):
             inputs_embeds=embeds.unsqueeze(0),
             position_ids=layout.position_ids.unsqueeze(0),
             attention_mask=None,
-            layout=layout,
+            multi_target_layout=layout,
+            attn_kernel=self._attn_kernel,
         )[0]
         return lm.get_output_embeddings()(hidden[layout.score_indices.flatten()])
 
 
-class HFPaddedBackboneOps(HFBackboneOps):
+class HFPaddedBackboneAdapter(HFBackboneAdapter):
     """Left-padded SDPA / eager strategy for HuggingFace backbones."""
 
     def causal_logits(
@@ -292,6 +292,5 @@ class HFPaddedBackboneOps(HFBackboneOps):
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             attention_mask=attention_mask,
-            layout=layout,
         )[token_mask]
         return lm.get_output_embeddings()(hidden[layout.score_indices.flatten()])

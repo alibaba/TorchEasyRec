@@ -21,7 +21,7 @@ from transformers import AutoModelForCausalLM
 
 from tzrec.modules.genrec.backbone import mcore_backbone
 from tzrec.modules.genrec.backbone.mcore_backbone import (
-    MCoreBackboneOps,
+    MCoreBackboneAdapter,
     _build_hf_rotary_embedding,
     packed_rotary_angles,
 )
@@ -58,8 +58,8 @@ class MCoreBackboneCpuTest(unittest.TestCase):
         lm = create_tiny_causal_lm(64)
         config = lm.config
         config.max_position_embeddings = 4
-        config.rope_parameters = {
-            **config.rope_parameters,
+        config.rope_scaling = {
+            **(config.rope_scaling or {}),
             "rope_type": "yarn",
             "factor": 4.0,
             "original_max_position_embeddings": 4,
@@ -144,11 +144,11 @@ class MCoreBackboneGpuTest(unittest.TestCase):
         source = os.path.join(self.test_dir, "hf_weights")
         create_tiny_causal_lm(64, model_type="qwen3").save_pretrained(source)
 
-        ops = MCoreBackboneOps(torch.float32, attn_kernel="flash_attention_2")
-        backbone = ops.build(source, target_vocab_size=80)
+        adapter = MCoreBackboneAdapter(torch.float32, attn_kernel="flash_attention_2")
+        backbone = adapter.build(source, target_vocab_size=80)
         self.assertIsInstance(backbone.config, TransformerConfig)
-        self.assertEqual(ops.hf_config(backbone).vocab_size, 80)
-        ops.load_pretrained(backbone, source)
+        self.assertEqual(adapter.hf_config(backbone).vocab_size, 80)
+        adapter.load_pretrained(backbone, source)
         backbone = backbone.cuda().train()
 
         device = torch.device("cuda")
@@ -157,8 +157,8 @@ class MCoreBackboneGpuTest(unittest.TestCase):
         keep = torch.arange(ids.numel(), device=device)
 
         def _forward(model: nn.Module) -> torch.Tensor:
-            return ops.causal_logits(
-                model, ops.input_embeddings(model)(ids), cu, 5, keep
+            return adapter.causal_logits(
+                model, adapter.input_embeddings(model)(ids), cu, 5, keep
             )
 
         opt = torch.optim.Adam(backbone.parameters(), lr=1e-3)
@@ -177,7 +177,7 @@ class MCoreBackboneGpuTest(unittest.TestCase):
         )
 
         export_dir = os.path.join(self.test_dir, "hf_export")
-        ops.hf_config(backbone).save_pretrained(export_dir)
+        adapter.hf_config(backbone).save_pretrained(export_dir)
         save_file(
             {k: v.contiguous() for k, v in exported.items()},
             os.path.join(export_dir, "model.safetensors"),
@@ -193,8 +193,8 @@ class MCoreBackboneGpuTest(unittest.TestCase):
         self.assertFalse(loading_info["unexpected_keys"])
         torch.testing.assert_close(hf_model.state_dict(), exported, atol=0, rtol=0)
 
-        restored = ops.build(source, target_vocab_size=80)
-        ops.load_hf_state(restored, exported)
+        restored = adapter.build(source, target_vocab_size=80)
+        adapter.load_hf_state(restored, exported)
         restored = restored.cuda().eval()
         backbone.eval()
         for key, param in backbone.named_parameters():

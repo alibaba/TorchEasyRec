@@ -1482,13 +1482,6 @@ def export(
             use_distributed_embedding=use_dist_emb,
             input_tile=model_input_tile,
         )
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            from tzrec.utils.lm_checkpoint_util import is_mcore_checkpoint
-
-            if is_mcore_checkpoint(checkpoint_path):
-                from tzrec.modules.genrec.backbone import mcore_backbone
-
-                mcore_backbone.ensure_single_rank_mpu()
         if is_rank_zero:
             export_hf_assets(
                 checkpoint_path,
@@ -1497,6 +1490,14 @@ def export(
                 backbone_config,
                 generation_config,
             )
+        elif dist.is_initialized() and dist.get_world_size() > 1:
+            # Join the groups that rank 0 initializes while exporting MCore weights.
+            from tzrec.utils.lm_checkpoint_util import is_mcore_checkpoint
+
+            if is_mcore_checkpoint(checkpoint_path):
+                from tzrec.modules.genrec.backbone import mcore_backbone
+
+                mcore_backbone.ensure_single_rank_mpu()
     else:
         export_model(
             ori_pipeline_config,

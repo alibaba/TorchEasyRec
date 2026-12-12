@@ -13,19 +13,16 @@
 
 import copy
 import functools
-import os
-import tempfile
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple, Union, cast
 
 import torch
-from safetensors.torch import save_file
 from torch import distributed as dist
 from torch import nn
 from transformers import AutoConfig, PretrainedConfig
 from transformers.modeling_rope_utils import dynamic_rope_update
 
-from tzrec.modules.genrec.backbone.base_backbone import BackboneOps
+from tzrec.modules.genrec.backbone.base_backbone import BackboneAdapter
 from tzrec.modules.genrec.backbone.hf_backbone import hf_meta_skeleton
 from tzrec.modules.genrec.shared_prefix_attention import (
     SharedPrefixLayout,
@@ -259,7 +256,7 @@ def export_hf_from_loader(
     return export_hf_weights(model)
 
 
-class MCoreBackboneOps(BackboneOps):
+class MCoreBackboneAdapter(BackboneAdapter):
     """Megatron-Core packed varlen strategy."""
 
     backend = GenRecModelConfig.MEGATRON_CORE
@@ -399,13 +396,21 @@ class MCoreBackboneOps(BackboneOps):
                 dst.copy_(resized.to(device=dst.device, dtype=dst.dtype))
 
     def load_hf_state(self, lm: nn.Module, state: Dict[str, torch.Tensor]) -> None:
-        """Load an in-memory CPU HF state dict into ``lm`` via Megatron-Bridge.
+        """Pass validated CPU tensors directly to Megatron-Bridge."""
+        from megatron.bridge import AutoBridge
+        from megatron.bridge.models.hf_pretrained import PreTrainedCausalLM
+        from megatron.bridge.models.hf_pretrained.state import StateDict
 
-        Megatron-Bridge reads HF weights from a directory path, so this stages one
-        temporary safetensors file on rank 0 (costing ~1x model size in ``/tmp``).
-        """
-        with tempfile.TemporaryDirectory(prefix="tzrec_hf_state_") as tmp_dir:
-            lm.hf_config.save_pretrained(tmp_dir)
-            contiguous = {k: v.detach().cpu().contiguous() for k, v in state.items()}
-            save_file(contiguous, os.path.join(tmp_dir, "model.safetensors"))
-            self.load_pretrained(lm, tmp_dir)
+        weights = StateDict(state)
+
+        class InMemoryCausalLM(PreTrainedCausalLM):
+            """Expose the DCP tensors through Bridge's dictionary-backed state."""
+
+            @property
+            def state(self) -> StateDict:
+                """Return the existing tensor references."""
+                return weights
+
+        source = InMemoryCausalLM()
+        source.config = lm.hf_config
+        AutoBridge(source).load_hf_weights([lm])

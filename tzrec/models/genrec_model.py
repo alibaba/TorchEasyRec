@@ -29,8 +29,8 @@ from tzrec.datasets.utils import Batch
 from tzrec.features.feature import BaseFeature
 from tzrec.models.model import BaseModel
 from tzrec.modules.embedding import EmbeddingGroup
-from tzrec.modules.genrec.backbone import create_backbone_ops
-from tzrec.modules.genrec.backbone.base_backbone import BackboneOps
+from tzrec.modules.genrec.backbone import create_backbone_adapter
+from tzrec.modules.genrec.backbone.base_backbone import BackboneAdapter
 from tzrec.modules.prompt_projection import PromptProjection
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
@@ -102,8 +102,8 @@ class BaseGenRecModel(BaseModel):
         self._prompt = compiled_prompt
         cfg = self._model_config
 
-        self._backbone: BackboneOps = create_backbone_ops(cfg.common)
-        self.lm: nn.Module = self._backbone.build(
+        self._backbone_adapter: BackboneAdapter = create_backbone_adapter(cfg.common)
+        self.lm: nn.Module = self._backbone_adapter.build(
             cfg.hf_model_name_or_path, self._prompt.sid_space.target_vocab_size
         )
         self.init_input()
@@ -145,12 +145,12 @@ class BaseGenRecModel(BaseModel):
     @property
     def hf_config(self) -> PretrainedConfig:
         """Return the HF configuration used for weight conversion and export."""
-        return self._backbone.hf_config(self.lm)
+        return self._backbone_adapter.hf_config(self.lm)
 
     @property
-    def cross_backend_restore_target(self) -> Tuple[BackboneOps, nn.Module]:
-        """Expose ``(backbone_ops, lm)`` for duck-typed cross-backend restore."""
-        return self._backbone, self.lm
+    def cross_backend_restore_target(self) -> Tuple[BackboneAdapter, nn.Module]:
+        """Expose ``(backbone_adapter, lm)`` for duck-typed cross-backend restore."""
+        return self._backbone_adapter, self.lm
 
     def build_input(self, batch: Batch) -> torch.Tensor:
         """Build packed LM input embeddings and fill projected positions.
@@ -162,7 +162,7 @@ class BaseGenRecModel(BaseModel):
             ``(total_tokens, hidden_size)``.
         """
         ids = batch.additional_infos[INPUT_IDS]
-        embeds = self._backbone.input_embeddings(self.lm)(ids)
+        embeds = self._backbone_adapter.input_embeddings(self.lm)(ids)
         if not self._prompt.prompt_plan.projected_slots:
             return embeds
         projected = project_slots(
@@ -228,7 +228,7 @@ class BaseGenRecModel(BaseModel):
 
     def init_from_pretrained(self) -> None:
         """Load HF weights once, on a cold start only."""
-        self._backbone.load_pretrained(
+        self._backbone_adapter.load_pretrained(
             self.lm, self._model_config.hf_model_name_or_path
         )
 

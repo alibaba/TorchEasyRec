@@ -1029,6 +1029,10 @@ def restore_model(
 ) -> None:
     """Restore model state.
 
+    Cross-backend GenRec conversion requires complete, shape-matched LM weights
+    even when error_on_missing_keys is False. Parameter remapping and partial
+    restore remain available for non-LM weights and same-backend checkpoints.
+
     Args:
         checkpoint_dir (str): easyrec model checkpoint dir.
         model (nn.Module): a EasyRec model.
@@ -1044,7 +1048,7 @@ def restore_model(
             immediately before a logical DynamicEmb import; a dense-only
             restore or an absent dynamic checkpoint never calls it.
     """
-    from tzrec.utils.lm_checkpoint_util import CrossBackendLMRestore
+    from tzrec.utils.lm_checkpoint_util import CrossBackendLMRestorer
 
     is_local_rank_zero = int(os.environ.get("LOCAL_RANK", 0)) == 0
     if is_local_rank_zero:
@@ -1067,7 +1071,7 @@ def restore_model(
         with open(meta_path, "r") as f:
             meta = json.load(f)
 
-    lm_restore: Optional[CrossBackendLMRestore] = None
+    lm_restorer: Optional[CrossBackendLMRestorer] = None
     planner = PartialLoadPlanner(
         ckpt_param_map_path=ckpt_param_map_path,
         skip_output_segments_tensor=needs_mch_redistribution,
@@ -1075,14 +1079,18 @@ def restore_model(
     if not meta.get("load_model", True):
         pass
     elif os.path.exists(model_ckpt_path):
-        lm_restore = CrossBackendLMRestore.plan(
-            model, model_ckpt_path, dense_ema_ckpt_path, use_dense_ema
+        lm_restorer = CrossBackendLMRestorer.create_if_needed(
+            model,
+            model_ckpt_path,
+            dense_ema_ckpt_path,
+            use_dense_ema,
+            planner.ckpt_param_map,
         )
         if is_local_rank_zero:
             logger.info(f"Restoring model state from {model_ckpt_path}...")
         state_dict = model.state_dict()
-        if lm_restore is not None:
-            state_dict = lm_restore.exclude(state_dict)
+        if lm_restorer is not None:
+            state_dict = lm_restorer.exclude_lm_state(state_dict)
         load(
             state_dict,
             checkpoint_id=model_ckpt_path,
@@ -1096,9 +1104,9 @@ def restore_model(
             )
         if needs_mch_redistribution:
             _redistribute_mch_state(model)
-        model.load_state_dict(state_dict, strict=lm_restore is None)
-        if lm_restore is not None:
-            lm_restore.load_lm()
+        model.load_state_dict(state_dict, strict=lm_restorer is None)
+        if lm_restorer is not None:
+            lm_restorer.restore_lm()
     else:
         raise RuntimeError(f"model_ckpt_path[{model_ckpt_path}] not exists.")
 
@@ -1118,11 +1126,11 @@ def restore_model(
             )
             load(state_dict, checkpoint_id=optim_ckpt_path, planner=planner)
             optimizer.load_state_dict(state_dict)
-            if lm_restore is not None:
-                lm_restore.reset_optimizer(optimizer)
+            if lm_restorer is not None:
+                lm_restorer.reset_lm_optimizer_state(optimizer)
                 if is_local_rank_zero:
                     logger.warning(
-                        f"Cross-backend GenRec restore ({lm_restore.describe()}) "
+                        f"Cross-backend GenRec restore ({lm_restorer.describe()}) "
                         "preserved all model weights and sparse/projection optimizer "
                         "states; LM optimizer states were reset."
                     )
@@ -1133,10 +1141,10 @@ def restore_model(
     planner.warn_on_missing_keys = False
     if dense_ema is not None:
         dense_ema.reset()
-        if lm_restore is not None:
+        if lm_restorer is not None:
             if is_local_rank_zero:
                 logger.warning(
-                    f"Cross-backend GenRec restore ({lm_restore.describe()}) reset "
+                    f"Cross-backend GenRec restore ({lm_restorer.describe()}) reset "
                     "Dense EMA from restored parameters; EMA will restart from the "
                     "next optimizer step."
                 )
@@ -1157,9 +1165,9 @@ def restore_model(
     if use_dense_ema:
         if os.path.exists(dense_ema_ckpt_path):
             state_dict = dict(model.named_parameters())
-            if lm_restore is not None:
+            if lm_restorer is not None:
                 # LM EMA weights were already loaded directly from dense_ema/.
-                state_dict = lm_restore.exclude(state_dict)
+                state_dict = lm_restorer.exclude_lm_state(state_dict)
             load(
                 state_dict,
                 checkpoint_id=dense_ema_ckpt_path,

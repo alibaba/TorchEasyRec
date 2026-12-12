@@ -23,96 +23,78 @@ from torchrec.optim.keyed import CombinedOptimizer, KeyedOptimizerWrapper
 from tzrec.optim.optimizer import TZRecOptimizer
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils import lm_checkpoint_util
-from tzrec.utils.lm_checkpoint_util import CrossBackendLMRestore, LMCheckpoint
+from tzrec.utils.lm_checkpoint_util import (
+    CrossBackendLMRestorer,
+    LMCheckpointReader,
+    detect_lm_backend,
+)
 from tzrec.utils.test_util import create_tiny_causal_lm, make_test_dir
 
 
 class LMCheckpointUtilTest(unittest.TestCase):
-    """CPU unit tests for LMCheckpoint and CrossBackendLMRestore planning."""
+    """LM checkpoint detection, conversion and optimizer handling."""
 
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, self.test_dir, True)
         self.lm = create_tiny_causal_lm(64, tie_word_embeddings=True)
+        self.model = nn.ModuleDict({"lm": self.lm})
+        self.model.cross_backend_restore_target = (
+            SimpleNamespace(backend=GenRecModelConfig.HUGGING_FACE),
+            self.lm,
+        )
 
     def test_detect_dcp_lm_backend(self) -> None:
-        hf_keys = {"model.lm." + k for k in self.lm.state_dict()}
-        cases = [
-            (hf_keys, GenRecModelConfig.HUGGING_FACE),
-            # DenseEMA omits tied lm_head.weight.
-            (hf_keys - {"model.lm.lm_head.weight"}, GenRecModelConfig.HUGGING_FACE),
-            (
-                {
-                    "model.lm.embedding.word_embeddings.weight",
-                    "model.lm.decoder.final_layernorm.weight",
-                    "model.embedding_group.table.weight",
-                },
-                GenRecModelConfig.MEGATRON_CORE,
-            ),
-            ({"model.embedding_group.table.weight"}, None),
-            (
-                {
-                    "model.lm.embedding.word_embeddings.weight",
-                    "other.lm.decoder.final_layernorm.weight",
-                },
-                None,
-            ),
-        ]
-        with mock.patch.object(lm_checkpoint_util, "_storage_setup") as storage_setup:
-            metadata = storage_setup.return_value.read_metadata.return_value
-            for keys, expected in cases:
-                with self.subTest(keys=keys):
-                    metadata.state_dict_metadata = dict.fromkeys(keys)
-                    self.assertEqual(
-                        LMCheckpoint("unused", self.lm.config).backend, expected
-                    )
+        hf = self.model.state_dict()
+        mcore = {
+            "lm.embedding.word_embeddings.weight": None,
+            "lm.decoder.final_layernorm.weight": None,
+        }
+        self.assertEqual(detect_lm_backend(hf), GenRecModelConfig.HUGGING_FACE)
+        self.assertEqual(detect_lm_backend(mcore), GenRecModelConfig.MEGATRON_CORE)
+        self.assertIsNone(detect_lm_backend({**hf, **mcore}))
+        self.assertIsNone(detect_lm_backend({"other.weight": None}))
 
     def test_load_hf_handles_dense_ema_without_tied_head(self) -> None:
         wrapped = nn.ModuleDict({"model": nn.ModuleDict({"lm": self.lm})})
         ema_dir = os.path.join(self.test_dir, "dense_ema")
         # named_parameters() deduplicates tied lm_head.weight just like DenseEMA.
         save(dict(wrapped.named_parameters()), checkpoint_id=ema_dir)
-        loaded = LMCheckpoint(ema_dir, self.lm.config).load_hf()
+        loaded = LMCheckpointReader(ema_dir).load_hf(self.lm.config)
         self.assertNotIn("lm_head.weight", loaded)
         self.assertIn("model.embed_tokens.weight", loaded)
         torch.testing.assert_close(
             loaded, dict(self.lm.named_parameters()), atol=0, rtol=0
         )
 
-    def test_same_backend_plan_skips_meta_model_and_falls_back_when_ema_missing(
-        self,
-    ) -> None:
-        inner = nn.Module()
-        inner.lm = self.lm
-        ops = SimpleNamespace(
-            backend=GenRecModelConfig.HUGGING_FACE, hf_config=lambda m: m.config
-        )
-        inner.cross_backend_restore_target = (ops, self.lm)
-        wrapped = nn.ModuleDict({"model": inner})
+    def test_partial_restore_and_unknown_lm(self) -> None:
+        with mock.patch.object(lm_checkpoint_util, "_read_metadata") as read:
+            read.return_value = {"projection.weight": None}
+            create = CrossBackendLMRestorer.create_if_needed
+            self.assertIsNone(create(self.model, "model", "", False, {}))
+            read.return_value = {"lm.model.embed_tokens.weight": None}
+            self.assertIsNone(create(self.model, "model", "", False, {}))
+            read.return_value = {"lm.old.weight": None}
+            remap = {"lm.model.embed_tokens.weight": "lm.old.weight"}
+            self.assertIsNone(create(self.model, "model", "", False, remap))
+            with self.assertRaisesRegex(RuntimeError, "Unknown LM backend"):
+                create(self.model, "model", "", False, {})
 
-        hf_keys = {"model.lm.model.embed_tokens.weight": None}
-        mcore_keys = {
-            "model.lm.embedding.word_embeddings.weight": None,
-            "model.lm.decoder.final_layernorm.weight": None,
+    def test_cross_backend_scopes_keys_and_reuses_metadata(self) -> None:
+        keys = {
+            "lm.embedding.word_embeddings.weight": None,
+            "lm.decoder.final_layernorm.weight": None,
+            "other.lm.embedding.word_embeddings.weight": None,
         }
-        with (
-            mock.patch.object(lm_checkpoint_util, "_read_metadata") as read_meta,
-            mock.patch.object(lm_checkpoint_util, "LMCheckpoint") as lm_ckpt_cls,
-        ):
-            # Same-backend restore returns None without constructing LMCheckpoint.
-            read_meta.return_value = hf_keys
-            self.assertIsNone(
-                CrossBackendLMRestore.plan(wrapped, "model_dir", "missing_ema", True)
-            )
-            lm_ckpt_cls.assert_not_called()
-
-            # Cross-backend with missing dense_ema/ falls back to model_dir.
-            read_meta.return_value = mcore_keys
-            plan = CrossBackendLMRestore.plan(
-                wrapped, "model_dir", os.path.join(self.test_dir, "no_ema"), True
-            )
-            self.assertIsNotNone(plan)
-            lm_ckpt_cls.assert_called_once_with("model_dir", self.lm.config)
+        with mock.patch.object(
+            lm_checkpoint_util, "_read_metadata", return_value=keys
+        ) as read:
+            create = CrossBackendLMRestorer.create_if_needed
+            restorer = create(self.model, "model", "missing_ema", True, {"proj": "old"})
+            self.assertIsNotNone(restorer)
+            read.assert_called_once_with("model")
+            with self.assertRaisesRegex(ValueError, "LM key remapping"):
+                create(self.model, "model", "", False, {"lm.x": "old"})
 
     def test_reset_lm_optimizer_state_preserves_other_parameters(self) -> None:
         params = {

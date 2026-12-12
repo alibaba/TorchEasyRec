@@ -28,7 +28,7 @@ PARAM_DTYPE: Dict[int, torch.dtype] = {
 }
 
 
-class BackboneOps(abc.ABC):
+class BackboneAdapter(abc.ABC):
     """Stateless strategy encapsulating HF / MCore backbone differences.
 
     Kept outside ``nn.Module`` so ``BaseGenRecModel.lm`` keeps its raw DCP
