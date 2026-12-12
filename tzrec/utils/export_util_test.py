@@ -20,7 +20,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence
 from unittest import mock
 
 import numpy as np
@@ -748,63 +748,93 @@ class HardSearchInputTileDerivedExportTest(unittest.TestCase):
             torch.testing.assert_close(scripted(raw), expected)
 
 
-class _BranchLeaf(torch.nn.Module):
-    def __init__(self):
+@fx_util.fx_leaf_module
+class _SingleTowerRouter(torch.nn.Module):
+    def __init__(self, towers: torch.nn.ModuleList, task_ids: Sequence[int]) -> None:
         super().__init__()
-        self.pos, self.neg = torch.nn.Linear(2, 1), torch.nn.Linear(2, 1)
+        self.towers = towers
+        self.register_buffer(
+            "task_ids", torch.tensor(list(task_ids), dtype=torch.int64)
+        )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.pos(x) if bool((x[:, 1] > 0).all()) else self.neg(x)
+    def forward(self, features: torch.Tensor, route_ids: torch.Tensor) -> torch.Tensor:
+        first_id = route_ids[0]
+        if bool((route_ids == first_id).all()):
+            for i, tower in enumerate(self.towers):
+                if bool(first_id == self.task_ids[i]):
+                    return tower(features).squeeze(-1)
+            return self.towers[0](features).squeeze(-1)
+        mask = route_ids.unsqueeze(1) == self.task_ids.unsqueeze(0)
+        tower_logits = torch.stack(
+            [tower(features).squeeze(-1) for tower in self.towers], dim=1
+        )
+        return (tower_logits * mask.to(tower_logits.dtype)).sum(dim=1)
 
 
 class _RoutedDenseModel(BaseModule):
     def __init__(self):
         super().__init__()
         config = EasyRecConfig()
-        config.feature_configs.add(id_feature=dict(feature_name="id", num_buckets=1))
-        config.feature_configs[0].id_feature.embedding_dim = 1
-        config.feature_configs.add(raw_feature=dict(feature_name="raw"))
+        config.feature_configs.add(
+            id_feature=dict(feature_name="id", num_buckets=4, embedding_dim=2)
+        )
+        config.feature_configs.add(raw_feature=dict(feature_name="route_id"))
         self.features = create_features(config.feature_configs, fg_mode=FgMode.FG_NONE)
         self.parser = DataParser(self.features)
-        group = model_pb2.FeatureGroupConfig(
-            group_name="deep", feature_names=["id", "raw"], group_type=model_pb2.DEEP
+        groups = [
+            model_pb2.FeatureGroupConfig(
+                group_name=name, feature_names=[feature], group_type=model_pb2.DEEP
+            )
+            for name, feature in [("deep", "id"), ("route", "route_id")]
+        ]
+        self.embedding_group = EmbeddingGroup(self.features, groups)
+        self.router = _SingleTowerRouter(
+            torch.nn.ModuleList([torch.nn.Linear(2, 1), torch.nn.Linear(2, 1)]),
+            [10, 20],
         )
-        self.embedding_group = EmbeddingGroup(self.features, [group])
-        self.branch = _BranchLeaf()
 
     def forward(
         self, x: Dict[str, torch.Tensor], device: Optional[torch.device] = None
     ):
         grouped = self.embedding_group(self.parser.to_batch(x))
-        return {"logits": self.branch(grouped["deep"])}
+        route_ids = grouped["route"].squeeze(-1).to(torch.int64)
+        return {"logits": self.router(grouped["deep"], route_ids)}
 
 
 class FxLeafRoutedExportTest(unittest.TestCase):
     @mock.patch.object(checkpoint_util, "restore_model")
     @mock.patch.object(export_util, "create_dense_export_warmup_data")
-    def test_branches_and_short_circuit(self, warmup, _restore):
+    def test_routing_and_short_circuit(self, warmup, _restore):
         test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, test_dir)
-        fx_util.fx_leaf_module(_BranchLeaf)
-        self.addCleanup(fx_util.UNTRACEABLE_MODULES.remove, _BranchLeaf.__name__)
         model = _RoutedDenseModel()
         device = torch.device("cpu")
         warmup.return_value = {
-            "id.values": torch.zeros(1, dtype=torch.int64),
-            "id.lengths": torch.ones(1, dtype=torch.int32),
-            "raw.values": torch.ones(1, 1),
+            "id.values": torch.zeros(2, dtype=torch.int64),
+            "id.lengths": torch.ones(2, dtype=torch.int32),
+            "route_id.values": torch.full((2, 1), 10.0),
         }
         with acc_utils.export_env_scope(use_distributed_embedding=True):
             export_dense_model(EasyRecConfig(), model, "unused", test_dir, device)
-        for sign, unused in [(1.0, "neg"), (-1.0, "pos")]:
-            scripted = torch.jit.load(os.path.join(test_dir, "scripted_model.pt"))
-            inputs = torch.tensor([[1.0, sign]])
-            request = {"deep__ebc": inputs[:, :1], "raw.values": inputs[:, 1:]}
-            expected = model.branch(inputs)
-            torch.testing.assert_close(scripted(request)["logits"], expected)
+        path = os.path.join(test_dir, "scripted_model.pt")
+        features = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        for route_id, unused in [(10.0, 1), (20.0, 0), (99.0, 1)]:
+            scripted = torch.jit.load(path)
+            request = {
+                "deep__route__ebc": features,
+                "route_id.values": torch.full((2, 1), route_id),
+            }
+            expected = model.router(
+                features, request["route_id.values"].flatten().long()
+            )
             with torch.no_grad():
-                getattr(scripted.branch, unused).weight.fill_(float("nan"))
-            self.assertTrue(torch.isfinite(scripted(request)["logits"]).all())
+                getattr(scripted.router.towers, str(unused)).weight.fill_(float("nan"))
+            actual = scripted(request)["logits"]
+            torch.testing.assert_close(actual, expected)
+            self.assertTrue(torch.isfinite(actual).all())
+        request["route_id.values"] = torch.tensor([[10.0], [20.0]])
+        expected = model.router(features, torch.tensor([10, 20]))
+        torch.testing.assert_close(torch.jit.load(path)(request)["logits"], expected)
 
 
 class ExportUtilTest(unittest.TestCase):
