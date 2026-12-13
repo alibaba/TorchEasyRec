@@ -369,40 +369,27 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         if not self._enable_batch_group or self._reader is None:
             return 0
         workers = max(num_workers, 1)
-        max_groups = self._data_config.max_batch_groups
-        batch_size = self._batch_size
         if self._sample_shuffle is not None:
             plan = (
                 self._sample_shuffle._first_plan
                 if first_pass
                 else self._sample_shuffle._full_plan
             )
-            if plan.planned_rows is None:
+        else:
+            if not first_pass:
+                self._reader.load_state_dict(None)
+            rank, _, world_size = self.get_worker_info()
+            try:
+                plan = self._reader.create_read_plan(rank, world_size, workers)
+            except (NotImplementedError, ValueError):
                 return 0
-            return max(
-                0,
-                (plan.planned_rows - (workers * max_groups - 1) * (batch_size - 1))
-                // batch_size,
-            )
-        if not first_pass:
-            self._reader.load_state_dict(None)
-        sources = self._reader._planned_sources()
-        if sources is None:
+        if plan.planned_rows is None:
             return 0
-        rank, _, world_size = self.get_worker_info()
-        batches = 0
-        for local_id in range(workers):
-            rows = sum(
-                end - start
-                for intervals in self._reader._worker_intervals(
-                    sources, rank * workers + local_id, workers * world_size, world_size
-                )
-                for start, end in intervals
-            )
-            batches += max(
-                0, (rows - (max_groups - 1) * (batch_size - 1)) // batch_size
-            )
-        return batches
+        # Each of the rank's buckets can hold back at most batch_size - 1 rows.
+        slack = (workers * self._data_config.max_batch_groups - 1) * (
+            self._batch_size - 1
+        )
+        return max(0, (plan.planned_rows - slack) // self._batch_size)
 
     def __iter__(self) -> Iterator[Batch]:
         if self._sampler is not None and not self._sampler_inited:
@@ -711,10 +698,6 @@ class BaseReader(metaclass=_reader_meta_cls):
     def schema(self) -> pa.Schema:
         """Table schema."""
         raise NotImplementedError
-
-    def _planned_sources(self) -> Optional[List[Tuple[str, int]]]:
-        """Return (source_prefix, total_rows) pairs when row counts are known."""
-        return None
 
     def _worker_intervals(
         self,

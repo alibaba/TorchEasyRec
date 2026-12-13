@@ -1179,15 +1179,6 @@ class OdpsRestoreSessionsTest(unittest.TestCase):
         reader._sess_id_to_cli = {}
         return reader
 
-    def test_planned_sources(self):
-        reader = self._reader()
-        reader._input_path = self.input_path
-        reader._is_orderby_partition = False
-        self.assertEqual(
-            reader._planned_sources(),
-            [(f"{self.input_path}#{i}#new{i}", [100, 0, 100][i]) for i in range(3)],
-        )
-
     def test_restore_keeps_partition_position(self):
         reader = self._reader()
         reader._restore_sessions(
