@@ -46,6 +46,7 @@ from tzrec.datasets.utils import (
     calc_slice_intervals,
     combine_negs_to_candidate_sequence,
     expand_tdm_sample,
+    guaranteed_batch_count,
     remove_nullable,
 )
 from tzrec.features.feature import BaseFeature
@@ -357,7 +358,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._reader.load_state_dict(state)
 
     def guaranteed_batches(self, num_workers: int, first_pass: bool = True) -> int:
-        """Bound the number of full grouped batches available in this pass.
+        """Bound the grouped batches available in this pass, including kept tails.
 
         Args:
             num_workers: Number of local DataLoader workers.
@@ -385,11 +386,13 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 return 0
         if plan.planned_rows is None:
             return 0
-        # Each of the rank's buckets can hold back at most batch_size - 1 rows.
-        slack = (workers * self._data_config.max_batch_groups - 1) * (
-            self._batch_size - 1
+        config = self._data_config
+        return guaranteed_batch_count(
+            plan.planned_rows,
+            self._batch_size,
+            self._batch_size if config.drop_remainder else config.min_batch_size,
+            num_buckets=workers * config.max_batch_groups,
         )
-        return max(0, (plan.planned_rows - slack) // self._batch_size)
 
     def __iter__(self) -> Iterator[Batch]:
         if self._sampler is not None and not self._sampler_inited:

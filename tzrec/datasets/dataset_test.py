@@ -230,10 +230,11 @@ class DatasetTest(unittest.TestCase):
             (Mode.TRAIN, "group", "BATCH", [4, 4]),
             (Mode.TRAIN, "label", "BATCH", [4, 4]),
             (Mode.TRAIN, "group", "SAMPLE_WINDOW", [4, 4]),
+            (Mode.TRAIN, "group", "SAMPLE_ROLLING", [4, 4, 1], 0, False, 0),
             (Mode.TRAIN, "", "BATCH", [4, 4]),
             (Mode.EVAL, "group", "BATCH", [4, 4, 1]),
             (Mode.PREDICT, "group", "BATCH", [4, 4, 1]),
-            (Mode.TRAIN, "group", "BATCH", [4, 4, 4], 2),
+            (Mode.TRAIN, "group", "BATCH", [4, 4, 4], 2, True, 0),
             (Mode.TRAIN, "group", "BATCH", [4, 4, 1], 0, False, 0),
             (Mode.TRAIN, "group", "BATCH", [4, 4], 0, False, 2),
             param(Mode.TRAIN, "group", "BATCH", [4, 4], group_feature=True),
@@ -325,14 +326,19 @@ class DatasetTest(unittest.TestCase):
             self.assertEqual([len(b.to_dict()["raw_c.values"]) for b in batches], sizes)
             if active:
                 self.assertGreater(guaranteed, 0)
+                if not drop_remainder:
+                    self.assertEqual(guaranteed, len(sizes))
                 self.assertIn(8, seen)
                 self.assertEqual(len(set(seen)), sum(sizes))
             else:
                 self.assertEqual(guaranteed, 0)
                 self.assertEqual(seen, list(range(sum(sizes))))
         if active and loader.dataset._sample_shuffle is None:
-            loader.dataset._reader.load_state_dict({f"{path}:0": len(group_ids) - 2})
-            self.assertEqual(loader.dataset.guaranteed_batches(loader.num_workers), 0)
+            loader.dataset.load_state_dict({f"{path}:0": len(group_ids) - 2})
+            self.assertEqual(
+                loader.dataset.guaranteed_batches(loader.num_workers),
+                int(not drop_remainder and min_batch_size <= 1),
+            )
             self.assertEqual(
                 loader.dataset.guaranteed_batches(loader.num_workers, first_pass=False),
                 guaranteed,

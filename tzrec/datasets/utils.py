@@ -983,6 +983,15 @@ def calc_remaining_intervals(
     return remaining if remaining else []
 
 
+def guaranteed_batch_count(
+    num_rows: int, batch_size: int, min_batch_size: int, num_buckets: int = 1
+) -> int:
+    """Return the exact batch count for one stream or a lower bound for many."""
+    # Each bucket can lose at most one tail shorter than min_batch_size.
+    max_dropped = num_buckets * max(0, min_batch_size - 1)
+    return max(0, (num_rows - max_dropped + batch_size - 1) // batch_size)
+
+
 def plan_rank_worker_intervals(
     source_rows: List[int],
     rank: int,
@@ -1048,16 +1057,9 @@ def plan_rank_worker_intervals(
         shares.append((lo, hi - lo))
         prefix += rows
     total = sum(rows for _, rows in shares)
-    base = prefix // world_size
-
-    cut = 0
-    if equalize_rank_steps:
-        if base % batch_size == 0:
-            cut = total - base
-        elif base % batch_size < min_batch_size:
-            cut = total - base + base % batch_size
-    elif 0 < total % batch_size < min_batch_size:
-        cut = total % batch_size
+    base = prefix // world_size if equalize_rank_steps else total
+    steps = guaranteed_batch_count(base, batch_size, min_batch_size)
+    cut = max(0, total - steps * batch_size)
     for t in range(len(shares) - 1, -1, -1):
         if cut == 0:
             break
