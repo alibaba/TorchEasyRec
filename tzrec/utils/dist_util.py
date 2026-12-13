@@ -258,21 +258,27 @@ def _pipeline_backward(losses: torch.Tensor, optimizer: torch.optim.Optimizer) -
             loss.backward()
 
 
-def _all_ranks_have_batch(batch: Optional[Any], device: torch.device) -> bool:
-    """Check whether every rank has a batch available.
+def _sync_min_int(value: int, device: torch.device) -> int:
+    """Reduce an integer to the minimum across ranks, preferring the dataset group.
 
     Args:
-        batch: Local batch, or None when the input is exhausted.
-        device: Device for the collective status tensor.
+        value: Local integer to reduce.
+        device: Status tensor device when no dataset process group is available.
 
     Returns:
-        Whether all ranks have input, or just the local status without a group.
+        The minimum across ranks, or the local value without a process group.
     """
     if dist.is_initialized() and dist.get_world_size() > 1:
-        has_batch = torch.tensor(int(batch is not None), device=device)
-        dist.all_reduce(has_batch, dist.ReduceOp.MIN)
-        return bool(has_batch.item())
-    return batch is not None
+        pg = _DATASET_PROCESS_GROUPS.get(
+            (cast(dist.ProcessGroup, dist.group.WORLD), dist.get_world_size())
+        )
+        value_tensor = torch.tensor(
+            value,
+            device=torch.device("cpu") if pg is not None else device,
+        )
+        dist.all_reduce(value_tensor, dist.ReduceOp.MIN, group=pg)
+        return int(value_tensor.item())
+    return value
 
 
 class TrainPipelineBase(_TrainPipelineBase):
@@ -284,19 +290,22 @@ class TrainPipelineBase(_TrainPipelineBase):
         optimizer: torch.optim.Optimizer,
         device: torch.device,
         check_all_workers_data_status: bool = False,
+        unchecked_batches: int = 0,
         **kwargs: Any,
     ) -> None:
         super().__init__(model, optimizer, device, **kwargs)
         self._check_all_workers_data_status = check_all_workers_data_status
+        self._unchecked_batches = unchecked_batches
 
     def _next_batch(self, dataloader_iter: Iterator[In]) -> Optional[In]:
         """Fetch the next batch, stopping every rank when any rank exhausts input."""
         batch = super()._next_batch(dataloader_iter)
-        if self._check_all_workers_data_status and not _all_ranks_have_batch(
-            batch, self._device
-        ):
-            self._data_iter_stopped = True
-            batch = None
+        if self._check_all_workers_data_status:
+            if self._unchecked_batches > 0 and batch is not None:
+                self._unchecked_batches -= 1
+            elif not _sync_min_int(int(batch is not None), self._device):
+                self._data_iter_stopped = True
+                batch = None
         return batch
 
     @property
@@ -331,6 +340,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         enqueue_batch_after_forward: bool = False,
         check_all_workers_data_status: bool = False,
         rocksdb: Optional["RocksDBRuntime"] = None,
+        unchecked_batches: int = 0,
     ) -> None:
         # All ranks must agree on enabling prefetch because it shifts
         # wait_sparse_data_dist ahead of forward.
@@ -365,6 +375,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
             enqueue_batch_after_forward,
         )
         self._check_all_workers_data_status = check_all_workers_data_status
+        self._unchecked_batches = unchecked_batches
         self._sync_at_progress_entry = (
             device.type == "cuda"
             and dist.is_initialized()
@@ -397,10 +408,11 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
             with record_function("## next_batch ##"):
                 batch = next(dataloader_iter, None)
 
-            if self._check_all_workers_data_status and not _all_ranks_have_batch(
-                batch, self._device
-            ):
-                batch = None
+            if self._check_all_workers_data_status:
+                if self._unchecked_batches > 0 and batch is not None:
+                    self._unchecked_batches -= 1
+                elif not _sync_min_int(int(batch is not None), self._device):
+                    batch = None
             if batch is None:
                 self._dataloader_exhausted = True
         return batch
@@ -486,6 +498,7 @@ def create_train_pipeline(
     optimizer: Optional[torch.optim.Optimizer] = None,
     check_all_workers_data_status: bool = False,
     rocksdb: Optional["RocksDBRuntime"] = None,
+    unchecked_batches: int = 0,
 ) -> Union[TrainPipelineBase, TrainPipelineSparseDist]:
     """Create TrainPipeline.
 
@@ -496,8 +509,9 @@ def create_train_pipeline(
             is available or not.
         rocksdb (Optional[RocksDBRuntime]): optional RocksDB runtime used to
             overlap read-only background prefetch during training and evaluation.
+        unchecked_batches (int): guaranteed initial batches that need no status sync.
 
-    Return:
+    Returns:
         a TrainPipeline.
     """
     has_sparse_module = False
@@ -521,6 +535,7 @@ def create_train_pipeline(
             optimizer,
             model.device,
             check_all_workers_data_status=check_all_workers_data_status,
+            unchecked_batches=unchecked_batches,
         )
     else:
         return TrainPipelineSparseDist(
@@ -531,4 +546,5 @@ def create_train_pipeline(
             execute_all_batches=True,
             check_all_workers_data_status=check_all_workers_data_status,
             rocksdb=rocksdb,
+            unchecked_batches=unchecked_batches,
         )

@@ -79,8 +79,9 @@ class DatasetUtilsTest(unittest.TestCase):
             self.assertEqual(len(set(batch["group"].to_pylist())), 1)
         self.assertEqual(buffer._counts, {10: 0, 20: 1})
         chunk = source.take(pa.array([0] * 4))
+        [out] = list(buffer.add(dict(zip(chunk.schema.names, chunk.columns))))
         self.assertEqual(
-            len(list(buffer.add(dict(zip(chunk.schema.names, chunk.columns))))), 1
+            out["value"].buffers()[1].address, chunk["value"].buffers()[1].address
         )
         with self.assertRaisesRegex(ValueError, "max_batch_groups=2"):
             list(buffer.add({"group": pa.array([30])}))
@@ -99,6 +100,21 @@ class DatasetUtilsTest(unittest.TestCase):
         for dtype, value in [(pa.int32(), 2**31 - 1), (pa.uint64(), 2**64 - 1)]:
             data = {"group": pa.array([value] * 4, type=dtype)}
             self.assertEqual(list(buffer.add(data)), [data])
+
+    def test_group_batch_buffer_compaction(self):
+        buffer = GroupBatchBuffer(32, "group")
+        parent = pa.record_batch({"group": [10] * 4096, "value": range(4096)})
+        for index in range(24):
+            chunk = parent.slice(index, 1)
+            self.assertEqual(
+                list(buffer.add(dict(zip(chunk.schema.names, chunk.columns)))), []
+            )
+        self.assertEqual(len(buffer._buckets[10]), 1)
+        compacted = buffer._buckets[10][0]["value"]
+        self.assertEqual(compacted.to_pylist(), list(range(24)))
+        self.assertNotEqual(
+            compacted.buffers()[1].address, parent["value"].buffers()[1].address
+        )
 
     @parameterized.expand(
         [

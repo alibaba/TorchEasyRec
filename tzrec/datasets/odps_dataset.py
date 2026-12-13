@@ -719,6 +719,10 @@ class OdpsReader(BaseReader):
         """Table schema."""
         return self._schema
 
+    def _planned_sources(self) -> Optional[List[Tuple[str, int]]]:
+        """Return source prefixes and row counts from the read sessions."""
+        return [(prefix, rows) for prefix, rows, _, _, _ in self._sources()]
+
     def _sources(self) -> List[Tuple[str, int, str, SessionRequest, str]]:
         """Sessions in read order: (prefix, rows, input_path, request, name)."""
         sources = []

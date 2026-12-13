@@ -356,6 +356,54 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         assert self._reader is not None
         self._reader.load_state_dict(state)
 
+    def guaranteed_batches(self, num_workers: int, first_pass: bool = True) -> int:
+        """Bound the number of full grouped batches available in this pass.
+
+        Args:
+            num_workers: Number of local DataLoader workers.
+            first_pass: Whether to account for the initial resume state.
+
+        Returns:
+            A guaranteed batch count, or zero when row counts are unknown.
+        """
+        if not self._enable_batch_group or self._reader is None:
+            return 0
+        workers = max(num_workers, 1)
+        max_groups = self._data_config.max_batch_groups
+        batch_size = self._batch_size
+        if self._sample_shuffle is not None:
+            plan = (
+                self._sample_shuffle._first_plan
+                if first_pass
+                else self._sample_shuffle._full_plan
+            )
+            if plan.planned_rows is None:
+                return 0
+            return max(
+                0,
+                (plan.planned_rows - (workers * max_groups - 1) * (batch_size - 1))
+                // batch_size,
+            )
+        if not first_pass:
+            self._reader.load_state_dict(None)
+        sources = self._reader._planned_sources()
+        if sources is None:
+            return 0
+        rank, _, world_size = self.get_worker_info()
+        batches = 0
+        for local_id in range(workers):
+            rows = sum(
+                end - start
+                for intervals in self._reader._worker_intervals(
+                    sources, rank * workers + local_id, workers * world_size, world_size
+                )
+                for start, end in intervals
+            )
+            batches += max(
+                0, (rows - (max_groups - 1) * (batch_size - 1)) // batch_size
+            )
+        return batches
+
     def __iter__(self) -> Iterator[Batch]:
         if self._sampler is not None and not self._sampler_inited:
             self._sampler.init()
@@ -366,6 +414,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             raw_batches = self._sample_shuffle.batches(consumer_id)
         else:
             worker_id, num_workers, world_size = self.get_worker_info()
+            self._reader._raw_batches = self._enable_batch_group
             raw_batches = self._reader.to_batches(worker_id, num_workers, world_size)
         if self._enable_batch_group:
             group_buffer = GroupBatchBuffer(
@@ -642,6 +691,7 @@ class BaseReader(metaclass=_reader_meta_cls):
         self._world_size = acc_utils.get_world_size()
         self._rank = acc_utils.get_rank()
         self._use_sample_cost = False
+        self._raw_batches = False
         self._checkpoint_state: Optional[Dict[str, Any]] = None
         if self._batch_cost_size is not None and self._batch_cost_size > 0:
             assert (
@@ -661,6 +711,10 @@ class BaseReader(metaclass=_reader_meta_cls):
     def schema(self) -> pa.Schema:
         """Table schema."""
         raise NotImplementedError
+
+    def _planned_sources(self) -> Optional[List[Tuple[str, int]]]:
+        """Return (source_prefix, total_rows) pairs when row counts are known."""
+        return None
 
     def _worker_intervals(
         self,
@@ -753,6 +807,19 @@ class BaseReader(metaclass=_reader_meta_cls):
     def _arrow_reader_iter(
         self, reader: Iterator[pa.RecordBatch]
     ) -> Iterator[Dict[str, pa.Array]]:
+        """Yield raw or buffered Arrow batches from the reader.
+
+        Args:
+            reader: Iterator of source record batches.
+
+        Yields:
+            Column arrays for each output batch.
+        """
+        if self._raw_batches and not self._shuffle and not self._use_sample_cost:
+            for read_data in reader:
+                if len(read_data) > 0:
+                    yield dict(zip(read_data.schema.names, read_data.columns))
+            return
         shuffle_buffer = []
         buff_data = None
         while True:

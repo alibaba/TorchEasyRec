@@ -18,14 +18,30 @@ from torch import distributed as dist
 
 from tzrec.datasets.utils import Batch
 from tzrec.utils.dist_util import (
+    _DATASET_PROCESS_GROUPS,
     TrainPipelineBase,
     TrainPipelineSparseDist,
+    _sync_min_int,
     create_train_pipeline,
 )
 from tzrec.utils.test_util import parameterized_name_func
 
 
 class TrainPipelineBaseTest(unittest.TestCase):
+    def test_batch_status_uses_dataset_group(self):
+        group = mock.sentinel.dataset_group
+        with (
+            mock.patch.dict(_DATASET_PROCESS_GROUPS, {(dist.group.WORLD, 2): group}),
+            mock.patch.multiple(
+                dist, is_initialized=lambda: True, get_world_size=lambda: 2
+            ),
+            mock.patch.object(dist, "all_reduce") as all_reduce,
+        ):
+            self.assertEqual(_sync_min_int(7, torch.device("meta")), 7)
+        status = all_reduce.call_args.args[0]
+        self.assertEqual(status.device, torch.device("cpu"))
+        all_reduce.assert_called_once_with(status, dist.ReduceOp.MIN, group=group)
+
     @parameterized.expand(
         [
             (pipeline_class, *case)
@@ -37,12 +53,21 @@ class TrainPipelineBaseTest(unittest.TestCase):
                 (True, True, 2, 4, [1, 1, 0], 2),
                 (True, True, 2, 2, [1, 1, 1], 2),
                 (True, True, 2, 0, [1], 0),
+                (True, True, 2, 5, [1, 0], 3, 2),
             ]
         ],
         name_func=parameterized_name_func,
     )
     def test_exhaustion(
-        self, pipeline_class, enabled, initialized, world_size, count, statuses, steps
+        self,
+        pipeline_class,
+        enabled,
+        initialized,
+        world_size,
+        count,
+        statuses,
+        steps,
+        unchecked=0,
     ):
         model = mock.Mock(
             module=torch.nn.Identity(),
@@ -51,12 +76,13 @@ class TrainPipelineBaseTest(unittest.TestCase):
             side_effect=lambda batch: (None, batch),
         )
         sparse = pipeline_class is TrainPipelineSparseDist
+        kwargs = dict(
+            check_all_workers_data_status=enabled, unchecked_batches=unchecked
+        )
         pipeline = (
-            TrainPipelineSparseDist(
-                model, None, model.device, check_all_workers_data_status=enabled
-            )
+            TrainPipelineSparseDist(model, None, model.device, **kwargs)
             if sparse
-            else create_train_pipeline(model, check_all_workers_data_status=enabled)
+            else create_train_pipeline(model, **kwargs)
         )
         self.assertIsInstance(pipeline, pipeline_class)
         iterator = (Batch(labels={"label": torch.tensor(i)}) for i in range(count))
@@ -66,7 +92,9 @@ class TrainPipelineBaseTest(unittest.TestCase):
             is_initialized=lambda: initialized,
             get_world_size=lambda: world_size,
             all_reduce=mock.Mock(
-                side_effect=lambda tensor, op: tensor.mul_(next(peer_status))
+                side_effect=lambda tensor, op, group=None: tensor.mul_(
+                    next(peer_status)
+                )
             ),
         ):
             for i in range(steps):
@@ -83,6 +111,7 @@ class TrainPipelineBaseTest(unittest.TestCase):
                 with self.assertRaises(StopIteration):
                     pipeline.progress(iterator)
             self.assertTrue(pipeline.input_drained)
+            self.assertEqual(pipeline._unchecked_batches, 0)
             self.assertEqual(dist.all_reduce.call_count, len(statuses))
             for args, _ in dist.all_reduce.call_args_list:
                 self.assertEqual(args[1], dist.ReduceOp.MIN)

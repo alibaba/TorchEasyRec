@@ -431,14 +431,14 @@ class GroupBatchBuffer:
                 f"batch_group_field {self._group_field!r} "
                 "must contain non-null integer IDs."
             )
-        encoded = pc.dictionary_encode(batch[self._group_field])
+        encoded = pc.dictionary_encode(group_col)
         keys = encoded.dictionary.to_pylist()
         if len(keys) <= 1:
             counts = [len(batch)] * len(keys)
         else:
             codes = encoded.indices.to_numpy()
             order = np.argsort(codes, kind="stable")
-            batch = batch.take(pa.array(order))
+            batch = pc.take(batch, pa.array(order, type=pa.int32()), boundscheck=False)
             counts = np.bincount(codes).tolist()
 
         offset = 0
@@ -460,16 +460,21 @@ class GroupBatchBuffer:
             if self._counts[key] >= self._batch_size:
                 table = pa.Table.from_batches(self._buckets[key])
                 full_rows = self._counts[key] // self._batch_size * self._batch_size
-                self._buckets[key] = table.slice(full_rows).to_batches()
-                self._counts[key] -= full_rows
-                for start in range(0, full_rows, self._batch_size):
-                    full_batch = table.slice(start, self._batch_size)
-                    yield {
-                        name: column.combine_chunks()
-                        for name, column in zip(
-                            full_batch.column_names, full_batch.columns
-                        )
-                    }
+                rem = table.slice(full_rows)
+                self._buckets[key] = rem.combine_chunks().to_batches()
+                self._counts[key] = len(rem)
+                for out in (
+                    table.slice(0, full_rows)
+                    .combine_chunks()
+                    .to_batches(self._batch_size)
+                ):
+                    yield dict(zip(out.schema.names, out.columns))
+            elif len(self._buckets[key]) >= 24:
+                self._buckets[key] = (
+                    pa.Table.from_batches(self._buckets[key])
+                    .combine_chunks()
+                    .to_batches()
+                )
 
     def flush(self) -> Iterator[Dict[str, pa.Array]]:
         """Yield eligible group remainders and clear the buffer for the next pass.
@@ -481,11 +486,8 @@ class GroupBatchBuffer:
             if not self._drop_remainder and self._counts[key] >= max(
                 self._min_batch_size, 1
             ):
-                table = pa.Table.from_batches(batches)
-                yield {
-                    name: column.combine_chunks()
-                    for name, column in zip(table.column_names, table.columns)
-                }
+                for out in pa.Table.from_batches(batches).combine_chunks().to_batches():
+                    yield dict(zip(out.schema.names, out.columns))
         self._buckets.clear()
         self._counts.clear()
 

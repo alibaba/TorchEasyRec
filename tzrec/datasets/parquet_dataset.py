@@ -242,6 +242,12 @@ class ParquetReader(BaseReader):
         """Table schema."""
         return self._schema
 
+    def _planned_sources(self) -> Optional[List[Tuple[str, int]]]:
+        """Return the row count for rebalanced parquet input, if available."""
+        if self._rebalance and self._input_files:
+            return [(self._input_path, sum(self._num_rows))]
+        return None
+
     def create_read_plan(
         self, rank: int, world_size: int, num_readers: int
     ) -> ReadPlan:

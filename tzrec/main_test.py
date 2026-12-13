@@ -27,6 +27,7 @@ import torch
 from parameterized import param, parameterized
 
 from tzrec.acc import utils as acc_utils
+from tzrec.datasets.dataset import BaseDataset
 from tzrec.datasets.utils import Batch, RecordBatchTensor
 from tzrec.main import (
     _create_model,
@@ -93,6 +94,65 @@ class MainTest(unittest.TestCase):
     def setUp(self):
         self.test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, self.test_dir)
+
+    def test_batch_group_train_and_eval_status_check(self):
+        dataset = mock.Mock(
+            spec=BaseDataset,
+            _data_config=DataConfig(batch_group_field="group"),
+            _enable_batch_group=True,
+            _reader=None,
+        )
+        dataset.guaranteed_batches.side_effect = [7, 11]
+        train_loader = mock.Mock(dataset=dataset, num_workers=2)
+        eval_loader = mock.Mock(
+            dataset=mock.Mock(spec=BaseDataset, _enable_batch_group=False, _reader=None)
+        )
+        model = mock.Mock(device=torch.device("cpu"))
+        model.module.model.compute_metric.return_value = {}
+        runtime = mock.Mock()
+        runtime.checkpoints.maybe_save.side_effect = [True, False, False]
+        pipeline = mock.Mock()
+        pipeline.progress.side_effect = StopIteration
+        with (
+            mock.patch.dict(os.environ, {"RANK": "1", "LOCAL_RANK": "1"}),
+            mock.patch(
+                "tzrec.main.create_train_pipeline", return_value=pipeline
+            ) as create,
+            mock.patch("tzrec.main._sync_min_int", side_effect=[3, 5]) as sync_min,
+            mock.patch(
+                "tzrec.main.OnlineDenseExportManager",
+                return_value=mock.Mock(enabled=False),
+            ),
+        ):
+            _train_and_evaluate(
+                model,
+                mock.Mock(),
+                train_loader,
+                eval_loader,
+                [],
+                self.test_dir,
+                _train_config(num_steps=0, num_epochs=2),
+                EvalConfig(),
+                runtime,
+            )
+        self.assertEqual(
+            dataset.guaranteed_batches.call_args_list,
+            [mock.call(2, first_pass=True), mock.call(2, first_pass=False)],
+        )
+        self.assertEqual(
+            sync_min.call_args_list,
+            [mock.call(7, model.device), mock.call(11, model.device)],
+        )
+        self.assertEqual(
+            [
+                (
+                    call.kwargs["check_all_workers_data_status"],
+                    call.kwargs.get("unchecked_batches", 0),
+                )
+                for call in create.call_args_list
+            ],
+            [(True, 3), (False, 0), (True, 5)],
+        )
 
     @parameterized.expand([(False,), (True,)], name_func=parameterized_name_func)
     def test_train_cli_ignore_restore_lr_scheduler(self, ignore):
@@ -274,7 +334,6 @@ class MainTest(unittest.TestCase):
         manager,
         train_config: Optional[TrainConfig] = None,
         model_dir: Optional[str] = None,
-        data_config: Optional[DataConfig] = None,
     ) -> Iterator[SimpleNamespace]:
         """Mock the data, model and optimizer builders for training entry tests."""
         if train_config is None:
@@ -288,7 +347,6 @@ class MainTest(unittest.TestCase):
             train_input_path="train",
             eval_input_path="",
             train_config=train_config,
-            data_config=data_config,
         )
         os.makedirs(config.model_dir, exist_ok=True)
         wrapped_model = mock.Mock()
@@ -336,24 +394,6 @@ class MainTest(unittest.TestCase):
                 dumper=dumper,
                 save_config=save_config,
             )
-
-    @parameterized.expand(
-        [
-            (DataConfig(), False),
-            (DataConfig(batch_cost_size=8), True),
-            (DataConfig(batch_group_field="group"), True),
-        ],
-        name_func=parameterized_name_func,
-    )
-    def test_train_entry_checks_worker_data_status(self, data_config, expected):
-        manager = mock.Mock()
-        manager.latest_checkpoint.return_value = (None, -1)
-        with (
-            self._mock_train_entry(manager, data_config=data_config),
-            mock.patch("tzrec.main._train_and_evaluate") as loop,
-        ):
-            train_and_evaluate("pipeline.config")
-        self.assertIs(loop.call_args.kwargs["check_all_workers_data_status"], expected)
 
     def test_train_entry_restores_before_starting_dumper(self) -> None:
         manager = mock.Mock()
