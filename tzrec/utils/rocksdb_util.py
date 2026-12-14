@@ -37,11 +37,8 @@ import dataclasses
 import hashlib
 import os
 import shutil
-import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -303,30 +300,6 @@ def rocksdb_modules(model: nn.Module) -> List[Any]:
     ]
 
 
-def _copy_checkpoint_files(source: Path, target: Path, workers: int) -> None:
-    """Copy independent checkpoint files and close them before publication.
-
-    Args:
-        source: Directory containing the completed local files.
-        target: Checkpoint prefix on the mounted filesystem.
-        workers: Maximum number of concurrent file copies.
-    """
-
-    def copy(path: Path) -> None:
-        """Stream one completed file to its original relative name."""
-        dest = target / path.relative_to(source)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("rb") as src, dest.open("xb") as dst:
-            shutil.copyfileobj(src, dst, length=8 << 20)
-            dst.flush()
-            os.fsync(dst.fileno())
-        if dest.stat().st_size != path.stat().st_size:
-            raise OSError(f"Short checkpoint write to {dest}")
-
-    with ThreadPoolExecutor(workers) as pool:
-        list(pool.map(copy, (p for p in source.rglob("*") if p.is_file())))
-
-
 class RocksDBRuntime:
     """RocksDB state for train, eval, export or predict_checkpoint on this rank.
 
@@ -542,49 +515,34 @@ class RocksDBRuntime:
         return all(group.tables.supports_parallel_checkpoint() for group in self.groups)
 
     @contextmanager
-    def parallel_save(self, checkpoint_dir: str) -> Iterator[str]:
-        """Stage regular files locally while RocksDB streams columns to the mount.
+    def parallel_save(self, checkpoint_dir: str) -> Iterator[None]:
+        """Write regular files and RocksDB columns on the same mount.
 
         Args:
             checkpoint_dir: Final checkpoint path.
 
         Yields:
-            A temporary directory for the regular model serializer.
+            Control to the model serializer while the snapshot is active.
         """
-        target = Path(checkpoint_dir)
         logger.info("Saving parallel RocksDB checkpoint to %s", checkpoint_dir)
-        target.mkdir(parents=True, exist_ok=False)
+        os.makedirs(checkpoint_dir, exist_ok=False)
         try:
-            with tempfile.TemporaryDirectory(dir=self.rank_dir) as local:
-                with self.session.parallel_checkpoint_save(local, checkpoint_dir):
-                    yield local
-                    _copy_checkpoint_files(Path(local), target, 6)
+            with self.session.parallel_checkpoint_save(checkpoint_dir, checkpoint_dir):
+                yield
         except BaseException:
-            # The scanner and copy workers have drained and this call owns the prefix.
-            shutil.rmtree(target, ignore_errors=True)
+            # Only this call's newly created directory is safe to remove.
+            shutil.rmtree(checkpoint_dir, ignore_errors=True)
             raise
 
     @contextmanager
-    def parallel_restore(self, checkpoint_dir: str) -> Iterator[str]:
-        """Stage DCP files and let the backend load the original sparse files.
-
-        Args:
-            checkpoint_dir: Standard checkpoint directory on a mounted filesystem.
+    def parallel_restore(self) -> Iterator[None]:
+        """Finish all deferred table imports before returning to training.
 
         Yields:
-            Local checkpoint view used by the regular model loader.
+            Control to the standard checkpoint loader.
         """
-        source = Path(checkpoint_dir).absolute()
-        logger.info("Restoring parallel RocksDB checkpoint from %s", checkpoint_dir)
-        with tempfile.TemporaryDirectory(dir=self.rank_dir) as local:
-            for name in ("model", "optimizer", "dense_ema"):
-                if (source / name).is_dir():
-                    _copy_checkpoint_files(source / name, Path(local) / name, 16)
-            for name in ("meta", "dynamicemb"):
-                if (source / name).exists():
-                    (Path(local) / name).symlink_to(source / name)
-            with self.session.parallel_checkpoint_load():
-                yield local
+        with self.session.parallel_checkpoint_load():
+            yield
 
     def reset_for_import(self, model: nn.Module) -> None:
         """Start RocksDB tables from a fresh empty DB before ``DynamicEmbLoad``.
