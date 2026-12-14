@@ -35,6 +35,28 @@ from tzrec.utils.test_util import (
 )
 
 
+class SkipDynamicEmbFlushTest(unittest.TestCase):
+    def test_nested_flush_scope(self):
+        class Table(torch.nn.Module):
+            def flush(self):
+                return True
+
+        selected, other = Table(), Table()
+        with dynamicemb_util.skip_dynamicemb_flush([]):
+            self.assertTrue(selected.flush())
+        with dynamicemb_util.skip_dynamicemb_flush([selected, selected]):
+            self.assertIsNone(selected.flush())
+            self.assertTrue(other.flush())
+            with self.assertRaisesRegex(RuntimeError, "snapshot failed"):
+                with dynamicemb_util.skip_dynamicemb_flush([selected, other]):
+                    self.assertIsNone(other.flush())
+                    raise RuntimeError("snapshot failed")
+            self.assertIsNone(selected.flush())
+            self.assertTrue(other.flush())
+        self.assertTrue(selected.flush())
+        self.assertNotIn("flush", vars(selected))
+
+
 def _table_options(rows, dim, **config):
     return dynamicemb_util.build_dynamicemb_constraints(
         feature_pb2.DynamicEmbedding(max_capacity=rows, **config),
