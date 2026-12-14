@@ -68,9 +68,8 @@ def host_memory_capacity_per_rank(
 ) -> int:
     """Host memory one rank may use for embeddings, in bytes.
 
-    The measured budget is the container's RAM less ``reserve_percent``
-    (zero disables only the margin), split evenly among the ranks sharing
-    one host; the caller must not divide the result again.
+    The host memory budget is reduced by ``reserve_percent`` and split evenly
+    among the ranks sharing one host. The caller must not divide the result again.
 
     Args:
         local_world_size: ranks sharing one host; at least one.

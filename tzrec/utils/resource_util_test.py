@@ -9,6 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import mmap
 import os
 import unittest
 from types import SimpleNamespace
@@ -89,9 +90,31 @@ class HostMemoryCapacityTest(unittest.TestCase):
                 reserve=0.0,
                 lws=1,
                 files={
-                    "/sys/fs/cgroup/memory/memory.limit_in_bytes": str((1 << 63) - 4096)
+                    "/sys/fs/cgroup/memory/memory.limit_in_bytes": str(
+                        (1 << 63) - mmap.PAGESIZE
+                    )
                 },
                 total=1 << 40,
+            ),
+            param(
+                "v2_unlimited_falls_back_to_v1",
+                reserve=0.0,
+                lws=1,
+                files={
+                    "/sys/fs/cgroup/memory.max": "max",
+                    "/sys/fs/cgroup/memory/memory.limit_in_bytes": str(128 * GIB),
+                },
+                total=128 * GIB,
+            ),
+            param(
+                "v2_takes_precedence_over_v1",
+                reserve=0.0,
+                lws=1,
+                files={
+                    "/sys/fs/cgroup/memory.max": str(128 * GIB),
+                    "/sys/fs/cgroup/memory/memory.limit_in_bytes": str(64 * GIB),
+                },
+                total=128 * GIB,
             ),
         ],
         name_func=parameterized_name_func,
