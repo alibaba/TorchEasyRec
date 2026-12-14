@@ -437,17 +437,14 @@ class CheckpointManager:
         with (
             self._rocksdb.io_phase("checkpoint_save")
             if self._rocksdb is not None
-            else nullcontext()
+            else nullcontext(),
+            self._rocksdb.parallel_save(ckpt_dir)
+            if self._rocksdb is not None
+            and optimizer is not None
+            and self._rocksdb.use_parallel_checkpoint()
+            else nullcontext(),
         ):
-            if (
-                self._rocksdb is not None
-                and optimizer is not None
-                and self._rocksdb.use_parallel_checkpoint()
-            ):
-                with self._rocksdb.parallel_save(ckpt_dir) as local_dir:
-                    save_model(local_dir, model, optimizer, dense_ema)
-            else:
-                save_model(ckpt_dir, model, optimizer, dense_ema)
+            save_model(ckpt_dir, model, optimizer, dense_ema)
         if lr_schedulers is not None:
             save_lr_schedulers(ckpt_dir, lr_schedulers)
         if dataloader_state is not None:
@@ -702,14 +699,14 @@ class CheckpointManager:
     ) -> None:
         """Restore model/optimizer state from a checkpoint dir."""
         with (
-            self._rocksdb.parallel_restore(ckpt_path)
+            self._rocksdb.parallel_restore()
             if self._rocksdb is not None
             and optimizer is not None
             and self._rocksdb.use_parallel_checkpoint()
-            else nullcontext(ckpt_path)
-        ) as source:
+            else nullcontext()
+        ):
             restore_model(
-                source,
+                ckpt_path,
                 model,
                 optimizer,
                 ckpt_param_map_path,

@@ -176,22 +176,23 @@ class RocksDBRuntimeTest(unittest.TestCase):
             expected = model.weight.detach().clone()
             with torch.no_grad():
                 model.weight.zero_()
-            manager.restore(path, model, optimizer)
+            with mock.patch.object(
+                checkpoint_util, "restore_model", wraps=checkpoint_util.restore_model
+            ) as restore:
+                manager.restore(path, model, optimizer)
+                self.assertEqual(restore.call_args.args[0], path)
             torch.testing.assert_close(model.weight, expected)
-        runtime.session.parallel_checkpoint_save.assert_called_once()
+        runtime.session.parallel_checkpoint_save.assert_called_once_with(path, path)
         runtime.session.parallel_checkpoint_load.assert_called_once()
         self.assertEqual(os.listdir(runtime.rank_dir), [])
-        with (
-            mock.patch.object(
-                rocksdb_util,
-                "_copy_checkpoint_files",
-                side_effect=OSError("copy failed"),
-            ),
-            mock.patch.object(checkpoint_util, "has_dynamicemb", False),
-        ):
-            with self.assertRaisesRegex(OSError, "copy failed"):
+        failed = target.parent / "model.ckpt-8"
+        with mock.patch.object(
+            checkpoint_util, "save_model", side_effect=OSError("write failed")
+        ) as save:
+            with self.assertRaisesRegex(OSError, "write failed"):
                 manager.save(8, model, optimizer)
-        self.assertFalse((target.parent / "model.ckpt-8").exists())
+            self.assertEqual(Path(save.call_args.args[0]), failed)
+        self.assertFalse(failed.exists())
         with self.assertRaises(FileExistsError):
             manager.save(7, model, optimizer)
         self.assertTrue((target / "_SUCCESS").exists())

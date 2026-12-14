@@ -152,7 +152,7 @@ train_config {
 - `enable_row_cache`：默认开启（`true`）。启用后，利用主机剩余 DDR 为卸载到 RocksDB 的表缓存热点行并合并热键写回，以降低磁盘读 I/O 与写放大；`export` 模式会自动关闭。设为 `false` 可关闭。
 - `row_cache_admit_prob`：训练写回时，复访冷 key 遇到满桶的概率准入率，取值范围 `[0, 1]`，默认 `0.0625`（1/16）。
 - `enable_prefetch`：默认开启（`true`）。在 GPU 训练、`eval` 与 `predict_checkpoint` 阶段，基于下一个 batch 已分发的稀疏输入执行只读 GPU 缓存探测，并在后台并发预读 RocksDB 冷行，与当前步的计算重叠。设为 `false` 可关闭后台预取。
-- `enable_parallel_checkpoint`：默认关闭。配合 `tzrec-ext` 0.1.6 及以上版本，单进程训练时可并行恢复和保存 RocksDB 表。要求所有卸载表使用 FP32、STEP 和 FTRL，并保存优化器状态。其他配置沿用常规读写。模型和优化器的 DCP 文件会在 `root_dir` 下临时中转，保存时还需为 GPU 缓存排序预留本地磁盘空间。写入挂载目录的文件沿用 DynamicEmb 格式，全部写完后才生成 `_SUCCESS`。
+- `enable_parallel_checkpoint`：默认关闭。配合 `tzrec-ext` 0.1.6 及以上版本，单进程训练时可并行恢复和保存 RocksDB 表。要求所有卸载表使用 FP32、STEP 和 FTRL，并保存优化器状态。其他配置沿用常规读写。模型和优化器的 DCP 文件直接在 checkpoint 目录读写。保存时仍需在 `root_dir` 下为 GPU 缓存排序预留磁盘空间。动态表沿用 DynamicEmb 格式，全部文件写完后才生成 `_SUCCESS`。
 
 ## 从ZCH训练好的模型迁移
 
