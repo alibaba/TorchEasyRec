@@ -587,7 +587,7 @@ def _run_shared_table_fqn_delta_embedding_dump(
         for table_fqn in (ebc_fqn, ec_fqn):
             owner_rows = table.filter(pa.compute.equal(table["table_fqn"], table_fqn))
             key_ids = owner_rows["key_id"].to_pylist()
-            testcase.assertEqual(key_ids, expected_ids[table_fqn])
+            testcase.assertEqual(sorted(key_ids), sorted(expected_ids[table_fqn]))
             testcase.assertEqual(
                 set(owner_rows["feature_name"].to_pylist()),
                 {expected_features[table_fqn]},
@@ -741,13 +741,14 @@ def _run_shared_feature_delta_embedding_dump(
         expected_ids = sorted(set(_SHARED_FEATURE_IDS))
         for table_fqn in hosted_fqns:
             owner_rows = table.filter(pa.compute.equal(table["table_fqn"], table_fqn))
-            testcase.assertEqual(owner_rows["key_id"].to_pylist(), expected_ids)
+            key_ids = owner_rows["key_id"].to_pylist()
+            testcase.assertEqual(sorted(key_ids), expected_ids)
             testcase.assertEqual(
                 set(owner_rows["feature_name"].to_pylist()), {_SHARED_FEATURE_NAME}
             )
             expected_embeddings = (
                 table_weights[table_fqn]
-                .tensor[torch.tensor(expected_ids, device=device)]
+                .tensor[torch.tensor(key_ids, device=device)]
                 .detach()
                 .cpu()
                 .to(torch.float32)
@@ -876,11 +877,15 @@ def _run_zch_delta_embedding_dump(rank: int, world_size: int, output_dir: str):
                 model(features).sum().backward()
                 dumper.maybe_dump(step)
         # Auto-compaction runs on completed batches once pending IDs reach the
-        # adaptive threshold; after 5 steps (curr_batch_idx=5), batches [0, 4)
-        # have been compacted.
+        # adaptive threshold; ranks with no tracked IDs skip empty compactions.
+        has_tracked_ids = any(
+            lookup.ids.numel() > 0
+            for lookups in dumper._tracker.store.per_fqn_lookups.values()
+            for lookup in lookups
+        )
         testcase.assertEqual(
             dumper._tracker.curr_compact_index,
-            dumper._tracker.curr_batch_idx - 1,
+            dumper._tracker.curr_batch_idx - 1 if has_tracked_ids else 0,
         )
         dumper.dump(50)
         dumper.close()
@@ -888,7 +893,8 @@ def _run_zch_delta_embedding_dump(rank: int, world_size: int, output_dir: str):
 
         table = pq.read_table(output_path)
         testcase.assertEqual(table.schema, _DELTA_DUMP_SCHEMA)
-        key_ids = sorted(table["key_id"].to_pylist())
+        key_ids = table["key_id"].to_pylist()
+        testcase.assertEqual(len(key_ids), len(set(key_ids)))
         testcase.assertTrue(set(key_ids).issubset(set(_ZCH_INPUT_IDS)))
         # Recompute the expected rows straight from the ZCH buffers with the
         # same forward searchsorted mapping the dump uses.
@@ -899,11 +905,10 @@ def _run_zch_delta_embedding_dump(rank: int, world_size: int, output_dir: str):
         slots = torch.searchsorted(mch._mch_sorted_raw_ids, raw_ids)
         rows = mch._mch_remapped_ids_mapping[slots] - mch._output_global_offset
         expected = weight[rows.long()].detach().cpu().to(torch.float32)
-        order = torch.argsort(raw_ids).cpu()
         actual = torch.tensor(
             table["embedding"].to_pylist(), dtype=torch.float32
         ).reshape(-1, _ZCH_EMBEDDING_DIM)
-        torch.testing.assert_close(actual[order], expected)
+        torch.testing.assert_close(actual, expected)
 
         # Row-wise sharding splits the ZCH slots across ranks, so every input
         # id is dumped by exactly one rank; the union of shards covers all.
