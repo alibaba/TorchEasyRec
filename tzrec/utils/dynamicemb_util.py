@@ -710,6 +710,16 @@ def _log_dynamicemb_table_plan(
     )
 
 
+def get_dynamicemb_modules(model: torch.nn.Module) -> List[torch.nn.Module]:
+    """Return all DynamicEmb modules in the model, or an empty list if unavailable."""
+    if not has_dynamicemb:
+        return []
+
+    from dynamicemb.dump_load import get_dynamic_emb_module
+
+    return get_dynamic_emb_module(model)
+
+
 @contextmanager
 def skip_dynamicemb_flush(modules: Iterable[torch.nn.Module]) -> Iterator[None]:
     """Temporarily skip cache writeback on the selected DynamicEmb instances.

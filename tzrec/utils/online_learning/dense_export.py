@@ -428,12 +428,7 @@ class OnlineDenseExportManager:
                 ),
             )
 
-        self._dynamicemb_modules: List[nn.Module] = []
-        if dynamicemb_util.has_dynamicemb:
-            from dynamicemb.dump_load import get_dynamic_emb_module
-
-            self._dynamicemb_modules = get_dynamic_emb_module(model)
-
+        self._dynamicemb_modules = dynamicemb_util.get_dynamicemb_modules(model)
         state_pairs: List[Tuple[str, str]] = []
         if self._rank == 0:
             state_pairs = self._build_export_graph(model)

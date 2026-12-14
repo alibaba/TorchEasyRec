@@ -35,7 +35,33 @@ from tzrec.utils.test_util import (
 )
 
 
-class SkipDynamicEmbFlushTest(unittest.TestCase):
+class DynamicEmbModuleTest(unittest.TestCase):
+    def test_get_modules_without_dynamicemb(self):
+        with (
+            mock.patch.object(dynamicemb_util, "has_dynamicemb", False),
+            mock.patch.dict("sys.modules", {"dynamicemb.dump_load": None}),
+        ):
+            self.assertEqual(
+                dynamicemb_util.get_dynamicemb_modules(torch.nn.Module()), []
+            )
+
+    @mark_ci_scope("gpu")
+    @unittest.skipUnless(dynamicemb_util.has_dynamicemb, "DynamicEmb is required.")
+    def test_get_modules_from_lookups(self):
+        from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+
+        tables = [mock.Mock(spec=BatchedDynamicEmbeddingTablesV2) for _ in range(2)]
+        model = torch.nn.Module()
+        model._lookups = tables
+        self.assertEqual(dynamicemb_util.get_dynamicemb_modules(model), tables)
+
+        with mock.patch(
+            "dynamicemb.dump_load.get_dynamic_emb_module",
+            side_effect=RuntimeError("discovery failed"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "discovery failed"):
+                dynamicemb_util.get_dynamicemb_modules(model)
+
     def test_nested_flush_scope(self):
         class Table(torch.nn.Module):
             def flush(self):

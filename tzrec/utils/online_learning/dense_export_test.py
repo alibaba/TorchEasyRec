@@ -760,13 +760,19 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                         gather.assert_called_once()
                 finally:
                     mgr.close()
-            with mock.patch.dict(os.environ, {}, clear=True):
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(
+                    dynamicemb_util, "get_dynamicemb_modules"
+                ) as discover,
+            ):
                 mgr = OnlineDenseExportManager(
                     model_dir=tmp_dir,
                     pipeline_config_path=os.path.join(tmp_dir, "pipeline.config"),
                     model=_mock_model({}),
                 )
                 self.assertFalse(mgr.enabled)
+                discover.assert_not_called()
                 # no gather/publish state at all; all must be pure no-ops
                 mgr.maybe_export(1, -1.0, _mock_model({}), final=True)
                 mgr.poll_publish((1, []))
@@ -1128,19 +1134,18 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                 self.assertFalse(os.path.exists(current_path))
                 mgr.close()
 
-    @unittest.skipUnless(dynamicemb_util.has_dynamicemb, "DynamicEmb is required.")
     def test_dense_state_reads_skip_only_dynamicemb_flush(self) -> None:
-        from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
-
-        table = mock.Mock(spec=BatchedDynamicEmbeddingTablesV2)
+        table = mock.Mock()
         model = _TinyModel()
-        model._lookups = [table]
         model.register_buffer("running", torch.ones(2))
         hook = mock.Mock(side_effect=lambda *_: table.flush())
         model.register_state_dict_pre_hook(hook)
         with (
             tempfile.TemporaryDirectory() as tmp_dir,
             mock.patch.dict(os.environ, _base_env(tmp_dir), clear=True),
+            mock.patch.object(
+                dynamicemb_util, "get_dynamicemb_modules", return_value=[table]
+            ) as discover,
             mock.patch.object(
                 OnlineDenseExportManager,
                 "_build_export_graph",
@@ -1154,6 +1159,7 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                 torch.testing.assert_close(
                     enqueue.call_args.args[2]["running"], model.running
                 )
+                discover.assert_called_once_with(model)
                 self.assertEqual(hook.call_count, 2)
                 table.flush.assert_not_called()
                 model.state_dict()
