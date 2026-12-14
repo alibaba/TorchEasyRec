@@ -53,7 +53,7 @@ def run_cmd(cmd_str, log_file, env=None, timeout=None):
         if proc.returncode == 0:
             return True
         else:
-            with open(log_file) as lfile:
+            with open(log_file, encoding="utf-8", errors="replace") as lfile:
                 log_content = lfile.read()
             if "The server socket has failed to listen" in log_content:
                 continue
