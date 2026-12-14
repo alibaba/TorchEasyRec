@@ -60,6 +60,13 @@ class HostMemoryCapacityTest(unittest.TestCase):
                 files={"/sys/fs/cgroup/memory.max": "max"},
                 total=1 << 40,
             ),
+            param(
+                "invalid_cgroup",
+                reserve=0.15,
+                lws=8,
+                files={"/sys/fs/cgroup/memory.max": "invalid"},
+                total=1 << 40,
+            ),
             param("single_rank", reserve=0.15, lws=1, files={}, total=1 << 40),
             param(
                 "v1_container_capped",
@@ -77,6 +84,15 @@ class HostMemoryCapacityTest(unittest.TestCase):
                 },
                 total=1 << 40,
             ),
+            param(
+                "v1_page_aligned_unlimited",
+                reserve=0.0,
+                lws=1,
+                files={
+                    "/sys/fs/cgroup/memory/memory.limit_in_bytes": str((1 << 63) - 4096)
+                },
+                total=1 << 40,
+            ),
         ],
         name_func=parameterized_name_func,
     )
@@ -87,6 +103,22 @@ class HostMemoryCapacityTest(unittest.TestCase):
                 local_world_size=lws, reserve_percent=reserve
             )
         self.assertEqual(got, int(total * (1 - reserve) / lws))
+
+    @parameterized.expand(
+        [
+            ("v2", "/sys/fs/cgroup/memory.max"),
+            ("v1", "/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_cgroup_limit_above_visible_ram(self, _, path):
+        patches = _container(176 * GIB, {path: str(180 * GIB)})
+        with patches[0] as virtual_memory, patches[1]:
+            got = resource_util.host_memory_capacity_per_rank(
+                local_world_size=2, reserve_percent=0.2
+            )
+        self.assertEqual(got, 72 * GIB)
+        virtual_memory.assert_not_called()
 
     def test_zero_reserve_respects_container_limit(self):
         # A zero reserve drops only the margin: the 128 GiB container cap,
@@ -114,6 +146,12 @@ class HostMemoryCapacityTest(unittest.TestCase):
                 files={"/sys/fs/cgroup/memory.max": str(128 * GIB)},
                 env_limit=256 * GIB,
                 expected_total=128 * GIB,
+            ),
+            param(
+                "caps_above_host_ram",
+                files={"/sys/fs/cgroup/memory.max": str(2 << 40)},
+                env_limit=1536 * GIB,
+                expected_total=1536 * GIB,
             ),
             param(
                 "bounded_by_host_ram",

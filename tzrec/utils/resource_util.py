@@ -16,31 +16,37 @@ local observation is representative for the whole job, and sharing counts
 come from configuration, not from filesystem or pool discovery.
 """
 
+import mmap
 import os
 from typing import Optional
 
 import psutil
 
+# cgroup v1 uses page-aligned LONG_MAX to indicate unlimited memory.
+_CGROUP_V1_UNLIMITED_BYTES = (1 << 63) - mmap.PAGESIZE
+
 
 def _container_memory_limit_bytes() -> int:
-    """Physical RAM capped by cgroup and optional ``HOST_MEMORY_LIMIT_BYTES``.
+    """Use the finite cgroup memory limit or fall back to physical RAM.
 
-    Inside a container psutil reports the node's RAM, not the container's
-    limit, so a budget sized by it can exceed what the container may use.
+    A fixed container limit keeps the planner budget stable across hosts
+    with different visible RAM. ``HOST_MEMORY_LIMIT_BYTES`` caps either source.
     """
-    total = psutil.virtual_memory().total
     for path in (
         "/sys/fs/cgroup/memory.max",
         "/sys/fs/cgroup/memory/memory.limit_in_bytes",
     ):
         try:
             with open(path) as f:
-                limit = f.read().strip()
-        except OSError:
+                limit = int(f.read())
+        except (OSError, ValueError):
             continue
-        if limit.isdigit():
-            total = min(total, int(limit))
+        if 0 < limit < _CGROUP_V1_UNLIMITED_BYTES:
+            total = limit
             break
+    else:
+        total = psutil.virtual_memory().total
+
     env_limit = os.environ.get("HOST_MEMORY_LIMIT_BYTES")
     if env_limit is not None:
         try:

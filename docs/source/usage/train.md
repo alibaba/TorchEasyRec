@@ -217,7 +217,9 @@ export NCCL_P2P_LEVEL=PHB
 export STORAGE_RESERVE_PERCENT=0.5
 ```
 
-主机内存（DDR）的规划预算由 `HOST_MEMORY_RESERVE_PERCENT` 控制，默认值为 `0.2`，为数据读取、特征处理、pinned memory 与系统进程等开销预留 20% 规划余量。`STORAGE_RESERVE_PERCENT` 控制的是 HBM 侧预留，不能调整 DDR 预算。
+主机内存（DDR）规划优先采用 cgroup 的有限内存上限。未设置限制或无法读取有效上限时，使用系统可见的物理内存总量。若容器限额高于实际可用的物理内存，可设置 `HOST_MEMORY_LIMIT_BYTES`（正整数，单位为字节）进一步降低规划上限。
+
+在此上限的基础上，`HOST_MEMORY_RESERVE_PERCENT` 控制预留比例，默认值为 `0.2`，为数据读取、特征处理、pinned memory 与系统进程等开销预留 20% 规划余量。`STORAGE_RESERVE_PERCENT` 控制的是 HBM 侧预留，不能调整 DDR 预算。
 
 如需按机型显式调整预留比例（设为 `0` 表示不额外扣除预留比例），可配置：
 
