@@ -355,10 +355,11 @@ class DynamicEmbCapacityTest(unittest.TestCase):
         m = DynamicEmbTableStorage.from_options(tensor, opt, ratio=0.1)
         self.assertEqual((m.resident_rows, m.backing_rows), (1024, 4096))
         self.assertEqual(m.local_hbm_for_values, int(0.1 * 4096 * 32 * 4))
-        # HBM: 524288 value bytes including overflow, plus 188576 key-map bytes.
+        # HBM: 524288 value bytes including overflow, plus 155792 key-map bytes
+        # (fixed-capacity evicting backing storage uses direct slot indexing).
         self.assertEqual(
             (m.storage.hbm, m.storage.ddr, m.storage.ssd),
-            (712864, 524288, 0),
+            (680080, 524288, 0),
         )
         opt.score_strategy = (
             DynamicEmbScoreStrategy.TIMESTAMP,
@@ -367,6 +368,11 @@ class DynamicEmbCapacityTest(unittest.TestCase):
         compound = DynamicEmbTableStorage.from_options(tensor, opt, ratio=0.1)
         # Only the backing table stores the extra score word.
         self.assertEqual(compound.storage.hbm - m.storage.hbm, 4096 * 8)
+        opt.score_strategy = DynamicEmbScoreStrategy.TIMESTAMP
+        opt.init_capacity = 1024
+        growable = DynamicEmbTableStorage.from_options(tensor, opt, ratio=0.1)
+        # Growable backing storage adds 8 bytes per slot plus 16 bytes for row tracking.
+        self.assertEqual(growable.storage.hbm - m.storage.hbm, 4096 * 8 + 16)
 
     def test_zero_budget_reserves_standalone_key_map(self):
         from dynamicemb import DynamicEmbScoreStrategy, DynamicEmbTableOptions
@@ -380,8 +386,13 @@ class DynamicEmbCapacityTest(unittest.TestCase):
             score_strategy=DynamicEmbScoreStrategy.STEP,
         )
         estimate = DynamicEmbTableStorage.from_options(tensor, options, ratio=0)
-        # Standalone key map (205072 bytes) plus one HBM value bucket for HYBRID.
-        self.assertEqual(estimate.storage.hbm, 205_072 + 1024 * 8 * 4)
+        # Fixed-capacity standalone key map (139520 bytes) is smaller than the
+        # fused HYBRID key maps (156932 bytes), plus one HBM value bucket.
+        self.assertEqual(estimate.storage.hbm, 156_932 + 1024 * 8 * 4)
+        options.init_capacity = rows // 2
+        growable = DynamicEmbTableStorage.from_options(tensor, options, ratio=0)
+        # Growable standalone key map (205072 bytes) exceeds the HYBRID key maps.
+        self.assertEqual(growable.storage.hbm, 205_072 + 1024 * 8 * 4)
 
     def test_invalid_placements(self):
         from dynamicemb import DynamicEmbTableOptions
@@ -477,6 +488,66 @@ class DynamicEmbGroupingTest(unittest.TestCase):
             names,
             [("t_cache",), ("t_full", "t_partial", "t_zero")],
         )
+
+    def test_group_tables_separates_growable_from_fixed_evicting(self):
+        """Growable evicting tables split from fixed peers; NO_EVICTION stays fused."""
+        from torchrec.distributed.embedding_sharding import (
+            ShardedEmbeddingTable,
+            group_tables,
+        )
+        from torchrec.distributed.types import ShardingType
+        from torchrec.modules.embedding_configs import PoolingType
+
+        def table(name, init_capacity=None, score_strategy="STEP"):
+            options = _table_options(1024, 16, score_strategy=score_strategy)
+            options.dim = 16
+            options.max_capacity = 1024
+            options.init_capacity = init_capacity
+            options.embedding_dtype = torch.float32
+            options.index_type = torch.int64
+            sharding = dynamicemb_util.TZRecDynamicEmbParameterSharding(
+                sharding_spec=None,
+                sharding_type=ShardingType.ROW_WISE.value,
+                ranks=[0],
+                compute_kernel=EmbeddingComputeKernel.CUSTOMIZED_KERNEL.value,
+                dynamicemb_options=options,
+            )
+            return ShardedEmbeddingTable(
+                num_embeddings=1024,
+                embedding_dim=16,
+                name=name,
+                feature_names=[name],
+                pooling=PoolingType.SUM,
+                compute_kernel=EmbeddingComputeKernel.CUSTOMIZED_KERNEL,
+                local_rows=1024,
+                local_cols=16,
+                fused_params=sharding.get_additional_fused_params(),
+            )
+
+        tables_per_rank = [
+            [
+                table("fixed_unset"),
+                table("fixed_equal", init_capacity=1024),
+                table("grow_a", init_capacity=256),
+                table("grow_b", init_capacity=512),
+                table("no_evict_unset", score_strategy="NO_EVICTION"),
+                table("no_evict_grow", init_capacity=256, score_strategy="NO_EVICTION"),
+            ]
+        ]
+        grouped = group_tables(tables_per_rank)[0]
+        names = sorted(
+            tuple(sorted(t.name for t in g.embedding_tables)) for g in grouped
+        )
+        self.assertEqual(
+            names,
+            [
+                ("fixed_equal", "fixed_unset"),
+                ("grow_a", "grow_b"),
+                ("no_evict_grow", "no_evict_unset"),
+            ],
+        )
+        for g in grouped:
+            self.assertNotIn("_batch_key", g.fused_params or {})
 
 
 @unittest.skipUnless(
@@ -847,6 +918,17 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
             ("cache", "CACHING", (0.1,)),
             ("cache_compound", "CACHING", (0.1,), "SGD", ("TIMESTAMP", "LFU")),
             ("cache_no_eviction", "CACHING", (0.25,), "SGD", "NO_EVICTION"),
+            (
+                "cache_fixed_explicit",
+                "CACHING",
+                (0.1,),
+                "SGD",
+                "STEP",
+                100003,
+                128,
+                "max",
+            ),
+            ("cache_growable", "CACHING", (0.1,), "SGD", "STEP", 100003, 128, 4096),
             ("hybrid_near_full", "HYBRID", (0.9999,)),
             ("hybrid_wide_bucket", "HYBRID", (0.02,), "SGD", "STEP", 100003, 256),
             ("ftrl", "HYBRID", (0.25,), "FTRL"),
@@ -863,7 +945,15 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
         name_func=parameterized_name_func,
     )
     def test_native_allocations(
-        self, _, layout, ratios, optim="SGD", score="STEP", rows=100003, width=128
+        self,
+        _,
+        layout,
+        ratios,
+        optim="SGD",
+        score="STEP",
+        rows=100003,
+        width=128,
+        init_capacity=None,
     ):
         from dynamicemb import DynamicEmbScoreStrategy
         from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
@@ -900,7 +990,10 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
                 torch.float32,
                 torch.int64,
             )
-            opt.init_capacity = opt.max_capacity
+            if init_capacity == "max":
+                opt.init_capacity = opt.max_capacity
+            elif init_capacity is not None:
+                opt.init_capacity = init_capacity
             opt.caching = layout == "CACHING"
             tensor = torch.empty(table.num_embeddings, dim, device="meta")
             tensor._optimizer_classes = [
@@ -928,6 +1021,10 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
                 optimizer=optimizer,
             )
 
+        any_growable = any(
+            opt.init_capacity is not None and opt.init_capacity != opt.max_capacity
+            for opt in options
+        )
         module = build(options)
         tiers = {
             "CACHING": StorageTier.HBM | StorageTier.DDR,
@@ -940,13 +1037,18 @@ class DynamicEmbRuntimeStorageTest(unittest.TestCase):
             module._storage_layout.cache_policy,
             CachePolicy.INCLUSIVE if layout == "CACHING" else None,
         )
+        if layout in ("CACHING", "HBM_ONLY", "HOST_ONLY"):
+            expect_rows = score == "NO_EVICTION" or any_growable
+            self.assertEqual(
+                module._storage._state.key_index_map.use_rows_, expect_rows
+            )
         actual = self._allocated(module)
         # values and key-map metadata both land on HBM, so compare the total
         # HBM allocation against the estimated table HBM cost, and the host
         # values against the estimated DDR cost
         actual_totals = (actual[0] + actual[2], actual[1])
         expected = tuple(map(sum, zip(*estimates)))
-        if (
+        if not any_growable and (
             layout == "CACHING"
             or score == "NO_EVICTION"
             or all(0 < ratio < 1 for ratio in ratios)
