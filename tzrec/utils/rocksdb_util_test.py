@@ -155,7 +155,7 @@ class RocksDBRuntimeTest(unittest.TestCase):
         os.makedirs(runtime.rank_dir)
         runtime.session = mock.Mock()
         runtime.session.io_phase.return_value = nullcontext()
-        runtime.session.parallel_checkpoint_save.return_value = nullcontext()
+        runtime.session.parallel_checkpoint_export.return_value = nullcontext()
         runtime.session.parallel_checkpoint_load.return_value = nullcontext()
         runtime.groups = [mock.Mock()]
         self.assertFalse(runtime.use_parallel_checkpoint())
@@ -182,7 +182,7 @@ class RocksDBRuntimeTest(unittest.TestCase):
                 manager.restore(path, model, optimizer)
                 self.assertEqual(restore.call_args.args[0], path)
             torch.testing.assert_close(model.weight, expected)
-        runtime.session.parallel_checkpoint_save.assert_called_once_with(path, path)
+        runtime.session.parallel_checkpoint_export.assert_called_once_with()
         runtime.session.parallel_checkpoint_load.assert_called_once()
         self.assertEqual(os.listdir(runtime.rank_dir), [])
         failed = target.parent / "model.ckpt-8"
@@ -193,10 +193,60 @@ class RocksDBRuntimeTest(unittest.TestCase):
                 manager.save(8, model, optimizer)
             self.assertEqual(Path(save.call_args.args[0]), failed)
         self.assertFalse(failed.exists())
+        writer = mock.MagicMock()
+        writer.__exit__.side_effect = OSError("worker failed")
+        runtime.session.parallel_checkpoint_export.return_value = writer
+        with (
+            mock.patch.object(checkpoint_util, "save_model"),
+            self.assertRaisesRegex(OSError, "worker failed"),
+        ):
+            manager.save(8, model, optimizer)
+        self.assertFalse(failed.exists())
+        runtime.groups[0].flush()
+        runtime.groups[0].flush.assert_called_once()
         with self.assertRaises(FileExistsError):
             manager.save(7, model, optimizer)
         self.assertTrue((target / "_SUCCESS").exists())
         self.assertEqual(os.listdir(runtime.rank_dir), [])
+
+    def test_parallel_checkpoint_skips_only_managed_flushes(self):
+        config = self.train_config.rocksdb_config
+        config.enable_parallel_checkpoint = True
+        runtime = rocksdb_util.RocksDBRuntime(config, self.test_dir, "train")
+        managed, other = mock.Mock(), mock.Mock()
+        runtime.groups = [managed]
+        runtime.session = mock.Mock(spec=["io_phase", "parallel_checkpoint_save"])
+        runtime.session.io_phase.return_value = nullcontext()
+        self.assertFalse(runtime.use_parallel_checkpoint())
+        manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=runtime)
+        self.addCleanup(manager.close)
+
+        def flush(*_, **kwargs):
+            managed.flush()
+            other.flush()
+
+        model = nn.Linear(1, 1)
+        model.register_state_dict_pre_hook(flush)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        with (
+            mock.patch.object(checkpoint_util, "_save_dcp"),
+            mock.patch.object(checkpoint_util, "has_dynamicemb", True),
+            mock.patch.dict(
+                "sys.modules",
+                {"dynamicemb.dump_load": SimpleNamespace(DynamicEmbDump=flush)},
+            ),
+        ):
+            manager.save(1, model, optimizer)
+            runtime.session.parallel_checkpoint_export = mock.Mock(
+                return_value=nullcontext()
+            )
+            manager.save(2, model)
+            self.assertEqual(managed.flush.call_count, 4)
+            manager.save(3, model, optimizer)
+            self.assertEqual(managed.flush.call_count, 4)
+            self.assertEqual(other.flush.call_count, 6)
+            managed.flush()
+            self.assertEqual(managed.flush.call_count, 5)
 
     def test_checkpoint_save_uses_the_bound_background_io_rate(self):
         from tzrec_ext.rocksdb import RocksDBSession

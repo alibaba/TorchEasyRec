@@ -436,14 +436,9 @@ class CheckpointManager:
         """Save a checkpoint at the given step, then request an async prune."""
         ckpt_dir = os.path.join(self._model_dir, f"model.ckpt-{step}")
         with (
-            self._rocksdb.io_phase("checkpoint_save")
+            self._rocksdb.checkpoint_save(ckpt_dir, optimizer is not None)
             if self._rocksdb is not None
-            else nullcontext(),
-            self._rocksdb.parallel_save(ckpt_dir)
-            if self._rocksdb is not None
-            and optimizer is not None
-            and self._rocksdb.use_parallel_checkpoint()
-            else nullcontext(),
+            else nullcontext()
         ):
             save_model(ckpt_dir, model, optimizer, dense_ema)
         if lr_schedulers is not None:
@@ -700,10 +695,8 @@ class CheckpointManager:
     ) -> None:
         """Restore model/optimizer state from a checkpoint dir."""
         with (
-            self._rocksdb.parallel_restore()
+            self._rocksdb.checkpoint_restore(optimizer is not None)
             if self._rocksdb is not None
-            and optimizer is not None
-            and self._rocksdb.use_parallel_checkpoint()
             else nullcontext()
         ):
             restore_model(

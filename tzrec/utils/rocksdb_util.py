@@ -38,7 +38,7 @@ import hashlib
 import os
 import shutil
 import time
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -510,39 +510,44 @@ class RocksDBRuntime:
             return False
         if dist.is_initialized() and dist.get_world_size() != 1:
             return False
-        if not hasattr(self.session, "parallel_checkpoint_save"):
-            raise RuntimeError("enable_parallel_checkpoint requires tzrec-ext >= 0.1.6")
-        return all(group.tables.supports_parallel_checkpoint() for group in self.groups)
+        # Earlier writers depend on flush to capture GPU rows.
+        return hasattr(self.session, "parallel_checkpoint_export") and all(
+            group.tables.supports_parallel_checkpoint() for group in self.groups
+        )
 
     @contextmanager
-    def parallel_save(self, checkpoint_dir: str) -> Iterator[None]:
-        """Write regular files and RocksDB columns on the same mount.
+    def checkpoint_save(
+        self, checkpoint_dir: str, with_optimizer: bool
+    ) -> Iterator[None]:
+        """Keep the snapshot and flush policy active throughout model serialization.
 
         Args:
             checkpoint_dir: Final checkpoint path.
-
-        Yields:
-            Control to the model serializer while the snapshot is active.
+            with_optimizer: Whether the checkpoint includes optimizer state.
         """
-        logger.info("Saving parallel RocksDB checkpoint to %s", checkpoint_dir)
-        os.makedirs(checkpoint_dir, exist_ok=False)
-        try:
-            with self.session.parallel_checkpoint_save(checkpoint_dir, checkpoint_dir):
+        from tzrec.utils.dynamicemb_util import skip_dynamicemb_flush
+
+        with self.io_phase("checkpoint_save"):
+            if not with_optimizer or not self.use_parallel_checkpoint():
                 yield
-        except BaseException:
-            # Only this call's newly created directory is safe to remove.
-            shutil.rmtree(checkpoint_dir, ignore_errors=True)
-            raise
+                return
+            logger.info("Saving parallel RocksDB checkpoint to %s", checkpoint_dir)
+            os.makedirs(checkpoint_dir, exist_ok=False)
+            try:
+                with (
+                    self.session.parallel_checkpoint_export(),
+                    skip_dynamicemb_flush(self.groups),
+                ):
+                    yield
+            except BaseException:
+                shutil.rmtree(checkpoint_dir, ignore_errors=True)
+                raise
 
-    @contextmanager
-    def parallel_restore(self) -> Iterator[None]:
-        """Finish all deferred table imports before returning to training.
-
-        Yields:
-            Control to the standard checkpoint loader.
-        """
-        with self.session.parallel_checkpoint_load():
-            yield
+    def checkpoint_restore(self, with_optimizer: bool) -> AbstractContextManager:
+        """Finish deferred table imports before returning to training."""
+        if with_optimizer and self.use_parallel_checkpoint():
+            return self.session.parallel_checkpoint_load()
+        return nullcontext()
 
     def reset_for_import(self, model: nn.Module) -> None:
         """Start RocksDB tables from a fresh empty DB before ``DynamicEmbLoad``.
