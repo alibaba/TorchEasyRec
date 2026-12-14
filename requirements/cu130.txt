@@ -20,7 +20,5 @@ pynve @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/pynve/cu130/pynve-
 torch==2.14.0
 torch-tensorrt==2.14.0
 torchrec @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/torchrec/torchrec-1.9.0%2Btzrec-py3-none-any.whl
-transformer_engine @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/transformer_engine/cu130/transformer_engine-2.21.0%2B20261207.cu130.torch214.sm80.90.100.120.g7457e47d26d9-cp310-cp310-linux_x86_64.whl ; python_version=="3.10"
-transformer_engine @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/transformer_engine/cu130/transformer_engine-2.21.0%2B20261207.cu130.torch214.sm80.90.100.120.g7457e47d26d9-cp311-cp311-linux_x86_64.whl ; python_version=="3.11"
 transformer_engine @ https://tzrec.oss-accelerate.aliyuncs.com/third_party/transformer_engine/cu130/transformer_engine-2.21.0%2B20261207.cu130.torch214.sm80.90.100.120.g7457e47d26d9-cp312-cp312-linux_x86_64.whl ; python_version=="3.12"
 triton==3.8.0
