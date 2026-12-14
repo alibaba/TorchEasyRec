@@ -21,7 +21,7 @@ from torchrec import KeyedJaggedTensor
 from transformers import AutoModelForCausalLM
 
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
-from tzrec.main import _create_model, _serving_model_config
+from tzrec.main import _create_model
 from tzrec.models.genrec_model import (
     SLOT_EMBEDS,
     GenRecFrontEnd,
@@ -116,28 +116,6 @@ class BaseGenRecModelTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "needs a compiled prompt"):
             _create_model(model_config, [], ["answer"], compiled_prompt=None)
-
-    def test_serving_model_config_normalizes_mcore_and_fa3_to_hf(self) -> None:
-        model_config = ModelConfig()
-        common = model_config.genrec_causal_lm_model.common
-        common.lm_backend = GenRecModelConfig.MEGATRON_CORE
-        common.attn_kernel = "flash_attention_3"
-
-        with mock.patch("importlib.util.find_spec", return_value=None):
-            sdpa_cfg = _serving_model_config(model_config)
-        self.assertEqual(
-            sdpa_cfg.genrec_causal_lm_model.common.lm_backend,
-            GenRecModelConfig.HUGGING_FACE,
-        )
-        self.assertEqual(sdpa_cfg.genrec_causal_lm_model.common.attn_kernel, "sdpa")
-        # Original config stays untouched.
-        self.assertEqual(common.lm_backend, GenRecModelConfig.MEGATRON_CORE)
-
-        with mock.patch("importlib.util.find_spec", return_value=object()):
-            fa2_cfg = _serving_model_config(model_config)
-        self.assertEqual(
-            fa2_cfg.genrec_causal_lm_model.common.attn_kernel, "flash_attention_2"
-        )
 
     @parameterized.expand(
         [

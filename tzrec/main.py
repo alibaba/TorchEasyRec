@@ -10,7 +10,6 @@
 # limitations under the License.
 
 import copy
-import importlib.util
 import itertools
 import json
 import os
@@ -182,27 +181,6 @@ def _get_model_class(model_config: ModelConfig) -> Type[BaseModel]:
     return BaseModel.create_class(model_cls_name)
 
 
-def _serving_model_config(model_config: ModelConfig) -> ModelConfig:
-    """Normalize GenRec config so inference decoding always uses an HF backbone."""
-    if model_config.WhichOneof("model") != "genrec_causal_lm_model":
-        return model_config
-    from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
-
-    cfg = copy.deepcopy(model_config)
-    common = cfg.genrec_causal_lm_model.common
-    common.lm_backend = GenRecModelConfig.HUGGING_FACE
-    if common.attn_kernel == "flash_attention_3":
-        common.attn_kernel = (
-            "flash_attention_2"
-            if importlib.util.find_spec("flash_attn") is not None
-            else "sdpa"
-        )
-        logger.warning(
-            f"flash_attention_3 is MCore-only; decoding with {common.attn_kernel}."
-        )
-    return cfg
-
-
 def _create_model(
     model_config: ModelConfig,
     features: List[BaseFeature],
@@ -210,6 +188,7 @@ def _create_model(
     sample_weights: Optional[List[str]] = None,
     sampler_type: Optional[str] = None,
     compiled_prompt: Optional[CompiledPrompt] = None,
+    is_inference: bool = False,
 ) -> BaseModel:
     """Build model.
 
@@ -220,6 +199,7 @@ def _create_model(
         sample_weights (list): list of sample weight names.
         sampler_type (str): negative sampler type
         compiled_prompt (CompiledPrompt, optional): forwarded to prompt-native models.
+        is_inference: build for export or checkpoint prediction.
 
     Return:
         model: a EasyRec Model.
@@ -233,10 +213,14 @@ def _create_model(
         sample_weights=sample_weights,
         sampler_type=sampler_type,
         compiled_prompt=compiled_prompt,
+        is_inference=is_inference,
     )
 
     kernel = Kernel[KernelProto.Name(model_config.kernel)]
     model.set_kernel(kernel)
+    if is_inference:
+        # Validate and propagate to child modules before wrapping the model.
+        model.set_is_inference(True)
     return model
 
 
@@ -1362,17 +1346,14 @@ def export(
     ):
         # Build model
         model = _create_model(
-            _serving_model_config(pipeline_config.model_config),
+            pipeline_config.model_config,
             features,
             list(data_config.label_fields),
             sampler_type=None,
             compiled_prompt=compiled_prompt,
+            is_inference=True,
         )
         InferWrapper = ScriptWrapper
-        # Flip to inference *before* wrapping so view-dependent state
-        # (e.g. HSTUMatchItemTower's lazy properties, wrapper EmbeddingGroups)
-        # is snapshot from the scalar view.
-        model.set_is_inference(True)
         model = InferWrapper(model)
 
     if isinstance(model.model, MatchModel):
@@ -2002,12 +1983,12 @@ def predict_checkpoint(
 
     # Build model
     model = _create_model(
-        _serving_model_config(pipeline_config.model_config),
+        pipeline_config.model_config,
         features,
         [],
         compiled_prompt=compiled_prompt,
+        is_inference=True,
     )
-    model.set_is_inference(True)
     model = PredictWrapper(
         model,
         device=device,

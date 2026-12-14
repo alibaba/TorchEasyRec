@@ -39,6 +39,21 @@ class HFBackboneAdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "flash_attention_3"):
             create_backbone_adapter(GenRecModelConfig(attn_kernel="flash_attention_3"))
 
+    def test_inference_decodes_mcore_fa3_with_hf(self) -> None:
+        common = GenRecModelConfig(
+            lm_backend=GenRecModelConfig.MEGATRON_CORE, attn_kernel="flash_attention_3"
+        )
+        with mock.patch("tzrec.modules.genrec.backbone.find_spec") as find_spec:
+            fa2 = create_backbone_adapter(common, is_inference=True)
+            find_spec.return_value = None
+            sdpa = create_backbone_adapter(common, is_inference=True)
+        self.assertIsInstance(fa2, HFVarlenBackboneAdapter)
+        self.assertIsInstance(sdpa, HFPaddedBackboneAdapter)
+        self.assertEqual(common.attn_kernel, "flash_attention_3")
+        self.assertEqual(
+            create_backbone_adapter(common).backend, GenRecModelConfig.MEGATRON_CORE
+        )
+
     def test_padded_sdpa_attention_disables_cudnn(self) -> None:
         with mock.patch(
             "tzrec.modules.genrec.backbone.hf_backbone.sdpa_attention_forward",

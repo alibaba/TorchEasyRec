@@ -102,7 +102,9 @@ class BaseGenRecModel(BaseModel):
         self._prompt = compiled_prompt
         cfg = self._model_config
 
-        self._backbone_adapter: BackboneAdapter = create_backbone_adapter(cfg.common)
+        self._backbone_adapter: BackboneAdapter = create_backbone_adapter(
+            cfg.common, is_inference=self.is_inference
+        )
         self.lm: nn.Module = self._backbone_adapter.build(
             cfg.hf_model_name_or_path, self._prompt.sid_space.target_vocab_size
         )
