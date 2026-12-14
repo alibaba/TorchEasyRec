@@ -13,6 +13,8 @@ import builtins
 import dataclasses
 import os
 import unittest
+from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest import mock
@@ -146,6 +148,54 @@ class RocksDBRuntimeTest(unittest.TestCase):
             rt.close()
         self.assertFalse(os.path.exists(work))
         self.assertEqual(sorted(os.listdir(rt.rank_dir)), existing)
+
+    def test_parallel_checkpoint_publication_and_restore(self):
+        config = self.train_config.rocksdb_config
+        runtime = rocksdb_util.RocksDBRuntime(config, self.test_dir, "train")
+        os.makedirs(runtime.rank_dir)
+        runtime.session = mock.Mock()
+        runtime.session.io_phase.return_value = nullcontext()
+        runtime.session.parallel_checkpoint_save.return_value = nullcontext()
+        runtime.session.parallel_checkpoint_load.return_value = nullcontext()
+        runtime.groups = [mock.Mock()]
+        self.assertFalse(runtime.use_parallel_checkpoint())
+        config.enable_parallel_checkpoint = True
+        runtime.groups[0].tables.supports_parallel_checkpoint.return_value = False
+        self.assertFalse(runtime.use_parallel_checkpoint())
+        runtime.groups[0].tables.supports_parallel_checkpoint.return_value = True
+        manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=runtime)
+        self.addCleanup(manager.close)
+        model = nn.Linear(1, 1)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        target = Path(self.test_dir) / "model.ckpt-7"
+        with mock.patch.object(checkpoint_util, "has_dynamicemb", False):
+            path = manager.save(7, model, optimizer)
+            self.assertEqual(Path(path), target)
+            self.assertTrue((target / "_SUCCESS").is_file())
+            self.assertTrue((target / "model" / ".metadata").is_file())
+            expected = model.weight.detach().clone()
+            with torch.no_grad():
+                model.weight.zero_()
+            manager.restore(path, model, optimizer)
+            torch.testing.assert_close(model.weight, expected)
+        runtime.session.parallel_checkpoint_save.assert_called_once()
+        runtime.session.parallel_checkpoint_load.assert_called_once()
+        self.assertEqual(os.listdir(runtime.rank_dir), [])
+        with (
+            mock.patch.object(
+                rocksdb_util,
+                "_copy_checkpoint_files",
+                side_effect=OSError("copy failed"),
+            ),
+            mock.patch.object(checkpoint_util, "has_dynamicemb", False),
+        ):
+            with self.assertRaisesRegex(OSError, "copy failed"):
+                manager.save(8, model, optimizer)
+        self.assertFalse((target.parent / "model.ckpt-8").exists())
+        with self.assertRaises(FileExistsError):
+            manager.save(7, model, optimizer)
+        self.assertTrue((target / "_SUCCESS").exists())
+        self.assertEqual(os.listdir(runtime.rank_dir), [])
 
     def test_checkpoint_save_uses_the_bound_background_io_rate(self):
         from tzrec_ext.rocksdb import RocksDBSession

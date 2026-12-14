@@ -440,7 +440,15 @@ class CheckpointManager:
             if self._rocksdb is not None
             else nullcontext()
         ):
-            save_model(ckpt_dir, model, optimizer, dense_ema)
+            if (
+                self._rocksdb is not None
+                and optimizer is not None
+                and self._rocksdb.use_parallel_checkpoint()
+            ):
+                with self._rocksdb.parallel_save(ckpt_dir) as local_dir:
+                    save_model(local_dir, model, optimizer, dense_ema)
+            else:
+                save_model(ckpt_dir, model, optimizer, dense_ema)
         if lr_schedulers is not None:
             save_lr_schedulers(ckpt_dir, lr_schedulers)
         if dataloader_state is not None:
@@ -694,17 +702,26 @@ class CheckpointManager:
         lr_schedulers: Optional[List[BaseLR]] = None,
     ) -> None:
         """Restore model/optimizer state from a checkpoint dir."""
-        restore_model(
-            ckpt_path,
-            model,
-            optimizer,
-            ckpt_param_map_path,
-            dense_ema=dense_ema,
-            use_dense_ema=use_dense_ema,
-            before_dynamicemb_load=(
-                self._rocksdb.reset_for_import if self._rocksdb is not None else None
-            ),
-        )
+        with (
+            self._rocksdb.parallel_restore(ckpt_path)
+            if self._rocksdb is not None
+            and optimizer is not None
+            and self._rocksdb.use_parallel_checkpoint()
+            else nullcontext(ckpt_path)
+        ) as source:
+            restore_model(
+                source,
+                model,
+                optimizer,
+                ckpt_param_map_path,
+                dense_ema=dense_ema,
+                use_dense_ema=use_dense_ema,
+                before_dynamicemb_load=(
+                    self._rocksdb.reset_for_import
+                    if self._rocksdb is not None
+                    else None
+                ),
+            )
         if lr_schedulers is not None:
             restore_lr_schedulers(ckpt_path, lr_schedulers)
 

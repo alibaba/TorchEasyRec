@@ -241,6 +241,8 @@ message RocksDBConfig {
     // Unset defaults to max(4 * num_db_shards_per_rank, cpus_per_rank // 4),
     // where cpus_per_rank is the process CPU affinity floor-divided by local ranks.
     optional uint32 max_background_jobs_per_rank = 20;
+    // Use parallel checkpoint I/O for single-rank FP32 STEP/FTRL training.
+    optional bool enable_parallel_checkpoint = 21 [default = false];
 }
 
 message TrainConfig {
