@@ -12,6 +12,7 @@
 import gc
 import importlib.util
 import os
+import sys
 import tempfile
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -28,7 +29,7 @@ from tzrec.acc.aot_utils import export_model_aot, load_model_aot
 from tzrec.models.model import BaseModel, ScriptWrapper
 from tzrec.prompt.types import CompiledPrompt
 from tzrec.protos import feature_pb2
-from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
+from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig, MCoreConfig
 from tzrec.protos.prompt_pb2 import PromptSlot
 from tzrec.utils.export_util import split_model
 
@@ -72,6 +73,32 @@ tzrec_ext_unavailable: Tuple[bool, str] = (
     importlib.util.find_spec("tzrec_ext") is None,
     "tzrec_ext wheel is not installed (required for RocksDB backend)",
 )
+mcore_unavailable: Tuple[bool, str] = (
+    any(
+        importlib.util.find_spec(pkg) is None
+        for pkg in ("megatron", "megatron.bridge", "transformer_engine")
+    ),
+    "megatron-core, megatron-bridge and transformer_engine are required",
+)
+
+
+def init_single_rank_nccl_pg(test_case: Any) -> None:
+    """Initialize a 1-rank NCCL process group for single-GPU tests if absent."""
+    if not torch.distributed.is_initialized():
+        torch.distributed.init_process_group(
+            "nccl",
+            store=torch.distributed.HashStore(),
+            rank=0,
+            world_size=1,
+        )
+
+        def _cleanup() -> None:
+            mpu = sys.modules.get("megatron.core.parallel_state")
+            if mpu is not None and mpu.model_parallel_is_initialized():
+                mpu.destroy_model_parallel()
+            torch.distributed.destroy_process_group()
+
+        test_case.addCleanup(_cleanup)
 
 
 def get_compare_tolerance(
@@ -510,8 +537,11 @@ def create_genrec_test_model(
     attn_kernel: Optional[str] = None,
     model_type: str = "qwen2",
     init_seed: Optional[int] = None,
+    lm_backend: "GenRecModelConfig.LMBackend" = GenRecModelConfig.HUGGING_FACE,
+    mcore: Optional[MCoreConfig] = None,
     response_type: Optional[str] = None,
     response_max_length: int = 0,
+    tie_word_embeddings: bool = False,
 ) -> Tuple[BaseModel, CompiledPrompt]:
     """Build a GenRecCausalLMModel over a tiny backbone and a compiled prompt.
 
@@ -532,9 +562,12 @@ def create_genrec_test_model(
         model_type (str): hugging-face ``model_type`` of the backbone.
         init_seed (int, optional): seed the random init draws from, when the
             caller needs two builds to agree.
+        lm_backend (int): causal LM compute backend.
+        mcore: optional MCore backend configuration.
         response_type (str, optional): "SID_CODES" or "TOKEN_IDS"; the
             config default when None.
         response_max_length (int): ceiling of a TOKEN_IDS response.
+        tie_word_embeddings (bool): share the backbone input and output weights.
 
     Returns:
         Tuple[BaseModel, CompiledPrompt]: the model and the prompt it was built on.
@@ -543,7 +576,9 @@ def create_genrec_test_model(
     from tzrec.protos.model_pb2 import ModelConfig
 
     backbone = os.path.join(test_dir, "backbone")
-    create_tiny_causal_lm(64, model_type=model_type).save_pretrained(backbone)
+    create_tiny_causal_lm(
+        64, model_type=model_type, tie_word_embeddings=tie_word_embeddings
+    ).save_pretrained(backbone)
     compiled_prompt, features = create_genrec_test_prompt(
         test_dir,
         feature_configs,
@@ -557,6 +592,9 @@ def create_genrec_test_model(
     model_config = ModelConfig()
     lm_config = model_config.genrec_causal_lm_model
     lm_config.hf_model_name_or_path = backbone
+    lm_config.common.lm_backend = lm_backend
+    if mcore is not None:
+        lm_config.common.mcore.CopyFrom(mcore)
     lm_config.common.beam_widths.extend(beam_widths)
     if lm_parameter_dtype is not None:
         lm_config.common.lm_parameter_dtype = lm_parameter_dtype

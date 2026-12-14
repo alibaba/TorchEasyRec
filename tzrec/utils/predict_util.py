@@ -50,8 +50,10 @@ from tzrec.acc import utils as acc_utils
 from tzrec.constant import PREDICT_QUEUE_TIMEOUT
 from tzrec.datasets.utils import Batch, batch_to_dict
 from tzrec.models.genrec_causal_lm_model import generate_codes, resolve_beam_config
-from tzrec.models.genrec_model import _PARAM_DTYPE, SLOT_EMBEDS
+from tzrec.models.genrec_model import SLOT_EMBEDS
 from tzrec.models.model import CombinedModelWrapper
+from tzrec.modules.genrec.backbone import resolve_inference_attn_kernel
+from tzrec.modules.genrec.backbone.base_backbone import PARAM_DTYPE
 from tzrec.prompt.assembler import CU_SEQLENS, HOLE_POSITIONS, INPUT_IDS
 from tzrec.prompt.compile import sid_bands
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
@@ -1685,7 +1687,7 @@ class GenRecExportModel:
     def _load_backbone(
         model_path: str, backbone_config: PretrainedConfig, common: GenRecModelConfig
     ) -> nn.Module:
-        """Load the export's LM in ``lm_parameter_dtype`` with ``attn_kernel``.
+        """Load the exported LM with the HF decoding kernel and configured dtype.
 
         Args:
             model_path: the export directory.
@@ -1698,8 +1700,8 @@ class GenRecExportModel:
         lm, info = AutoModelForCausalLM.from_pretrained(
             model_path,
             config=backbone_config,
-            attn_implementation=common.attn_kernel,
-            dtype=_PARAM_DTYPE[common.lm_parameter_dtype],
+            attn_implementation=resolve_inference_attn_kernel(common.attn_kernel),
+            dtype=PARAM_DTYPE[common.lm_parameter_dtype],
             output_loading_info=True,
         )
         unloaded = {

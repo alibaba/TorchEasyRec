@@ -16,37 +16,21 @@ import unittest
 from unittest import mock
 
 import torch
+from parameterized import parameterized
 from safetensors.torch import load_file
 from torch import nn
+from transformers import AutoModelForCausalLM
 
+from tzrec.modules.genrec.backbone import mcore_backbone
 from tzrec.prompt.types import ResolvedSidSpace
-from tzrec.utils import checkpoint_util
+from tzrec.utils import checkpoint_util, lm_checkpoint_util
 from tzrec.utils.checkpoint_util import save_model
 from tzrec.utils.hf_export_util import dcp_to_hf, sid_space_config
-from tzrec.utils.test_util import create_tiny_causal_lm, make_test_dir
-
-
-def _tied_lm():
-    """The tied-head backbone every case here needs; dcp_to_hf must drop the tie."""
-    return create_tiny_causal_lm(64, tie_word_embeddings=True)
-
-
-class _GenRec(nn.Module):
-    """Stand-in for an HF-backed model, with non-backbone params beside the LM."""
-
-    def __init__(self, lm):
-        super().__init__()
-        self.lm = lm
-        self.other = nn.Linear(4, 4)
-
-    def hf_backbone(self):
-        return self.lm
-
-
-class _TrainWrapper(nn.Module):
-    def __init__(self, model):
-        super().__init__()
-        self.model = model
+from tzrec.utils.test_util import (
+    create_tiny_causal_lm,
+    make_test_dir,
+    parameterized_name_func,
+)
 
 
 def _space(bundle_uuid):
@@ -69,49 +53,67 @@ def _space(bundle_uuid):
 class HfExportUtilTest(unittest.TestCase):
     def setUp(self) -> None:
         self.test_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, self.test_dir, True)
+        self.out_dir = os.path.join(self.test_dir, "hf_out")
+        self.lm = create_tiny_causal_lm(64, tie_word_embeddings=True)
+        self.model = nn.ModuleDict(
+            {"model": nn.ModuleDict({"lm": self.lm, "other": nn.Linear(4, 4)})}
+        )
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.test_dir, ignore_errors=True)
+    def test_mcore_dcp_to_hf_via_bridge(self) -> None:
+        hf_state, cfg = self.lm.state_dict(), self.lm.config
+        self.model["model"]["lm"] = nn.ModuleDict(
+            {
+                "embedding": nn.ModuleDict(
+                    {"word_embeddings": self.lm.get_input_embeddings()}
+                ),
+                "decoder": nn.ModuleDict(
+                    {"final_layernorm": nn.LayerNorm(cfg.hidden_size)}
+                ),
+            }
+        )
+        ckpt_dir = self._save_ckpt()
 
-    def _save_ckpt(self, wrapped):
+        def _fake_export(hf_config, load_state):
+            self.assertIs(hf_config, cfg)
+            key = "embedding.word_embeddings.weight"
+            w = load_state({key: tuple(hf_state["model.embed_tokens.weight"].shape)})[
+                key
+            ]
+            return {**hf_state, "model.embed_tokens.weight": w, "lm_head.weight": w}
+
+        with mock.patch.object(mcore_backbone, "export_hf_from_loader", _fake_export):
+            dcp_to_hf(ckpt_dir, self.out_dir, cfg)
+        self._assert_hf_export()
+
+    def _save_ckpt(self):
         ckpt_dir = os.path.join(self.test_dir, "model.ckpt-1")
         with mock.patch("tzrec.utils.checkpoint_util.has_dynamicemb", False):
-            save_model(ckpt_dir, wrapped)
+            save_model(ckpt_dir, self.model)
         return ckpt_dir
 
-    def _convert(self, out_name):
-        """Save a checkpoint, convert it, and leave a config.json for the reload."""
-        lm = _tied_lm()
-        ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(lm)))
-        out_dir = os.path.join(self.test_dir, out_name)
-        dcp_to_hf(ckpt_dir, out_dir, lm.config)
-        # the caller composes config.json; here the backbone's own is enough
-        with open(os.path.join(out_dir, "config.json"), "w") as f:
-            json.dump(json.loads(lm.config.to_json_string()), f)
-        return lm, out_dir
-
-    def test_dcp_to_hf_round_trip_drops_tied_head(self) -> None:
-        from transformers import AutoModelForCausalLM
-
-        lm, out_dir = self._convert("hf_out")
-
-        st = load_file(os.path.join(out_dir, "model.safetensors"))
+    def _assert_hf_export(self):
+        self.lm.config.save_pretrained(self.out_dir)
+        st = load_file(os.path.join(self.out_dir, "model.safetensors"))
         self.assertNotIn("lm_head.weight", st)
         self.assertIn("model.embed_tokens.weight", st)
-        back = AutoModelForCausalLM.from_pretrained(out_dir)
+        back = AutoModelForCausalLM.from_pretrained(self.out_dir)
         self.assertEqual(
             back.lm_head.weight.data_ptr(), back.model.embed_tokens.weight.data_ptr()
         )
-        for k, v in lm.state_dict().items():
-            self.assertTrue(torch.equal(back.state_dict()[k], v), k)
+        torch.testing.assert_close(
+            back.state_dict(), self.lm.state_dict(), atol=0, rtol=0
+        )
+
+    def test_dcp_to_hf_round_trip_drops_tied_head(self) -> None:
+        dcp_to_hf(self._save_ckpt(), self.out_dir, self.lm.config)
+        self._assert_hf_export()
 
     def test_dcp_to_hf_round_trip_with_chunked_save(self) -> None:
         from torch.distributed.checkpoint import FileSystemReader
-        from transformers import AutoModelForCausalLM
 
-        lm = _tied_lm()
         with mock.patch.object(checkpoint_util, "_DEFAULT_DCP_MAX_CHUNK_BYTES", 1024):
-            ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(lm)))
+            ckpt_dir = self._save_ckpt()
 
         meta = (
             FileSystemReader(os.path.join(ckpt_dir, "model"))
@@ -121,91 +123,77 @@ class HfExportUtilTest(unittest.TestCase):
         embed_key = next(k for k in meta if k.endswith("model.embed_tokens.weight"))
         self.assertGreater(len(meta[embed_key].chunks), 1)
 
-        out_dir = os.path.join(self.test_dir, "hf_out_chunked")
-        dcp_to_hf(ckpt_dir, out_dir, lm.config)
-        with open(os.path.join(out_dir, "config.json"), "w") as f:
-            json.dump(json.loads(lm.config.to_json_string()), f)
-
-        back = AutoModelForCausalLM.from_pretrained(out_dir)
-        self.assertEqual(
-            back.lm_head.weight.data_ptr(), back.model.embed_tokens.weight.data_ptr()
-        )
-        for k, v in lm.state_dict().items():
-            self.assertTrue(torch.equal(back.state_dict()[k], v), k)
+        dcp_to_hf(ckpt_dir, self.out_dir, self.lm.config)
+        self._assert_hf_export()
 
     def test_dcp_to_hf_refuses_keys_from_two_prefixes(self) -> None:
         """One backbone lives under one prefix; a look-alike key cannot stand in."""
-        from torch.distributed.checkpoint import state_dict_loader
-
-        lm = _tied_lm()
-        ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(lm)))
-        keys = ["model.lm." + k for k in lm.state_dict()]
+        ckpt_dir = self._save_ckpt()
+        keys = ["model.lm." + k for k in self.lm.state_dict()]
         keys[0] = "other.lm." + keys[0][len("model.lm.") :]
         reader = mock.MagicMock()
         reader.read_metadata.return_value.state_dict_metadata = dict.fromkeys(keys)
         patched = mock.patch.object(
-            state_dict_loader, "_storage_setup", return_value=reader
+            lm_checkpoint_util, "_storage_setup", return_value=reader
         )
-        out_dir = os.path.join(self.test_dir, "hf_out_mixed")
         with patched, self.assertRaisesRegex(RuntimeError, "Refusing to write"):
-            dcp_to_hf(ckpt_dir, out_dir, lm.config)
+            dcp_to_hf(ckpt_dir, self.out_dir, self.lm.config)
 
     def test_dcp_to_hf_loads_only_the_backbone_keys(self) -> None:
         """The rest of a genrec checkpoint is the sparse tables; never read them."""
-        from torch.distributed.checkpoint import state_dict_loader
+        ckpt_dir = self._save_ckpt()
+        with (
+            mock.patch.object(
+                lm_checkpoint_util,
+                "_storage_setup",
+                wraps=lm_checkpoint_util._storage_setup,
+            ) as storage_setup,
+            mock.patch.object(
+                lm_checkpoint_util,
+                "_load_state_dict",
+                wraps=lm_checkpoint_util._load_state_dict,
+            ) as load_sd,
+        ):
+            dcp_to_hf(ckpt_dir, self.out_dir, self.lm.config)
+        self.assertGreaterEqual(storage_setup.call_count, 2)
+        load_sd.assert_called_once()
+        self.assertTrue(load_sd.call_args.kwargs["no_dist"])
+        self.assertEqual(
+            load_sd.call_args.kwargs["planner"].keys,
+            {"model.lm." + k for k in self.lm.state_dict()},
+        )
 
-        lm = _tied_lm()
-        ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(lm)))
-        original = state_dict_loader._load_state_dict_from_keys
-        requested = []
-
-        def _spy(keys=None, **kwargs):
-            requested.append(keys)
-            return original(keys, **kwargs)
-
-        with mock.patch.object(state_dict_loader, "_load_state_dict_from_keys", _spy):
-            out_dir = os.path.join(self.test_dir, "hf_out_keys")
-            dcp_to_hf(ckpt_dir, out_dir, lm.config)
-        self.assertEqual(len(requested), 1)
-        self.assertIsNotNone(requested[0])
-        self.assertFalse([k for k in requested[0] if ".other." in k])
-
-    def test_dcp_to_hf_refuses_a_mismatched_architecture(self) -> None:
-        lm = _tied_lm()
-        ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(lm)))
-        # deepen the architecture so the checkpoint can no longer fill it; a
-        # width change would leave the key names intact and convert happily
-        cfg = lm.config.to_dict()
-        cfg["num_hidden_layers"] = 4
+    @parameterized.expand([(1,), (4,)], name_func=parameterized_name_func)
+    def test_dcp_to_hf_refuses_mismatched_depth(self, depth) -> None:
+        ckpt_dir = self._save_ckpt()
+        cfg = self.lm.config.to_dict()
+        cfg["num_hidden_layers"] = depth
         cfg.pop("layer_types", None)
         with self.assertRaisesRegex(RuntimeError, "Refusing to write"):
             dcp_to_hf(
                 ckpt_dir,
-                os.path.join(self.test_dir, "hf_out_bad"),
-                type(lm.config)(**cfg),
+                self.out_dir,
+                type(self.lm.config)(**cfg),
             )
 
     def test_dcp_to_hf_refuses_a_shape_that_drifted(self) -> None:
         """Same key names, a resized vocabulary: the config no longer fits."""
-        lm = _tied_lm()
-        ckpt_dir = self._save_ckpt(_TrainWrapper(_GenRec(lm)))
-        cfg = lm.config.to_dict()
+        ckpt_dir = self._save_ckpt()
+        cfg = self.lm.config.to_dict()
         cfg["vocab_size"] += 64
         cfg.pop("layer_types", None)
         with self.assertRaisesRegex(RuntimeError, "do not fit"):
             dcp_to_hf(
                 ckpt_dir,
-                os.path.join(self.test_dir, "hf_out_grown"),
-                type(lm.config)(**cfg),
+                self.out_dir,
+                type(self.lm.config)(**cfg),
             )
 
     def test_dcp_to_hf_missing_dcp_dir(self) -> None:
         empty = os.path.join(self.test_dir, "no_dcp")
         os.makedirs(empty, exist_ok=True)
         with self.assertRaisesRegex(RuntimeError, "not exists"):
-            dcp_to_hf(
-                empty, os.path.join(self.test_dir, "hf_out_missing"), _tied_lm().config
-            )
+            dcp_to_hf(empty, self.out_dir, self.lm.config)
 
     def test_sid_space_config_carries_what_decoding_a_bundle_needs(self) -> None:
         self.assertEqual(

@@ -1683,16 +1683,23 @@ class GenRecExportModelTest(unittest.TestCase):
 
     def test_reads_the_exports_pipeline_config(self) -> None:
         self.common.beam_widths[-1] = 1
+        self.common.lm_backend = self.common.MEGATRON_CORE
+        self.common.attn_kernel = "flash_attention_3"
         config_util.save_message(
             self.pipeline_config, os.path.join(self.export_dir, "pipeline.config")
         )
         streams = self._streams(False)
-        with mock.patch.object(
-            predict_util, "_load_batch_model", return_value=lambda *_: streams
+        with (
+            mock.patch.object(
+                predict_util, "_load_batch_model", return_value=lambda *_: streams
+            ),
+            mock.patch("tzrec.modules.genrec.backbone.find_spec", return_value=None),
         ):
-            model = load_predict_model(self.export_dir, [torch.device("cpu")])
+            device = torch.device("cpu")
+            model = load_predict_model(self.export_dir, [device])
+        self.assertEqual(model._lm[device].config._attn_implementation, "sdpa")
         with torch.no_grad():
-            out = model(Batch(), None, torch.device("cpu"))
+            out = model(Batch(), None, device)
         self.assertEqual(out["generated_sids"].shape, (2, 1, 3))
 
     def test_needs_the_sid_space(self) -> None:

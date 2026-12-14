@@ -188,6 +188,7 @@ def _create_model(
     sample_weights: Optional[List[str]] = None,
     sampler_type: Optional[str] = None,
     compiled_prompt: Optional[CompiledPrompt] = None,
+    is_inference: bool = False,
 ) -> BaseModel:
     """Build model.
 
@@ -198,6 +199,7 @@ def _create_model(
         sample_weights (list): list of sample weight names.
         sampler_type (str): negative sampler type
         compiled_prompt (CompiledPrompt, optional): forwarded to prompt-native models.
+        is_inference: build for export or checkpoint prediction.
 
     Return:
         model: a EasyRec Model.
@@ -211,10 +213,14 @@ def _create_model(
         sample_weights=sample_weights,
         sampler_type=sampler_type,
         compiled_prompt=compiled_prompt,
+        is_inference=is_inference,
     )
 
     kernel = Kernel[KernelProto.Name(model_config.kernel)]
     model.set_kernel(kernel)
+    if is_inference:
+        # Validate and propagate to child modules before wrapping the model.
+        model.set_is_inference(True)
     return model
 
 
@@ -1345,12 +1351,9 @@ def export(
             list(data_config.label_fields),
             sampler_type=None,
             compiled_prompt=compiled_prompt,
+            is_inference=True,
         )
         InferWrapper = ScriptWrapper
-        # Flip to inference *before* wrapping so view-dependent state
-        # (e.g. HSTUMatchItemTower's lazy properties, wrapper EmbeddingGroups)
-        # is snapshot from the scalar view.
-        model.set_is_inference(True)
         model = InferWrapper(model)
 
     if isinstance(model.model, MatchModel):
@@ -1468,6 +1471,14 @@ def export(
                 backbone_config,
                 generation_config,
             )
+        elif dist.is_initialized() and dist.get_world_size() > 1:
+            # Join the groups that rank 0 initializes while exporting MCore weights.
+            from tzrec.utils.lm_checkpoint_util import is_mcore_checkpoint
+
+            if is_mcore_checkpoint(checkpoint_path):
+                from tzrec.modules.genrec.backbone import mcore_backbone
+
+                mcore_backbone.ensure_single_rank_mpu()
     else:
         export_model(
             ori_pipeline_config,
@@ -1976,8 +1987,8 @@ def predict_checkpoint(
         features,
         [],
         compiled_prompt=compiled_prompt,
+        is_inference=True,
     )
-    model.set_is_inference(True)
     model = PredictWrapper(
         model,
         device=device,
