@@ -911,9 +911,10 @@ def _validate_group_outputs(
         model_pb2.SEQUENCE,
         model_pb2.JAGGED_SEQUENCE,
     )
-    dtypes = {}
+    passthrough_by_axis = {}
     for feature in features:
-        if feature.is_passthrough:
+        is_passthrough = feature.is_passthrough
+        if is_passthrough:
             if feature.value_dim < 1:
                 raise ValueError(
                     f"Passthrough feature {feature.name} requires value_dim >= 1."
@@ -929,8 +930,7 @@ def _validate_group_outputs(
                 )
         # A sequence group's query and history are separate output tensors.
         axis = is_sequence_group and feature.is_sequence
-        dtype = feature.output_dtype
-        if dtypes.setdefault(axis, dtype) != dtype:
+        if passthrough_by_axis.setdefault(axis, is_passthrough) != is_passthrough:
             raise ValueError(
                 f"Group {group.group_name!r} mixes passthrough IDs and floating-point "
                 "features in the same tensor."

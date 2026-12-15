@@ -665,11 +665,6 @@ class BaseFeature(object, metaclass=_meta_cls):
         return self.is_sparse and not self.has_embedding
 
     @property
-    def output_dtype(self) -> torch.dtype:
-        """Return the logical dtype used to group feature outputs."""
-        return torch.int64 if self.is_passthrough else torch.float32
-
-    @property
     def pooling_type(self) -> PoolingType:
         """Get embedding pooling type."""
         pooling_type = self.config.pooling.upper()

@@ -111,7 +111,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         debug_level (int): dataset debug level, when mode=predict and
             debug_level > 0, will dump fg encoded data to debug_str
         compiled_prompt (CompiledPrompt, optional): compiled prompt assembly contract.
-        defer_input_tile: let the exported model tile sparse user inputs.
     """
 
     def __init__(
@@ -123,7 +122,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         mode: Mode = Mode.EVAL,
         debug_level: int = 0,
         compiled_prompt: Optional[CompiledPrompt] = None,
-        defer_input_tile: bool = True,
     ) -> None:
         super(BaseDataset, self).__init__()
         self._world_size = acc_utils.get_world_size()
@@ -143,7 +141,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._input_path = input_path
         self._reserved_columns = reserved_columns or []
         self._mode = mode
-        self._defer_input_tile = defer_input_tile
         self._debug_level = debug_level
         self.sampler_type = (
             self._data_config.WhichOneof("sampler")
@@ -417,9 +414,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         # TODO(hongsheng.jhs): add additional field like hard_negative
         output_data = self._data_parser.parse(input_data)
         if self._mode == Mode.PREDICT:
-            batch = self._data_parser.to_batch(
-                output_data, force_no_tile=self._defer_input_tile
-            )
+            batch = self._data_parser.to_batch(output_data, force_no_tile=True)
             reserved_data = {}
             if len(self._reserved_columns) > 0 and self._reserved_columns[0] in (
                 "ALL_COLUMNS",
@@ -898,7 +893,6 @@ def create_dataloader(
     debug_level: int = 0,
     checkpoint_state: Optional[Dict[str, Any]] = None,
     compiled_prompt: Optional[CompiledPrompt] = None,
-    defer_input_tile: bool = True,
 ) -> DataLoader:
     """Build dataloader.
 
@@ -915,8 +909,6 @@ def create_dataloader(
             eager ``iter()`` forks workers so it reaches them.
         compiled_prompt (CompiledPrompt, optional): when set, each batch carries
             the assembled prompt streams in ``additional_infos``.
-        defer_input_tile: defer sparse tiling to an exported model in predict mode.
-            Set to False for checkpoint prediction, which consumes the batch directly.
 
     Return:
         dataloader (dataloader): a DataLoader.
@@ -946,7 +938,6 @@ def create_dataloader(
         mode=mode,
         debug_level=debug_level,
         compiled_prompt=compiled_prompt,
-        defer_input_tile=defer_input_tile,
     )
     if checkpoint_state:
         dataset.load_state_dict(dict(checkpoint_state))

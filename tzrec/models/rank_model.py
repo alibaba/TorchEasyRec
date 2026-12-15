@@ -64,17 +64,12 @@ def _group_ids(
     Returns:
         torch.Tensor: ``(num_samples,)`` id tensor aligned with the samples.
     """
-    for key in (BASE_DATA_GROUP, BASE_DATA_GROUP + "_user"):
-        features = batch.passthrough_features.get(key)
+    features = batch.passthrough_features.get(BASE_DATA_GROUP)
+    if features is None or name not in features.keys():
+        features = batch.sparse_features.get(BASE_DATA_GROUP)
         if features is None or name not in features.keys():
-            features = batch.sparse_features.get(key)
-        if features is not None and name in features.keys():
-            ids = features[name].to_padded_dense(1)[:, 0]
-            if key != BASE_DATA_GROUP:
-                ids = ids.tile(batch.tile_size)
-            break
-    else:
-        raise KeyError(f"Missing grouping ID {name}")
+            raise KeyError(f"Missing grouping ID {name}")
+    ids = features[name].to_padded_dense(1)[:, 0]
     if TARGET_REPEAT_INTERLEAVE_KEY in predictions:
         ids = ids.repeat_interleave(
             predictions[TARGET_REPEAT_INTERLEAVE_KEY], output_size=num_samples

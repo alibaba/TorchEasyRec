@@ -91,13 +91,6 @@ class RankModelTest(unittest.TestCase):
         torch.testing.assert_close(
             _group_ids(predictions, batch, "session", 3), ids[[0, 0, 1]]
         )
-        batch.passthrough_features[BASE_DATA_GROUP + "_user"] = (
-            KeyedJaggedTensor.from_lengths_sync(
-                keys=["user"], values=ids[:1], lengths=torch.tensor([1])
-            )
-        )
-        batch.tile_size = 3
-        torch.testing.assert_close(_group_ids({}, batch, "user", 3), ids[:1].repeat(3))
         with self.assertRaisesRegex(KeyError, "Missing grouping ID missing"):
             _group_ids({}, batch, "missing", 3)
 
