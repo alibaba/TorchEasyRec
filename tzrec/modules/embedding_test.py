@@ -253,6 +253,127 @@ def _create_shared_table_feature_configs(
 
 
 class SequencePoolingTest(unittest.TestCase):
+    def test_weighted_sequence_and_query(self):
+        def feature(name, weighted, pooling):
+            return feature_pb2.IdFeature(
+                feature_name=name,
+                embedding_dim=4,
+                num_buckets=20,
+                value_dim=0,
+                weighted=weighted,
+                use_weight=weighted,
+                pooling=pooling,
+                embedding_name="shared",
+            )
+
+        features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    sequence_feature=feature_pb2.SequenceFeature(
+                        sequence_name="seq",
+                        sequence_length=3,
+                        features=[
+                            feature_pb2.SeqFeatureConfig(
+                                id_feature=feature("tags", True, "mean")
+                            ),
+                            feature_pb2.SeqFeatureConfig(
+                                id_feature=feature("ids", False, "sum")
+                            ),
+                        ],
+                    )
+                ),
+                feature_pb2.FeatureConfig(id_feature=feature("query", True, "sum")),
+                feature_pb2.FeatureConfig(id_feature=feature("plain", False, "mean")),
+            ]
+        )
+        groups = [
+            model_pb2.FeatureGroupConfig(
+                group_name="deep",
+                feature_names=["plain", "query"],
+                group_type=model_pb2.DEEP,
+            ),
+            model_pb2.FeatureGroupConfig(
+                group_name="hist",
+                feature_names=["query", "seq__tags", "seq__ids"],
+                group_type=model_pb2.JAGGED_SEQUENCE,
+            ),
+        ]
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.features = features
+                self.embedding_group = EmbeddingGroup(
+                    features, groups, device=torch.device("cpu")
+                )
+
+            def predict(self, batch):
+                result = self.embedding_group(batch)
+                return {
+                    k: result[k]
+                    for k in (
+                        "deep",
+                        "hist.query",
+                        "hist.sequence",
+                        "hist.sequence_length",
+                    )
+                }
+
+        model = ScriptWrapper(Model())
+        tables = list(model.parameters())
+        self.assertEqual(len(tables), 2)
+        with torch.no_grad():
+            for table in tables:
+                table.copy_(torch.arange(20).view(-1, 1).expand_as(table))
+        data = {
+            "plain.values": torch.tensor([2, 4, 5]),
+            "plain.lengths": torch.tensor([2, 1]),
+            "query.values": torch.tensor([3, 4]),
+            "query.lengths": torch.tensor([0, 2]),
+            "query.weights": torch.tensor([2.0, 3.0]),
+            "seq__tags.values": torch.tensor([4, 8, 1, 2]),
+            "seq__tags.lengths": torch.tensor([2, 1]),
+            "seq__tags.key_lengths": torch.tensor([2, 0, 2]),
+            "seq__tags.weights": torch.tensor([1.0, 3.0, 0.0, 0.0]),
+            "seq__ids.values": torch.tensor([1, 3, 4]),
+            "seq__ids.lengths": torch.tensor([2, 1]),
+            "seq__ids.key_lengths": torch.tensor([1, 2, 0]),
+        }
+        expected = {
+            "deep": torch.tensor([[3.0, 0.0], [5.0, 18.0]]).repeat_interleave(4, dim=1),
+            "hist.sequence": torch.tensor(
+                [[7.0, 1.0], [0.0, 7.0], [0.0, 0.0]]
+            ).repeat_interleave(4, dim=1),
+            "hist.query": torch.tensor([[0.0], [18.0]]).expand(2, 4),
+            "hist.sequence_length": torch.tensor([2, 1]),
+        }
+        traced = symbolic_trace(model)
+        for module in [model, traced, torch.jit.script(traced)]:
+            actual = module(data)
+            torch.testing.assert_close(actual, expected)
+        (actual["hist.sequence"].sum() + actual["deep"].sum()).backward()
+        self.assertTrue(all(t.grad is not None for t in tables))
+
+        from tzrec.utils.export_util import (
+            _rewrite_dense_serving_graph,
+            _SparseMarkCapture,
+        )
+
+        bags, sequences, attrs, inputs = {}, {}, {}, {}
+        device = torch.device("cpu")
+        _SparseMarkCapture(traced, bags, sequences).run(data, device)
+        for name, kt in bags.items():
+            attrs[name + "__keys"] = kt.keys()
+            attrs[name + "__length_per_key"] = kt.length_per_key()
+            inputs[name] = kt.values()
+        for name, jt in sequences.items():
+            inputs[name] = jt.values()
+            inputs[name + "__lengths"] = jt.lengths()
+        self.assertEqual(inputs["seq__tags"].shape, (3, 4))
+        self.assertEqual(inputs["query__lengths"].tolist(), [1, 1])
+        dense, _ = _rewrite_dense_serving_graph(traced.graph, traced, attrs, device)
+        torch.testing.assert_close(torch.jit.script(dense)(inputs, device), expected)
+
     @parameterized.expand(
         [
             (pooling, values, lengths, expected)
@@ -271,7 +392,7 @@ class SequencePoolingTest(unittest.TestCase):
         values = torch.tensor(values, dtype=torch.float32).reshape(-1, 2)
         lengths = torch.tensor(lengths, dtype=torch.int64)
         expected = torch.tensor(expected, dtype=torch.float32).reshape(-1, 2)
-        result = _pool_sequence_values(values, lengths, pooling)
+        result = _pool_sequence_values([values], [lengths], [], pooling)[0]
         torch.testing.assert_close(result, expected)
         self.assertTrue(torch.isfinite(result).all())
 

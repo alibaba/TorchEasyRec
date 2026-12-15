@@ -97,6 +97,13 @@ TYPE_TABLE_TO_PA = {
     "MAP<INT,STRING>": pa.map_(pa.int32(), pa.string()),
     "MAP<INT,INT>": pa.map_(pa.int32(), pa.int32()),
 }
+TYPE_TABLE_TO_PA.update(
+    {
+        f"ARRAY<{name}>": pa.list_(dtype)
+        for name, dtype in TYPE_TABLE_TO_PA.items()
+        if pa.types.is_map(dtype)
+    }
+)
 
 
 def _get_compression_type(compression_name: str) -> Compression:

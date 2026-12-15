@@ -240,20 +240,59 @@ class IdFeatureTest(unittest.TestCase):
         ],
         name_func=test_util.parameterized_name_func,
     )
-    def test_weighted_sequence_id_feature_raises(self, name, **kwargs):
-        # fg ignores weighted on a sequence feature and SequenceSparseData has no
-        # weight, so this used to blow up as a KeyError in a dataloader worker.
+    def test_weighted_sequence_id_feature(self, name, **kwargs):
         id_feat_cfg = feature_pb2.FeatureConfig(
             id_feature=feature_pb2.IdFeature(
                 feature_name="cate",
                 expression="item:cate",
                 embedding_dim=16,
                 num_buckets=100,
+                value_dim=0,
+                use_weight=True,
                 **kwargs,
             )
         )
-        with self.assertRaises(ValueError):
-            id_feature_lib.IdFeature(id_feat_cfg, is_sequence=True)
+        feature = id_feature_lib.IdFeature(
+            id_feat_cfg,
+            is_sequence=True,
+            sequence_name="seq",
+            sequence_delim=";",
+            sequence_length=3,
+            fg_mode=FgMode.FG_NORMAL,
+        )
+        if "weight_expression" in kwargs:
+            inputs = {
+                "seq__cate": pa.array([[[4, 4], [], [2], [3]], []]),
+                "seq__cate_weights": pa.array([[[0.25, 0.75], [], [-1.0], [2.0]], []]),
+            }
+        else:
+            inputs = {
+                "seq__cate": pa.array(
+                    [[{4: 1.0}, {}, {2: -1.0}, {3: 2.0}], []],
+                    type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+                )
+            }
+        parsed = feature.parse(inputs)
+        np.testing.assert_array_equal(parsed.values, [4, 2])
+        np.testing.assert_array_equal(parsed.weights, [1.0, -1.0])
+        np.testing.assert_array_equal(parsed.key_lengths, [1, 0, 1])
+        np.testing.assert_array_equal(parsed.seq_lengths, [3, 0])
+
+    def test_encoded_weighted_sequence_requires_multi_value_dimension(self):
+        config = feature_pb2.FeatureConfig(
+            id_feature=feature_pb2.IdFeature(
+                feature_name="tags", embedding_dim=4, weighted=True, use_weight=True
+            )
+        )
+        feature = id_feature_lib.IdFeature(
+            config,
+            is_sequence=True,
+            sequence_name="s",
+            sequence_length=3,
+            sequence_delim=";",
+        )
+        with self.assertRaisesRegex(ValueError, "value_dim: 0"):
+            feature.parse({"s__tags": pa.array(["1:0.5\x032:1.0;3:1.0"])})
 
     def test_fg_encoded_id_feature_with_mask(self):
         id_feat_cfg = feature_pb2.FeatureConfig(
@@ -781,7 +820,7 @@ class SequenceIdFeatureTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ["", 0, [33, 44, 66, 26, 66], [2, 1, 1, 1], [2, 1, 1]],
+            ["", 0, [33, 44, 66, 66], [2, 1, 1], [2, 0, 1]],
             ["xyz", 0, [33, 44, 66, 13, 66], [2, 1, 1, 1], [2, 1, 1]],
             ["", 1, [33, 66, 26, 66], [1, 1, 1, 1], [2, 1, 1]],
             ["xyz", 1, [33, 66, 13, 66], [1, 1, 1, 1], [2, 1, 1]],
@@ -836,7 +875,7 @@ class SequenceIdFeatureTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ["", 0, [33, 44, 66, 26, 66], [2, 1, 1, 1], [2, 1, 1]],
+            ["", 0, [33, 44, 66, 66], [2, 1, 1], [2, 0, 1]],
             ["xyz", 0, [33, 44, 66, 13, 66], [2, 1, 1, 1], [2, 1, 1]],
             ["", 1, [33, 66, 26, 66], [1, 1, 1, 1], [2, 1, 1]],
             ["xyz", 1, [33, 66, 13, 66], [1, 1, 1, 1], [2, 1, 1]],
@@ -894,25 +933,25 @@ class SequenceIdFeatureTest(unittest.TestCase):
                 "",
                 0,
                 ["1;2", "", "3", "4\0355;6"],
-                [1, 2, 0, 3, 4, 5, 6],
-                [1, 1, 1, 1, 2, 1],
-                [2, 1, 1, 2],
+                [1, 2, 3, 4, 5, 6],
+                [1, 1, 1, 2, 1],
+                [2, 0, 1, 2],
             ],
             [
                 "",
                 0,
                 [["1", "2"], None, ["3"], ["4\0355", "6"]],
-                [1, 2, 0, 3, 4, 5, 6],
-                [1, 1, 1, 1, 2, 1],
-                [2, 1, 1, 2],
+                [1, 2, 3, 4, 5, 6],
+                [1, 1, 1, 2, 1],
+                [2, 0, 1, 2],
             ],
             [
                 "",
                 0,
                 [[1, 2], [], [3], [4, 6]],
-                [1, 2, 0, 3, 4, 6],
-                [1, 1, 1, 1, 1, 1],
-                [2, 1, 1, 2],
+                [1, 2, 3, 4, 6],
+                [1, 1, 1, 1, 1],
+                [2, 0, 1, 2],
             ],
             [
                 "0",

@@ -31,6 +31,67 @@ from tzrec.utils.test_util import parameterized_name_func
 
 
 class DataParserTest(unittest.TestCase):
+    @parameterized.expand(
+        [
+            param("encoded", mode=FgMode.FG_NONE),
+            param("dag", mode=FgMode.FG_DAG),
+            param("normal", mode=FgMode.FG_NORMAL),
+            param("bucketize", mode=FgMode.FG_BUCKETIZE),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_weighted_sequence_maps(self, _name, mode):
+        config = feature_pb2.FeatureConfig(
+            sequence_feature=feature_pb2.SequenceFeature(
+                sequence_name="seq",
+                sequence_length=4,
+                sequence_delim=";",
+                features=[
+                    feature_pb2.SeqFeatureConfig(
+                        id_feature=feature_pb2.IdFeature(
+                            feature_name="tags",
+                            expression="context:tags",
+                            num_buckets=100,
+                            value_dim=0,
+                            embedding_dim=8,
+                            weighted=True,
+                            use_weight=True,
+                            pooling="mean",
+                        )
+                    )
+                ],
+            )
+        )
+        parser = DataParser(
+            create_features([config], fg_mode=mode), labels=["y"], sample_weights=["w"]
+        )
+        inputs = {
+            "seq__tags": pa.array(
+                [[{99: 1.0}], [{1: 1.0, 2: 3.0}, {}, {3: 2.0}], [], [{}]],
+                type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+            ).slice(1),
+            "y": pa.array([[1, 0], [], [1]]),
+            "w": pa.array([[0.25, 0.5], [], [1.0]]),
+        }
+        batch = parser.to_batch(parser.parse(inputs))
+        self.assertEqual(list(batch.sparse_features), ["__BASE___weighted"])
+        weighted = batch.sparse_features["__BASE___weighted"]
+        index = weighted.values().argsort()
+        self.assertEqual(weighted.values()[index].tolist(), [1, 2, 3])
+        torch.testing.assert_close(
+            weighted.weights()[index], torch.tensor([0.25, 0.75, 1.0])
+        )
+        self.assertEqual(weighted.lengths().tolist(), [3, 0, 0])
+        steps = batch.sequence_mulval_lengths["__BASE__"]
+        self.assertEqual(steps.values().tolist(), [2, 0, 1, 0])
+        self.assertEqual(steps.lengths().tolist(), [3, 0, 1])
+        torch.testing.assert_close(
+            batch.sample_weights["w"], torch.tensor([0.25, 0.5, 1.0])
+        )
+        inputs["w"] = pa.array([[0.25], [0.5], [1.0]])
+        with self.assertRaisesRegex(ValueError, "lengths differ"):
+            parser.parse(inputs)
+
     def tearDown(self):
         os.environ.pop("INPUT_TILE", None)
         os.environ.pop("INPUT_TILE_3_ONLINE", None)
@@ -335,41 +396,40 @@ class DataParserTest(unittest.TestCase):
             ),
         )
         expected_sparse_feat = KeyedJaggedTensor.from_lengths_sync(
-            keys=["cat_a", "cat_a1", "tag_b", "tag_b1", "click_seq__cat_a"],
-            values=torch.tensor(
-                [1, 2, 3, 1, 0, 3, 4, 5, 6, 4, 5, 0, 6, 10, 11, 12, 13]
-            ),
-            lengths=torch.tensor(
-                [1, 1, 1, 1, 1, 1, 2, 0, 1, 2, 1, 1, 3, 1, 0], dtype=torch.int32
-            ),
-            weights=torch.tensor(
-                [
-                    2.0,
-                    1.0,
-                    3.5,
-                    2.0,
-                    1.0,
-                    3.5,
-                    2.3,
-                    2.4,
-                    2.5,
-                    2.3,
-                    2.4,
-                    1.0,
-                    2.5,
-                    1,
-                    1,
-                    1,
-                    1,
-                ],
-                dtype=torch.float32,
-            ),
+            keys=["click_seq__cat_a"],
+            values=torch.tensor([10, 11, 12, 13]),
+            lengths=torch.tensor([3, 1, 0], dtype=torch.int32),
         )
         expected_seq_dense_feat = JaggedTensor(
             values=torch.tensor([[14], [15], [16], [17], [0]], dtype=torch.float32),
             lengths=torch.tensor([3, 1, 1], dtype=torch.int32),
         )
         batch = data_parser.to_batch(data)
+        weighted = batch.sparse_features["__BASE___weighted"]
+        self.assertEqual(weighted.keys(), ["cat_a", "cat_a1", "tag_b", "tag_b1"])
+        torch.testing.assert_close(
+            weighted.weights(),
+            torch.cat(
+                [
+                    expected_cat_a_weights,
+                    expected_cat_a1_weights,
+                    expected_tag_b_weights,
+                    expected_tag_b1_weights,
+                ]
+            ),
+        )
+        torch.testing.assert_close(
+            weighted.values(),
+            torch.cat(
+                [
+                    expected_cat_a_values,
+                    expected_cat_a1_values,
+                    expected_tag_b_values,
+                    expected_tag_b1_values,
+                ]
+            ),
+        )
+        self.assertNotIn("click_seq__cat_a.weights", batch.to_dict())
         torch.testing.assert_close(
             batch.dense_features["__BASE__"].values(), expected_dense_feat.values()
         )
@@ -416,6 +476,7 @@ class DataParserTest(unittest.TestCase):
                         expression="item:tag_b",
                         embedding_dim=8,
                         num_buckets=1000,
+                        default_value="0",
                         value_dim=0,
                     )
                 ),
@@ -647,62 +708,26 @@ class DataParserTest(unittest.TestCase):
             ),
         )
         if weigted_id:
-            expected_sparse_feat = KeyedJaggedTensor.from_lengths_sync(
-                keys=["f_cat_a", "f_tag_b", "click_seq__f_cat_a", "click_seq__f_tag_b"],
-                values=torch.tensor(
-                    [1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 0, 17, 18, 19, 20, 21, 22, 0]
-                ),
-                lengths=torch.tensor(
-                    [1, 1, 1, 2, 0, 1, 3, 1, 1, 5, 1, 1], dtype=torch.int32
-                ),
-                weights=torch.tensor(
-                    [
-                        1.0,
-                        1.0,
-                        1.0,
-                        0.1,
-                        0.2,
-                        0.3,
-                        1.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                    ]
-                ),
+            plain = batch.sparse_features["__BASE__"]
+            self.assertEqual(
+                plain.keys(), ["f_cat_a", "click_seq__f_cat_a", "click_seq__f_tag_b"]
             )
-            sparse_feat = batch.sparse_features["__BASE__"]
-            sparse_feat_values = sparse_feat.values()
-            sparse_feat_weights = sparse_feat.weights()
-            tag_b_idx = torch.argsort(sparse_feat.values()[3:5]) + 3
-            sparse_feat_values = torch.cat(
-                [
-                    sparse_feat_values[:3],
-                    sparse_feat_values[tag_b_idx],
-                    sparse_feat_values[5:],
-                ]
+            self.assertIsNone(plain.weights_or_none())
+            torch.testing.assert_close(
+                plain.values(),
+                torch.tensor([1, 2, 3, 10, 11, 12, 13, 0, 17, 18, 19, 20, 21, 22, 0]),
             )
-            sparse_feat_weights = torch.cat(
-                [
-                    sparse_feat_weights[:3],
-                    sparse_feat_weights[tag_b_idx],
-                    sparse_feat_weights[5:],
-                ]
+            torch.testing.assert_close(
+                plain.lengths(),
+                torch.tensor([1, 1, 1, 3, 1, 1, 5, 1, 1], dtype=torch.int32),
             )
-            sparse_feat = KeyedJaggedTensor(
-                keys=sparse_feat.keys(),
-                values=sparse_feat_values,
-                lengths=sparse_feat.lengths(),
-                weights=sparse_feat_weights,
+            weighted = batch.sparse_features["__BASE___weighted"]
+            self.assertEqual(weighted.keys(), ["f_tag_b"])
+            idx = weighted.values().argsort()
+            torch.testing.assert_close(weighted.values()[idx], torch.tensor([4, 5, 6]))
+            torch.testing.assert_close(
+                weighted.weights()[idx], torch.tensor([0.1, 0.2, 0.3])
             )
-            self.assertTrue(kjt_is_equal(sparse_feat, expected_sparse_feat))
         else:
             expected_sparse_feat = KeyedJaggedTensor.from_lengths_sync(
                 keys=["f_cat_a", "f_tag_b", "click_seq__f_cat_a", "click_seq__f_tag_b"],
@@ -783,7 +808,7 @@ class DataParserTest(unittest.TestCase):
         batch = data_parser.to_batch(data)
         expected_weights = [0.25, 0.75, 1.0] if pooling == "mean" else [1.0, 3.0, 2.0]
         torch.testing.assert_close(
-            batch.sparse_features["__BASE__"].weights()[idx],
+            batch.sparse_features["__BASE___weighted"].weights()[idx],
             torch.tensor(expected_weights),
         )
 
@@ -835,30 +860,10 @@ class DataParserTest(unittest.TestCase):
         )
 
         batch = data_parser.to_batch(data)
-        weights = batch.sparse_features["__BASE__"].weights()
-        # tag_a: weighted mean -> w / sum(w); tag_b: plain mean -> 1 / length;
-        # tag_c: sum pooling -> untouched ones
+        self.assertIsNone(batch.sparse_features["__BASE__"].weights_or_none())
         torch.testing.assert_close(
-            weights,
-            torch.tensor(
-                # fmt: off
-                [
-                    0.25,
-                    0.75,
-                    1.0,
-                    0.0,
-                    0.0,  # tag_a  w / sum(w), 0/0 -> 0
-                    0.5,
-                    0.5,
-                    1.0,
-                    1.0,  # tag_b  1 / length
-                    1.0,
-                    1.0,
-                    1.0,
-                    1.0,  # tag_c  untouched ones
-                ],
-                # fmt: on
-            ),
+            batch.sparse_features["__BASE___weighted"].weights(),
+            torch.tensor([0.25, 0.75, 1.0, 0.0, 0.0]),
         )
 
     def _weighted_input_tile_features(self):
@@ -913,35 +918,11 @@ class DataParserTest(unittest.TestCase):
         data = data_parser.parse(input_data=self._weighted_input_tile_input_data())
         batch = data_parser.to_batch(data)
 
-        sparse_feature = batch.sparse_features["__BASE__"]
-        self.assertEqual(sparse_feature.keys(), ["u_w", "u_m", "i_s"])
-        torch.testing.assert_close(
-            sparse_feature.weights(),
-            torch.tensor(
-                # fmt: off
-                [
-                    0.25,
-                    0.75,
-                    0.25,
-                    0.75,
-                    0.25,
-                    0.75,  # u_w  w / sum(w), tiled
-                    1 / 3,
-                    1 / 3,
-                    1 / 3,
-                    1 / 3,
-                    1 / 3,
-                    1 / 3,
-                    1 / 3,
-                    1 / 3,
-                    1 / 3,  # u_m  1 / length, tiled
-                    1.0,
-                    1.0,
-                    1.0,  # i_s  untouched ones
-                ],
-                # fmt: on
-            ),
-        )
+        self.assertEqual(batch.sparse_features["__BASE__"].keys(), ["u_m", "i_s"])
+        self.assertIsNone(batch.sparse_features["__BASE__"].weights_or_none())
+        weighted = batch.sparse_features["__BASE___weighted"]
+        self.assertEqual(weighted.keys(), ["u_w"])
+        torch.testing.assert_close(weighted.weights(), torch.tensor([0.25, 0.75] * 3))
 
     def test_weighted_id_mean_pooling_input_tile_emb(self):
         # INPUT_TILE=3: user features stay at batch_size=1 in their own kjt, the
@@ -953,16 +934,14 @@ class DataParserTest(unittest.TestCase):
         batch = data_parser.to_batch(data)
 
         user_feature = batch.sparse_features["__BASE___user"]
-        self.assertEqual(user_feature.keys(), ["u_w", "u_m"])
-        torch.testing.assert_close(
-            user_feature.weights(),
-            torch.tensor([0.25, 0.75, 1 / 3, 1 / 3, 1 / 3]),
-        )
+        self.assertEqual(user_feature.keys(), ["u_m"])
+        self.assertIsNone(user_feature.weights_or_none())
+        weighted = batch.sparse_features["__BASE___weighted_user"]
+        self.assertEqual(weighted.keys(), ["u_w"])
+        torch.testing.assert_close(weighted.weights(), torch.tensor([0.25, 0.75]))
         item_feature = batch.sparse_features["__BASE__"]
         self.assertEqual(item_feature.keys(), ["i_s"])
-        torch.testing.assert_close(
-            item_feature.weights(), torch.tensor([1.0, 1.0, 1.0])
-        )
+        self.assertIsNone(item_feature.weights_or_none())
 
     @parameterized.expand(
         [

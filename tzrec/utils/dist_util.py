@@ -285,7 +285,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         apply_jit: bool = False,
         context_type: Type[TrainPipelineContext] = TrainPipelineContext,
         # keep for backward compatibility
-        pipeline_postproc: bool = False,
+        pipeline_postproc: bool = True,
         custom_model_fwd: Optional[
             Callable[[Optional[In]], Tuple[torch.Tensor, Out]]
         ] = None,
@@ -338,6 +338,14 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
                 "enabling per-iter dist.barrier() at progress() entry",
                 device,
             )
+
+    def attach(
+        self, model: Optional[torch.nn.Module] = None, sparse_dist: bool = True
+    ) -> None:
+        """Finish the pending second phase of sparse distribution on resume."""
+        super().attach(model, sparse_dist)
+        if sparse_dist and self.contexts:
+            self.wait_sparse_data_dist(self.contexts[0])
 
     def progress(self, dataloader_iter: Iterator[In]) -> Out:
         """Run one training iter, with optional pre-iter barrier on cc<7.0."""

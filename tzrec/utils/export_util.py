@@ -250,6 +250,10 @@ def ensure_input_tile_for_distributed_embedding(
     resolved_input_tile = (
         acc_utils.get_input_tile() if input_tile is None else input_tile
     )
+    if pipeline_config is not None and pipeline_config.model_config.WhichOneof(
+        "model"
+    ) in ("dlrm_hstu", "ultra_hstu"):
+        return resolved_dist_emb, "0"
     if _is_genrec_export(pipeline_config=pipeline_config, model=model):
         if resolved_input_tile and resolved_input_tile[0] in ("2", "3"):
             raise ValueError(
@@ -713,6 +717,11 @@ def _write_export_metadata(
         additional_export_config=additional_export_config,
         hard_search_input_tile_features=hard_search_input_tile_features,
     )
+    weighted_sequences = [
+        f.name for f in features if f.is_sequence and f.use_weight and not f.stub_type
+    ]
+    if weighted_sequences:
+        acc_config["weighted_sequence_features"] = weighted_sequences
     with open(os.path.join(save_dir, "model_acc.json"), "w") as output:
         json.dump(acc_config, output, indent=4)
     has_fg_asset = False
@@ -3303,7 +3312,8 @@ def _get_sparse_embedding_tensor(
     Feature pooling describes the reduction over raw FG outputs before kernel
     rewrites. Weighted SUM uses raw, unnormalized weights. Weighted MEAN divides
     by the bag's weight sum, using one when the sum is zero; unweighted MEAN
-    divides by the bag length. EC features use NONE pooling and do not use weights.
+    divides by the bag length. EC serving inputs are cut after step pooling;
+    only single-value unweighted lookups retain NONE pooling.
 
     Args:
         model: Model containing ordinary sparse weights and ZCH state.
@@ -3367,8 +3377,13 @@ def _get_sparse_embedding_tensor(
             if feat_name_impl not in feat_name_impl_list:
                 feat_name_impl_list.append(feat_name_impl)
             feat_name_impl_to_emb_name[feat_name_impl] = export_emb_name
-            feat_name_to_pooling[feat_name_impl] = "NONE"
-            feat_name_to_use_weight[feat_name_impl] = False
+            feature = name_to_feature.get(feat_name)
+            if feature is not None and (feature.value_dim != 1 or feature.use_weight):
+                feat_name_to_pooling[feat_name_impl] = feature.pooling_type.name
+                feat_name_to_use_weight[feat_name_impl] = feature.use_weight
+            else:
+                feat_name_to_pooling[feat_name_impl] = "NONE"
+                feat_name_to_use_weight[feat_name_impl] = False
 
     for table_fqn, emb_info in embedding_bag_info.items():
         export_emb_name = checkpoint_util.remap_input_tile_user_key(table_fqn)
@@ -3568,5 +3583,8 @@ def _get_sparse_embedding_tensor(
             "pooling": feat_name_to_pooling[feat_name_impl],
             "use_weight": feat_name_to_use_weight[feat_name_impl],
         }
+        if feat_name_impl.endswith("__ec") and t_meta["pooling"] != "NONE":
+            raw_name = feat_name_impl.removesuffix("__ec").split("@")[0]
+            t_meta["is_sequence"] = name_to_feature[raw_name].is_sequence
         feat_meta[feat_name_impl] = t_meta
     return out, dynamic_out, emb_meta, feat_meta

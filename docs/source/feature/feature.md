@@ -132,7 +132,7 @@ feature_configs {
   - 与**expression**按位置一一对应，两列均支持array类型或按**separator**分隔的字符串；同一行id与权重个数须相同（id为空的行忽略权重），array中不能有null元素
   - 重复的id会累加权重
 
-- **use_weight**: 默认值是false，仅在**weighted**=true时生效。默认情况下，权重仅用于从`k:v`格式的输入中解析出id，解析后即被丢弃，不参与模型计算，也不会传输给模型。设置为true时，权重会参与embedding pooling。注意：开启后，同一**数据组**（data group）内的所有特征都会带上权重（其余特征填充为1），会有一定的内存和计算开销
+- **use_weight**: 默认值为 false。使用 `weighted: true` 或 `weight_expression` 时，设置 `use_weight: true` 让权重参与池化。关闭时仍解析 ID，权重不传入模型。开启后，仅带权特征的权重需要从 CPU 传到 GPU。
 
 - **value_dim**: 默认值是0，可以设置1，value_dim=0时支持多值ID输出
 
@@ -829,6 +829,39 @@ feature_configs {
 ## SequenceFeature：序列特征
 
 序列特征分为**分组序列特征**和**普通序列特征**两种
+
+### 带权多值 ID 序列
+
+当一次请求有多个候选物品、每个物品有多个带权标签时，可以把普通 ID 特征放入 `sequence_feature`，并显式设置 `value_dim: 0`。模型按特征组选择查表方式。普通的 `DEEP`、`WIDE` 组使用 EBC，`SEQUENCE`、`JAGGED_SEQUENCE` 组使用 EC，序列内每个物品独立池化。无需按特征名后缀选择查表模块。
+
+```protobuf
+feature_configs {
+  sequence_feature {
+    sequence_name: "candidates"
+    sequence_length: 100
+    sequence_pk: "context:item_ids"
+    sequence_delim: ";"
+    features {
+      id_feature {
+        feature_name: "tags"
+        expression: "context:tag_ids"
+        weight_expression: "context:tag_weights"
+        use_weight: true
+        value_dim: 0
+        embedding_dim: 8
+        hash_bucket_size: 10000
+        pooling: "mean"
+      }
+    }
+  }
+}
+```
+
+- 在 `FG_DAG` 下，样本列 `candidates__tag_ids` 可以为 `[[4, 8], [], [9]]`，对应的 `candidates__tag_weights` 为 `[[1.0, 3.0], [], [2.0]]`。两列的物品数和各物品的标签数都要对齐。模型特征名为 `candidates__tags`。
+- 如果每个物品的标签已经是一个 Map，可使用 `ARRAY<MAP<BIGINT,FLOAT>>` 单列，配置 `weighted: true`，去掉 `weight_expression`，并将 `expression` 指向该列。使用 `FG_NONE` 时提供已编码 ID 和权重组成的 Map 序列。
+- `sum` 计算加权和。`mean` 按每个物品的权重和归一化，权重和为零时除数取 1。上例第一个物品的两个标签系数为 0.25 和 0.75。
+- 多值 ID 未指定默认值时，`[]` 表示没有物品，`[[]]` 表示一个没有标签的物品，其池化结果为零向量。同一序列组内所有特征的物品数须一致。需要用默认 ID 填补空值时显式配置 `default_value`。
+- 训练和在线推理均需使用支持序列权重的 FG 版本。升级 Processor 和 FG 后重新导出模型，避免旧版推理程序按单个 ID 的行数读取池化结果。
 
 ### 分组序列特征
 

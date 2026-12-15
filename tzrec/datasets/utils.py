@@ -372,6 +372,7 @@ class SequenceSparseData(ParsedData):
     values: npt.NDArray
     key_lengths: npt.NDArray
     seq_lengths: npt.NDArray
+    weights: Optional[npt.NDArray] = None
 
 
 @dataclass
@@ -415,7 +416,9 @@ class Batch(Pipelineable):
 
     # key of dense_features is data group name
     dense_features: Dict[str, KeyedTensor] = field(default_factory=dict)
-    # key of sparse_features is data group name
+    # Key: <data_group>[_weighted][_user]. Only weighted KJTs carry weights.
+    # Each KJT keeps request stride, with non-sequence keys before sequence keys
+    # in groups that contain weighted features.
     sparse_features: Dict[str, KeyedJaggedTensor] = field(default_factory=dict)
     # key of sequence_mulval_lengths is data group name
     #
