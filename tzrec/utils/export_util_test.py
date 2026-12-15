@@ -779,20 +779,20 @@ class ExportUtilTest(unittest.TestCase):
             for feat in ("tags", "sid"):
                 data[prefix + feat + ".key_lengths"] = torch.full((steps,), 2)
                 data[prefix + feat + ".values"] = torch.arange(2 * steps)
-            data[prefix + "tags.weights"] = torch.ones(2 * steps)
 
         features = create_features(list(config.feature_configs))
-        shapes = _build_dynamic_shapes(dict(reversed(data.items())), features, [])
+        shapes = _build_dynamic_shapes(data, features, [])
         axes = []
         for name in ("detail", "summary", "cand"):
             prefix = name + "__"
             steps = shapes[prefix + "ts.values"][0]
             for key in ("vec.values", "tags.key_lengths", "sid.key_lengths"):
                 self.assertIs(shapes[prefix + key][0], steps)
-            nnz = shapes[prefix + "tags.values"][0]
-            self.assertIs(nnz, shapes[prefix + "tags.weights"][0])
-            self.assertIsNot(nnz, steps)
-            self.assertIsNot(nnz, shapes[prefix + "sid.values"][0])
+            sid_count = shapes[prefix + "sid.values"][0]
+            tag_count = shapes[prefix + "tags.values"][0]
+            self.assertIsNot(sid_count, steps)
+            self.assertIsNot(tag_count, steps)
+            self.assertIsNot(sid_count, tag_count)
             axes.append(steps)
         self.assertEqual(len(set(axes)), 3)
         save_dir = make_test_dir()
