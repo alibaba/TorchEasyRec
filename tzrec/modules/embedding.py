@@ -1898,13 +1898,21 @@ class SequenceEmbeddingGroupImpl(nn.Module):
             weight_dicts.append(weighted_user.to_dict())
         weight_jts = _merge_list_of_jt_dict(weight_dicts)
         jt_dict = {}
+        local_weights = {}
+        for name, info in self._lookup_info.items():
+            jt_dict[name] = sparse_jt_dict[name]
+            if info.use_weight:
+                local_weights[name] = weight_jts[info.raw_name].weights()
+                fx_mark_seq_ec_jt(name, jt_dict[name], local_weights[name])
+            else:
+                fx_mark_seq_ec_jt(name, jt_dict[name])
         for (_, mode, use_weight), infos in self._pool_groups.items():
             values = []
             bag_lengths = []
             weights = []
             output_lengths = []
             for info in infos:
-                jt = sparse_jt_dict[info.name]
+                jt = jt_dict[info.name]
                 values.append(jt.values())
                 if info.is_sequence and info.value_dim != 1:
                     length_jt = seq_mulval_length_jt_dict[info.raw_name]
@@ -1924,16 +1932,12 @@ class SequenceEmbeddingGroupImpl(nn.Module):
                     lengths = torch.ones_like(jt.lengths())
                 output_lengths.append(lengths)
                 if use_weight:
-                    weights.append(weight_jts[info.raw_name].weights())
+                    weights.append(local_weights[info.name])
             pooled = _pool_sequence_values(values, bag_lengths, weights, mode)
             for i, info in enumerate(infos):
                 jt_dict[info.name] = JaggedTensor(
                     values=pooled[i], lengths=output_lengths[i]
                 )
-        for name in self._lookup_info:
-            if name not in jt_dict:
-                jt_dict[name] = sparse_jt_dict[name]
-            fx_mark_seq_ec_jt(name, jt_dict[name])
         for group in self._group_to_shared_sequence.values():
             for info in group:
                 if not info.is_sparse:

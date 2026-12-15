@@ -256,7 +256,10 @@ class WeightedSequenceShapesTest(unittest.TestCase):
         for seq in ("history", "candidates"):
             steps = shapes[f"{seq}__vec.values"][0]
             self.assertIs(shapes[f"{seq}__id"][0], steps)
-            self.assertIs(shapes[f"{seq}__tags@shared"][0], steps)
+            self.assertIs(
+                shapes[f"{seq}__tags@shared"][0], shapes[f"{seq}__tags.weights"][0]
+            )
+            self.assertIsNot(shapes[f"{seq}__tags@shared"][0], steps)
             self.assertIs(
                 shapes[f"{seq}__tags@shared__lengths"][0],
                 shapes[f"{seq}__id.lengths"][0],
@@ -1286,8 +1289,8 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
         }
         seq_jts = {
             "i_id@seq": JaggedTensor(
-                values=torch.zeros((item_bs, 4)),
-                lengths=torch.ones(item_bs, dtype=torch.int64),
+                values=torch.empty((0, 4)),
+                lengths=torch.zeros(item_bs, dtype=torch.int64),
             ),
             "u_seq__id": JaggedTensor(
                 values=torch.empty((0, 4)),
@@ -1383,7 +1386,7 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
                 sample_data["u_seq__mv.key_lengths"].numel(),
             )
             self.assertEqual(
-                sample_data["u_seq__mv.key_lengths"].numel(),
+                int(sample_data["u_seq__mv.key_lengths"].sum()),
                 sample_data["u_seq__mv"].shape[0],
             )
             self.assertEqual(
@@ -1429,10 +1432,12 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
                 shapes["u_seq__id"][0],
                 shapes["u_seq__mv.key_lengths"][0],
             )
-            self.assertIs(shapes["u_seq__mv"][0], shapes["u_seq__mv.key_lengths"][0])
+            self.assertNotEqual(
+                shapes["u_seq__mv"][0], shapes["u_seq__mv.key_lengths"][0]
+            )
             self.assertEqual(shapes["u_seq__id"][0].min, 0)
             self.assertEqual(shapes["u_seq__mv"][0].min, 0)
-            self.assertIs(shapes["i_id@seq"][0], shapes["deep__ebc"][0])
+            self.assertEqual(shapes["i_id@seq"][0].min, 0)
             self.assertEqual(shapes["j_seq__id"][0].min, 1)
             self.assertIn("hsk_u_seq_batch", shapes["u_seq__id__lengths"][0].__name__)
             self.assertEqual(
@@ -1581,8 +1586,8 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
             lengths=torch.tensor([0, 2], dtype=torch.int64),
         )
         seq_jts["u_seq__mv"] = JaggedTensor(
-            values=torch.zeros((2, 4), dtype=torch.float32),
-            lengths=torch.tensor([0, 2], dtype=torch.int64),
+            values=torch.empty((0, 4), dtype=torch.float32),
+            lengths=torch.tensor([0, 0], dtype=torch.int64),
         )
 
         with mock.patch.dict(
@@ -1604,11 +1609,11 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
                 device=device,
             )
             self.assertEqual(sample_data["u_seq__mv.lengths"].tolist(), [0, 2])
-            self.assertEqual(sample_data["u_seq__mv.key_lengths"].tolist(), [0, 0])
+            self.assertEqual(sample_data["u_seq__mv.key_lengths"].tolist(), [2, 0])
             self.assertEqual(sample_data["u_seq__mv"].shape[0], 2)
             self.assertEqual(sample_data["u_seq__mv__lengths"].tolist(), [0, 2])
             self.assertEqual(
-                sample_data["u_seq__mv.key_lengths"].numel(),
+                int(sample_data["u_seq__mv.key_lengths"].sum()),
                 sample_data["u_seq__mv"].shape[0],
             )
             self.assertEqual(
@@ -1618,9 +1623,16 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
 
             # Also verify step-3 padding when raw .values is present (GenRec case).
             raw_sample = dict(sample_data)
-            raw_sample["u_seq__mv.weights"] = torch.empty(
-                0, dtype=torch.float32, device=device
+            raw_sample["u_seq__mv"] = torch.empty(
+                (0, 4), dtype=torch.float32, device=device
             )
+            raw_sample["u_seq__mv__lengths"] = torch.tensor(
+                [0, 0], dtype=torch.int32, device=device
+            )
+            raw_sample["u_seq__mv.key_lengths"] = torch.tensor(
+                [0, 0], dtype=torch.int64, device=device
+            )
+            raw_sample["u_seq__mv.weights"] = torch.empty(0, device=device)
             raw_sample["u_seq__mv.values"] = torch.empty(
                 0, dtype=torch.int64, device=device
             )
@@ -1630,7 +1642,7 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
             self.assertEqual(padded["u_seq__mv.key_lengths"].tolist(), [2, 0])
             self.assertEqual(padded["u_seq__mv"].shape[0], 2)
             self.assertEqual(padded["u_seq__mv.values"].shape[0], 2)
-            self.assertEqual(padded["u_seq__mv.weights"].shape[0], 2)
+            self.assertEqual(padded["u_seq__mv.weights"].tolist(), [1.0, 1.0])
             self.assertEqual(padded["u_seq__mv__lengths"].tolist(), [0, 2])
 
             shapes = _build_distributed_dense_dynamic_shapes(
@@ -1643,7 +1655,7 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
                 shapes["u_seq__id"][0],
                 shapes["u_seq__mv.key_lengths"][0],
             )
-            self.assertIs(
+            self.assertNotEqual(
                 shapes["u_seq__mv"][0],
                 shapes["u_seq__mv.key_lengths"][0],
             )
@@ -1930,8 +1942,6 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
                     "u_seq__id.values",
                     "u_seq__id.lengths",
                     "u_seq__mv.values",
-                    "u_seq__mv.key_lengths",
-                    "u_seq__mv.lengths",
                     "i_id.values",
                     "i_id.lengths",
                 ):
@@ -1956,31 +1966,38 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
                     "u_seq__id.values",
                     "u_seq__id.lengths",
                     "u_seq__mv.values",
-                    "u_seq__mv.key_lengths",
-                    "u_seq__mv.lengths",
                     "i_id.values",
                     "i_id.lengths",
                 ):
                     self.assertNotIn(raw_key, spec_keys)
 
-                def _run_case(user_bs, item_bs, seq_lens):
+                def _run_case(user_bs, item_bs, seq_lens, mv_key_lens, query_rows):
                     total_steps = sum(seq_lens)
+                    total_mv = sum(mv_key_lens)
                     case_inputs = {
                         ebc_item_key: torch.randn(item_bs, 4, device=device),
                         ebc_user_key: torch.randn(user_bs, 4, device=device),
                         "i_dense.values": torch.randn(item_bs, 2, device=device),
                         "u_dense.values": torch.randn(user_bs, 2, device=device),
-                        "i_id": torch.randn(item_bs, 4, device=device),
+                        "i_id": torch.randn(query_rows, 4, device=device),
                         "i_id__lengths": torch.ones(
                             item_bs, dtype=torch.int32, device=device
-                        ),
+                        )
+                        if query_rows == item_bs
+                        else torch.zeros(item_bs, dtype=torch.int32, device=device),
                         "u_seq__id": torch.randn(total_steps, 4, device=device),
                         "u_seq__id__lengths": torch.tensor(
                             seq_lens, dtype=torch.int32, device=device
                         ),
-                        "u_seq__mv": torch.randn(total_steps, 4, device=device),
+                        "u_seq__mv": torch.randn(total_mv, 4, device=device),
                         "u_seq__mv__lengths": torch.tensor(
                             seq_lens, dtype=torch.int32, device=device
+                        ),
+                        "u_seq__mv.lengths": torch.tensor(
+                            seq_lens, dtype=torch.int64, device=device
+                        ),
+                        "u_seq__mv.key_lengths": torch.tensor(
+                            mv_key_lens, dtype=torch.int64, device=device
                         ),
                         "u_seq__raw.values": torch.randn(total_steps, 2, device=device),
                         "u_seq__raw.lengths": torch.tensor(
@@ -2011,10 +2028,24 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
 
                 # Online (User=1, Item=7), Offline (User=5, Item=5),
                 # and empty sequence cases.
-                _run_case(user_bs=1, item_bs=7, seq_lens=[3])
+                _run_case(
+                    user_bs=1,
+                    item_bs=7,
+                    seq_lens=[3],
+                    mv_key_lens=[2, 0, 1],
+                    query_rows=7,
+                )
                 if online == "0":
-                    _run_case(user_bs=5, item_bs=5, seq_lens=[2, 0, 1, 0, 1])
-                _run_case(user_bs=1, item_bs=4, seq_lens=[0])
+                    _run_case(
+                        user_bs=5,
+                        item_bs=5,
+                        seq_lens=[2, 0, 1, 0, 1],
+                        mv_key_lens=[1, 2, 0, 1],
+                        query_rows=5,
+                    )
+                _run_case(
+                    user_bs=1, item_bs=4, seq_lens=[0], mv_key_lens=[], query_rows=0
+                )
         finally:
             torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
             torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32

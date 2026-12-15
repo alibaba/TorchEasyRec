@@ -789,11 +789,6 @@ def _pad_rows_zeros(sample_data: Dict[str, torch.Tensor], key: str, pad_n: int) 
     sample_data[key] = torch.cat(
         [tensor, tensor.new_zeros((pad_n, *tensor.shape[1:]))], dim=0
     )
-    if key.endswith(".values"):
-        weight_key = key.removesuffix(".values") + ".weights"
-        if weight_key in sample_data:
-            weights = sample_data[weight_key]
-            sample_data[weight_key] = torch.cat([weights, weights.new_ones(pad_n)])
 
 
 def _pad_distributed_dense_sample_inputs(
@@ -864,42 +859,112 @@ def _pad_distributed_dense_sample_inputs(
                 kl_key = f"{feat.name}.key_lengths"
                 lengths_key = f"{feat.name}.lengths"
                 values_key = f"{feat.name}.values"
-                # EC rows have already been pooled, including empty steps.
-                for ec_key in raw_name_to_ec_keys.get(feat.name, []):
-                    if ec_key in sample_data:
-                        _pad_rows_zeros(sample_data, ec_key, sequence_length_padding)
-                    _increment_length_at(
-                        sample_data, f"{ec_key}__lengths", sequence_length_padding
-                    )
                 if kl_key in sample_data:
-                    _pad_rows_zeros(sample_data, kl_key, sequence_length_padding)
-                elif values_key in sample_data:
-                    _pad_rows_zeros(sample_data, values_key, sequence_length_padding)
-                _increment_length_at(sample_data, lengths_key, sequence_length_padding)
+                    kl = sample_data[kl_key]
+                    sample_data[kl_key] = torch.cat(
+                        [
+                            kl,
+                            torch.ones(
+                                sequence_length_padding,
+                                dtype=kl.dtype,
+                                device=kl.device,
+                            ),
+                        ],
+                        dim=0,
+                    )
+                    _increment_length_at(
+                        sample_data, lengths_key, sequence_length_padding
+                    )
+                    for ec_key in raw_name_to_ec_keys.get(feat.name, []):
+                        if ec_key in sample_data:
+                            _pad_rows_zeros(
+                                sample_data, ec_key, sequence_length_padding
+                            )
+                        _increment_length_at(
+                            sample_data, f"{ec_key}__lengths", sequence_length_padding
+                        )
+                    if values_key in sample_data:
+                        _pad_rows_zeros(
+                            sample_data, values_key, sequence_length_padding
+                        )
+                elif not feat.is_sparse:
+                    if values_key in sample_data:
+                        _pad_rows_zeros(
+                            sample_data, values_key, sequence_length_padding
+                        )
+                        _increment_length_at(
+                            sample_data, lengths_key, sequence_length_padding
+                        )
+                else:
+                    for ec_key in raw_name_to_ec_keys.get(feat.name, []):
+                        if ec_key in sample_data:
+                            _pad_rows_zeros(
+                                sample_data, ec_key, sequence_length_padding
+                            )
+                        _increment_length_at(
+                            sample_data, f"{ec_key}__lengths", sequence_length_padding
+                        )
+                    if values_key in sample_data:
+                        _pad_rows_zeros(
+                            sample_data, values_key, sequence_length_padding
+                        )
+                        _increment_length_at(
+                            sample_data, lengths_key, sequence_length_padding
+                        )
 
-        # 3. Only raw IDs can require extra rows independently of the step count.
+        # 3. Multi-value sequence sub-token values may still be <2 even when
+        # total_sequence_length >= 2 (e.g. key_lengths=[0, 0]).
         for feat in group_feats:
             kl_key = f"{feat.name}.key_lengths"
-            values_key = f"{feat.name}.values"
-            if kl_key in sample_data and values_key in sample_data:
-                pad_n = 2 - sample_data[values_key].size(0)
-                if pad_n > 0:
-                    _pad_rows_zeros(sample_data, values_key, pad_n)
-                    _increment_length_at(sample_data, kl_key, pad_n)
+            if kl_key not in sample_data or sample_data[kl_key].numel() == 0:
+                continue
+            seq_lengths_key = f"{feat.name}.lengths"
+            owner_sample = 0
+            if seq_lengths_key in sample_data:
+                nonzero = torch.nonzero(
+                    sample_data[seq_lengths_key] > 0, as_tuple=False
+                )
+                if nonzero.numel() > 0:
+                    owner_sample = int(nonzero[0].item())
+            pad_delta = 0
+            for ec_key in raw_name_to_ec_keys.get(feat.name, []):
+                if ec_key in sample_data and sample_data[ec_key].size(0) < 2:
+                    pad_vals = 2 - int(sample_data[ec_key].size(0))
+                    _pad_rows_zeros(sample_data, ec_key, pad_vals)
+                    _increment_length_at(
+                        sample_data, f"{ec_key}__lengths", pad_vals, index=owner_sample
+                    )
+                    pad_delta = max(pad_delta, pad_vals)
+            raw_vals_key = f"{feat.name}.values"
+            if raw_vals_key in sample_data and sample_data[raw_vals_key].size(0) < 2:
+                pad_vals = 2 - int(sample_data[raw_vals_key].size(0))
+                _pad_rows_zeros(sample_data, raw_vals_key, pad_vals)
+                pad_delta = max(pad_delta, pad_vals)
+            if pad_delta > 0:
+                _increment_length_at(sample_data, kl_key, pad_delta)
 
-    # 4. Unpooled query EC entries may contain fewer IDs than requests.
+    # 4. Non-sequence Query EC entries in sequence__ec.
     for ec_key in seq_jts:
         raw_name = ec_key.split("@", 1)[0]
         feat = feat_by_name.get(raw_name)
-        if raw_name in seq_feat_names or (
-            feat is not None and (feat.value_dim != 1 or feat.use_weight)
-        ):
+        if raw_name in seq_feat_names or (feat is not None and feat.is_sequence):
             continue
         if ec_key in sample_data and sample_data[ec_key].size(0) < 2:
             pad_n = 2 - int(sample_data[ec_key].size(0))
             _pad_rows_zeros(sample_data, ec_key, pad_n)
             _increment_length_at(sample_data, f"{ec_key}__lengths", pad_n)
 
+    # Use the final ID count, once per raw feature even across shared tables.
+    for name, tensor in list(sample_data.items()):
+        if not name.endswith(".weights"):
+            continue
+        prefix = name.removesuffix(".weights")
+        for key in [prefix + ".values", *raw_name_to_ec_keys.get(prefix, [])]:
+            if key in sample_data:
+                pad_n = sample_data[key].size(0) - tensor.numel()
+                if pad_n > 0:
+                    sample_data[name] = torch.cat([tensor, tensor.new_ones(pad_n)])
+                break
     return sample_data
 
 
@@ -984,6 +1049,9 @@ def _prepare_distributed_dense_sample_inputs(
     for name, jt in seq_jts.items():
         if name in consumed_keys:
             sample_data[name] = jt.values()
+        weight_key = name.split("@", 1)[0] + ".weights"
+        if weight_key in consumed_keys and jt.weights_or_none() is not None:
+            sample_data[weight_key] = jt.weights()
         lengths_key = f"{name}__lengths"
         if lengths_key in consumed_keys:
             sample_data[lengths_key] = jt.lengths().to(torch.int32)
@@ -1012,8 +1080,8 @@ def _build_distributed_dense_dynamic_shapes(
 ) -> Dict[str, Dict[int, torch.export.Dim]]:
     """Build dynamic shapes for the distributed dense serving graph.
 
-    Sequence EC embeddings have one row per step after pooling. Any retained
-    raw multi-value IDs and weights still have their own per-feature ID count.
+    EC embeddings and weights share the raw ID count. Only single-value
+    sequences share that count with the physical sequence step dimension.
     """
     allow_empty_jagged = _has_genrec_frontend(gm)
     (
@@ -1103,7 +1171,7 @@ def _build_distributed_dense_dynamic_shapes(
         return {0: hsk_batch_dims[seq_src]}
 
     def _get_total_sequence_length_dim(feat_prefix: str) -> torch.export.Dim:
-        """Share the step axis across raw inputs and pooled EC outputs."""
+        """Share one step axis across the physical sequence."""
         group = feat_to_seq_dim_group.get(feat_prefix, f"feat_{feat_prefix}")
         if group not in group_to_dim:
             is_jagged = (
@@ -1124,17 +1192,15 @@ def _build_distributed_dense_dynamic_shapes(
             dynamic_shapes[key] = {0: batch}
         elif key in ebc_user_names or is_input_tile_user_keyed_tensor(key):
             dynamic_shapes[key] = _user_batch_shape(key, tensor)
-        elif key in seq_ec_names or key.endswith("__lengths"):
-            raw_name = key.removesuffix("__lengths").split("@", 1)[0]
-            feat = feat_by_name.get(raw_name)
-            if key in seq_ec_names and raw_name in seq_feat_names:
+        elif key in seq_ec_names:
+            raw_name = key.split("@", 1)[0]
+            if raw_name in seq_feat_names and raw_name not in mulval_seq_names:
                 dynamic_shapes[key] = {0: _get_total_sequence_length_dim(raw_name)}
-            elif key in seq_ec_names and (
-                feat is None or (feat.value_dim == 1 and not feat.use_weight)
-            ):
-                # Unpooled query IDs have their own count.
-                dynamic_shapes[key] = {0: _next_dim(0)}
-            elif resolved_input_tile and raw_name in resolved_hsk:
+            else:
+                dynamic_shapes[key] = {0: _get_or_create_prefix_dim(raw_name)}
+        elif key.endswith("__lengths"):
+            raw_name = key.removesuffix("__lengths").split("@", 1)[0]
+            if resolved_input_tile and raw_name in resolved_hsk:
                 dynamic_shapes[key] = _hsk_batch_shape(key, raw_name, tensor)
             elif resolved_input_tile and raw_name in user_feat_names:
                 dynamic_shapes[key] = _user_batch_shape(key, tensor)

@@ -533,7 +533,6 @@ class _Bucket(NamedTuple):
     segments: List[Tuple[int, int, int]]
     # every feature is weighted; otherwise unweighted features get weight 1.
     all_weighted: bool
-    is_ec: bool
 
 
 class _PlanTensors(NamedTuple):
@@ -614,6 +613,11 @@ class DistributedEmbeddingLookup:
                     continue
                 used_feats.append(feat)
         self._used_feats = list(dict.fromkeys(used_feats))
+        self._dense_weight_names = {
+            _input_name(f)
+            for f in self._used_feats
+            if self._feat_meta[f].get("dense_weight_pooling")
+        }
 
         storage_types = {
             "float32": nve.DataType_t.Float32,
@@ -918,20 +922,15 @@ class DistributedEmbeddingLookup:
             raise ValueError(f"sparse inputs of {missing} are not in the batch.")
 
         # features looked up together, per (group, pooling).
-        bucket_feats: Dict[Tuple[int, str, bool], List[str]] = {}
+        bucket_feats: Dict[Tuple[int, str], List[str]] = {}
         for feat in self._used_feats:
             meta = self._feat_meta[feat]
             group_idx, _ = self._table_group[meta["embedding_name"]]
-            is_ec = feat.endswith("__ec")
-            pooling = meta["pooling"]
-            if is_ec and meta["use_weight"]:
-                # DataParser already normalized weighted means per step.
-                pooling = "SUM"
-            bucket_feats.setdefault((group_idx, pooling, is_ec), []).append(feat)
+            bucket_feats.setdefault((group_idx, meta["pooling"]), []).append(feat)
         permute_rows: List[List[int]] = [[] for _ in layout]
         buckets, bucket_tags, bucket_weights, cols = [], [], [], {}
         pooled_cols = 0
-        for (group_idx, pooling, is_ec), feats in bucket_feats.items():
+        for (group_idx, pooling), feats in bucket_feats.items():
             dim = self._groups[group_idx].dim
             feats = sorted(feats, key=lambda f: where[_input_name(f)][0])
             segments = []
@@ -950,9 +949,9 @@ class DistributedEmbeddingLookup:
             use_weight = [self._feat_meta[f]["use_weight"] for f in feats]
             bucket_weights.append(use_weight)
             buckets.append(
-                _Bucket(group_idx, pooling, feats, segments, all(use_weight), is_ec)
+                _Bucket(group_idx, pooling, feats, segments, all(use_weight))
             )
-            if not is_ec:
+            if pooling != "NONE":
                 for f in feats:
                     cols[f] = range(pooled_cols, pooled_cols + dim)
                     pooled_cols += dim
@@ -1000,6 +999,7 @@ class DistributedEmbeddingLookup:
         tensors = plan.tensors[device]
         layers = self._layers[device]
         stride = 0
+        out: Dict[str, torch.Tensor] = {}
         lengths, permuted = [], []
         for kjt, rows, permute in zip(
             batch.sparse_features.values(), plan.permute_rows, tensors.permutes
@@ -1014,35 +1014,24 @@ class DistributedEmbeddingLookup:
                 continue
             length_per_key = kjt.length_per_key()
             sizes = [length_per_key[j] for j in rows]
+            if weights is not None:
+                weights = weights.to(device, torch.float32, non_blocking=True)
+                # Reuse the single packed H2D copy for all EC weights.
+                if self._dense_weight_names:
+                    for key, part in zip(keys, weights.split(length_per_key)):
+                        if key in self._dense_weight_names:
+                            out[key + ".weights"] = part
             permuted.append(
                 torch.ops.fbgemm.permute_2D_sparse_data(
                     permute,
                     kjt_lengths,
                     kjt.values().to(device, torch.int64, non_blocking=True),
-                    None
-                    if weights is None
-                    else weights.to(device, torch.float32, non_blocking=True),
+                    weights,
                     sum(sizes),
                 )
                 + ([0, *itertools.accumulate(sizes)],)
             )
 
-        # The KJT lengths count raw IDs. Pooled EC needs one offset per
-        # sequence step and the original per-request counts for the dense graph.
-        steps = {}
-        for kjt in batch.sequence_mulval_lengths.values():
-            sizes = kjt.length_per_key()
-            step_sizes = (
-                kjt.values().to(device, torch.int64, non_blocking=True).split(sizes)
-            )
-            seq_sizes = (
-                kjt.lengths()
-                .to(device, torch.int32, non_blocking=True)
-                .view(len(sizes), -1)
-            )
-            for idx, key in enumerate(kjt.keys()):
-                steps[key] = (step_sizes[idx], seq_sizes[idx])
-        out: Dict[str, torch.Tensor] = {}
         blocks = []
         for bucket, tags, use_weight in zip(
             plan.buckets, tensors.tags, tensors.use_weight
@@ -1062,38 +1051,19 @@ class DistributedEmbeddingLookup:
                         if kjt_weights is None
                         else kjt_weights[begin:end]
                     )
-                if bucket.is_ec:
+                if bucket.pooling == "NONE":
                     counts += [
                         value_offsets[r + 1] - value_offsets[r]
                         for r in range(row, row + num_rows)
                     ]
             keys = torch.cat(values) if len(values) > 1 else values[0]
             feat_lengths = torch.cat(bucket_lengths)
-            if bucket.is_ec and bucket.pooling != "NONE":
-                bag_lengths = []
-                for idx, feat in enumerate(bucket.feats):
-                    name = _input_name(feat)
-                    seq_key = _remove_suffix(feat) + "__lengths"
-                    if name in steps:
-                        bags, seq_lens = steps[name]
-                    elif self._feat_meta[feat].get("is_sequence", False):
-                        bags = torch.ones(counts[idx], device=device, dtype=torch.int64)
-                        seq_lens = feat_lengths[idx].int()
-                    else:
-                        bags = feat_lengths[idx]
-                        seq_lens = torch.ones_like(bags, dtype=torch.int32)
-                    counts[idx] = bags.numel()
-                    bag_lengths.append(bags)
-                    out[seq_key] = seq_lens
-                offsets_input = torch.cat(bag_lengths)
-            else:
-                offsets_input = feat_lengths.flatten()
             if num_keys == 0:
                 # NVE rejects an empty lookup; every bag is empty, so zeros.
-                if bucket.is_ec:
-                    for feat, count in zip(bucket.feats, counts):
+                if bucket.pooling == "NONE":
+                    for feat in bucket.feats:
                         out[_remove_suffix(feat)] = torch.zeros(
-                            count, group.dim, device=device
+                            0, group.dim, device=device
                         )
                 else:
                     blocks.append(
@@ -1116,7 +1086,9 @@ class DistributedEmbeddingLookup:
                 for feat, e in zip(bucket.feats, emb.split(counts)):
                     out[_remove_suffix(feat)] = e
                 continue
-            offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(offsets_input)
+            offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(
+                feat_lengths.flatten()
+            )
             bag_weights = None
             if use_weight is not None:
                 bag_weights = torch.cat(weights) if len(weights) > 1 else weights[0]
@@ -1128,10 +1100,6 @@ class DistributedEmbeddingLookup:
             emb = layer(
                 keys, offsets, bag_weights, mode_override=bucket.pooling.lower()
             ).float()
-            if bucket.is_ec:
-                for feat, rows_out in zip(bucket.feats, emb.split(counts)):
-                    out[_remove_suffix(feat)] = rows_out
-                continue
             # bags are feature-major; lay them out as [batch, feature * dim].
             blocks.append(
                 emb.view(len(bucket.feats), stride, group.dim)
@@ -1144,8 +1112,7 @@ class DistributedEmbeddingLookup:
             for group, cols in tensors.group_cols.items():
                 out[group] = pooled.index_select(1, cols)
         for feat, (i, j) in plan.seq_lengths.items():
-            if feat not in out:
-                out[feat] = lengths[i][j].int()
+            out[feat] = lengths[i][j].int()
         return out
 
 
@@ -1309,8 +1276,8 @@ class _DistributedDenseAOTIWrapper(nn.Module):
         return pytree.tree_unflatten(flat_outputs, self._out_spec)
 
 
-# Prompt leaves forward .values/.lengths from raw sparse KJTs; .key_lengths arrives
-# via sequence_mulval_lengths and .weights is never read (differs from aot_utils.py).
+# Only prompt leaves need raw sparse KJTs. EC weights come from the lookup
+# and per-step lengths come from sequence_mulval_lengths.
 _RAW_SPARSE_SUFFIXES = (".values", ".lengths")
 
 
