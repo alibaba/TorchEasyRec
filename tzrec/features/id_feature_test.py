@@ -39,6 +39,38 @@ class IdFeatureTest(unittest.TestCase):
             os.environ.pop("USE_FARM_HASH_TO_BUCKETIZE")
             pyfg.unset_env("USE_FARM_HASH_TO_BUCKETIZE")
 
+    def test_passthrough_has_no_table(self):
+        config = feature_pb2.FeatureConfig(
+            id_feature=feature_pb2.IdFeature(
+                feature_name="ts", value_dim=1, num_buckets=2**63 - 1
+            )
+        )
+        feature = id_feature_lib.IdFeature(config)
+        self.assertTrue(feature.is_sparse)
+        self.assertFalse(feature.has_embedding)
+        self.assertEqual(feature.output_dtype, torch.int64)
+        self.assertIsNone(feature.emb_config)
+        self.assertIsNone(feature.emb_bag_config)
+        self.assertIsNone(feature.mc_module(torch.device("meta")))
+        config.id_feature.embedding_dim = 0
+        with self.assertRaisesRegex(AssertionError, "greater than 0"):
+            _ = id_feature_lib.IdFeature(config).emb_config
+
+    @parameterized.expand(
+        [("zch",), ("dynamicemb",), ("use_weight",)],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_invalid_passthrough(self, field):
+        config = feature_pb2.FeatureConfig(
+            id_feature=feature_pb2.IdFeature(feature_name="id", value_dim=1)
+        )
+        if field == "use_weight":
+            config.id_feature.use_weight = True
+        else:
+            getattr(config.id_feature, field).SetInParent()
+        with self.assertRaisesRegex(ValueError, "Passthrough feature"):
+            id_feature_lib.IdFeature(config)
+
     @parameterized.expand(
         [
             [["1\x032", "", None, "3"], "", [1, 2, 3], [2, 0, 0, 1]],

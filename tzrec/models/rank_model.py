@@ -45,6 +45,7 @@ def _update_tensor_dict(
     tensor_dict[key] = new_tensor
 
 
+@torch.fx.wrap
 def _group_ids(
     predictions: Dict[str, torch.Tensor], batch: Batch, name: str, num_samples: int
 ) -> torch.Tensor:
@@ -63,7 +64,17 @@ def _group_ids(
     Returns:
         torch.Tensor: ``(num_samples,)`` id tensor aligned with the samples.
     """
-    ids = batch.sparse_features[BASE_DATA_GROUP][name].to_padded_dense(1)[:, 0]
+    for key in (BASE_DATA_GROUP, BASE_DATA_GROUP + "_user"):
+        features = batch.passthrough_features.get(key)
+        if features is None or name not in features.keys():
+            features = batch.sparse_features.get(key)
+        if features is not None and name in features.keys():
+            ids = features[name].to_padded_dense(1)[:, 0]
+            if key != BASE_DATA_GROUP:
+                ids = ids.tile(batch.tile_size)
+            break
+    else:
+        raise KeyError(f"Missing grouping ID {name}")
     if TARGET_REPEAT_INTERLEAVE_KEY in predictions:
         ids = ids.repeat_interleave(
             predictions[TARGET_REPEAT_INTERLEAVE_KEY], output_size=num_samples

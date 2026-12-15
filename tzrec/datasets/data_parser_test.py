@@ -25,6 +25,7 @@ from torchrec.sparse.jagged_tensor import (
 )
 
 from tzrec.datasets.data_parser import DataParser
+from tzrec.datasets.utils import BASE_DATA_GROUP
 from tzrec.features.feature import FgMode, create_features
 from tzrec.protos import feature_pb2
 from tzrec.utils.test_util import parameterized_name_func
@@ -35,6 +36,64 @@ class DataParserTest(unittest.TestCase):
         os.environ.pop("INPUT_TILE", None)
         os.environ.pop("INPUT_TILE_3_ONLINE", None)
         os.environ.pop("HARD_SEARCH_INPUT_TILE", None)
+
+    @parameterized.expand(
+        [
+            (mode, tile)
+            for mode in (FgMode.FG_NONE, FgMode.FG_NORMAL, FgMode.FG_DAG)
+            for tile in ("0", "2", "3")
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_passthrough_roundtrip(self, mode, tile):
+        os.environ["INPUT_TILE"] = tile
+        seq = feature_pb2.SequenceFeature(sequence_name="events", sequence_length=8)
+        for name in ("sid", "tags"):
+            feature = seq.features.add().id_feature
+            feature.feature_name = name
+            feature.expression = "item:" + name
+            feature.num_buckets = 100
+            feature.value_dim = 2
+            if name == "tags":
+                feature.embedding_dim = 8
+        configs = [
+            feature_pb2.FeatureConfig(sequence_feature=seq),
+            feature_pb2.FeatureConfig(
+                id_feature=feature_pb2.IdFeature(
+                    feature_name="session",
+                    expression="item:session",
+                    num_buckets=2**63 - 1,
+                    value_dim=1,
+                )
+            ),
+        ]
+        parser = DataParser(create_features(configs, fg_mode=mode))
+        data = parser.parse(
+            {
+                "events__sid": pa.array([[[1, 2], [3]], [[4, 5]]]),
+                "events__tags": pa.array([[[6], [7, 8]], [[9]]]),
+                "session": pa.array([2**53 + 1, 2**53 + 2]),
+            }
+        )
+        batch = parser.to_batch(data).to(torch.device("cpu"))
+        suffix = "_user" if tile == "3" else ""
+        self.assertEqual(
+            batch.sparse_features[BASE_DATA_GROUP + suffix].keys(), ["events__tags"]
+        )
+        self.assertEqual(
+            batch.sequence_mulval_lengths[
+                BASE_DATA_GROUP + "_passthrough" + suffix
+            ].keys(),
+            ["events__sid"],
+        )
+        result = batch.to_dict(sparse_dtype=torch.int32)
+        self.assertEqual(result["events__tags.values"].dtype, torch.int32)
+        for name in ("session", "events__sid"):
+            key = name + ".values"
+            self.assertEqual(result[key].dtype, torch.int64)
+            torch.testing.assert_close(result[key], data[key])
+        self.assertEqual(result["events__sid.lengths"].tolist(), [2, 1])
+        self.assertEqual(result["events__sid.key_lengths"].tolist(), [2, 1, 2])
 
     def test_nofg(self):
         feature_cfgs = [

@@ -51,6 +51,7 @@ from torchrec.modules.mc_modules import (
 )
 
 from tzrec.acc import utils as acc_utils
+from tzrec.acc.aot_utils import _build_dynamic_shapes
 from tzrec.datasets.data_parser import (
     _infer_tile_size,
     _pad_hard_search_input_tile_lengths,
@@ -747,6 +748,135 @@ class HardSearchInputTileDerivedExportTest(unittest.TestCase):
 
 
 class ExportUtilTest(unittest.TestCase):
+    def test_passthrough_sequence_axes(self):
+        config = EasyRecConfig()
+        data = {}
+        for i, name in enumerate(["detail", "summary", "cand"]):
+            seq = config.feature_configs.add().sequence_feature
+            seq.sequence_name = name
+            seq.sequence_length = 8
+            for feat, width in (("ts", 1), ("sid", 2), ("tags", 0)):
+                sub = seq.features.add().id_feature
+                sub.feature_name = feat
+                sub.expression = "item:" + feat
+                sub.value_dim = width
+                sub.num_buckets = 2**63 - 1
+                if feat == "tags":
+                    sub.embedding_dim = 4
+            seq.features.add().raw_feature.CopyFrom(
+                feature_pb2.RawFeature(
+                    feature_name="vec",
+                    expression="item:vec",
+                    value_dim=4,
+                )
+            )
+            prefix = name + "__"
+            steps = 3 + i
+            for feat in ("ts", "vec", "tags", "sid"):
+                data[prefix + feat + ".lengths"] = torch.tensor([1, steps - 1])
+            data[prefix + "ts.values"] = torch.arange(steps) + 1700000000
+            data[prefix + "vec.values"] = torch.zeros(steps, 4)
+            for feat in ("tags", "sid"):
+                data[prefix + feat + ".key_lengths"] = torch.full((steps,), 2)
+                data[prefix + feat + ".values"] = torch.arange(2 * steps)
+            data[prefix + "tags.weights"] = torch.ones(2 * steps)
+
+        features = create_features(list(config.feature_configs))
+        shapes = _build_dynamic_shapes(dict(reversed(data.items())), features, [])
+        axes = []
+        for name in ("detail", "summary", "cand"):
+            prefix = name + "__"
+            steps = shapes[prefix + "ts.values"][0]
+            for key in ("vec.values", "tags.key_lengths", "sid.key_lengths"):
+                self.assertIs(shapes[prefix + key][0], steps)
+            nnz = shapes[prefix + "tags.values"][0]
+            self.assertIs(nnz, shapes[prefix + "tags.weights"][0])
+            self.assertIsNot(nnz, steps)
+            self.assertIsNot(nnz, shapes[prefix + "sid.values"][0])
+            axes.append(steps)
+        self.assertEqual(len(set(axes)), 3)
+        save_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, save_dir, ignore_errors=True)
+        export_util._write_export_metadata(config, features, save_dir, None, None)
+        with open(os.path.join(save_dir, "model_acc.json")) as src:
+            self.assertEqual(
+                json.load(src)["passthrough_id_features"],
+                [
+                    name + "__" + feat
+                    for name in ("detail", "summary", "cand")
+                    for feat in ("ts", "sid")
+                ],
+            )
+
+    @parameterized.expand(
+        [("only_ids", False), ("with_lookup", True)],
+        name_func=parameterized_name_func,
+    )
+    @mock.patch.dict(os.environ, INPUT_TILE="3", USE_DISTRIBUTED_EMBEDDING="1")
+    def test_passthrough_serving_inputs(self, _, lookup):
+        config = feature_pb2.FeatureConfig()
+        seq = config.sequence_feature
+        seq.sequence_name = "c"
+        seq.sequence_length = 8
+        names = ["sid", "tags"] if lookup else ["sid"]
+        for name in names:
+            feature = seq.features.add().id_feature
+            feature.feature_name = name
+            feature.expression = "item:" + name
+            feature.num_buckets = 32
+            feature.value_dim = 2
+            if name == "tags":
+                feature.embedding_dim = 4
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.features = create_features([config])
+                self.feature_groups = [
+                    model_pb2.FeatureGroupConfig(
+                        group_name=k,
+                        feature_names=["c__" + k],
+                        group_type=model_pb2.JAGGED_SEQUENCE,
+                    )
+                    for k in names
+                ]
+                self.group = EmbeddingGroup(
+                    self.features, self.feature_groups, device=torch.device("cpu")
+                )
+
+            def predict(self, batch):
+                out = self.group(batch)
+                return {k: out[k + ".sequence"] for k in names}
+
+        module = ScriptWrapper(Model()).eval()
+        cpu = torch.device("cpu")
+        raw = {
+            "batch_size": torch.tensor(1),
+            "c__sid.values": torch.tensor([2, 3, 1]),
+            "c__sid.key_lengths": torch.tensor([2, 0, 1]),
+            "c__sid.lengths": torch.tensor([1, 2]),
+        }
+        if lookup:
+            raw["c__tags.values"] = torch.zeros(4, dtype=torch.long)
+            raw["c__tags.lengths"] = torch.tensor([1, 2])
+            raw["c__tags.key_lengths"] = torch.tensor([1, 1, 2])
+        expected = torch.tensor([[2, 3], [0, 0], [1, 0]])
+        scripted = torch.jit.script(export_util.symbolic_trace(module))
+        torch.testing.assert_close(scripted(raw, cpu)["sid"], expected)
+        dense, full, _ = build_dense_graph_module(module, raw, cpu)
+        export_util._run_dense_graph_sanity_check(module, full, dense, raw, cpu)
+        serving = dict(raw)
+        if lookup:
+            del serving["c__tags.values"]
+            serving["c__tags"] = torch.ones(4, 4)
+            serving["c__tags__lengths"] = raw["c__tags.lengths"]
+        result = dense(serving, cpu)
+        torch.testing.assert_close(result["sid"], expected)
+        if lookup:
+            torch.testing.assert_close(
+                result["tags"], torch.tensor([[1.0] * 4, [1.0] * 4, [2.0] * 4])
+            )
+
     @parameterized.expand(
         [("generated_fg", False), ("supplied_fg", True)],
         name_func=parameterized_name_func,

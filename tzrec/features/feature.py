@@ -660,6 +660,16 @@ class BaseFeature(object, metaclass=_meta_cls):
             return self._dense_emb_type is not None
 
     @property
+    def is_passthrough(self) -> bool:
+        """Whether the model consumes the integer FG output without a lookup."""
+        return self.is_sparse and not self.has_embedding
+
+    @property
+    def output_dtype(self) -> torch.dtype:
+        """Return the logical dtype used to group feature outputs."""
+        return torch.int64 if self.is_passthrough else torch.float32
+
+    @property
     def pooling_type(self) -> PoolingType:
         """Get embedding pooling type."""
         pooling_type = self.config.pooling.upper()
@@ -687,7 +697,7 @@ class BaseFeature(object, metaclass=_meta_cls):
     @property
     def emb_bag_config(self) -> Optional[EmbeddingBagConfig]:
         """Get EmbeddingBagConfig of the feature."""
-        if self.is_sparse:
+        if self.is_sparse and self.has_embedding:
             embedding_name = self.config.embedding_name or f"{self.name}_emb"
             init_fn = None
             if self.config.HasField("init_fn"):
@@ -726,7 +736,7 @@ class BaseFeature(object, metaclass=_meta_cls):
     @property
     def emb_config(self) -> Optional[EmbeddingConfig]:
         """Get EmbeddingConfig of the feature."""
-        if self.is_sparse:
+        if self.is_sparse and self.has_embedding:
             embedding_name = self.config.embedding_name or f"{self.name}_emb"
             init_fn = None
             if self.config.HasField("init_fn"):
@@ -780,7 +790,7 @@ class BaseFeature(object, metaclass=_meta_cls):
 
     def mc_module(self, device: torch.device) -> Optional[ManagedCollisionModule]:
         """Get ManagedCollisionModule."""
-        if self.is_sparse:
+        if self.is_sparse and self.has_embedding:
             if hasattr(self.config, "zch") and self.config.HasField("zch"):
                 evict_type = self.config.zch.WhichOneof("eviction_policy")
                 evict_config = getattr(self.config.zch, evict_type)

@@ -51,7 +51,7 @@ model_config {
     }
     feature_groups {
         group_name: "candidate_timestamp"
-        feature_names: "cand_seq___query_time"
+        feature_names: "cand_seq__query_time"
         group_type: JAGGED_SEQUENCE
     }
     dlrm_hstu {
@@ -220,7 +220,7 @@ model_config {
     }
     feature_groups {
         group_name: "candidate_timestamp"
-        feature_names: "cand_seq___query_time"
+        feature_names: "cand_seq__query_time"
         group_type: JAGGED_SEQUENCE
     }
     dlrm_hstu {
@@ -297,6 +297,29 @@ model_config {
     kernel: TRITON
 }
 ```
+
+## 保留秒级时间戳精度
+
+在 `uih_seq` 和 `cand_seq` 中都用不配置 `embedding_dim` 的 `id_feature` 读取非负 Unix 秒数。将二者分别放入 `uih_timestamp` 和 `candidate_timestamp`，组类型均为 `JAGGED_SEQUENCE`。时间戳先以 int64 相减，再对时间差分桶。原始输入应使用整数或整数字符串，已经转成 float32 的 Unix 秒数可能丢失精度。
+
+例如，在候选序列 `cand_seq` 的 `sequence_feature` 中加入以下子特征。
+
+```protobuf
+features {
+    id_feature {
+        feature_name: "query_time"
+        expression: "context:query_time"
+        sequence_fields: "query_time"
+        value_dim: 1
+        num_buckets: 9223372036854775807
+        default_value: "0"
+    }
+}
+```
+
+历史序列中的时间戳可使用相同配置，将名称和输入改为 `action_timestamp`、`user:action_timestamp`，并同步修改 `sequence_fields`。每个时间戳应与对应行为或候选按位置对齐。长度不同的历史序列应使用不同的 `sequence_name`。
+
+在线推理时，按候选顺序在 `context_features["query_time"]` 中为每个候选提供一个整数。使用分布式 embedding 时，请配合支持 ID 透传的 Processor 并重新导出模型。
 
 ## 示例
 

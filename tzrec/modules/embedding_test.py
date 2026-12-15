@@ -26,6 +26,7 @@ from torch import nn
 from torchrec import JaggedTensor, KeyedJaggedTensor, KeyedTensor
 from torchrec.modules.embedding_configs import EmbeddingBagConfig, PoolingType
 
+from tzrec.datasets.data_parser import DataParser
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
 from tzrec.features.feature import create_features
 from tzrec.models.model import ScriptWrapper
@@ -274,6 +275,108 @@ class SequencePoolingTest(unittest.TestCase):
         result = _pool_sequence_values(values, lengths, pooling)
         torch.testing.assert_close(result, expected)
         self.assertTrue(torch.isfinite(result).all())
+
+
+class PassthroughTest(unittest.TestCase):
+    @parameterized.expand([("0",), ("2",), ("3",)], name_func=parameterized_name_func)
+    def test_grouped_ids(self, tile):
+        with patch.dict(os.environ, {"INPUT_TILE": tile}):
+            sequence = feature_pb2.SequenceFeature(
+                sequence_name="hist", sequence_length=8
+            )
+            for name, width in (("ts", 1), ("sid", 2)):
+                sequence.features.add().id_feature.CopyFrom(
+                    feature_pb2.IdFeature(
+                        feature_name=name,
+                        expression="item:" + name,
+                        num_buckets=2**63 - 1,
+                        value_dim=width,
+                    )
+                )
+            features = create_features(
+                [
+                    feature_pb2.FeatureConfig(sequence_feature=sequence),
+                    feature_pb2.FeatureConfig(
+                        id_feature=feature_pb2.IdFeature(
+                            feature_name="req",
+                            expression="user:req",
+                            num_buckets=2**63 - 1,
+                            value_dim=2,
+                        )
+                    ),
+                    feature_pb2.FeatureConfig(
+                        raw_feature=feature_pb2.RawFeature(
+                            feature_name="score",
+                            expression="item:score",
+                        )
+                    ),
+                ]
+            )
+            groups = [
+                _feature_group("ids", ["req"]),
+                _feature_group("float", ["score"]),
+                _feature_group("seq", ["req", "hist__sid"], model_pb2.SEQUENCE),
+                _feature_group(
+                    "jagged", ["hist__ts", "hist__sid"], model_pb2.JAGGED_SEQUENCE
+                ),
+            ]
+            model = EmbeddingGroup(features, groups, device=torch.device("cpu"))
+            self.assertFalse(list(model.parameters()))
+            self.assertEqual(model.group_total_dim("jagged"), 3)
+            rows = 2 if tile == "0" else 1
+            data = {
+                "score.values": torch.tensor([[0.25], [0.5]]),
+                "req.values": torch.tensor([2**53 + 1] * rows),
+                "req.lengths": torch.ones(rows, dtype=torch.int32),
+                "hist__ts.values": torch.tensor(
+                    [1700000000, 1700000001, 1700000002] * rows
+                ),
+                "hist__ts.lengths": torch.tensor([3] * rows),
+                "hist__sid.values": torch.tensor([10, 11, 12, 13] * rows),
+                "hist__sid.lengths": torch.tensor([3] * rows),
+                "hist__sid.key_lengths": torch.tensor([3, 0, 1] * rows),
+                "batch_size": torch.tensor(2),
+            }
+            out = model(DataParser(features).to_batch(data))
+            expect = torch.tensor([[10, 11], [0, 0], [13, 0]])
+            torch.testing.assert_close(out["ids"], torch.tensor([[2**53 + 1, 0]] * 2))
+            torch.testing.assert_close(out["float"], data["score.values"])
+            torch.testing.assert_close(out["seq.query"], out["ids"])
+            torch.testing.assert_close(out["seq.sequence"], expect.repeat(2, 1, 1))
+            torch.testing.assert_close(
+                out["jagged.sequence"][:, 1:], expect.repeat(2, 1)
+            )
+            self.assertEqual(
+                out["jagged.sequence"][:, 0].tolist(),
+                [1700000000, 1700000001, 1700000002] * 2,
+            )
+            self.assertEqual(out["jagged.sequence_length"].tolist(), [3, 3])
+
+    @parameterized.expand(
+        [
+            ("ragged", 0, ["id"], model_pb2.DEEP),
+            ("mixed", 1, ["id", "score"], model_pb2.DEEP),
+            ("wide", 1, ["id"], model_pb2.WIDE),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_invalid_group(self, name, width, keys, group_type):
+        features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    id_feature=feature_pb2.IdFeature(
+                        feature_name="id",
+                        num_buckets=10,
+                        value_dim=width,
+                    )
+                ),
+                feature_pb2.FeatureConfig(
+                    raw_feature=feature_pb2.RawFeature(feature_name="score")
+                ),
+            ]
+        )
+        with self.assertRaisesRegex(ValueError, "assthrough"):
+            EmbeddingGroup(features, [_feature_group(name, keys, group_type)])
 
 
 class EmbeddingGroupTest(unittest.TestCase):

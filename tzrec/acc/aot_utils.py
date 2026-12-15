@@ -592,23 +592,14 @@ def _build_dynamic_shapes(
         is_sparse_weights = key.endswith(".weights") and prefix in lengths_prefixes
         is_key_lengths = key.endswith(".key_lengths")
 
-        if is_sparse_values:
-            if prefix in seq_feat_names and prefix not in key_lengths_prefixes:
-                dim = _get_total_sequence_length_dim(prefix)
-                dynamic_shapes[key] = {0: dim}
-                prefix_to_dim[prefix] = dim
-            else:
-                dim = prefix_to_dim.get(prefix)
-                if dim is None:
-                    dim = torch.export.Dim(f"g_{dim_counter}", min=0, max=999999993)
-                    dim_counter += 1
-                    prefix_to_dim[prefix] = dim
-                dynamic_shapes[key] = {0: dim}
-        elif is_sparse_weights:
+        if is_sparse_values or is_sparse_weights:
             dim = prefix_to_dim.get(prefix)
             if dim is None:
-                dim = torch.export.Dim(f"g_{dim_counter}", min=0, max=999999993)
-                dim_counter += 1
+                if prefix in seq_feat_names and prefix not in key_lengths_prefixes:
+                    dim = _get_total_sequence_length_dim(prefix)
+                else:
+                    dim = torch.export.Dim(f"g_{dim_counter}", min=0, max=999999993)
+                    dim_counter += 1
                 prefix_to_dim[prefix] = dim
             dynamic_shapes[key] = {0: dim}
         elif is_key_lengths:
