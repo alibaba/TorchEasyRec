@@ -277,9 +277,12 @@ class SequencePoolingTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(result).all())
 
 
-class PassthroughTest(unittest.TestCase):
+class EmbeddingGroupTest(unittest.TestCase):
+    def tearDown(self):
+        os.environ.pop("INPUT_TILE", None)
+
     @parameterized.expand([("0",), ("2",), ("3",)], name_func=parameterized_name_func)
-    def test_grouped_ids(self, tile):
+    def test_passthrough_ids(self, tile):
         with patch.dict(os.environ, {"INPUT_TILE": tile}):
             sequence = feature_pb2.SequenceFeature(
                 sequence_name="hist", sequence_length=8
@@ -360,7 +363,7 @@ class PassthroughTest(unittest.TestCase):
         ],
         name_func=parameterized_name_func,
     )
-    def test_invalid_group(self, name, width, keys, group_type):
+    def test_invalid_passthrough_group(self, name, width, keys, group_type):
         features = create_features(
             [
                 feature_pb2.FeatureConfig(
@@ -377,11 +380,6 @@ class PassthroughTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "assthrough"):
             EmbeddingGroup(features, [_feature_group(name, keys, group_type)])
-
-
-class EmbeddingGroupTest(unittest.TestCase):
-    def tearDown(self):
-        os.environ.pop("INPUT_TILE", None)
 
     @parameterized.expand(
         [
