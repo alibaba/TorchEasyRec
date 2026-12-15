@@ -542,6 +542,7 @@ def create_genrec_test_model(
     response_type: Optional[str] = None,
     response_max_length: int = 0,
     tie_word_embeddings: bool = False,
+    lm_train_mode: Optional["GenRecModelConfig.LMTrainMode"] = None,
 ) -> Tuple[BaseModel, CompiledPrompt]:
     """Build a GenRecCausalLMModel over a tiny backbone and a compiled prompt.
 
@@ -568,6 +569,8 @@ def create_genrec_test_model(
             config default when None.
         response_max_length (int): ceiling of a TOKEN_IDS response.
         tie_word_embeddings (bool): share the backbone input and output weights.
+        lm_train_mode (optional): ``GenRecModelConfig.LMTrainMode`` value; the
+            config default when None.
 
     Returns:
         Tuple[BaseModel, CompiledPrompt]: the model and the prompt it was built on.
@@ -600,6 +603,8 @@ def create_genrec_test_model(
         lm_config.common.lm_parameter_dtype = lm_parameter_dtype
     if attn_kernel is not None:
         lm_config.common.attn_kernel = attn_kernel
+    if lm_train_mode is not None:
+        lm_config.common.lm_train_mode = lm_train_mode
     if init_seed is None:
         model = _create_model(
             model_config, features, ["answer"], compiled_prompt=compiled_prompt
