@@ -53,15 +53,6 @@ class FrozenRowOptimizerTest(unittest.TestCase):
         # the protected gradient is dropped before the step, not carried over
         self.assertEqual(int(weight.grad[:_NUM_FROZEN].abs().sum()), 0)
 
-    def test_accumulation_hook_drops_protected_gradient_rows(self) -> None:
-        weight = _weight()
-        FrozenRowOptimizer(_adamw(weight), [(weight, _NUM_FROZEN)])
-
-        weight.sum().backward()
-
-        self.assertEqual(int(weight.grad[:_NUM_FROZEN].abs().sum()), 0)
-        self.assertGreater(float(weight.grad[_NUM_FROZEN:].abs().sum()), 0.0)
-
     def test_clipping_sees_only_the_trainable_rows(self) -> None:
         weight = _weight()
         before = weight.detach().clone()

@@ -87,20 +87,13 @@ def _validate_token_column(
     batch: Dict[str, torch.Tensor],
     seg: SlotSeg,
     sid_space: ResolvedSidSpace,
-    is_response: bool,
+    subject: str,
+    limit_name: str,
 ) -> None:
     """Reject one token-id column the model cannot score."""
     name = seg.feature_names[0]
-    subject = f"response [{name}]" if is_response else f"prompt slot [{name}]"
-    column = "label" if is_response else "sequence"
-    condition = (
-        "response_type is TOKEN_IDS" if is_response else "input_type is TOKEN_IDS"
-    )
-    limit_name = "response_max_length" if is_response else "sequence_length"
     if name + ".values" not in batch or name + ".lengths" not in batch:
-        raise ValueError(
-            f"{subject} must be a list<int> {column} column when {condition}."
-        )
+        raise ValueError(f"{subject} must be a list<int> column of LM token ids.")
     # a body TOKEN_IDS slot is value_dim 1 and a token response is a jagged
     # label, so the parser's multi-value key_lengths is never needed here
     lengths, values = batch[name + ".lengths"], batch[name + ".values"]
@@ -113,7 +106,7 @@ def _validate_token_column(
     ):
         raise ValueError(
             f"{subject} carries {values.dtype} token ids; it must be an integer "
-            f"list<int> {column} column."
+            f"list<int> column."
         )
     max_length = int(lengths.max()) if lengths.numel() else 0
     limit = seg.width.num_positions
@@ -158,29 +151,28 @@ def validate_response_tokens(
         return
     for seg in prompt_plan.response_segments:
         if isinstance(seg, SlotSeg):
-            _validate_token_column(batch, seg, sid_space, is_response=True)
+            name = seg.feature_names[0]
+            _validate_token_column(
+                batch, seg, sid_space, f"response [{name}]", "response_max_length"
+            )
 
 
 def validate_prompt_tokens(
     batch: Dict[str, torch.Tensor],
     prompt_plan: PromptPlan,
     sid_space: ResolvedSidSpace,
-    include_response: bool = True,
 ) -> None:
-    """Reject prompt and response token ids the model cannot score.
+    """Reject pre-tokenized prompt ids the model cannot score.
 
     Runs on the host in the collator, outside the exported graph. A body slot
     with ``input_type TOKEN_IDS`` carries arbitrary pre-tokenized ids, so
-    neither its length nor its ids can be proven by the plan; the same holds
-    for a ``response_type TOKEN_IDS`` response. SID code columns are left
-    alone; the codebook fixes them.
+    neither its length nor its ids can be proven by the plan. SID code columns
+    are left alone; the codebook fixes them.
 
     Args:
         batch: the parsed batch, keyed ``{feature}.values`` / ``.lengths``.
         prompt_plan: the compiled plan naming the token-id slots.
         sid_space: the resolved token space the ids must fall inside.
-        include_response: whether to validate the supervised response too;
-            False in predict, where the response is not assembled.
 
     Raises:
         ValueError: a token-id column is not a sequence, is longer than its
@@ -188,9 +180,10 @@ def validate_prompt_tokens(
     """
     for seg in prompt_plan.segments:
         if isinstance(seg, SlotSeg) and seg.is_token_ids:
-            _validate_token_column(batch, seg, sid_space, is_response=False)
-    if include_response:
-        validate_response_tokens(batch, prompt_plan, sid_space)
+            name = seg.feature_names[0]
+            _validate_token_column(
+                batch, seg, sid_space, f"prompt slot [{name}]", "sequence_length"
+            )
 
 
 def _destinations(

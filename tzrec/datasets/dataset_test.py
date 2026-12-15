@@ -1487,7 +1487,7 @@ class PromptResponseValidationTest(unittest.TestCase):
                 pa.array([[18]], type=pa.list_(pa.int64())),
                 "outside the content vocabulary",
             ],
-            ["scalar_label", pa.array([1], type=pa.int64()), "list<int> label column"],
+            ["scalar_label", pa.array([1], type=pa.int64()), "list<int> column"],
             # these would round to content ids, so truncation must be refused
             [
                 "float_label",

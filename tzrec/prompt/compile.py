@@ -139,13 +139,10 @@ def _derive_slot_layout(
 
 
 def _id_shift(
-    members: Sequence[BaseFeature],
-    fill_mode: FillMode,
-    base_vocab_size: int,
-    is_token_ids: bool = False,
+    members: Sequence[BaseFeature], fill_mode: FillMode, base_vocab_size: int
 ) -> int:
     """The shift an INLINE slot adds; tokenizer word ids are already LM ids."""
-    if fill_mode is FillMode.PROJECTED or is_token_ids:
+    if fill_mode is FillMode.PROJECTED:
         return 0
     if members and isinstance(members[0].config, feature_pb2.TokenizeFeature):
         return 0
@@ -212,11 +209,11 @@ def _check_inline_member(
 
 def _check_token_ids_member(member: BaseFeature) -> None:
     """Reject a member whose values cannot be pre-tokenized LM token ids."""
-    if not isinstance(member.config, feature_pb2.IdFeature) or not member.is_sequence:
+    if not isinstance(member.config, feature_pb2.IdFeature):
         raise ValueError(
             f"prompt slot member [{member.name}] must be a sequence_id_feature for "
             f"input_type TOKEN_IDS; a pre-tokenized slot carries a list<int> "
-            f"sequence, not text or a scalar."
+            f"sequence, not text."
         )
     if member.fg_mode != FgMode.FG_NONE:
         raise ValueError(
@@ -557,9 +554,7 @@ def compile_prompt(
     for name, slot in resolved_slots_by_name.items():
         group_type = group_types_by_slot_name[name]
         fill_mode = fill_modes_by_slot_name[name]
-        is_token_ids = (
-            name not in response_slot_names and slot.input_type == "TOKEN_IDS"
-        )
+        is_token_ids = slot.input_type == "TOKEN_IDS"
         if (
             fill_mode is FillMode.INLINE
             and name not in response_slot_names
@@ -575,11 +570,10 @@ def compile_prompt(
                 id_shift = sid_space.base_vocab_size
         else:
             width = _slot_width(members[name], group_type, fill_mode)
-            id_shift = _id_shift(
-                members[name],
-                fill_mode,
-                sid_space.base_vocab_size,
-                is_token_ids,
+            id_shift = (
+                0
+                if is_token_ids
+                else _id_shift(members[name], fill_mode, sid_space.base_vocab_size)
             )
         segs[name] = SlotSeg(
             slot_id=slot_ids[name],
