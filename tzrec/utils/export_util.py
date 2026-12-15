@@ -715,7 +715,9 @@ def _write_export_metadata(
     )
     passthrough = [f.name for f in features if f.is_passthrough and not f.stub_type]
     if passthrough:
-        acc_config["passthrough_id_features"] = passthrough
+        # Processor uses one sparse input dtype, even with custom export settings.
+        acc_config["SPARSE_INT64"] = "1"
+        acc_config["passthrough_features"] = passthrough
     with open(os.path.join(save_dir, "model_acc.json"), "w") as output:
         json.dump(acc_config, output, indent=4)
     has_fg_asset = False

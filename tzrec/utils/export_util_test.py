@@ -797,10 +797,14 @@ class ExportUtilTest(unittest.TestCase):
         self.assertEqual(len(set(axes)), 3)
         save_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, save_dir, ignore_errors=True)
-        export_util._write_export_metadata(config, features, save_dir, None, None)
+        export_util._write_export_metadata(
+            config, features, save_dir, None, {"SPARSE_INT64": "0"}
+        )
         with open(os.path.join(save_dir, "model_acc.json")) as src:
+            metadata = json.load(src)
+            self.assertEqual(metadata["SPARSE_INT64"], "1")
             self.assertEqual(
-                json.load(src)["passthrough_id_features"],
+                metadata["passthrough_features"],
                 [
                     name + "__" + feat
                     for name in ("detail", "summary", "cand")
@@ -909,7 +913,11 @@ class ExportUtilTest(unittest.TestCase):
             ) as create_fg,
         ):
             export_util._write_export_metadata(
-                config, [], save_dir, assets, {"CUSTOM_EXPORT": "enabled"}
+                config,
+                [],
+                save_dir,
+                assets,
+                {"CUSTOM_EXPORT": "enabled", "SPARSE_INT64": "0"},
             )
         self.assertEqual(list(config.feature_configs), [original_feature])
         saved_config = config_util.load_pipeline_config(
@@ -923,7 +931,10 @@ class ExportUtilTest(unittest.TestCase):
                 {"supplied": True} if supplied_fg else {"generated": True},
             )
         with open(os.path.join(save_dir, "model_acc.json")) as input_file:
-            self.assertEqual(json.load(input_file)["CUSTOM_EXPORT"], "enabled")
+            metadata = json.load(input_file)
+            self.assertEqual(metadata["CUSTOM_EXPORT"], "enabled")
+            self.assertEqual(metadata["SPARSE_INT64"], "0")
+            self.assertNotIn("passthrough_features", metadata)
         self.assertEqual(create_fg.call_count, 0 if supplied_fg else 1)
 
     @parameterized.expand(
