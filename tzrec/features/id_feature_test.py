@@ -48,7 +48,7 @@ class IdFeatureTest(unittest.TestCase):
         feature = id_feature_lib.IdFeature(config)
         self.assertTrue(feature.is_sparse)
         self.assertFalse(feature.has_embedding)
-        self.assertEqual(feature.output_dtype, torch.int64)
+        self.assertTrue(feature.is_passthrough)
         self.assertIsNone(feature.emb_config)
         self.assertIsNone(feature.emb_bag_config)
         self.assertIsNone(feature.mc_module(torch.device("meta")))

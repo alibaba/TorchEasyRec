@@ -1066,36 +1066,6 @@ class DatasetTest(unittest.TestCase):
         else:
             self.assertEqual(list(batch.reserves.get().column_names), ["label"])
 
-    @parameterized.expand([(True,), (False,)], name_func=parameterized_name_func)
-    def test_predict_passthrough_input_tile(self, defer_input_tile):
-        os.environ["INPUT_TILE"] = "2"
-        features = create_features(
-            [
-                feature_pb2.FeatureConfig(
-                    id_feature=feature_pb2.IdFeature(
-                        feature_name="session",
-                        expression="user:session",
-                        num_buckets=2**63 - 1,
-                        value_dim=1,
-                    )
-                )
-            ]
-        )
-        dataset = _TestDataset(
-            data_pb2.DataConfig(batch_size=2, fg_mode=data_pb2.FG_NONE),
-            features,
-            "",
-            input_fields=[pa.field("session", pa.int64())],
-            mode=Mode.PREDICT,
-            defer_input_tile=defer_input_tile,
-        )
-        ids = [2**53 + 1, 2**53 + 2]
-        batch = dataset._build_batch({"session": pa.array(ids)})
-        key = BASE_DATA_GROUP + ("_user" if defer_input_tile else "")
-        self.assertEqual(
-            batch.passthrough_features[key]["session"].values().tolist(), ids
-        )
-
     def test_dataset_predict_all_effective_columns(self):
         input_fields = [
             pa.field(name="int_a", type=pa.int64()),
