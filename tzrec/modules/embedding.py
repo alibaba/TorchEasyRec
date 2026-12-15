@@ -334,14 +334,24 @@ class EmbeddingGroup(nn.Module):
                     )
                 self._grouped_features_keys.append(group_name)
 
+        shared_passthrough = set()
         for k, v in self._impl_key_to_feat_groups.items():
-            self.emb_impls[k] = EmbeddingGroupImpl(
+            impl = EmbeddingGroupImpl(
                 features,
                 feature_groups=v,
                 wide_embedding_dim=wide_embedding_dim,
                 wide_init_fn=wide_init_fn,
                 device=device,
             )
+            self.emb_impls[k] = impl
+            if impl._passthrough_inputs:
+                shared_passthrough.update(
+                    name
+                    for group in self._impl_key_to_seq_groups.get(k, [])
+                    for name in group.feature_names
+                    if name in impl._passthrough_inputs
+                )
+        self._shared_passthrough = sorted(shared_passthrough)
 
         for k, v in self._impl_key_to_seq_groups.items():
             self.seq_emb_impls[k] = SequenceEmbeddingGroupImpl(
@@ -483,6 +493,10 @@ class EmbeddingGroup(nn.Module):
                         user_kt, item_kt, batch.tile_size
                     )
 
+        # Only retain DEEP inputs that are also used as queries in this forward.
+        shared_ids: Optional[Dict[str, Optional[torch.Tensor]]] = None
+        if self._shared_passthrough:
+            shared_ids = dict.fromkeys(self._shared_passthrough)
         for key, emb_impl in self.emb_impls.items():
             sparse_feat_kjt = None
             sparse_feat_kjt_user = None
@@ -502,6 +516,8 @@ class EmbeddingGroup(nn.Module):
                     sparse_feat_kjt_user,
                     batch.tile_size,
                     batch.additional_infos,
+                    batch.passthrough_features,
+                    shared_ids,
                 )
             )
 
@@ -535,6 +551,9 @@ class EmbeddingGroup(nn.Module):
                     sequence_mulval_length_kjt_user,
                     batch.tile_size,
                     batch.additional_infos,
+                    batch.passthrough_features,
+                    batch.sequence_mulval_lengths,
+                    shared_ids,
                 )
             )
 
@@ -900,6 +919,40 @@ def _is_zch_feature(feature: BaseFeature) -> bool:
     return hasattr(feature.config, "zch") and feature.config.HasField("zch")
 
 
+def _validate_group_outputs(
+    group: Union[FeatureGroupConfig, SeqGroupConfig], features: List[BaseFeature]
+) -> None:
+    """Validate fixed widths and dtypes for each tensor emitted by a group."""
+    is_sequence_group = isinstance(group, SeqGroupConfig) or group.group_type in (
+        model_pb2.SEQUENCE,
+        model_pb2.JAGGED_SEQUENCE,
+    )
+    passthrough_by_axis = {}
+    for feature in features:
+        is_passthrough = feature.is_passthrough
+        if is_passthrough:
+            if feature.value_dim < 1:
+                raise ValueError(
+                    f"Passthrough feature {feature.name} requires value_dim >= 1."
+                )
+            if not is_sequence_group and (
+                group.group_type != model_pb2.DEEP
+                or feature.is_sequence
+                or group.sequence_encoders
+            ):
+                raise ValueError(
+                    f"Passthrough feature {feature.name} requires a plain DEEP "
+                    "group or a sequence group."
+                )
+        # A sequence group's query and history are separate output tensors.
+        axis = is_sequence_group and feature.is_sequence
+        if passthrough_by_axis.setdefault(axis, is_passthrough) != is_passthrough:
+            raise ValueError(
+                f"Group {group.group_name!r} mixes passthrough IDs and floating-point "
+                "features in the same tensor."
+            )
+
+
 def _build_feature_table_mappings(
     name_to_feature: Dict[str, BaseFeature],
     feature_groups: List[FeatureGroupConfig],
@@ -923,7 +976,7 @@ def _build_feature_table_mappings(
         group_name = feature_group.group_name
         for feature_name in feature_group.feature_names:
             feature = name_to_feature[feature_name]
-            if not feature.is_sparse:
+            if not feature.is_sparse or not feature.has_embedding:
                 continue
             emb_name = config_name(feature)
             if append_wide_suffix and feature_group.group_type == model_pb2.WIDE:
@@ -999,9 +1052,11 @@ def build_embedding_bag_configs(
     for feature_group in feature_groups:
         group_name = feature_group.group_name
         is_wide = feature_group.group_type == model_pb2.WIDE
-        for name in feature_group.feature_names:
-            feature = name_to_feature[name]
-            if not feature.is_sparse:
+        group_features = [name_to_feature[name] for name in feature_group.feature_names]
+        _validate_group_outputs(feature_group, group_features)
+        for feature in group_features:
+            name = feature.name
+            if name not in feat_to_group_to_emb_name:
                 continue
             emb_bag_config = feature.emb_bag_config
             assert emb_bag_config is not None
@@ -1089,6 +1144,7 @@ def build_embedding_collection_configs(
     for feature_group in feature_groups:
         group_name = feature_group.group_name
         group_features = [name_to_feature[name] for name in feature_group.feature_names]
+        _validate_group_outputs(feature_group, group_features)
         if any(feature.is_hard_search_feat for feature in group_features):
             if (
                 isinstance(feature_group, FeatureGroupConfig)
@@ -1120,9 +1176,9 @@ def build_embedding_collection_configs(
                     "sequence groups on the same sequence axis; use separate "
                     "sequence groups."
                 )
-        for name in feature_group.feature_names:
-            feature = name_to_feature[name]
-            if not feature.is_sparse:
+        for feature in group_features:
+            name = feature.name
+            if name not in feat_to_group_to_emb_name:
                 continue
             emb_config = feature.emb_config
             assert emb_config is not None
@@ -1205,6 +1261,9 @@ class EmbeddingGroupImpl(nn.Module):
 
         self._group_to_feature_names = OrderedDict()
         self._group_to_shared_feature_names = OrderedDict()
+        self._passthrough_groups = OrderedDict()
+        self._passthrough_inputs = {}
+        hard_search_input_tile_features = get_hard_search_input_tile_features(features)
         self._group_total_dim = dict()
         self._group_feature_output_dims = dict()
         self._group_dense_feature_names = dict()
@@ -1222,7 +1281,14 @@ class EmbeddingGroupImpl(nn.Module):
                 shared_name = name
                 feature = name_to_feature[name]
 
-                if feature.is_sparse:
+                if feature.is_passthrough:
+                    output_dim = feature.output_dim
+                    user = need_input_tile_emb and feature.is_user_feat
+                    key = feature.data_group + ("_user" if user else "")
+                    sequence = hard_search_input_tile_features.get(name)
+                    inverse = sequence + "__inverse_indices" if sequence else ""
+                    self._passthrough_inputs[name] = (key, output_dim, user, inverse)
+                elif feature.is_sparse:
                     table_name = feat_to_group_to_emb_name[name][group_name]
                     is_user = need_input_tile_emb and feature.is_user_feat
                     # the table config the builder already renamed and, for
@@ -1282,8 +1348,13 @@ class EmbeddingGroupImpl(nn.Module):
                 feature_output_dims[name] = output_dim
                 shared_feature_names.append(shared_name)
             self._group_to_feature_names[group_name] = feature_names
-            if len(shared_feature_names) > 0:
-                self._group_to_shared_feature_names[group_name] = shared_feature_names
+            if shared_feature_names:
+                if feature_names[0] in self._passthrough_inputs:
+                    self._passthrough_groups[group_name] = shared_feature_names
+                else:
+                    self._group_to_shared_feature_names[group_name] = (
+                        shared_feature_names
+                    )
             self._group_total_dim[group_name] = total_dim
             self._group_feature_output_dims[group_name] = feature_output_dims
         self._all_group_str = "__".join(self._group_to_feature_names.keys())
@@ -1304,8 +1375,6 @@ class EmbeddingGroupImpl(nn.Module):
                     mc_modules, list(mc_emb_bag_configs.values())
                 ),
             )
-        hard_search_input_tile_features = get_hard_search_input_tile_features(features)
-
         self.ebc_input_tile_expander = HardSearchInputTileExpander(
             self.ebc.embedding_bag_configs(),
             hard_search_input_tile_features,
@@ -1370,6 +1439,8 @@ class EmbeddingGroupImpl(nn.Module):
         sparse_feature_user: KeyedJaggedTensor,
         tile_size: int = -1,
         additional_infos: Optional[Dict[str, torch.Tensor]] = None,
+        passthrough_features: Optional[Dict[str, KeyedJaggedTensor]] = None,
+        shared_ids: Optional[Dict[str, Optional[torch.Tensor]]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Forward the module.
 
@@ -1380,6 +1451,8 @@ class EmbeddingGroupImpl(nn.Module):
                 with batch_size=1, when use INPUT_TILE=3.
             tile_size: size for user-side feature input tile.
             additional_infos: compact lengths and candidate inverse indices.
+            passthrough_features: unembedded IDs by data group.
+            shared_ids: output slots for passthrough IDs also used as queries.
 
         Returns:
             group_features (dict): dict of feature_group to embedded tensor.
@@ -1428,12 +1501,35 @@ class EmbeddingGroupImpl(nn.Module):
             else:
                 kts.append(dense_feature)
 
-        group_tensors = KeyedTensor.regroup_as_dict(
-            kts,
-            list(self._group_to_shared_feature_names.values()),
-            list(self._group_to_shared_feature_names.keys()),
-        )
+        group_tensors = {}
+        if self._group_to_shared_feature_names:
+            group_tensors = KeyedTensor.regroup_as_dict(
+                kts,
+                list(self._group_to_shared_feature_names.values()),
+                list(self._group_to_shared_feature_names.keys()),
+            )
 
+        if self._passthrough_groups:
+            assert passthrough_features is not None
+            id_values = {}
+            for name, (key, width, user, inverse) in self._passthrough_inputs.items():
+                values = passthrough_features[key][name].to_padded_dense(width)
+                if user:
+                    values = values.tile(tile_size, 1)
+                if inverse:
+                    assert additional_infos is not None
+                    values = values.index_select(0, additional_infos[inverse])
+                id_values[name] = values
+                if shared_ids is not None and name in shared_ids:
+                    shared_ids[name] = values
+            id_groups = {}
+            for name, keys in self._passthrough_groups.items():
+                values = torch.cat([id_values[key] for key in keys], dim=1)
+                fx_mark_tensor(name, values, keys=keys)
+                id_groups[name] = values
+            if not self._group_to_shared_feature_names:
+                return id_groups
+            return _merge_list_of_tensor_dict([group_tensors, id_groups])
         return group_tensors
 
 
@@ -1443,6 +1539,7 @@ class _SequenceEmbeddingInfo(NamedTuple):
     name: str
     raw_name: str
     is_sparse: bool
+    passthrough_group: str
     pooling: str
     value_dim: int
     is_user: bool
@@ -1535,8 +1632,8 @@ class SequenceEmbeddingGroupImpl(nn.Module):
                 shared_name = name
                 feature = name_to_feature[name]
 
-                if feature.is_sparse:
-                    output_dim = feature.output_dim
+                output_dim = feature.output_dim
+                if name in feat_to_group_to_emb_name:
                     table_name = feat_to_group_to_emb_name[name][group_name]
                     is_user = need_input_tile_emb and feature.is_user_feat
                     embedding_dim = feature.emb_config.embedding_dim
@@ -1592,8 +1689,7 @@ class SequenceEmbeddingGroupImpl(nn.Module):
                             )
                         if feature.is_sequence and feature.value_dim != 1:
                             self.has_mulval_seq = True
-                else:
-                    output_dim = feature.output_dim
+                elif not feature.is_sparse:
                     if feature.is_sequence:
                         self.has_sequence_dense = True
                     else:
@@ -1604,6 +1700,9 @@ class SequenceEmbeddingGroupImpl(nn.Module):
                     name=shared_name,
                     raw_name=name,
                     is_sparse=feature.is_sparse,
+                    passthrough_group=feature.data_group
+                    if feature.is_passthrough
+                    else "",
                     pooling=feature.pooling_type.value.lower(),
                     value_dim=feature.value_dim,
                     is_user=is_user_feat,
@@ -1728,6 +1827,8 @@ class SequenceEmbeddingGroupImpl(nn.Module):
         sparse_feature_user: KeyedJaggedTensor,
         sequence_mulval_lengths_user: KeyedJaggedTensor,
         additional_infos: Dict[str, torch.Tensor],
+        passthrough_features: Optional[Dict[str, KeyedJaggedTensor]],
+        passthrough_lengths: Optional[Dict[str, KeyedJaggedTensor]],
     ) -> Tuple[Dict[str, JaggedTensor], Dict[str, torch.Tensor]]:
         sparse_jt_dict_list: List[Dict[str, JaggedTensor]] = []
         seq_mulval_length_jt_dict_list: List[Dict[str, JaggedTensor]] = []
@@ -1806,28 +1907,42 @@ class SequenceEmbeddingGroupImpl(nn.Module):
             for info in v:
                 if info.name in seq_jt_dict:
                     continue
-                jt = (
-                    sparse_jt_dict[info.name]
-                    if info.is_sparse
-                    else sequence_dense_features[info.name]
-                )
-                if info.is_sparse and info.value_dim != 1:
-                    length_jt = seq_mulval_length_jt_dict[info.raw_name]
-                    # length_jt.values is sequence key_lengths
-                    # length_jt.lengths is sequence seq_lengths
-                    jt_values = _pool_sequence_values(
-                        jt.values(), length_jt.values(), info.pooling
+                if not info.is_sparse:
+                    seq_jt_dict[info.name] = sequence_dense_features[info.name]
+                    continue
+                if info.passthrough_group:
+                    assert passthrough_features is not None
+                    dg = info.passthrough_group
+                    suffix = "_user" if info.is_user and is_input_tile_emb() else ""
+                    jt = passthrough_features[dg + suffix][info.name]
+                    if info.value_dim == 1:
+                        values = jt.values().unsqueeze(-1)
+                        lengths = jt.lengths()
+                    else:
+                        assert passthrough_lengths is not None
+                        key = dg + "_passthrough" + suffix
+                        steps = passthrough_lengths[key][info.name]
+                        values = JaggedTensor(
+                            values=jt.values(), lengths=steps.values()
+                        ).to_padded_dense(info.value_dim)
+                        lengths = steps.lengths()
+                elif info.value_dim != 1:
+                    jt = sparse_jt_dict[info.name]
+                    steps = seq_mulval_length_jt_dict[info.raw_name]
+                    values = _pool_sequence_values(
+                        jt.values(), steps.values(), info.pooling
                     )
-                    lengths = length_jt.lengths()
-                    if info.raw_name in self._hard_search_input_tile_features:
-                        lengths = additional_infos[f"{info.raw_name}.lengths"]
-                    jt = JaggedTensor(
-                        values=jt_values,
-                        lengths=lengths,
-                    )
-                seq_jt_dict[info.name] = jt
+                    lengths = steps.lengths()
+                else:
+                    seq_jt_dict[info.name] = sparse_jt_dict[info.name]
+                    continue
+                if info.raw_name in self._hard_search_input_tile_features:
+                    lengths = additional_infos[f"{info.raw_name}.lengths"]
+                seq_jt_dict[info.name] = JaggedTensor(values=values, lengths=lengths)
 
-        if len(seq_jt_dict) > 0:
+        if not sparse_jt_dict_list:
+            jt_dict = seq_jt_dict
+        elif seq_jt_dict:
             jt_dict = _merge_list_of_jt_dict([sparse_jt_dict, seq_jt_dict])
         else:
             jt_dict = sparse_jt_dict
@@ -1844,6 +1959,9 @@ class SequenceEmbeddingGroupImpl(nn.Module):
         sequence_mulval_lengths_user: KeyedJaggedTensor,
         tile_size: int = -1,
         additional_infos: Optional[Dict[str, torch.Tensor]] = None,
+        passthrough_features: Optional[Dict[str, KeyedJaggedTensor]] = None,
+        passthrough_lengths: Optional[Dict[str, KeyedJaggedTensor]] = None,
+        shared_ids: Optional[Dict[str, Optional[torch.Tensor]]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Forward the module.
 
@@ -1861,6 +1979,9 @@ class SequenceEmbeddingGroupImpl(nn.Module):
                 when use INPUT_TILE=3.
             tile_size: size for user-side feature input tile.
             additional_infos: compact lengths and candidate inverse indices.
+            passthrough_features: unembedded IDs by data group.
+            passthrough_lengths: per-step widths of multi-value passthrough sequences.
+            shared_ids: passthrough query tensors already expanded by the DEEP groups.
 
         Returns:
             group_features (dict): dict of feature_group to embedded tensor.
@@ -1878,6 +1999,8 @@ class SequenceEmbeddingGroupImpl(nn.Module):
             sparse_feature_user,
             sequence_mulval_lengths_user,
             additional_infos,
+            passthrough_features,
+            passthrough_lengths,
         )
 
         results = {}
@@ -1888,13 +2011,25 @@ class SequenceEmbeddingGroupImpl(nn.Module):
             for info in v:
                 if info.name in sparse_query_cache:
                     query_t = sparse_query_cache[info.name]
+                elif (
+                    info.passthrough_group
+                    and shared_ids is not None
+                    and info.name in shared_ids
+                ):
+                    query_t = shared_ids[info.name]
+                    assert query_t is not None
                 elif info.is_sparse:
-                    query_jt = jt_dict[info.name]
-                    if info.value_dim == 1:
-                        # for single-value id feature
+                    if info.passthrough_group:
+                        assert passthrough_features is not None
+                        suffix = "_user" if info.is_user and need_input_tile_emb else ""
+                        key = info.passthrough_group + suffix
+                        query_t = passthrough_features[key][info.name].to_padded_dense(
+                            info.value_dim
+                        )
+                    elif info.value_dim == 1:
                         query_t = jt_dict[info.name].to_padded_dense(1).squeeze(1)
                     else:
-                        # for multi-value id feature
+                        query_jt = jt_dict[info.name]
                         query_t = _pool_sequence_values(
                             query_jt.values(), query_jt.lengths(), info.pooling
                         )
@@ -1960,7 +2095,10 @@ class SequenceEmbeddingGroupImpl(nn.Module):
                     seq_t = jt.to_padded_dense(group_sequence_length)
 
                 if need_tile:
-                    seq_t = seq_t.tile(tile_size, 1, 1)
+                    if is_jagged:
+                        seq_t = seq_t.tile(tile_size, 1)
+                    else:
+                        seq_t = seq_t.tile(tile_size, 1, 1)
                 if info.raw_name in self._hard_search_input_tile_features:
                     sequence = self._hard_search_input_tile_features[info.raw_name]
                     seq_t = seq_t.index_select(

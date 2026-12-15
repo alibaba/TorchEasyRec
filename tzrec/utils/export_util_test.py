@@ -51,6 +51,7 @@ from torchrec.modules.mc_modules import (
 )
 
 from tzrec.acc import utils as acc_utils
+from tzrec.acc.aot_utils import _build_dynamic_shapes
 from tzrec.datasets.data_parser import (
     _infer_tile_size,
     _pad_hard_search_input_tile_lengths,
@@ -589,6 +590,63 @@ class HardSearchExportTest(unittest.TestCase):
 
 
 class HardSearchInputTileDerivedExportTest(unittest.TestCase):
+    @mock.patch.dict(os.environ, INPUT_TILE="3", HARD_SEARCH_INPUT_TILE="1")
+    def test_passthrough_hard_search(self):
+        config = _create_hard_search_export_config()
+        seq = config.feature_configs[3].sequence_feature
+        feature = seq.features[0].id_feature
+        feature.ClearField("embedding_dim")
+        feature.value_dim = 2
+        derived = config.feature_configs.add().id_feature
+        derived.feature_name = "derived"
+        derived.expression = "feature:click_seq__id"
+        derived.value_dim = 1
+        derived.num_buckets = 2**63 - 1
+        groups = config.model_config.feature_groups
+        groups[0].feature_names[:] = ["derived"]
+        groups[1].feature_names[:] = ["derived", "click_seq__id"]
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.features = create_features(list(config.feature_configs))
+                self.feature_groups = list(groups)
+                self.group = EmbeddingGroup(
+                    self.features, self.feature_groups, device=torch.device("cpu")
+                )
+
+            def predict(self, batch):
+                return self.group(batch)
+
+        model = ScriptWrapper(Model()).eval()
+        data = _hard_search_export_inputs([2, 1])
+        ids = torch.tensor([2**53 + 1, 2**53 + 2])
+        inverse = torch.tensor([1, 0, 1])
+        data.update(
+            {
+                "derived.values": ids,
+                "derived.lengths": torch.tensor([1, 1]),
+                "click_seq__id.values": torch.tensor([1, 2, 3, 4]),
+                "click_seq__id.key_lengths": torch.tensor([1, 2, 1]),
+                "click_seq__inverse_indices": inverse,
+                "item_id.values": torch.tensor([1, 2, 1]),
+                "item_id.lengths": torch.ones(3, dtype=torch.int64),
+                "batch_size": torch.tensor(3),
+            }
+        )
+        traced = export_util.symbolic_trace(model)
+        # One expansion each for history values, lengths and the shared ID.
+        self.assertEqual(
+            sum(node.target == "index_select" for node in traced.graph.nodes), 3
+        )
+        scripted = torch.jit.script(traced)
+        result = scripted(data, torch.device("cpu"))
+        torch.testing.assert_close(result["deep"], ids[inverse, None])
+        torch.testing.assert_close(result["hsk.query"], result["deep"])
+        self.assertEqual(result["hsk.sequence_length"].tolist(), [1, 2, 1])
+        history = torch.tensor([[[1, 0], [2, 3]], [[4, 0], [0, 0]]])
+        torch.testing.assert_close(result["hsk.sequence"], history[inverse])
+
     @parameterized.expand(
         [
             (False, False, False),
@@ -747,6 +805,161 @@ class HardSearchInputTileDerivedExportTest(unittest.TestCase):
 
 
 class ExportUtilTest(unittest.TestCase):
+    @mock.patch.dict(os.environ, INPUT_TILE="3")
+    def test_passthrough_tile_keys(self):
+        configs = _create_hard_search_export_config().feature_configs[:2]
+        for config in configs:
+            config.id_feature.ClearField("embedding_dim")
+        features = create_features(configs)
+        keys = ({"user_id.lengths"}, {"item_id.lengths"})
+        self.assertEqual(
+            export_util._collect_normal_export_tile_input_keys(features), keys
+        )
+        self.assertEqual(
+            export_util._collect_dense_export_tile_input_keys(
+                SimpleNamespace(features=features), {}
+            ),
+            keys,
+        )
+
+    def test_passthrough_sequence_axes(self):
+        config = EasyRecConfig()
+        data = {}
+        for i, name in enumerate(["detail", "summary", "cand"]):
+            seq = config.feature_configs.add().sequence_feature
+            seq.sequence_name = name
+            seq.sequence_length = 8
+            for feat, width in (("ts", 1), ("sid", 2), ("tags", 0)):
+                sub = seq.features.add().id_feature
+                sub.feature_name = feat
+                sub.expression = "item:" + feat
+                sub.value_dim = width
+                sub.num_buckets = 2**63 - 1
+                if feat == "tags":
+                    sub.embedding_dim = 4
+            seq.features.add().raw_feature.CopyFrom(
+                feature_pb2.RawFeature(
+                    feature_name="vec",
+                    expression="item:vec",
+                    value_dim=4,
+                )
+            )
+            prefix = name + "__"
+            steps = 3 + i
+            for feat in ("ts", "vec", "tags", "sid"):
+                data[prefix + feat + ".lengths"] = torch.tensor([1, steps - 1])
+            data[prefix + "ts.values"] = torch.arange(steps) + 1700000000
+            data[prefix + "vec.values"] = torch.zeros(steps, 4)
+            for feat in ("tags", "sid"):
+                data[prefix + feat + ".key_lengths"] = torch.full((steps,), 2)
+                data[prefix + feat + ".values"] = torch.arange(2 * steps)
+
+        features = create_features(list(config.feature_configs))
+        shapes = _build_dynamic_shapes(data, features, [])
+        axes = []
+        for name in ("detail", "summary", "cand"):
+            prefix = name + "__"
+            steps = shapes[prefix + "ts.values"][0]
+            for key in ("vec.values", "tags.key_lengths", "sid.key_lengths"):
+                self.assertIs(shapes[prefix + key][0], steps)
+            sid_count = shapes[prefix + "sid.values"][0]
+            tag_count = shapes[prefix + "tags.values"][0]
+            self.assertIsNot(sid_count, steps)
+            self.assertIsNot(tag_count, steps)
+            self.assertIsNot(sid_count, tag_count)
+            axes.append(steps)
+        self.assertEqual(len(set(axes)), 3)
+        save_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, save_dir, ignore_errors=True)
+        export_util._write_export_metadata(
+            config, features, save_dir, None, {"SPARSE_INT64": "0"}
+        )
+        with open(os.path.join(save_dir, "model_acc.json")) as src:
+            metadata = json.load(src)
+            self.assertEqual(metadata["SPARSE_INT64"], "1")
+            self.assertEqual(
+                metadata["passthrough_features"],
+                [
+                    name + "__" + feat
+                    for name in ("detail", "summary", "cand")
+                    for feat in ("ts", "sid")
+                ],
+            )
+
+    @parameterized.expand(
+        [("only_ids", False), ("with_lookup", True)],
+        name_func=parameterized_name_func,
+    )
+    @mock.patch.dict(os.environ, INPUT_TILE="3", USE_DISTRIBUTED_EMBEDDING="1")
+    def test_passthrough_serving_inputs(self, _, lookup):
+        config = feature_pb2.FeatureConfig()
+        seq = config.sequence_feature
+        seq.sequence_name = "c"
+        seq.sequence_length = 8
+        names = ["sid", "tags"] if lookup else ["sid"]
+        for name in names:
+            feature = seq.features.add().id_feature
+            feature.feature_name = name
+            feature.expression = "item:" + name
+            feature.num_buckets = 32
+            feature.value_dim = 2
+            if name == "tags":
+                feature.embedding_dim = 4
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.features = create_features([config])
+                self.feature_groups = [
+                    model_pb2.FeatureGroupConfig(
+                        group_name=k,
+                        feature_names=["c__" + k],
+                        group_type=model_pb2.JAGGED_SEQUENCE,
+                    )
+                    for k in names
+                ]
+                self.group = EmbeddingGroup(
+                    self.features, self.feature_groups, device=torch.device("cpu")
+                )
+
+            def predict(self, batch):
+                out = self.group(batch)
+                return {k: out[k + ".sequence"] for k in names}
+
+        module = ScriptWrapper(Model()).eval()
+        cpu = torch.device("cpu")
+        raw = {
+            "batch_size": torch.tensor(1),
+            "c__sid.values": torch.tensor([2, 3, 1]),
+            "c__sid.key_lengths": torch.tensor([2, 0, 1]),
+            "c__sid.lengths": torch.tensor([1, 2]),
+        }
+        if lookup:
+            raw["c__tags.values"] = torch.zeros(4, dtype=torch.long)
+            raw["c__tags.lengths"] = torch.tensor([1, 2])
+            raw["c__tags.key_lengths"] = torch.tensor([1, 1, 2])
+        expected = torch.tensor([[2, 3], [0, 0], [1, 0]])
+        scripted = torch.jit.script(export_util.symbolic_trace(module))
+        torch.testing.assert_close(scripted(raw, cpu)["sid"], expected)
+        if lookup:
+            tiled = scripted({**raw, "batch_size": torch.tensor(2)}, cpu)
+            torch.testing.assert_close(
+                tiled["tags"], scripted(raw, cpu)["tags"].repeat(2, 1)
+            )
+        dense, full, _ = build_dense_graph_module(module, raw, cpu)
+        export_util._run_dense_graph_sanity_check(module, full, dense, raw, cpu)
+        serving = dict(raw)
+        if lookup:
+            del serving["c__tags.values"]
+            serving["c__tags"] = torch.ones(4, 4)
+            serving["c__tags__lengths"] = raw["c__tags.lengths"]
+        result = dense(serving, cpu)
+        torch.testing.assert_close(result["sid"], expected)
+        if lookup:
+            torch.testing.assert_close(
+                result["tags"], torch.tensor([[1.0] * 4, [1.0] * 4, [2.0] * 4])
+            )
+
     @parameterized.expand(
         [("generated_fg", False), ("supplied_fg", True)],
         name_func=parameterized_name_func,
@@ -779,7 +992,11 @@ class ExportUtilTest(unittest.TestCase):
             ) as create_fg,
         ):
             export_util._write_export_metadata(
-                config, [], save_dir, assets, {"CUSTOM_EXPORT": "enabled"}
+                config,
+                [],
+                save_dir,
+                assets,
+                {"CUSTOM_EXPORT": "enabled", "SPARSE_INT64": "0"},
             )
         self.assertEqual(list(config.feature_configs), [original_feature])
         saved_config = config_util.load_pipeline_config(
@@ -793,7 +1010,10 @@ class ExportUtilTest(unittest.TestCase):
                 {"supplied": True} if supplied_fg else {"generated": True},
             )
         with open(os.path.join(save_dir, "model_acc.json")) as input_file:
-            self.assertEqual(json.load(input_file)["CUSTOM_EXPORT"], "enabled")
+            metadata = json.load(input_file)
+            self.assertEqual(metadata["CUSTOM_EXPORT"], "enabled")
+            self.assertEqual(metadata["SPARSE_INT64"], "0")
+            self.assertNotIn("passthrough_features", metadata)
         self.assertEqual(create_fg.call_count, 0 if supplied_fg else 1)
 
     @parameterized.expand(

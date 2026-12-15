@@ -1112,6 +1112,7 @@ def _prepare_dense_inputs(
     sparse_features: Dict[str, KeyedJaggedTensor],
     sequence_mulval_lengths: Dict[str, KeyedJaggedTensor],
     sequence_dense_features: Dict[str, JaggedTensor],
+    passthrough_features: Dict[str, KeyedJaggedTensor],
     additional_infos: Dict[str, torch.Tensor],
     batch_size: Optional[torch.Tensor],
     device: torch.device,
@@ -1124,6 +1125,7 @@ def _prepare_dense_inputs(
         sparse_features (dict): raw Batch.sparse_features needed by dense.
         sequence_mulval_lengths (dict): Batch.sequence_mulval_lengths.
         sequence_dense_features (dict): Batch.sequence_dense_features.
+        passthrough_features (dict): Batch.passthrough_features.
         additional_infos (dict): Batch.additional_infos.
         batch_size (Tensor, optional): batch_size input of tiled models.
         device (torch.device): target CUDA device for execution.
@@ -1147,6 +1149,7 @@ def _prepare_dense_inputs(
         if batch_size is None
         else batch_size.to(device=device, dtype=torch.int64, non_blocking=True),
         torch.int64,
+        {k: v.to(device, non_blocking=True) for k, v in passthrough_features.items()},
     )
     for k, v in inputs.items():
         embeddings[k] = v
@@ -1178,6 +1181,7 @@ class _DenseInputModel(torch.nn.Module):
         sparse_features: Dict[str, KeyedJaggedTensor],
         sequence_mulval_lengths: Dict[str, KeyedJaggedTensor],
         sequence_dense_features: Dict[str, JaggedTensor],
+        passthrough_features: Dict[str, KeyedJaggedTensor],
         additional_infos: Dict[str, torch.Tensor],
         batch_size: Optional[torch.Tensor],
         device: torch.device,
@@ -1190,6 +1194,7 @@ class _DenseInputModel(torch.nn.Module):
             sparse_features (dict): raw Batch.sparse_features needed by dense.
             sequence_mulval_lengths (dict): Batch.sequence_mulval_lengths.
             sequence_dense_features (dict): Batch.sequence_dense_features.
+            passthrough_features (dict): Batch.passthrough_features.
             additional_infos (dict): Batch.additional_infos.
             batch_size (Tensor, optional): batch_size input of tiled models.
             device (torch.device): the device of the dense model.
@@ -1203,6 +1208,7 @@ class _DenseInputModel(torch.nn.Module):
             sparse_features,
             sequence_mulval_lengths,
             sequence_dense_features,
+            passthrough_features,
             additional_infos,
             batch_size,
             device,
@@ -1432,6 +1438,7 @@ class DistributedEmbeddingModel:
                 sparse_features,
                 sequence_mulval_lengths,
                 batch.sequence_dense_features,
+                batch.passthrough_features,
                 batch.additional_infos,
                 batch_size,
                 device,
@@ -1442,6 +1449,7 @@ class DistributedEmbeddingModel:
             sparse_features,
             sequence_mulval_lengths,
             batch.sequence_dense_features,
+            batch.passthrough_features,
             batch.additional_infos,
             batch_size,
             device,
@@ -1470,6 +1478,7 @@ class _BatchInputModel(nn.Module):
         sequence_mulval_lengths: Dict[str, KeyedJaggedTensor],
         sequence_dense_features: Dict[str, JaggedTensor],
         additional_infos: Dict[str, torch.Tensor],
+        passthrough_features: Dict[str, KeyedJaggedTensor],
         batch_size: Optional[torch.Tensor],
         device: torch.device,
     ) -> Dict[str, torch.Tensor]:
@@ -1480,6 +1489,7 @@ class _BatchInputModel(nn.Module):
             sparse_features (dict): Batch.sparse_features.
             sequence_mulval_lengths (dict): Batch.sequence_mulval_lengths.
             sequence_dense_features (dict): Batch.sequence_dense_features.
+            passthrough_features (dict): Batch.passthrough_features.
             additional_infos (dict): Batch.additional_infos.
             batch_size (Tensor, optional): batch_size input of tiled models.
             device (torch.device): inference device.
@@ -1495,6 +1505,7 @@ class _BatchInputModel(nn.Module):
             additional_infos,
             batch_size,
             torch.int64,
+            passthrough_features,
         )
         return self.model(data, device)
 
@@ -1517,6 +1528,7 @@ class _BatchSparseModel(nn.Module):
         sequence_mulval_lengths: Dict[str, KeyedJaggedTensor],
         sequence_dense_features: Dict[str, JaggedTensor],
         additional_infos: Dict[str, torch.Tensor],
+        passthrough_features: Dict[str, KeyedJaggedTensor],
         batch_size: Optional[torch.Tensor],
         device: torch.device,
     ) -> Dict[str, torch.Tensor]:
@@ -1527,6 +1539,7 @@ class _BatchSparseModel(nn.Module):
             sparse_features (dict): Batch.sparse_features.
             sequence_mulval_lengths (dict): Batch.sequence_mulval_lengths.
             sequence_dense_features (dict): Batch.sequence_dense_features.
+            passthrough_features (dict): Batch.passthrough_features.
             additional_infos (dict): Batch.additional_infos.
             batch_size (Tensor, optional): batch_size input of tiled models.
             device (torch.device): inference device.
@@ -1542,6 +1555,7 @@ class _BatchSparseModel(nn.Module):
             additional_infos,
             batch_size,
             torch.int64,
+            passthrough_features,
         )
         sparse_out, _ = self.model(data, device)
         return sparse_out
@@ -1585,7 +1599,9 @@ def _wrap_batch_predict_model(
         def _scripted(
             batch: Batch, batch_size: Optional[torch.Tensor], device: torch.device
         ) -> Dict[str, torch.Tensor]:
-            return scripted(*_batch_inputs(batch), batch_size, device)
+            return scripted(
+                *_batch_inputs(batch), batch.passthrough_features, batch_size, device
+            )
 
         return _scripted
     if isinstance(model, CombinedModelWrapper):
@@ -1594,7 +1610,9 @@ def _wrap_batch_predict_model(
         def _combined(
             batch: Batch, batch_size: Optional[torch.Tensor], device: torch.device
         ) -> Dict[str, torch.Tensor]:
-            sparse_out = sparse_model(*_batch_inputs(batch), batch_size, device)
+            sparse_out = sparse_model(
+                *_batch_inputs(batch), batch.passthrough_features, batch_size, device
+            )
             return model.dense_forward(sparse_out, device)
 
         return _combined
@@ -1603,7 +1621,9 @@ def _wrap_batch_predict_model(
     def _unified(
         batch: Batch, batch_size: Optional[torch.Tensor], device: torch.device
     ) -> Dict[str, torch.Tensor]:
-        data = batch_to_dict(*_batch_inputs(batch), batch_size, torch.int64)
+        data = batch_to_dict(
+            *_batch_inputs(batch), batch_size, torch.int64, batch.passthrough_features
+        )
         return model(data, device)
 
     return _unified
@@ -1802,6 +1822,7 @@ def _load_batch_model(
         if missing:
             rows = max(
                 [value.stride() for value in batch.sparse_features.values()]
+                + [value.stride() for value in batch.passthrough_features.values()]
                 + [value.values().size(0) for value in batch.dense_features.values()]
                 + [
                     value.lengths().numel()
