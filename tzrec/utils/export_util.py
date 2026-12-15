@@ -1001,7 +1001,6 @@ def _verify_no_raw_sparse_keys(
     root: torch.nn.Module,
     input_node: torch.fx.Node,
     features: List[BaseFeature],
-    ec_weights: Optional[Set[str]] = None,
 ) -> None:
     """Ensure raw sparse keys are eliminated from non-GenRec dense graphs."""
     if any(
@@ -1014,8 +1013,7 @@ def _verify_no_raw_sparse_keys(
         if not feat.is_sparse or feat.stub_type:
             continue
         disallowed.add(f"{feat.name}.values")
-        if not ec_weights or feat.name not in ec_weights:
-            disallowed.add(f"{feat.name}.weights")
+        disallowed.add(f"{feat.name}.weights")
         if not (feat.is_sequence and feat.value_dim != 1):
             disallowed.add(f"{feat.name}.lengths")
     if not disallowed:
@@ -1087,7 +1085,6 @@ def _rewrite_dense_serving_graph(
     features = cast(List[BaseFeature], getattr(root, "features", []) or [])
     disable_input_tile = _should_disable_input_tile(root=root, features=features)
     dense_graph_config["sequence__ec"] = []
-    ec_weights: Set[str] = set()
     for node in list(graph.nodes):
         if node.op == "call_function" and node.target == fx_mark_keyed_tensor:
             name = cast(str, node.args[0])
@@ -1140,16 +1137,6 @@ def _rewrite_dense_serving_graph(
                     kwargs={"values": getitem_node, "lengths": getitem_lengths},
                 )
             node_jt.replace_all_uses_with(new_node)
-            if len(node.args) > 2:
-                # Cut the weights separately to prune the KJT holding the raw IDs.
-                weight = node.args[2]
-                raw_name = name.split("@", 1)[0]
-                ec_weights.add(raw_name)
-                with graph.inserting_before(weight):
-                    supplied = graph.call_function(
-                        operator.getitem, args=(input_node, raw_name + ".weights")
-                    )
-                weight.replace_all_uses_with(supplied)
             emb_name = name + "__ec"
             dense_graph_config["sequence__ec"].append(emb_name)
             dense_graph_config["sequence__ec"].append(name + "__lengths")
@@ -1192,7 +1179,7 @@ def _rewrite_dense_serving_graph(
         disable_input_tile=disable_input_tile,
     )
     eliminate_dense_dead_code(graph)
-    _verify_no_raw_sparse_keys(graph, root, input_node, features, ec_weights)
+    _verify_no_raw_sparse_keys(graph, root, input_node, features)
     gm = torch.fx.GraphModule(root, graph)
     gm = _prune_unused_param_and_buffer(gm)
 
@@ -2462,12 +2449,7 @@ class _SparseMarkCapture(Interpreter):
         if target is fx_mark_keyed_tensor and not kwargs.get("is_dense", False):
             self._sparse_kts[args[0]] = args[1]
         elif target is fx_mark_seq_ec_jt:
-            jt = args[1]
-            if len(args) > 2:
-                jt = JaggedTensor(
-                    values=jt.values(), lengths=jt.lengths(), weights=args[2]
-                )
-            self._seq_jts[args[0]] = jt
+            self._seq_jts[args[0]] = args[1]
         return super().call_function(target, args, kwargs)
 
 
@@ -3330,9 +3312,8 @@ def _get_sparse_embedding_tensor(
     Feature pooling describes the reduction over raw FG outputs before kernel
     rewrites. Weighted SUM uses raw, unnormalized weights. Weighted MEAN divides
     by the bag's weight sum, using one when the sum is zero; unweighted MEAN
-    divides by the bag length. EC lookups are unpooled. The optional
-    dense_weight_pooling field tells serving how to prepare per-ID weights
-    for the same pooling operators that run during training.
+    divides by the bag length. EC serving inputs are cut after step pooling;
+    only single-value unweighted lookups retain NONE pooling.
 
     Args:
         model: Model containing ordinary sparse weights and ZCH state.
@@ -3396,8 +3377,13 @@ def _get_sparse_embedding_tensor(
             if feat_name_impl not in feat_name_impl_list:
                 feat_name_impl_list.append(feat_name_impl)
             feat_name_impl_to_emb_name[feat_name_impl] = export_emb_name
-            feat_name_to_pooling[feat_name_impl] = "NONE"
-            feat_name_to_use_weight[feat_name_impl] = False
+            feature = name_to_feature.get(feat_name)
+            if feature is not None and (feature.value_dim != 1 or feature.use_weight):
+                feat_name_to_pooling[feat_name_impl] = feature.pooling_type.name
+                feat_name_to_use_weight[feat_name_impl] = feature.use_weight
+            else:
+                feat_name_to_pooling[feat_name_impl] = "NONE"
+                feat_name_to_use_weight[feat_name_impl] = False
 
     for table_fqn, emb_info in embedding_bag_info.items():
         export_emb_name = checkpoint_util.remap_input_tile_user_key(table_fqn)
@@ -3597,10 +3583,8 @@ def _get_sparse_embedding_tensor(
             "pooling": feat_name_to_pooling[feat_name_impl],
             "use_weight": feat_name_to_use_weight[feat_name_impl],
         }
-        if feat_name_impl.endswith("__ec"):
+        if feat_name_impl.endswith("__ec") and t_meta["pooling"] != "NONE":
             raw_name = feat_name_impl.removesuffix("__ec").split("@")[0]
-            feature = name_to_feature.get(raw_name)
-            if feature is not None and feature.use_weight:
-                t_meta["dense_weight_pooling"] = feature.pooling_type.name
+            t_meta["is_sequence"] = name_to_feature[raw_name].is_sequence
         feat_meta[feat_name_impl] = t_meta
     return out, dynamic_out, emb_meta, feat_meta

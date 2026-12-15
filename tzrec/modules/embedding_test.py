@@ -367,12 +367,12 @@ class SequencePoolingTest(unittest.TestCase):
             _, _, _, meta = _get_sparse_embedding_tensor(
                 model, make_test_dir(), ec, ebc, features
             )
-        for key in ("seq__tags__ec", "seq__ids__ec", "query__ec"):
-            self.assertEqual(meta[key]["pooling"], "NONE")
-            self.assertFalse(meta[key]["use_weight"])
-        self.assertEqual(meta["seq__tags__ec"]["dense_weight_pooling"], "MEAN")
-        self.assertEqual(meta["query__ec"]["dense_weight_pooling"], "SUM")
-        self.assertNotIn("dense_weight_pooling", meta["seq__ids__ec"])
+        self.assertEqual(meta["seq__tags__ec"]["pooling"], "MEAN")
+        self.assertTrue(meta["seq__tags__ec"]["use_weight"])
+        self.assertTrue(meta["seq__tags__ec"]["is_sequence"])
+        self.assertFalse(meta["seq__ids__ec"]["use_weight"])
+        self.assertEqual(meta["query__ec"]["pooling"], "SUM")
+        self.assertFalse(meta["query__ec"]["is_sequence"])
         self.assertTrue(meta["query__ebc"]["use_weight"])
 
         bags, sequences, attrs, inputs = {}, {}, {}, {}
@@ -385,15 +385,12 @@ class SequencePoolingTest(unittest.TestCase):
         for name, jt in sequences.items():
             inputs[name] = jt.values()
             inputs[name + "__lengths"] = jt.lengths()
-            if jt.weights_or_none() is not None:
-                inputs[name.split("@", 1)[0] + ".weights"] = jt.weights()
-        self.assertEqual(inputs["seq__tags"].shape, (4, 4))
-        self.assertEqual(inputs["query__lengths"].tolist(), [0, 2])
-        for name in ("seq__ids", "seq__tags"):
-            for suffix in (".lengths", ".key_lengths"):
-                inputs[name + suffix] = data[name + suffix]
+        self.assertEqual(inputs["seq__tags"].shape, (3, 4))
+        self.assertEqual(inputs["query__lengths"].tolist(), [1, 1])
         dense, _ = _rewrite_dense_serving_graph(traced.graph, traced, attrs, device)
-        self.assertIn("_pool_sequence_values", dense.code)
+        self.assertNotIn("_pool_sequence_values", dense.code)
+        self.assertNotIn(".weights", dense.code)
+        self.assertNotIn(".key_lengths", dense.code)
         for f in features:
             self.assertNotIn(f.name + ".values", dense.code)
         torch.testing.assert_close(torch.jit.script(dense)(inputs, device), expected)

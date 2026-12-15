@@ -278,8 +278,6 @@ def fx_mark_seq_len(seq_name: str, x: torch.Tensor) -> None:
 
 
 @torch.fx.wrap
-def fx_mark_seq_ec_jt(
-    seq_name: str, x: JaggedTensor, weights: Optional[torch.Tensor] = None
-) -> None:
-    """Mark raw EC rows and the optional local, per-ID pooling weights."""
+def fx_mark_seq_ec_jt(seq_name: str, x: JaggedTensor) -> None:
+    """Mark a query or sequence embedding collection output."""
     return

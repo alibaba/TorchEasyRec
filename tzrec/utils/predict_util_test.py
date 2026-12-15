@@ -725,6 +725,53 @@ def _lookup_batch(bags, weights, kjts=None):
 @mark_ci_scope("gpu")
 @unittest.skipIf(*nv_gpu_unavailable)
 class DistributedEmbeddingLookupTest(unittest.TestCase):
+    def test_pooled_ec_variable_bags(self):
+        table = _Table("model.ec.shared", 20, 8, False, dynamic=False)
+        meta = {"embedding_name": table.name, "pooling": "SUM", "use_weight": True}
+        features = {
+            "tags__ec": dict(meta, is_sequence=True, pooling="MEAN"),
+            "query__ec": dict(meta, is_sequence=False),
+            "ids__ec": dict(meta, is_sequence=True, use_weight=False),
+        }
+        dense = {
+            "sequence__ec": [
+                "tags__ec",
+                "tags__lengths",
+                "query__ec",
+                "query__lengths",
+                "ids__ec",
+                "ids__lengths",
+            ]
+        }
+        _write_export(self.export_dir, [table], features, dense)
+        device = torch.device("cuda:0")
+        lookup = DistributedEmbeddingLookup(self.export_dir, [device])
+        for empty in (False, True):
+            rows = ([], []) if empty else ([1, 2], [3])
+            weights = ([], []) if empty else ([0.25, 0.75], [1.0])
+            batch = _lookup_batch(
+                {"tags": rows, "query": rows, "ids": rows},
+                {"tags": weights, "query": weights},
+                [["ids"], ["tags", "query"]],
+            )
+            batch.sequence_mulval_lengths["g"] = KeyedJaggedTensor(
+                keys=["tags", "ids"],
+                lengths=torch.tensor([2, 1, 1, 1]),
+                values=torch.tensor([0] * 5 if empty else [2, 0, 1, 2, 1]),
+            )
+            out = lookup(batch, device)
+            expected = _pooled(table, rows, False, weights)
+            np.testing.assert_allclose(out["query"].cpu().numpy(), expected, atol=1e-5)
+            np.testing.assert_allclose(
+                out["tags"].cpu().numpy(), np.insert(expected, 1, 0, axis=0), atol=1e-5
+            )
+            np.testing.assert_allclose(
+                out["ids"].cpu().numpy(), _pooled(table, rows, False), atol=1e-5
+            )
+            self.assertEqual(out["tags__lengths"].tolist(), [2, 1])
+            self.assertEqual(out["query__lengths"].tolist(), [1, 1])
+            self.assertEqual(out["ids__lengths"].tolist(), [1, 1])
+
     def test_dense_ec_weights_share_the_raw_lookup_layout(self):
         table = _Table("model.ec.shared", 20, 8, False, dynamic=False)
         meta = {"embedding_name": table.name, "pooling": "NONE", "use_weight": False}
