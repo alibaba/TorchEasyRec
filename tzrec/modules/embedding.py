@@ -334,14 +334,24 @@ class EmbeddingGroup(nn.Module):
                     )
                 self._grouped_features_keys.append(group_name)
 
+        shared_passthrough = set()
         for k, v in self._impl_key_to_feat_groups.items():
-            self.emb_impls[k] = EmbeddingGroupImpl(
+            impl = EmbeddingGroupImpl(
                 features,
                 feature_groups=v,
                 wide_embedding_dim=wide_embedding_dim,
                 wide_init_fn=wide_init_fn,
                 device=device,
             )
+            self.emb_impls[k] = impl
+            if impl._passthrough_inputs:
+                shared_passthrough.update(
+                    name
+                    for group in self._impl_key_to_seq_groups.get(k, [])
+                    for name in group.feature_names
+                    if name in impl._passthrough_inputs
+                )
+        self._shared_passthrough = sorted(shared_passthrough)
 
         for k, v in self._impl_key_to_seq_groups.items():
             self.seq_emb_impls[k] = SequenceEmbeddingGroupImpl(
@@ -483,6 +493,10 @@ class EmbeddingGroup(nn.Module):
                         user_kt, item_kt, batch.tile_size
                     )
 
+        # Only retain DEEP inputs that are also used as queries in this forward.
+        shared_ids: Optional[Dict[str, Optional[torch.Tensor]]] = None
+        if self._shared_passthrough:
+            shared_ids = dict.fromkeys(self._shared_passthrough)
         for key, emb_impl in self.emb_impls.items():
             sparse_feat_kjt = None
             sparse_feat_kjt_user = None
@@ -503,6 +517,7 @@ class EmbeddingGroup(nn.Module):
                     batch.tile_size,
                     batch.additional_infos,
                     batch.passthrough_features,
+                    shared_ids,
                 )
             )
 
@@ -538,6 +553,7 @@ class EmbeddingGroup(nn.Module):
                     batch.additional_infos,
                     batch.passthrough_features,
                     batch.sequence_mulval_lengths,
+                    shared_ids,
                 )
             )
 
@@ -1424,6 +1440,7 @@ class EmbeddingGroupImpl(nn.Module):
         tile_size: int = -1,
         additional_infos: Optional[Dict[str, torch.Tensor]] = None,
         passthrough_features: Optional[Dict[str, KeyedJaggedTensor]] = None,
+        shared_ids: Optional[Dict[str, Optional[torch.Tensor]]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Forward the module.
 
@@ -1435,6 +1452,7 @@ class EmbeddingGroupImpl(nn.Module):
             tile_size: size for user-side feature input tile.
             additional_infos: compact lengths and candidate inverse indices.
             passthrough_features: unembedded IDs by data group.
+            shared_ids: output slots for passthrough IDs also used as queries.
 
         Returns:
             group_features (dict): dict of feature_group to embedded tensor.
@@ -1502,6 +1520,8 @@ class EmbeddingGroupImpl(nn.Module):
                     assert additional_infos is not None
                     values = values.index_select(0, additional_infos[inverse])
                 id_values[name] = values
+                if shared_ids is not None and name in shared_ids:
+                    shared_ids[name] = values
             id_groups = {}
             for name, keys in self._passthrough_groups.items():
                 values = torch.cat([id_values[key] for key in keys], dim=1)
@@ -1941,6 +1961,7 @@ class SequenceEmbeddingGroupImpl(nn.Module):
         additional_infos: Optional[Dict[str, torch.Tensor]] = None,
         passthrough_features: Optional[Dict[str, KeyedJaggedTensor]] = None,
         passthrough_lengths: Optional[Dict[str, KeyedJaggedTensor]] = None,
+        shared_ids: Optional[Dict[str, Optional[torch.Tensor]]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Forward the module.
 
@@ -1960,6 +1981,7 @@ class SequenceEmbeddingGroupImpl(nn.Module):
             additional_infos: compact lengths and candidate inverse indices.
             passthrough_features: unembedded IDs by data group.
             passthrough_lengths: per-step widths of multi-value passthrough sequences.
+            shared_ids: passthrough query tensors already expanded by the DEEP groups.
 
         Returns:
             group_features (dict): dict of feature_group to embedded tensor.
@@ -1989,6 +2011,13 @@ class SequenceEmbeddingGroupImpl(nn.Module):
             for info in v:
                 if info.name in sparse_query_cache:
                     query_t = sparse_query_cache[info.name]
+                elif (
+                    info.passthrough_group
+                    and shared_ids is not None
+                    and info.name in shared_ids
+                ):
+                    query_t = shared_ids[info.name]
+                    assert query_t is not None
                 elif info.is_sparse:
                     if info.passthrough_group:
                         assert passthrough_features is not None

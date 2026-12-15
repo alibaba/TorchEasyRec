@@ -634,7 +634,12 @@ class HardSearchInputTileDerivedExportTest(unittest.TestCase):
                 "batch_size": torch.tensor(3),
             }
         )
-        scripted = torch.jit.script(export_util.symbolic_trace(model))
+        traced = export_util.symbolic_trace(model)
+        # One expansion each for history values, lengths and the shared ID.
+        self.assertEqual(
+            sum(node.target == "index_select" for node in traced.graph.nodes), 3
+        )
+        scripted = torch.jit.script(traced)
         result = scripted(data, torch.device("cpu"))
         torch.testing.assert_close(result["deep"], ids[inverse, None])
         torch.testing.assert_close(result["hsk.query"], result["deep"])

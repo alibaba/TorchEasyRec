@@ -336,6 +336,14 @@ class EmbeddingGroupTest(unittest.TestCase):
                         )
                     ),
                     feature_pb2.FeatureConfig(
+                        id_feature=feature_pb2.IdFeature(
+                            feature_name="item",
+                            expression="item:item",
+                            num_buckets=100,
+                            value_dim=1,
+                        )
+                    ),
+                    feature_pb2.FeatureConfig(
                         raw_feature=feature_pb2.RawFeature(
                             feature_name="score",
                             expression="item:score",
@@ -346,7 +354,7 @@ class EmbeddingGroupTest(unittest.TestCase):
             groups = [
                 _feature_group("ids", ["req"]),
                 _feature_group("float", ["score"]),
-                _feature_group("seq", ["req", "hist__sid"], model_pb2.SEQUENCE),
+                _feature_group("seq", ["item", "req", "hist__sid"], model_pb2.SEQUENCE),
                 _feature_group(
                     "jagged", ["hist__ts", "hist__sid"], model_pb2.JAGGED_SEQUENCE
                 ),
@@ -357,6 +365,8 @@ class EmbeddingGroupTest(unittest.TestCase):
             rows = 2 if tile == "0" else 1
             data = {
                 "score.values": torch.tensor([[0.25], [0.5]]),
+                "item.values": torch.tensor([8, 9]),
+                "item.lengths": torch.ones(2, dtype=torch.int32),
                 "req.values": torch.tensor([2**53 + 1] * rows),
                 "req.lengths": torch.ones(rows, dtype=torch.int32),
                 "hist__ts.values": torch.tensor(
@@ -368,11 +378,18 @@ class EmbeddingGroupTest(unittest.TestCase):
                 "hist__sid.key_lengths": torch.tensor([3, 0, 1] * rows),
                 "batch_size": torch.tensor(2),
             }
-            out = model(DataParser(features).to_batch(data))
+            parser = DataParser(features)
+            out = model(parser.to_batch(data))
             expect = torch.tensor([[10, 11], [0, 0], [13, 0]])
             torch.testing.assert_close(out["ids"], torch.tensor([[2**53 + 1, 0]] * 2))
             torch.testing.assert_close(out["float"], data["score.values"])
-            torch.testing.assert_close(out["seq.query"], out["ids"])
+            torch.testing.assert_close(out["seq.query"][:, 0], data["item.values"])
+            torch.testing.assert_close(out["seq.query"][:, 1:], out["ids"])
+            data["req.values"] += 1
+            updated = model(parser.to_batch(data))
+            torch.testing.assert_close(
+                updated["seq.query"][:, 1], torch.full((2,), 2**53 + 2)
+            )
             torch.testing.assert_close(out["seq.sequence"], expect.repeat(2, 1, 1))
             torch.testing.assert_close(
                 out["jagged.sequence"][:, 1:], expect.repeat(2, 1)
