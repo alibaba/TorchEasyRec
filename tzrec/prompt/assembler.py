@@ -83,25 +83,6 @@ def batch_device(batch: Dict[str, torch.Tensor]) -> torch.device:
     return torch.device("cpu")
 
 
-def _row_token_counts(batch: Dict[str, torch.Tensor], name: str) -> torch.Tensor:
-    """Token count each row contributes for one sequence column.
-
-    For a multi-value sequence -- which is what a SID history is -- the row
-    holds ``lengths`` items and each item holds ``key_lengths`` codes, so the
-    count is a segmented sum rather than ``lengths`` itself.
-    """
-    lengths = batch[name + ".lengths"].to(torch.int64)
-    key = name + ".key_lengths"
-    if key in batch:
-        key_lengths = batch[key].to(torch.int64).reshape(-1)
-        counts = torch.zeros(lengths.numel(), dtype=torch.int64, device=lengths.device)
-        # Relies on parser contract: sum(lengths) == key_lengths.numel().
-        lengths = counts.index_add_(
-            0, _row_ids(lengths, output_size=key_lengths.numel()), key_lengths
-        )
-    return lengths
-
-
 def _validate_token_column(
     batch: Dict[str, torch.Tensor],
     seg: SlotSeg,
@@ -120,7 +101,9 @@ def _validate_token_column(
         raise ValueError(
             f"{subject} must be a list<int> {column} column when {condition}."
         )
-    lengths, values = _row_token_counts(batch, name), batch[name + ".values"]
+    # a body TOKEN_IDS slot is value_dim 1 and a token response is a jagged
+    # label, so the parser's multi-value key_lengths is never needed here
+    lengths, values = batch[name + ".lengths"], batch[name + ".values"]
     if values.dtype not in (
         torch.uint8,
         torch.int8,
@@ -345,10 +328,25 @@ class PromptAssembler(nn.Module):
         return batch[self.anchor + ".values"].size(0)
 
     def _inline_counts(
-        self, batch: Dict[str, torch.Tensor], index: int
+        self, batch: Dict[str, torch.Tensor], index: int, batch_size: int
     ) -> torch.Tensor:
-        """Token count each row contributes for one INLINE segment."""
-        return _row_token_counts(batch, self.member_names[index][0])
+        """Token count each row contributes for one INLINE segment.
+
+        For a multi-value sequence -- which is what a SID history is -- the row
+        holds ``lengths`` items and each item holds ``key_lengths`` codes, so the
+        count is a segmented sum rather than ``lengths`` itself.
+        """
+        member = self.member_names[index][0]
+        lengths = batch[member + ".lengths"].to(torch.int64)
+        key = member + ".key_lengths"
+        if key in batch:
+            key_lengths = batch[key].to(torch.int64).reshape(-1)
+            counts = torch.zeros(batch_size, dtype=torch.int64, device=lengths.device)
+            # Relies on parser contract: sum(lengths) == key_lengths.numel().
+            lengths = counts.index_add_(
+                0, _row_ids(lengths, output_size=key_lengths.numel()), key_lengths
+            )
+        return lengths
 
     def _segment(
         self,
@@ -371,7 +369,7 @@ class PromptAssembler(nn.Module):
         member = self.member_names[index][0]
         if kind == self.KIND_INLINE:
             # offset SID codes need the base-vocab shift; tokenizer word ids none
-            counts = self._inline_counts(batch, index)
+            counts = self._inline_counts(batch, index, batch_size)
             values = batch[member + ".values"].to(torch.int64).reshape(-1)
             return counts, values + self.id_shifts[index]
 

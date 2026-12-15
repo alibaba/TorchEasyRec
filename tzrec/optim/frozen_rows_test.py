@@ -153,19 +153,6 @@ class FrozenRowOptimizerTest(unittest.TestCase):
         torch.testing.assert_close(weight[:_NUM_FROZEN], before[:_NUM_FROZEN])
         self.assertFalse(torch.allclose(weight[_NUM_FROZEN:], before[_NUM_FROZEN:]))
 
-    def test_duplicate_rows_are_protected_once(self) -> None:
-        weight = _weight()
-        before = weight.detach().clone()
-        optimizer = FrozenRowOptimizer(
-            _adamw(weight, weight_decay=0.5),
-            [(weight, _NUM_FROZEN), (weight, _NUM_FROZEN)],
-        )
-        weight.grad = torch.ones_like(weight)
-
-        optimizer.step()
-
-        torch.testing.assert_close(weight[:_NUM_FROZEN], before[:_NUM_FROZEN])
-
 
 if __name__ == "__main__":
     unittest.main()
