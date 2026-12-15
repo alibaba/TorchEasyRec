@@ -1968,6 +1968,7 @@ def predict_checkpoint(
         mode=Mode.PREDICT,
         compiled_prompt=compiled_prompt,
         debug_level=debug_level,
+        defer_input_tile=False,
     )
 
     # Build writer

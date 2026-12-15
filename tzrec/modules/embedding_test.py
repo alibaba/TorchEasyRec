@@ -20,6 +20,7 @@ from typing import Dict
 from unittest import mock
 from unittest.mock import patch
 
+import pyarrow as pa
 import torch
 from parameterized import param, parameterized
 from torch import nn
@@ -280,6 +281,33 @@ class SequencePoolingTest(unittest.TestCase):
 class EmbeddingGroupTest(unittest.TestCase):
     def tearDown(self):
         os.environ.pop("INPUT_TILE", None)
+
+    def test_passthrough_token_sequence(self):
+        features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    tokenize_feature=feature_pb2.TokenizeFeature(
+                        feature_name="tokens",
+                        vocab_file="data/test/tokenizer.json",
+                        tokens_as_sequence=True,
+                        sequence_length=8,
+                    )
+                )
+            ]
+        )
+        parser = DataParser(features)
+        batch = parser.to_batch(parser.parse({"tokens": pa.array([[1, 2], [3]])}))
+        group = _feature_group("text", ["tokens"], model_pb2.JAGGED_SEQUENCE)
+        out = EmbeddingGroup(features, [group])(batch)
+        torch.testing.assert_close(out["text.sequence"], torch.tensor([[1], [2], [3]]))
+        self.assertEqual(out["text.sequence_length"].tolist(), [2, 1])
+        deep = _feature_group("deep", ["tokens"])
+        for builder in (
+            build_embedding_bag_configs,
+            build_embedding_collection_configs,
+        ):
+            with self.assertRaisesRegex(ValueError, "plain DEEP"):
+                builder(features, [deep])
 
     @parameterized.expand([("0",), ("2",), ("3",)], name_func=parameterized_name_func)
     def test_passthrough_ids(self, tile):

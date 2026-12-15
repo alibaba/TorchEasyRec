@@ -590,6 +590,58 @@ class HardSearchExportTest(unittest.TestCase):
 
 
 class HardSearchInputTileDerivedExportTest(unittest.TestCase):
+    @mock.patch.dict(os.environ, INPUT_TILE="3", HARD_SEARCH_INPUT_TILE="1")
+    def test_passthrough_hard_search(self):
+        config = _create_hard_search_export_config()
+        seq = config.feature_configs[3].sequence_feature
+        feature = seq.features[0].id_feature
+        feature.ClearField("embedding_dim")
+        feature.value_dim = 2
+        derived = config.feature_configs.add().id_feature
+        derived.feature_name = "derived"
+        derived.expression = "feature:click_seq__id"
+        derived.value_dim = 1
+        derived.num_buckets = 2**63 - 1
+        groups = config.model_config.feature_groups
+        groups[0].feature_names[:] = ["derived"]
+        groups[1].feature_names[:] = ["derived", "click_seq__id"]
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.features = create_features(list(config.feature_configs))
+                self.feature_groups = list(groups)
+                self.group = EmbeddingGroup(
+                    self.features, self.feature_groups, device=torch.device("cpu")
+                )
+
+            def predict(self, batch):
+                return self.group(batch)
+
+        model = ScriptWrapper(Model()).eval()
+        data = _hard_search_export_inputs([2, 1])
+        ids = torch.tensor([2**53 + 1, 2**53 + 2])
+        inverse = torch.tensor([1, 0, 1])
+        data.update(
+            {
+                "derived.values": ids,
+                "derived.lengths": torch.tensor([1, 1]),
+                "click_seq__id.values": torch.tensor([1, 2, 3, 4]),
+                "click_seq__id.key_lengths": torch.tensor([1, 2, 1]),
+                "click_seq__inverse_indices": inverse,
+                "item_id.values": torch.tensor([1, 2, 1]),
+                "item_id.lengths": torch.ones(3, dtype=torch.int64),
+                "batch_size": torch.tensor(3),
+            }
+        )
+        scripted = torch.jit.script(export_util.symbolic_trace(model))
+        result = scripted(data, torch.device("cpu"))
+        torch.testing.assert_close(result["deep"], ids[inverse, None])
+        torch.testing.assert_close(result["hsk.query"], result["deep"])
+        self.assertEqual(result["hsk.sequence_length"].tolist(), [1, 2, 1])
+        history = torch.tensor([[[1, 0], [2, 3]], [[4, 0], [0, 0]]])
+        torch.testing.assert_close(result["hsk.sequence"], history[inverse])
+
     @parameterized.expand(
         [
             (False, False, False),
@@ -748,6 +800,23 @@ class HardSearchInputTileDerivedExportTest(unittest.TestCase):
 
 
 class ExportUtilTest(unittest.TestCase):
+    @mock.patch.dict(os.environ, INPUT_TILE="3")
+    def test_passthrough_tile_keys(self):
+        configs = _create_hard_search_export_config().feature_configs[:2]
+        for config in configs:
+            config.id_feature.ClearField("embedding_dim")
+        features = create_features(configs)
+        keys = ({"user_id.lengths"}, {"item_id.lengths"})
+        self.assertEqual(
+            export_util._collect_normal_export_tile_input_keys(features), keys
+        )
+        self.assertEqual(
+            export_util._collect_dense_export_tile_input_keys(
+                SimpleNamespace(features=features), {}
+            ),
+            keys,
+        )
+
     def test_passthrough_sequence_axes(self):
         config = EasyRecConfig()
         data = {}
@@ -867,6 +936,11 @@ class ExportUtilTest(unittest.TestCase):
         expected = torch.tensor([[2, 3], [0, 0], [1, 0]])
         scripted = torch.jit.script(export_util.symbolic_trace(module))
         torch.testing.assert_close(scripted(raw, cpu)["sid"], expected)
+        if lookup:
+            tiled = scripted({**raw, "batch_size": torch.tensor(2)}, cpu)
+            torch.testing.assert_close(
+                tiled["tags"], scripted(raw, cpu)["tags"].repeat(2, 1)
+            )
         dense, full, _ = build_dense_graph_module(module, raw, cpu)
         export_util._run_dense_graph_sanity_check(module, full, dense, raw, cpu)
         serving = dict(raw)

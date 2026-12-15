@@ -140,8 +140,9 @@ feature_configs {
 
   - 需要保留原始整数时，使用覆盖取值范围的 `num_buckets`，避免使用哈希或词表。透传特征不能配置 `zch`、`dynamicemb` 或 `use_weight: true`。
   - 加入 `DEEP`、`SEQUENCE` 或 `JAGGED_SEQUENCE` 组的透传特征需要 `value_dim >= 1`。每个样本或序列位置按指定宽度输出，不足补 0，超出截断。普通单值 ID 要显式设置 `value_dim: 1`。
-  - 同一个输出张量可以拼接多个透传 ID。浮点特征和透传 ID 应分别输出，避免整数精度损失。不支持在 `WIDE` 组中透传。
-  - 仅用于会话分组或 prompt 内联输入时，可以不加入特征组。对于 prompt 中的内联 SID，`value_dim` 需等于 `sid_space.codebook` 的层数，每个序列元素携带每层一个 offset SID 编码。不能设置 `hash_bucket_size` 或 `vocab_*`。使用 FG 时，`num_buckets` 必须等于各层编码总数。
+  - 透传序列只能加入 `SEQUENCE` 或 `JAGGED_SEQUENCE` 组。非序列透传 ID 还可以加入不带序列编码器的 `DEEP` 组。`WIDE` 组不支持透传。
+  - 同一个输出张量可以拼接多个透传 ID。将浮点特征与透传 ID 拼入同一张量会在构建模型时触发 `ValueError`。序列组的 query 和 sequence 分别输出，可以使用不同的数据类型。
+  - 仅用于会话分组或 prompt 内联输入时，可以不加入特征组。对于 prompt 中的内联 SID，`value_dim` 需等于 `sid_space.codebook` 的层数，每个序列元素携带每层一个 offset SID 编码。不能设置 `hash_bucket_size` 或 `vocab_*`。无论是否使用 FG，配置的 `num_buckets` 都必须等于各层编码总数。使用 FG 时必须配置该字段。
 
 - **default_bucketize_value**: （可选）指定超出词表的词的编码。当配置了default_bucketize_value时，vocab_list和vocab_dict将不会预留编码给默认值和超出词表的词，用户可完全自主控制vocab_list或vocab_dict
 

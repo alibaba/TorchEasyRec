@@ -212,10 +212,10 @@ class DatasetTest(unittest.TestCase):
         ]
         feature_cfgs = [
             feature_pb2.FeatureConfig(
-                id_feature=feature_pb2.IdFeature(feature_name="int_a")
+                id_feature=feature_pb2.IdFeature(feature_name="int_a", embedding_dim=8)
             ),
             feature_pb2.FeatureConfig(
-                id_feature=feature_pb2.IdFeature(feature_name="str_c")
+                id_feature=feature_pb2.IdFeature(feature_name="str_c", embedding_dim=8)
             ),
             feature_pb2.FeatureConfig(
                 raw_feature=feature_pb2.RawFeature(feature_name="float_b")
@@ -352,12 +352,18 @@ class DatasetTest(unittest.TestCase):
         feature_cfgs = [
             feature_pb2.FeatureConfig(
                 id_feature=feature_pb2.IdFeature(
-                    feature_name="int_a", expression="item:int_a", num_buckets=2000
+                    feature_name="int_a",
+                    expression="item:int_a",
+                    num_buckets=2000,
+                    embedding_dim=8,
                 )
             ),
             feature_pb2.FeatureConfig(
                 id_feature=feature_pb2.IdFeature(
-                    feature_name="str_c", expression="item:str_c", num_buckets=3000
+                    feature_name="str_c",
+                    expression="item:str_c",
+                    num_buckets=3000,
+                    embedding_dim=8,
                 )
             ),
             feature_pb2.FeatureConfig(
@@ -367,7 +373,10 @@ class DatasetTest(unittest.TestCase):
             ),
             feature_pb2.FeatureConfig(
                 id_feature=feature_pb2.IdFeature(
-                    feature_name="int_d", expression="user:int_d", num_buckets=1000
+                    feature_name="int_d",
+                    expression="user:int_d",
+                    num_buckets=1000,
+                    embedding_dim=8,
                 )
             ),
             feature_pb2.FeatureConfig(
@@ -1057,6 +1066,36 @@ class DatasetTest(unittest.TestCase):
         else:
             self.assertEqual(list(batch.reserves.get().column_names), ["label"])
 
+    @parameterized.expand([(True,), (False,)], name_func=parameterized_name_func)
+    def test_predict_passthrough_input_tile(self, defer_input_tile):
+        os.environ["INPUT_TILE"] = "2"
+        features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    id_feature=feature_pb2.IdFeature(
+                        feature_name="session",
+                        expression="user:session",
+                        num_buckets=2**63 - 1,
+                        value_dim=1,
+                    )
+                )
+            ]
+        )
+        dataset = _TestDataset(
+            data_pb2.DataConfig(batch_size=2, fg_mode=data_pb2.FG_NONE),
+            features,
+            "",
+            input_fields=[pa.field("session", pa.int64())],
+            mode=Mode.PREDICT,
+            defer_input_tile=defer_input_tile,
+        )
+        ids = [2**53 + 1, 2**53 + 2]
+        batch = dataset._build_batch({"session": pa.array(ids)})
+        key = BASE_DATA_GROUP + ("_user" if defer_input_tile else "")
+        self.assertEqual(
+            batch.passthrough_features[key]["session"].values().tolist(), ids
+        )
+
     def test_dataset_predict_all_effective_columns(self):
         input_fields = [
             pa.field(name="int_a", type=pa.int64()),
@@ -1138,16 +1177,16 @@ class DatasetTest(unittest.TestCase):
         ]
         feature_cfgs = [
             feature_pb2.FeatureConfig(
-                id_feature=feature_pb2.IdFeature(feature_name="int_a")
+                id_feature=feature_pb2.IdFeature(feature_name="int_a", embedding_dim=8)
             ),
             feature_pb2.FeatureConfig(
-                id_feature=feature_pb2.IdFeature(feature_name="str_c")
+                id_feature=feature_pb2.IdFeature(feature_name="str_c", embedding_dim=8)
             ),
             feature_pb2.FeatureConfig(
                 raw_feature=feature_pb2.RawFeature(feature_name="float_b")
             ),
             feature_pb2.FeatureConfig(
-                id_feature=feature_pb2.IdFeature(feature_name="int_d")
+                id_feature=feature_pb2.IdFeature(feature_name="int_d", embedding_dim=8)
             ),
             feature_pb2.FeatureConfig(
                 raw_feature=feature_pb2.RawFeature(feature_name="float_d")
@@ -1385,10 +1424,10 @@ class DatasetTest(unittest.TestCase):
         ]
         feature_cfgs = [
             feature_pb2.FeatureConfig(
-                id_feature=feature_pb2.IdFeature(feature_name="int_a")
+                id_feature=feature_pb2.IdFeature(feature_name="int_a", embedding_dim=8)
             ),
             feature_pb2.FeatureConfig(
-                id_feature=feature_pb2.IdFeature(feature_name="str_c")
+                id_feature=feature_pb2.IdFeature(feature_name="str_c", embedding_dim=8)
             ),
             feature_pb2.FeatureConfig(
                 raw_feature=feature_pb2.RawFeature(feature_name="float_b")
