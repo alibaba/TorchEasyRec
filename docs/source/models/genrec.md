@@ -227,11 +227,11 @@ model_config {
 
 #### 新增词表训练与阶段切换
 
-`common.lm_train_mode` 控制 LM 参数的更新范围：`FULL`（默认）更新全部参数；`NEW_TOKENS_ONLY` 冻结 LM 骨干与原始词表行 `[0, base_vocab_size)`，仅更新新增 token 行 `[base_vocab_size, target_vocab_size)`。投影层与稀疏 embedding 不受影响，仍正常训练。旧词表行的梯度在每步更新前被丢弃、权重在每步后恢复，因此可配合 AdamW weight decay、梯度裁剪、梯度累积、GradScaler、DenseEMA 以及断点续训使用。
+`common.lm_train_mode` 控制 LM 参数的更新范围：`FULL`（默认）更新全部参数；`NEW_TOKENS_ONLY` 冻结 LM 骨干，并把输入 embedding 与输出 lm_head 的旧词表行 `[0, base_vocab_size)` 拆成独立冻结参数、新 token 行 `[base_vocab_size, target_vocab_size)` 拆成可训练参数。只有新增行产生梯度、进入 DDP 同步、优化器和 EMA 状态；序列化仍按标准 `weight` 键拼接，checkpoint 与 HF 布局一致。投影层与稀疏 embedding 不受影响，仍正常训练。
 
-该模式省下的是骨干网络的优化器状态，不减少词表相关的显存：输入 embedding 与 lm_head 仍整块参与梯度和 AdamW 的两份状态，未绑定权重的模型两者各算一次，wrapper 还额外保存 `[0, base_vocab_size)` 的行快照。以 Qwen 7B/8B 级别为例，这部分可能多占 10–20GB。
+该模式不保留旧词表的梯度、优化器两份状态和 DDP bucket，因此 Qwen 7B/8B 级别可省下约 10–20GB 显存；代价是词表按行拆成两次查表或两次线性计算，前向多一次拼接。
 
-阶段式训练使用两个独立作业：Stage 1 配置 `lm_train_mode: NEW_TOKENS_ONLY`，让新增 SID token 的嵌入适配目标任务；Stage 2 将配置改为 `lm_train_mode: FULL`，通过 `--fine_tune_checkpoint <Stage 1 的 model_dir> --ignore_restore_optimizer` 从 Stage 1 的 DCP 权重继续全参训练，无需导出或转换权重。从 `fine_tune_checkpoint` 恢复时学习率调度默认从头开始。
+阶段式训练使用两个独立作业：Stage 1 配置 `lm_train_mode: NEW_TOKENS_ONLY`，让新增 SID token 的嵌入适配目标任务；Stage 2 将配置改为 `lm_train_mode: FULL`，通过 `--fine_tune_checkpoint <Stage 1 的 model_dir> --ignore_restore_optimizer` 从 Stage 1 的 DCP 权重继续全参训练，无需导出或转换权重。同目录 `--continue_train` 续训会恢复优化器、学习率调度与 DenseEMA；该 Stage 2 组合只继承模型权重，优化器、学习率调度与 DenseEMA 均重新初始化。
 
 #### 长度配置
 

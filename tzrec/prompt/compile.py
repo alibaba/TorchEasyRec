@@ -522,23 +522,29 @@ def compile_prompt(
                 f"prompt slot [{name}] is INLINE -- one sequence feature with no "
                 f"embedding -- so it has no group to project; drop its projection."
             )
+        if not slot.HasField("input_type"):
+            continue
         if slot.input_type not in ("SID_CODES", "TOKEN_IDS"):
             raise ValueError(
                 f"prompt slot [{name}] input_type must be SID_CODES or TOKEN_IDS, "
                 f"got {slot.input_type!r}."
             )
+        if name in response_slot_names:
+            raise ValueError(
+                f"response slot [{name}] is governed by "
+                f"prompt_config.response_type; drop its input_type."
+            )
+        if fill_modes_by_slot_name[name] is not FillMode.INLINE:
+            raise ValueError(
+                f"prompt slot [{name}] declares input_type but is not INLINE; "
+                f"input_type is only meaningful on an INLINE slot."
+            )
+        if isinstance(members[name][0].config, feature_pb2.TokenizeFeature):
+            raise ValueError(
+                f"prompt slot [{name}] names a tokenize_feature, which already "
+                f"renders a token sequence; drop its input_type."
+            )
         if slot.input_type == "TOKEN_IDS":
-            if name in response_slot_names:
-                raise ValueError(
-                    f"response slot [{name}] is governed by "
-                    f"prompt_config.response_type; drop its input_type: TOKEN_IDS."
-                )
-            if fill_modes_by_slot_name[name] is not FillMode.INLINE:
-                raise ValueError(
-                    f"prompt slot [{name}] declares input_type TOKEN_IDS but is not "
-                    f"INLINE; a pre-tokenized slot must be one sequence_id_feature "
-                    f"with no embedding_dim and no projection."
-                )
             _check_token_ids_member(members[name][0])
 
     tok = Tokenizer.from_file(cfg.tokenizer_path)
@@ -554,11 +560,15 @@ def compile_prompt(
     for name, slot in resolved_slots_by_name.items():
         group_type = group_types_by_slot_name[name]
         fill_mode = fill_modes_by_slot_name[name]
-        is_token_ids = slot.input_type == "TOKEN_IDS"
+        is_token_ids = (
+            response_type is ResponseType.TOKEN_IDS
+            if name in response_slot_names
+            else slot.input_type == "TOKEN_IDS"
+        )
         if (
             fill_mode is FillMode.INLINE
             and name not in response_slot_names
-            and not is_token_ids
+            and slot.input_type != "TOKEN_IDS"
         ):
             _check_inline_member(members[name][0], cfg, sid_space)
         if name in response_slot_names:

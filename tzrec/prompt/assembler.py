@@ -29,7 +29,6 @@ from tzrec.prompt.types import (
     FillMode,
     PromptPlan,
     ResolvedSidSpace,
-    ResponseType,
     SlotSeg,
     Static,
 )
@@ -147,10 +146,8 @@ def validate_response_tokens(
         ValueError: a response is not a sequence column, is longer than its
             declared ceiling, or carries a token id that is not content.
     """
-    if prompt_plan.response_type is not ResponseType.TOKEN_IDS:
-        return
     for seg in prompt_plan.response_segments:
-        if isinstance(seg, SlotSeg):
+        if isinstance(seg, SlotSeg) and seg.is_token_ids:
             name = seg.feature_names[0]
             _validate_token_column(
                 batch, seg, sid_space, f"response [{name}]", "response_max_length"
