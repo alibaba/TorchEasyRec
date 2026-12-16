@@ -465,49 +465,43 @@ data_config {
 
 注意: 如果同时设置了`input_fields_str`和`input_fields`，`input_fields_str`优先级更高。
 
-### 样本预处理插件
+### sample_preprocessor
 
-TZRec 在组批后、采样和 FG 前对每批数据调用一次 `transform`。下面的插件将缺失时长补为 0，时长超过 3 时将 `has_watch` 置为 1。
+`data_config.sample_preprocessor` 用于配置样本预处理插件。TorchEasyRec 在组批后、采样和特征生成（FG）前调用插件，每批一次。
 
-```protobuf
-data_config {
-    dataset_type: ParquetDataset
-    input_fields { input_name: "duration" input_type: INT64 }
-    sample_preprocessor {
-        class_path: "sample_preprocessor.python.duration.PyDuration"
-        input_columns: "duration"
-        output_columns: "duration_filled"
-        output_columns: "has_watch"
-        config { [type.googleapis.com/customer.DurationConfig] { watch_threshold: 3 } }
-    }
-}
-```
+#### 配置参数
 
-在 `sample_preprocessor/python/duration.py` 中实现 `class_path` 指定的插件类。
+| 参数             | 类型                  | 是否必填       | 说明                                                                      |
+| ---------------- | --------------------- | -------------- | ------------------------------------------------------------------------- |
+| `class_path`     | `string`              | 是             | 插件类的完整 Python 导入路径。C++ 插件填写 Python 封装类的路径。          |
+| `input_columns`  | `repeated string`     | 否             | 传给插件的源列名。留空时传入全部已选源列，指定未选中的列会报错。          |
+| `output_columns` | `repeated string`     | 有新增列时必填 | 插件返回的全部新增列名，每列声明一次，不能与源列重名。                    |
+| `config`         | `google.protobuf.Any` | 否             | 插件自定义的 Protobuf 消息。使用时需在插件模块中导入对应的 `*_pb2` 模块。 |
 
-```python
-import pyarrow as pa
-import pyarrow.compute as pc
-from tzrec.datasets.preprocessor import BaseSamplePreprocessor
-from ..config.duration_pb2 import DurationConfig
+- `input_columns` 只限制插件可见的列。仅供插件使用的源列需在 `data_config.input_fields` 或 `data_config.input_fields_str` 中声明。
+- 插件只返回新增列，列名须与 `output_columns` 完全一致。每列须保持输入的行数和行序，同一列在不同批次中的 Arrow 类型须一致。
+- TorchEasyRec 保留原有列。采样器、特征、标签和样本权重可直接引用新增列。`sample_cost_field` 用于组批，必须来自源数据。
 
+#### Python 接口
 
-class PyDuration(BaseSamplePreprocessor):
-    def transform(self, columns):
-        config = self.config or DurationConfig()
-        duration = pc.fill_null(columns["duration"], 0)
-        watched = pc.greater(duration, config.watch_threshold)
-        return {"duration_filled": duration, "has_watch": watched.cast(pa.int64())}
-```
+插件继承 `tzrec.datasets.preprocessor.BaseSamplePreprocessor`，实现 `transform(self, columns)`。
 
-- `input_columns` 留空时传入 TZRec 已选的全部列，指定未选中的列会报错。仅插件需要的源列请在 `input_fields` 或 `input_fields_str` 中声明。
-- `transform` 接收只读的 Arrow 列映射，只返回 `output_columns` 声明的新增列。每列须为 `pyarrow.Array`，保持行数、行序和跨批类型一致。TZRec 自动保留原列。
-- 参照[自定义模型](../models/user_define.md)定义自己的 proto，并在插件模块顶层导入生成的配置类。省略 `config` 时，插件构造函数收到 `None`。
-- C++ 插件继承 `CppSamplePreprocessor`，指定扩展模块 `module` 和按顺序传入 `Transform` 的字段名 `param_names`。声明了 `config_type` 时，省略 `config` 会使用该类型的默认值。
-- 采样器、特征、标签和权重可直接引用新增列名。`sample_cost_field` 用于组批，必须来自源数据。
-- 预测时可用 `reserved_columns` 指定保留列。`ALL_COLUMNS` 保留原始列，`ALL_EFFECTIVE_COLUMNS` 保留下游使用的列。
+- 构造参数 `mode` 为 `Mode.TRAIN`、`Mode.EVAL` 或 `Mode.PREDICT`。
+- TorchEasyRec 自动解包 `config` 并传入构造函数。插件通过 `self.config` 读取自定义消息，未配置时为 `None`。
+- 入参 `columns` 为只读的 `Mapping[str, pyarrow.Array]`，键为源列名。
+- 返回值为 `dict[str, pyarrow.Array]`，键为新增列名。
 
-Python 和 C++ 示例的完整配置和运行步骤见仓库中的 `examples/sample_preprocessor/README.md`。
+#### C++ 接口
+
+Python 封装类继承 `tzrec.datasets.preprocessor.CppSamplePreprocessor`，通过 `module` 指定编译后的扩展模块路径。
+
+`arrow::Status Transform(const Columns& input, Columns& output)`
+
+- `input` 为只读的源列，`output` 用于写入新增列。两者均为 `tzrec::Columns`，将列名映射到 `std::shared_ptr<arrow::Array>`。
+- 自定义参数声明在 `input` 和 `output` 之间。封装类的 `param_names` 按参数顺序列出 `config` 中的字段名。指定 `config_type` 后，省略 `config` 时使用该消息类型的默认值。
+- 返回值为 `arrow::Status`，成功时返回 `arrow::Status::OK()`。
+
+参见[配置示例](../../../examples/sample_preprocessor/config/duration.config)和 [Python、C++ 运行示例](../../../examples/sample_preprocessor/README.md)。
 
 ### 更多配置
 
