@@ -467,60 +467,46 @@ data_config {
 
 ### 样本预处理插件
 
-在 `data_config` 中配置 `sample_preprocessor`。TZRec 组批后、采样和 FG 前调用一次 `transform`。未配置时沿用原有流程。
-
-插件可以像[自定义模型](../models/user_define.md)一样在自己的工程中定义配置。示例在 `customer/duration.proto` 中声明观看时长阈值。
-
-```protobuf
-syntax = "proto2";
-package customer;
-
-message DurationConfig {
-    optional int64 watch_threshold = 1 [default = 0];
-}
-```
-
-在插件模块顶层导入生成的配置类（示例为 `from .duration_pb2 import DurationConfig`），使 TZRec 在解析 pipeline 前注册该类型。配置中的类型名由 proto 的 `package` 和消息名组成。
+TZRec 在组批后、采样和 FG 前对每批数据调用一次 `transform`。下面的插件将缺失时长补为 0，时长超过 3 时将 `has_watch` 置为 1。
 
 ```protobuf
 data_config {
     dataset_type: ParquetDataset
     input_fields { input_name: "duration" input_type: INT64 }
-    label_fields: "click"
     sample_preprocessor {
         class_path: "customer.duration.PyDuration"
-        config {
-            [type.googleapis.com/customer.DurationConfig] {
-                watch_threshold: 3
-            }
-        }
         input_columns: "duration"
         output_columns: "duration_filled"
         output_columns: "has_watch"
+        config { [type.googleapis.com/customer.DurationConfig] { watch_threshold: 3 } }
     }
 }
 ```
 
-- `class_path` 指向可导入的 `BaseSamplePreprocessor` 子类。插件通过 `self.mode` 获取运行模式。TZRec 将 `config`（`google.protobuf.Any`）解包后传入构造函数，省略时传入 `None`。示例通过 `self.config.watch_threshold` 读取阈值，时长大于 3 时 `has_watch` 为 1。
-- `input_columns` 只控制插件能看到的列。留空时传入 TZRec 已选的全部业务列。插件单独需要的物理列在 `input_fields` 或 `input_fields_str` 中登记。若 TZRec 未选入指定列，启动时会报错。
-- `transform(columns)` 接收只读的 Arrow 列映射，只返回 `output_columns` 声明的新增列。每列都是 `pyarrow.Array`，保持原行数、行序和跨批类型一致。原列由 TZRec 透传。示例中 `click` 直接作为标签，插件只读取时长。
-- 预测时通过 `reserved_columns` 保留指定列。`ALL_COLUMNS` 保留原始列，`ALL_EFFECTIVE_COLUMNS` 保留下游使用的列。若预测表缺少训练时的反馈列，请同步调整源列、插件输入和输出配置。
-- 采样器可以直接用插件返回的列名配置 `item_id_field`、`user_id_field` 和 `attr_fields`。采样属性的类型以首批输出为准。若采样器生成了同名的 `hard_neg_indices`，下游使用采样器的结果。
-- `sample_cost_field` 在组批时使用，须由源数据提供。
+在 `customer/duration.py` 中实现 `class_path` 指定的插件类。
 
-从仓库根目录生成示例插件的 Python 配置类，再运行两个示例。脚本会生成临时 Parquet 文件，并核对训练、评估和预测的输出。
+```python
+import pyarrow as pa
+import pyarrow.compute as pc
+from tzrec.datasets.sample_preprocessor import BaseSamplePreprocessor
+from .duration_pb2 import DurationConfig
 
-```bash
-export PYTHONPATH=.
-python -m grpc_tools.protoc -I examples/sample_preprocessor \
-    --python_out=examples/sample_preprocessor --pyi_out=examples/sample_preprocessor \
-    examples/sample_preprocessor/customer/duration.proto
-python examples/sample_preprocessor/demo.py python
-python examples/sample_preprocessor/build_cpp.py
-python examples/sample_preprocessor/demo.py cpp
+
+class PyDuration(BaseSamplePreprocessor):
+    def transform(self, columns):
+        config = self.config or DurationConfig()
+        duration = pc.fill_null(columns["duration"], 0)
+        watched = pc.greater(duration, config.watch_threshold)
+        return {"duration_filled": duration, "has_watch": watched.cast(pa.int64())}
 ```
 
-C++ 版将 `class_path` 换为 `customer.duration.CppDuration`。Python 包装层将同一配置中的阈值传给 C++。在目标镜像中用 C++20 编译器构建 `customer/_duration*.so`，构建脚本使用当前环境的 PyArrow 和 PyTorch 自带的 pybind11 头文件。实际作业需保证每个 worker 都能导入包含 `duration_pb2.py` 的 `customer` 包。
+- `input_columns` 留空时传入 TZRec 已选的全部列，指定未选中的列会报错。仅插件需要的源列请在 `input_fields` 或 `input_fields_str` 中声明。
+- `transform` 接收只读的 Arrow 列映射，只返回 `output_columns` 声明的新增列。每列须为 `pyarrow.Array`，保持行数、行序和跨批类型一致。TZRec 自动保留原列。
+- 参照[自定义模型](../models/user_define.md)定义自己的 proto，并在插件模块顶层导入生成的配置类。省略 `config` 时，`self.config` 为 `None`。
+- 采样器、特征、标签和权重可直接引用新增列名。`sample_cost_field` 用于组批，必须来自源数据。
+- 预测时可用 `reserved_columns` 指定保留列。`ALL_COLUMNS` 保留原始列，`ALL_EFFECTIVE_COLUMNS` 保留下游使用的列。
+
+Python 和 C++ 示例的完整配置和运行步骤见仓库中的 `examples/sample_preprocessor/README.md`。
 
 ### 更多配置
 
