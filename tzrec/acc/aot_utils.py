@@ -1080,8 +1080,9 @@ def _build_distributed_dense_dynamic_shapes(
 ) -> Dict[str, Dict[int, torch.export.Dim]]:
     """Build dynamic shapes for the distributed dense serving graph.
 
-    EC embeddings and weights share the raw ID count. Only single-value
-    sequences share that count with the physical sequence step dimension.
+    EC embeddings and weights share the same Dim. For single-value sequence
+    features this is the total sequence length Dim. For multi-value sequence
+    features, key_lengths uses the total sequence length Dim instead.
     """
     allow_empty_jagged = _has_genrec_frontend(gm)
     (
@@ -1171,7 +1172,7 @@ def _build_distributed_dense_dynamic_shapes(
         return {0: hsk_batch_dims[seq_src]}
 
     def _get_total_sequence_length_dim(feat_prefix: str) -> torch.export.Dim:
-        """Share one step axis across the physical sequence."""
+        """Share the total sequence length Dim within a sequence group."""
         group = feat_to_seq_dim_group.get(feat_prefix, f"feat_{feat_prefix}")
         if group not in group_to_dim:
             is_jagged = (

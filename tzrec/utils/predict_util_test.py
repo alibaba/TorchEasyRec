@@ -725,7 +725,7 @@ def _lookup_batch(bags, weights, kjts=None):
 @mark_ci_scope("gpu")
 @unittest.skipIf(*nv_gpu_unavailable)
 class DistributedEmbeddingLookupTest(unittest.TestCase):
-    def test_dense_ec_weights_share_the_raw_lookup_layout(self):
+    def test_ec_lookup_returns_weights_without_raw_ids(self):
         table = _Table("model.ec.shared", 20, 8, False, dynamic=False)
         meta = {"embedding_name": table.name, "pooling": "NONE", "use_weight": False}
         features = {

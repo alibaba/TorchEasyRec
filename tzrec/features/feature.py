@@ -245,7 +245,7 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
         sequence_delim (str): sequence delimiter.
         multival_sep (str): string separator for multi-val data.
         default_value (list): default IDs.
-        is_weighted (bool): parse per-step maps or id:weight pairs.
+        is_weighted (bool): parse a map or ID-weight pairs for each sequence element.
         use_weight (bool): keep weights for pooling.
 
     Returns:
@@ -260,14 +260,14 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
         if not pa.types.is_list(feat.type):
             raise ValueError(f"{name} expects a list of weighted bags.")
         if default_value is not None:
-            empty = pa.compute.equal(pa.compute.list_value_length(feat), 0)
-            feat = pa.compute.if_else(empty, None, feat).fill_null([None])
-        steps = pa.compute.list_flatten(feat)
-        if steps.offset:
-            steps = steps.take(np.arange(len(steps)))
-        bags = _parse_fg_encoded_sparse_feature_impl(
+            is_empty = pa.compute.equal(pa.compute.list_value_length(feat), 0)
+            feat = pa.compute.if_else(is_empty, None, feat).fill_null([None])
+        list_feat = pa.compute.list_flatten(feat)
+        if list_feat.offset:
+            list_feat = list_feat.take(np.arange(len(list_feat)))
+        parsed_feat = _parse_fg_encoded_sparse_feature_impl(
             name,
-            steps,
+            list_feat,
             multival_sep=multival_sep,
             default_value=default_value,
             is_weighted=True,
@@ -276,10 +276,10 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
         )
         return SequenceSparseData(
             name,
-            bags.values,
-            bags.lengths,
+            parsed_feat.values,
+            parsed_feat.lengths,
             pa.compute.list_value_length(feat).fill_null(0).to_numpy(),
-            bags.weights,
+            parsed_feat.weights,
         )
     if pa.types.is_string(feat.type):
         # dtype = string
@@ -304,9 +304,9 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
                 feat = feat.fill_null([default_value])
             seq_offsets = feat.offsets.to_numpy()
             seq_lengths = seq_offsets[1:] - seq_offsets[:-1]
-            steps = pa.compute.list_flatten(feat)
-            feat_values = pa.compute.list_flatten(steps).to_numpy()
-            feat_offsets = steps.offsets.to_numpy()
+            list_feat = pa.compute.list_flatten(feat)
+            feat_values = pa.compute.list_flatten(list_feat).to_numpy()
+            feat_offsets = list_feat.offsets.to_numpy()
             feat_lengths = feat_offsets[1:] - feat_offsets[:-1]
         else:
             # dtype = list<int> or others can cast to list<int>
@@ -373,9 +373,9 @@ def _parse_fg_encoded_sequence_dense_feature_impl(
                 feat = feat.fill_null([default_value])
             seq_offsets = feat.offsets.to_numpy()
             seq_lengths = seq_offsets[1:] - seq_offsets[:-1]
-            steps = pa.compute.list_flatten(feat)
+            list_feat = pa.compute.list_flatten(feat)
             feat_values = (
-                pa.compute.list_flatten(steps).to_numpy().reshape(-1, value_dim)
+                pa.compute.list_flatten(list_feat).to_numpy().reshape(-1, value_dim)
             )
         else:
             # dtype = list<float> or others can cast to list<float>

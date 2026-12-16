@@ -377,28 +377,32 @@ class SequencePoolingTest(unittest.TestCase):
         self.assertNotIn("dense_weight_pooling", meta["seq__ids__ec"])
         self.assertTrue(meta["query__ebc"]["use_weight"])
 
-        bags, sequences, attrs, inputs = {}, {}, {}, {}
+        sparse_kts, seq_jts, sparse_attrs, dense_inputs = {}, {}, {}, {}
         device = torch.device("cpu")
-        _SparseMarkCapture(traced, bags, sequences).run(data, device)
-        for name, kt in bags.items():
-            attrs[name + "__keys"] = kt.keys()
-            attrs[name + "__length_per_key"] = kt.length_per_key()
-            inputs[name] = kt.values()
-        for name, jt in sequences.items():
-            inputs[name] = jt.values()
-            inputs[name + "__lengths"] = jt.lengths()
+        _SparseMarkCapture(traced, sparse_kts, seq_jts).run(data, device)
+        for name, kt in sparse_kts.items():
+            sparse_attrs[name + "__keys"] = kt.keys()
+            sparse_attrs[name + "__length_per_key"] = kt.length_per_key()
+            dense_inputs[name] = kt.values()
+        for name, jt in seq_jts.items():
+            dense_inputs[name] = jt.values()
+            dense_inputs[name + "__lengths"] = jt.lengths()
             if jt.weights_or_none() is not None:
-                inputs[name.split("@", 1)[0] + ".weights"] = jt.weights()
-        self.assertEqual(inputs["seq__tags"].shape, (4, 4))
-        self.assertEqual(inputs["query__lengths"].tolist(), [0, 2])
+                dense_inputs[name.split("@", 1)[0] + ".weights"] = jt.weights()
+        self.assertEqual(dense_inputs["seq__tags"].shape, (4, 4))
+        self.assertEqual(dense_inputs["query__lengths"].tolist(), [0, 2])
         for name in ("seq__ids", "seq__tags"):
             for suffix in (".lengths", ".key_lengths"):
-                inputs[name + suffix] = data[name + suffix]
-        dense, _ = _rewrite_dense_serving_graph(traced.graph, traced, attrs, device)
+                dense_inputs[name + suffix] = data[name + suffix]
+        dense, _ = _rewrite_dense_serving_graph(
+            traced.graph, traced, sparse_attrs, device
+        )
         self.assertIn("_pool_sequence_values", dense.code)
         for f in features:
             self.assertNotIn(f.name + ".values", dense.code)
-        torch.testing.assert_close(torch.jit.script(dense)(inputs, device), expected)
+        torch.testing.assert_close(
+            torch.jit.script(dense)(dense_inputs, device), expected
+        )
 
     @parameterized.expand(
         [

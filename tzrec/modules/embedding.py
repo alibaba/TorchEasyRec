@@ -242,17 +242,17 @@ def _pool_sequence_values(
     weights: List[torch.Tensor],
     mode: str,
 ) -> List[torch.Tensor]:
-    """Reduce a bucket of equal-width embeddings, preserving each feature's axis."""
+    """Pool features with the same embedding dimension and pooling mode."""
     sizes = [x.size(0) for x in lengths]
-    x = torch.cat(values, dim=0)
+    emb_values = torch.cat(values, dim=0)
     offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(torch.cat(lengths))
-    w = torch.cat(weights).to(x.dtype) if weights else None
+    per_sample_weights = torch.cat(weights).to(emb_values.dtype) if weights else None
     pooled = torch.nn.functional.embedding_bag(
-        torch.arange(x.size(0), device=x.device, dtype=offsets.dtype),
-        x,
+        torch.arange(emb_values.size(0), device=emb_values.device, dtype=offsets.dtype),
+        emb_values,
         offsets,
         mode=mode,
-        per_sample_weights=w,
+        per_sample_weights=per_sample_weights,
         norm_type=2.0,
         include_last_offset=True,
     )
@@ -343,7 +343,7 @@ class EmbeddingGroup(nn.Module):
                 features, feature_groups=v, device=device
             )
         # TorchRec traces only direct children of a sharded module's parent as leaves.
-        self._plain_inputs = set()
+        self._unweighted_inputs = set()
         self._weighted_inputs = {}
         for dg in set(self.emb_impls.keys()) | set(self.seq_emb_impls.keys()):
             for user_side in [False, True] if is_input_tile_emb() else [False]:
@@ -359,27 +359,31 @@ class EmbeddingGroup(nn.Module):
                     and (not is_input_tile_emb() or f.is_user_feat == user_side)
                 ]
                 if any(not f.use_weight for f in inputs):
-                    self._plain_inputs.add(key)
+                    self._unweighted_inputs.add(key)
                 if any(f.use_weight for f in inputs):
                     self._weighted_inputs[key] = dg + "_weighted" + suffix
                 if dg in self.emb_impls:
-                    plain = [
+                    unweighted_features = [
                         f for f in inputs if not f.is_sequence and not f.use_weight
                     ]
-                    count = sum(f.use_weight and not f.is_sequence for f in inputs)
-                    means = [
+                    weighted_count = sum(
+                        f.use_weight and not f.is_sequence for f in inputs
+                    )
+                    mean_indices = [
                         i
-                        for i, f in enumerate(plain)
+                        for i, f in enumerate(unweighted_features)
                         if f.pooling_type.name == "MEAN" and f._in_weighted_group
                     ]
-                    if count or means:
+                    if weighted_count or mean_indices:
                         self.add_module(
                             f"ebc_input_postproc_{key}",
-                            SparseEBCInputPostproc(len(plain), count, means),
+                            SparseEBCInputPostproc(
+                                len(unweighted_features), weighted_count, mean_indices
+                            ),
                         )
                 if dg in self.seq_emb_impls:
-                    used = self.seq_emb_impls[dg].weighted_names
-                    if any(f.name in used for f in inputs):
+                    weighted_names = self.seq_emb_impls[dg].weighted_names
+                    if any(f.name in weighted_names for f in inputs):
                         self.add_module(
                             f"ec_input_postproc_{key}", SparseECInputPostproc()
                         )
@@ -492,28 +496,32 @@ class EmbeddingGroup(nn.Module):
         return true_name in self._name_to_feature_group.keys()
 
     def _ebc_input(self, batch: Batch, key: str) -> KeyedJaggedTensor:
-        """Select only the inputs present for this side of the data group."""
+        """Get the EBC input KJT for the data group and feature side."""
         postproc = getattr(self, f"ebc_input_postproc_{key}", None)
         if postproc is None:
             return batch.sparse_features[key]
-        plain = batch.sparse_features[key] if key in self._plain_inputs else None
-        weights = (
+        unweighted_kjt = (
+            batch.sparse_features[key] if key in self._unweighted_inputs else None
+        )
+        weighted_kjt = (
             batch.sparse_features[self._weighted_inputs[key]]
             if key in self._weighted_inputs
             else None
         )
-        return postproc(plain, weights)
+        return postproc(unweighted_kjt, weighted_kjt)
 
     def _ec_input(
         self, batch: Batch, key: str
     ) -> Tuple[KeyedJaggedTensor, Optional[KeyedJaggedTensor]]:
-        """Keep the original weighted KJT local for post-lookup pooling."""
+        """Return the EC input KJT and the weighted KJT for local pooling."""
         postproc = getattr(self, f"ec_input_postproc_{key}", None)
         if postproc is None:
             return batch.sparse_features[key], None
-        plain = batch.sparse_features[key] if key in self._plain_inputs else None
-        weights = batch.sparse_features[self._weighted_inputs[key]]
-        return postproc(plain, weights), weights
+        unweighted_kjt = (
+            batch.sparse_features[key] if key in self._unweighted_inputs else None
+        )
+        weighted_kjt = batch.sparse_features[self._weighted_inputs[key]]
+        return postproc(unweighted_kjt, weighted_kjt), weighted_kjt
 
     def forward(
         self,

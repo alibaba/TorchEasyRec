@@ -4274,7 +4274,7 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
                 info_log.assert_not_called()
                 warn_log.assert_not_called()
 
-    def test_hstu_distributed_embedding_keeps_session_stride(self):
+    def test_dlrm_hstu_disables_input_tile_for_distributed_embedding(self):
         config = copy.deepcopy(self.pipeline_config)
         config.model_config.dlrm_hstu.SetInParent()
         with mock.patch.dict(

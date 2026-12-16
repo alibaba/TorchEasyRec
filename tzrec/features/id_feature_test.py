@@ -723,13 +723,13 @@ class SequenceIdFeatureTest(unittest.TestCase):
                     type=pa.list_(pa.map_(pa.int64(), pa.float32())),
                 )
             }
-        parsed = feature.parse(inputs)
-        np.testing.assert_array_equal(parsed.values, [4, 0, 2, 0])
-        np.testing.assert_array_equal(parsed.weights, [1.0, 0.0, -1.0, 0.0])
-        np.testing.assert_array_equal(parsed.key_lengths, [1, 1, 1, 1])
-        np.testing.assert_array_equal(parsed.seq_lengths, [3, 1])
+        parsed_feat = feature.parse(inputs)
+        np.testing.assert_array_equal(parsed_feat.values, [4, 0, 2, 0])
+        np.testing.assert_array_equal(parsed_feat.weights, [1.0, 0.0, -1.0, 0.0])
+        np.testing.assert_array_equal(parsed_feat.key_lengths, [1, 1, 1, 1])
+        np.testing.assert_array_equal(parsed_feat.seq_lengths, [3, 1])
 
-    def test_encoded_weighted_sequence_default_has_zero_weight(self):
+    def test_fg_encoded_weighted_sequence_default_weight(self):
         config = feature_pb2.FeatureConfig(
             id_feature=feature_pb2.IdFeature(
                 feature_name="tags",
@@ -754,13 +754,13 @@ class SequenceIdFeatureTest(unittest.TestCase):
                 type=pa.list_(pa.map_(pa.int64(), pa.float32())),
             ),
         ):
-            parsed = feature.parse({"s__tags": column})
-            np.testing.assert_array_equal(parsed.seq_lengths, [1, 2, 1])
-            np.testing.assert_array_equal(parsed.key_lengths, [1, 1, 1, 1])
-            np.testing.assert_array_equal(parsed.values, [7, 7, 3, 7])
-            np.testing.assert_array_equal(parsed.weights, [0.0, 2.0, 0.5, 0.0])
+            parsed_feat = feature.parse({"s__tags": column})
+            np.testing.assert_array_equal(parsed_feat.seq_lengths, [1, 2, 1])
+            np.testing.assert_array_equal(parsed_feat.key_lengths, [1, 1, 1, 1])
+            np.testing.assert_array_equal(parsed_feat.values, [7, 7, 3, 7])
+            np.testing.assert_array_equal(parsed_feat.weights, [0.0, 2.0, 0.5, 0.0])
 
-    def test_encoded_weighted_sequence_requires_multi_value_dimension(self):
+    def test_fg_encoded_weighted_sequence_value_dim_one(self):
         config = feature_pb2.FeatureConfig(
             id_feature=feature_pb2.IdFeature(
                 feature_name="tags", embedding_dim=4, weighted=True, use_weight=True

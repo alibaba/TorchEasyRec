@@ -717,11 +717,11 @@ def _write_export_metadata(
         additional_export_config=additional_export_config,
         hard_search_input_tile_features=hard_search_input_tile_features,
     )
-    weighted_sequences = [
+    weighted_sequence_features = [
         f.name for f in features if f.is_sequence and f.use_weight and not f.stub_type
     ]
-    if weighted_sequences:
-        acc_config["weighted_sequence_features"] = weighted_sequences
+    if weighted_sequence_features:
+        acc_config["weighted_sequence_features"] = weighted_sequence_features
     passthrough = [f.name for f in features if f.is_passthrough and not f.stub_type]
     if passthrough:
         # Processor uses one sparse input dtype, even with custom export settings.
@@ -1146,15 +1146,15 @@ def _rewrite_dense_serving_graph(
                 )
             node_jt.replace_all_uses_with(new_node)
             if len(node.args) > 2:
-                # Cut the weights separately to prune the KJT holding the raw IDs.
-                weight = node.args[2]
+                # Read weights directly so the dense graph can drop the raw ID KJT.
+                node_weights = node.args[2]
                 raw_name = name.split("@", 1)[0]
                 ec_weights.add(raw_name)
-                with graph.inserting_before(weight):
-                    supplied = graph.call_function(
+                with graph.inserting_before(node_weights):
+                    getitem_weights = graph.call_function(
                         operator.getitem, args=(input_node, raw_name + ".weights")
                     )
-                weight.replace_all_uses_with(supplied)
+                node_weights.replace_all_uses_with(getitem_weights)
             emb_name = name + "__ec"
             dense_graph_config["sequence__ec"].append(emb_name)
             dense_graph_config["sequence__ec"].append(name + "__lengths")

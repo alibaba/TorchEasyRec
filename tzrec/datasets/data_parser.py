@@ -213,10 +213,12 @@ class DataParser:
 
         self._sequence_keys = sequence_keys
         for dg, keys in self.sparse_keys.items():
-            weighted = self.has_weight_keys[dg]
-            if weighted:
-                # Each KJT needs a non-sequence prefix for EBC input slicing.
-                keys.sort(key=lambda key: (key in weighted, key in sequence_keys))
+            dg_has_weight_keys = self.has_weight_keys[dg]
+            if dg_has_weight_keys:
+                # EBC slices the non-sequence features from the start of each KJT.
+                keys.sort(
+                    key=lambda key: (key in dg_has_weight_keys, key in sequence_keys)
+                )
 
         if self._fg_mode in [FgMode.FG_DAG, FgMode.FG_BUCKETIZE]:
             self._init_fg_hander()
@@ -744,10 +746,10 @@ class DataParser:
             dense_features[dg] = dense_feature
         return dense_features
 
-    def _sparse_weight(
+    def _get_sparse_weight(
         self, input_data: Dict[str, torch.Tensor], dg: str, key: str
     ) -> torch.Tensor:
-        """Normalize weighted means per step before any user-side tiling."""
+        """Get weights for pooling, normalizing each bag before input tiling."""
         weight = input_data[f"{key}.weights"]
         if key not in self.mean_pooling_keys[dg]:
             return weight
@@ -768,7 +770,7 @@ class DataParser:
         weights: List[torch.Tensor],
         suffix: str = "",
     ) -> Dict[str, KeyedJaggedTensor]:
-        """Pack the weighted suffix separately without padding plain IDs with ones."""
+        """Build separate KJTs for unweighted and weighted sparse features."""
         result = {}
         split = len(keys) - len(weights)
         if split:
@@ -838,7 +840,7 @@ class DataParser:
                     mulval_key_lengths.append(key_length)
                 lengths.append(length)
                 if key in dg_has_weight_keys:
-                    weight = self._sparse_weight(input_data, dg, key)
+                    weight = self._get_sparse_weight(input_data, dg, key)
                     weights.append(weight)
 
             sparse_features.update(
@@ -975,7 +977,7 @@ class DataParser:
                 lengths.append(length)
 
                 if key in dg_has_weight_keys:
-                    weight = self._sparse_weight(input_data, dg, key)
+                    weight = self._get_sparse_weight(input_data, dg, key)
                     if key in self.user_feats:
                         weight = weight.tile(tile_size)
                     weights.append(weight)
@@ -1074,7 +1076,7 @@ class DataParser:
                         mulval_key_lengths_item.append(key_length)
 
                 if key in dg_has_weight_keys:
-                    weight = self._sparse_weight(input_data, dg, key)
+                    weight = self._get_sparse_weight(input_data, dg, key)
                     if key in self.user_feats:
                         weights_user.append(weight)
                     else:

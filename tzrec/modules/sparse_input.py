@@ -24,46 +24,48 @@ def _bag_inputs(
     weighted_count: int,
     mean_indices: List[int],
 ) -> KeyedJaggedTensor:
-    """Join only the non-sequence prefixes, using host-side sizes to slice IDs."""
+    """Use length_per_key to select the non-sequence features for the EBC."""
     keys: List[str] = []
-    sizes: List[int] = []
+    length_per_key: List[int] = []
     values: List[torch.Tensor] = []
     lengths: List[torch.Tensor] = []
     weights: List[torch.Tensor] = []
     if plain is not None and plain_count:
-        sizes = plain.length_per_key()[:plain_count]
+        length_per_key = plain.length_per_key()[:plain_count]
         keys = plain.keys()[:plain_count]
-        ids = plain.values()[: sum(sizes)]
-        lens = plain.lengths()[: plain_count * plain.stride()]
-        values.append(ids)
-        lengths.append(lens)
+        unweighted_values = plain.values()[: sum(length_per_key)]
+        unweighted_lengths = plain.lengths()[: plain_count * plain.stride()]
+        values.append(unweighted_values)
+        lengths.append(unweighted_lengths)
         if weighted_count or mean_indices:
             if mean_indices:
-                per_bag = torch.ones_like(lens, dtype=torch.float32).view(
+                per_bag = torch.ones_like(unweighted_lengths, dtype=torch.float32).view(
                     plain_count, -1
                 )
                 for idx in mean_indices:
                     per_bag[idx] = (
-                        lens.view(plain_count, -1)[idx]
+                        unweighted_lengths.view(plain_count, -1)[idx]
                         .float()
                         .clamp_min(1)
                         .reciprocal()
                     )
                 weights.append(
                     torch.repeat_interleave(
-                        per_bag.flatten(), lens.long(), output_size=ids.numel()
+                        per_bag.flatten(),
+                        unweighted_lengths.long(),
+                        output_size=unweighted_values.numel(),
                     )
                 )
             else:
-                weights.append(torch.ones_like(ids, dtype=torch.float32))
+                weights.append(torch.ones_like(unweighted_values, dtype=torch.float32))
     if weighted is not None and weighted_count:
-        counts = weighted.length_per_key()[:weighted_count]
-        n = sum(counts)
-        sizes += counts
+        weighted_length_per_key = weighted.length_per_key()[:weighted_count]
+        num_weighted_values = sum(weighted_length_per_key)
+        length_per_key += weighted_length_per_key
         keys += weighted.keys()[:weighted_count]
         lengths.append(weighted.lengths()[: weighted_count * weighted.stride()])
-        values.append(weighted.values()[:n])
-        weights.append(weighted.weights()[:n])
+        values.append(weighted.values()[:num_weighted_values])
+        weights.append(weighted.weights()[:num_weighted_values])
     return KeyedJaggedTensor(
         keys=keys,
         values=values[0] if len(values) == 1 else torch.cat(values),
@@ -71,7 +73,7 @@ def _bag_inputs(
         weights=(weights[0] if len(weights) == 1 else torch.cat(weights))
         if weights
         else None,
-        length_per_key=sizes,
+        length_per_key=length_per_key,
     )
 
 
@@ -82,12 +84,12 @@ def _ec_inputs(
 ) -> KeyedJaggedTensor:
     """Keep per-ID weights on the originating rank when distributing EC inputs."""
     keys = weighted.keys()
-    sizes = weighted.length_per_key()
+    length_per_key = weighted.length_per_key()
     values = weighted.values()
     lengths = weighted.lengths()
     if plain is not None:
         keys = plain.keys() + keys
-        sizes = plain.length_per_key() + sizes
+        length_per_key = plain.length_per_key() + length_per_key
         values = torch.cat([plain.values(), values])
         lengths = torch.cat([plain.lengths(), lengths])
     return KeyedJaggedTensor(
@@ -95,7 +97,7 @@ def _ec_inputs(
         values=values,
         lengths=lengths,
         stride=weighted.stride(),
-        length_per_key=sizes,
+        length_per_key=length_per_key,
     )
 
 
@@ -113,7 +115,7 @@ class SparseEBCInputPostproc(nn.Module):
     def forward(
         self, plain: Optional[KeyedJaggedTensor], weighted: Optional[KeyedJaggedTensor]
     ) -> KeyedJaggedTensor:
-        """Prepare IDs and per-sample weights without touching sequence tails."""
+        """Prepare IDs and per-sample weights for non-sequence features."""
         return _bag_inputs(
             plain, weighted, self.plain_count, self.weighted_count, self.mean_indices
         )

@@ -182,7 +182,7 @@ class WeightedSequenceShapesTest(unittest.TestCase):
                 )
             )
             self.features.extend(create_features([config]))
-        self.groups = [
+        self.feature_groups = [
             model_pb2.FeatureGroupConfig(
                 group_name="steps",
                 group_type=model_pb2.JAGGED_SEQUENCE,
@@ -190,7 +190,7 @@ class WeightedSequenceShapesTest(unittest.TestCase):
             )
         ]
 
-    def _inputs(self):
+    def _build_sample_data(self):
         data = {}
         for seq in ("history", "candidates"):
             for name in ("id", "tags", "topics", "vec"):
@@ -205,38 +205,42 @@ class WeightedSequenceShapesTest(unittest.TestCase):
                 data[prefix + ".weights"] = torch.ones(3)
         return data
 
-    def _check_axes(self, shapes):
-        batch = shapes["history__id.lengths"][0]
-        axes = [batch]
+    def _assert_dynamic_shapes(self, shapes):
+        batch_dim = shapes["history__id.lengths"][0]
+        dims = [batch_dim]
         for seq in ("history", "candidates"):
-            steps = shapes[f"{seq}__vec.values"][0]
-            axes.append(steps)
-            self.assertIs(shapes[f"{seq}__id.values"][0], steps)
-            self.assertIs(shapes[f"{seq}__id.weights"][0], steps)
+            total_sequence_length_dim = shapes[f"{seq}__vec.values"][0]
+            dims.append(total_sequence_length_dim)
+            self.assertIs(shapes[f"{seq}__id.values"][0], total_sequence_length_dim)
+            self.assertIs(shapes[f"{seq}__id.weights"][0], total_sequence_length_dim)
             for name in ("tags", "topics"):
                 prefix = f"{seq}__{name}"
-                self.assertIs(shapes[prefix + ".lengths"][0], batch)
-                self.assertIs(shapes[prefix + ".key_lengths"][0], steps)
-                ids = shapes[prefix + ".values"][0]
-                self.assertIs(shapes[prefix + ".weights"][0], ids)
-                self.assertEqual(ids.min, 0)
-                axes.append(ids)
-        self.assertEqual(len({dim.__name__ for dim in axes}), len(axes))
+                self.assertIs(shapes[prefix + ".lengths"][0], batch_dim)
+                self.assertIs(
+                    shapes[prefix + ".key_lengths"][0], total_sequence_length_dim
+                )
+                values_dim = shapes[prefix + ".values"][0]
+                self.assertIs(shapes[prefix + ".weights"][0], values_dim)
+                self.assertEqual(values_dim.min, 0)
+                dims.append(values_dim)
+        self.assertEqual(len({dim.__name__ for dim in dims}), len(dims))
 
     @parameterized.expand(
         [("forward", False), ("reverse", True)], name_func=parameterized_name_func
     )
-    def test_unified_weighted_axes(self, _name, reverse):
-        data = dict(sorted(self._inputs().items(), reverse=reverse))
+    def test_build_dynamic_shapes_weighted_sequence(self, _name, reverse):
+        data = dict(sorted(self._build_sample_data().items(), reverse=reverse))
         with mock.patch.dict(os.environ, INPUT_TILE="0"):
-            shapes = _build_dynamic_shapes(data, self.features, self.groups)
-        self._check_axes(shapes)
+            shapes = _build_dynamic_shapes(data, self.features, self.feature_groups)
+        self._assert_dynamic_shapes(shapes)
 
     @parameterized.expand(
         [("forward", False), ("reverse", True)], name_func=parameterized_name_func
     )
-    def test_distributed_weighted_axes(self, _name, reverse):
-        data = self._inputs()
+    def test_build_distributed_dense_dynamic_shapes_weighted_sequence(
+        self, _name, reverse
+    ):
+        data = self._build_sample_data()
         entries = []
         for seq in ("history", "candidates"):
             for name in ("id", "tags@shared"):
@@ -249,17 +253,19 @@ class WeightedSequenceShapesTest(unittest.TestCase):
             data,
             {"sequence__ec": entries},
             self.features,
-            self.groups,
+            self.feature_groups,
             input_tile=False,
         )
-        self._check_axes(shapes)
+        self._assert_dynamic_shapes(shapes)
         for seq in ("history", "candidates"):
-            steps = shapes[f"{seq}__vec.values"][0]
-            self.assertIs(shapes[f"{seq}__id"][0], steps)
+            total_sequence_length_dim = shapes[f"{seq}__vec.values"][0]
+            self.assertIs(shapes[f"{seq}__id"][0], total_sequence_length_dim)
             self.assertIs(
                 shapes[f"{seq}__tags@shared"][0], shapes[f"{seq}__tags.weights"][0]
             )
-            self.assertIsNot(shapes[f"{seq}__tags@shared"][0], steps)
+            self.assertIsNot(
+                shapes[f"{seq}__tags@shared"][0], total_sequence_length_dim
+            )
             self.assertIs(
                 shapes[f"{seq}__tags@shared__lengths"][0],
                 shapes[f"{seq}__id.lengths"][0],

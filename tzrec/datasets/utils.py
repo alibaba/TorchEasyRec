@@ -430,8 +430,7 @@ class Batch(Pipelineable):
     # key of dense_features is data group name
     dense_features: Dict[str, KeyedTensor] = field(default_factory=dict)
     # Key: <data_group>[_weighted][_user]. Only weighted KJTs carry weights.
-    # Each KJT keeps request stride, with non-sequence keys before sequence keys
-    # in groups that contain weighted features.
+    # In a weighted data group, each KJT lists non-sequence features first.
     sparse_features: Dict[str, KeyedJaggedTensor] = field(default_factory=dict)
     # key of sequence_mulval_lengths is data group name
     #
