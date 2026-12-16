@@ -43,7 +43,7 @@ else:
 subprocess.run(
     [
         os.getenv("CXX", "c++"),
-        "-std=c++20",
+        "-std=c++17",
         "-O2",
         "-fPIC",
         "-fvisibility=hidden",

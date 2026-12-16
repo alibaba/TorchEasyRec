@@ -5,7 +5,8 @@
 - [config/](config/) 存放两种实现共用的 [pipeline 配置](config/duration.config) 和 [DurationConfig](config/duration.proto)。
 - [tests/](tests/demo.py) 验证训练、评估和预测的输出。
 
-在 TZRec 仓库根目录生成配置类，再运行所需的示例。C++ 版需要 C++20 编译器。
+以下命令在 TZRec 仓库根目录执行。编译 C++ 示例需要支持 C++17 的编译器。
+自定义插件也可以放在自己的工程中，将插件包的上级目录加入 `PYTHONPATH` 即可导入。
 
 ```bash
 export PYTHONPATH=.:examples:${PYTHONPATH}
