@@ -1040,6 +1040,77 @@ class DataParserTest(unittest.TestCase):
         self.assertEqual(steps.lengths().tolist(), [3] * repeat)
         self.assertEqual(steps.values().tolist(), [2, 0, 1] * repeat)
 
+    @parameterized.expand(
+        [
+            param("tile", tile="2", force_no_tile=False),
+            param("no_tile", tile="2", force_no_tile=True),
+            param("tile_emb", tile="3", force_no_tile=False),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_sparse_packing_matches_expanded_batch(self, name, tile, force_no_tile):
+        seq = feature_pb2.SequenceFeature(sequence_name="s", sequence_length=4)
+        for key, weighted in [("weighted", True), ("plain", False)]:
+            seq.features.add().id_feature.CopyFrom(
+                feature_pb2.IdFeature(
+                    feature_name=key,
+                    expression="item:" + key,
+                    embedding_dim=8,
+                    num_buckets=100,
+                    value_dim=0,
+                    weighted=weighted,
+                    use_weight=weighted,
+                    pooling="mean",
+                )
+            )
+        features = create_features([feature_pb2.FeatureConfig(sequence_feature=seq)])
+        features += self._weighted_input_tile_features()
+        os.environ["INPUT_TILE"] = "0"
+        baseline = DataParser(features)
+        os.environ["INPUT_TILE"] = tile
+        os.environ["INPUT_TILE_3_ONLINE"] = "1"
+        parser = DataParser(features)
+        for batch_size in (1, 3, 2):
+            inputs = {
+                key: pa.array([column[0].as_py()] * batch_size)
+                for key, column in self._weighted_input_tile_input_data().items()
+            }
+            inputs["i_s"] = pa.array([str(i) for i in range(batch_size)])
+            inputs["s__plain"] = pa.array([[[1, 2], [], [3]]] * batch_size)
+            steps = [{4: 1.0, 5: 3.0}, {}, {6: -1.0}] if batch_size != 2 else []
+            inputs["s__weighted"] = pa.array(
+                [steps] * batch_size, type=pa.list_(pa.map_(pa.int64(), pa.float32()))
+            )
+            expected = baseline.to_batch(baseline.parse(dict(inputs)))
+            actual = parser.to_batch(parser.parse(dict(inputs)), force_no_tile)
+            self.assertEqual(actual.tile_size, batch_size)
+            split = tile == "3" or force_no_tile
+            for reference, packed in [
+                (expected.sparse_features, actual.sparse_features),
+                (expected.sequence_mulval_lengths, actual.sequence_mulval_lengths),
+            ]:
+                for group, kjt in reference.items():
+                    for key in kjt.keys():
+                        user = split and key in parser.user_feats
+                        output = packed[group + "_user" if user else group]
+                        self.assertEqual(output.stride(), 1 if user else batch_size)
+                        part = output[key]
+                        repeat = batch_size if user else 1
+                        self.assertEqual(
+                            part.weights_or_none() is None,
+                            kjt.weights_or_none() is None,
+                        )
+                        torch.testing.assert_close(
+                            part.lengths().repeat(repeat), kjt[key].lengths()
+                        )
+                        torch.testing.assert_close(
+                            part.values().repeat(repeat), kjt[key].values()
+                        )
+                        if kjt.weights_or_none() is not None:
+                            torch.testing.assert_close(
+                                part.weights().repeat(repeat), kjt[key].weights()
+                            )
+
     def test_weighted_id_mean_pooling_input_tile(self):
         # INPUT_TILE=2: user weights are normalized on the untiled bag and only
         # then tiled, so each tiled copy keeps weights summing to one.
