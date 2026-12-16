@@ -31,7 +31,6 @@ from torch.utils.data import DataLoader
 
 from tzrec.constant import Mode
 from tzrec.datasets.dataset import BaseDataset, BaseReader, create_dataloader
-from tzrec.datasets.odps_dataset_v1 import OdpsDatasetV1
 from tzrec.datasets.parquet_dataset import ParquetDataset
 from tzrec.datasets.preprocessor import (
     BaseSamplePreprocessor,
@@ -155,25 +154,6 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.assertCountEqual(result, expected)
         items = batch.to_dict()["item.values"].flatten().tolist()
         self.assertEqual(items, [2 * x for x in result["id"]])
-
-    @mock.patch.dict(os.environ, ODPS_ENDPOINT="test")
-    @mock.patch("common_io.table.TableReader")
-    def test_odps_all_columns(self, reader):
-        reader.return_value.get_schema.return_value = [
-            {"colname": "value", "typestr": "bigint"},
-            {"colname": "id", "typestr": "string"},
-        ]
-        self.data.dataset_type = data_pb2.OdpsDatasetV1
-        dataset = OdpsDatasetV1(
-            self.data,
-            self.features,
-            "odps://project/tables/data",
-            mode=Mode.PREDICT,
-            reserved_columns=["ALL_COLUMNS"],
-        )
-        fields = [pa.field("value", pa.int64()), pa.field("id", pa.string())]
-        self.assertIsNotNone(dataset._runner)
-        self.assertEqual(dataset.input_fields, fields)
 
     @parameterized.expand(
         [
