@@ -54,7 +54,6 @@ subprocess.run(
         headers,
         "-I",
         pa.get_include(),
-        "arrow_bridge.cc",
         "duration_op.cc",
         str(bridge),
         str(arrow),
