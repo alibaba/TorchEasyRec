@@ -12,7 +12,7 @@
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from tzrec.datasets.sample_preprocessor import BaseSamplePreprocessor
+from tzrec.datasets.preprocessor import BaseSamplePreprocessor
 
 from ..config.duration_pb2 import DurationConfig
 

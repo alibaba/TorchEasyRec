@@ -488,7 +488,7 @@ data_config {
 ```python
 import pyarrow as pa
 import pyarrow.compute as pc
-from tzrec.datasets.sample_preprocessor import BaseSamplePreprocessor
+from tzrec.datasets.preprocessor import BaseSamplePreprocessor
 from ..config.duration_pb2 import DurationConfig
 
 
@@ -502,7 +502,8 @@ class PyDuration(BaseSamplePreprocessor):
 
 - `input_columns` 留空时传入 TZRec 已选的全部列，指定未选中的列会报错。仅插件需要的源列请在 `input_fields` 或 `input_fields_str` 中声明。
 - `transform` 接收只读的 Arrow 列映射，只返回 `output_columns` 声明的新增列。每列须为 `pyarrow.Array`，保持行数、行序和跨批类型一致。TZRec 自动保留原列。
-- 参照[自定义模型](../models/user_define.md)定义自己的 proto，并在插件模块顶层导入生成的配置类。省略 `config` 时，`self.config` 为 `None`。
+- 参照[自定义模型](../models/user_define.md)定义自己的 proto，并在插件模块顶层导入生成的配置类。省略 `config` 时，插件构造函数收到 `None`。
+- C++ 插件继承 `CppSamplePreprocessor`，指定扩展模块 `module` 和按顺序传入 `Transform` 的字段名 `param_names`。声明了 `config_type` 时，省略 `config` 会使用该类型的默认值。
 - 采样器、特征、标签和权重可直接引用新增列名。`sample_cost_field` 用于组批，必须来自源数据。
 - 预测时可用 `reserved_columns` 指定保留列。`ALL_COLUMNS` 保留原始列，`ALL_EFFECTIVE_COLUMNS` 保留下游使用的列。
 

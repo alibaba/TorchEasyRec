@@ -24,7 +24,7 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from tzrec.acc import utils as acc_utils
 from tzrec.constant import Mode
 from tzrec.datasets.data_parser import DataParser
-from tzrec.datasets.sample_preprocessor import PreprocessorRunner
+from tzrec.datasets.preprocessor import PreprocessorRunner
 from tzrec.datasets.sample_shuffle import (
     ReadPlan,
     SampleShuffleHandle,

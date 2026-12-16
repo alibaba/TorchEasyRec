@@ -33,7 +33,7 @@ from tzrec.constant import Mode
 from tzrec.datasets.dataset import BaseDataset, BaseReader, create_dataloader
 from tzrec.datasets.odps_dataset_v1 import OdpsDatasetV1
 from tzrec.datasets.parquet_dataset import ParquetDataset
-from tzrec.datasets.sample_preprocessor import (
+from tzrec.datasets.preprocessor import (
     BaseSamplePreprocessor,
     PreprocessorRunner,
 )

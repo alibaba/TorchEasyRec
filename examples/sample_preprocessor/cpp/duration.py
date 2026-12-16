@@ -9,20 +9,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from tzrec.datasets.sample_preprocessor import BaseSamplePreprocessor
+from tzrec.datasets.preprocessor import CppSamplePreprocessor
 
 from ..config.duration_pb2 import DurationConfig
 
 
-class CppDuration(BaseSamplePreprocessor):
-    """Use the native extension built by build_cpp.py."""
+class CppDuration(CppSamplePreprocessor):
+    """Pass the configured watch threshold to Transform."""
 
-    def __init__(self, mode, config):
-        super().__init__(mode, config or DurationConfig())
-        from ._duration import transform
-
-        self.run = transform
-
-    def transform(self, columns):
-        """Pass array references to the extension once per batch."""
-        return self.run(dict(columns), self.config.watch_threshold)
+    module = f"{__package__}._duration"
+    config_type = DurationConfig
+    param_names = ("watch_threshold",)
