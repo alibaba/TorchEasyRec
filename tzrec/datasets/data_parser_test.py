@@ -102,6 +102,33 @@ class DataParserTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lengths differ"):
             parser.parse(inputs)
 
+    def test_weighted_mean_with_zero_sequence_steps(self):
+        seq = feature_pb2.SequenceFeature(sequence_name="s", sequence_length=3)
+        for key, dim in (("tags", 0), ("id", 1)):
+            seq.features.add().id_feature.CopyFrom(
+                feature_pb2.IdFeature(
+                    feature_name=key,
+                    embedding_dim=4,
+                    num_buckets=16,
+                    value_dim=dim,
+                    weighted=True,
+                    use_weight=True,
+                    pooling="mean",
+                )
+            )
+        parser = DataParser(
+            create_features([feature_pb2.FeatureConfig(sequence_feature=seq)])
+        )
+        empty = pa.array([[], []], type=pa.list_(pa.map_(pa.int64(), pa.float32())))
+        data = parser.parse({"s__tags": empty, "s__id": empty})
+        batch = parser.to_batch(data)
+        weighted = batch.sparse_features[BASE_DATA_GROUP + "_weighted"]
+        self.assertEqual(weighted.lengths().tolist(), [0, 0, 0, 0])
+        self.assertEqual(weighted.weights().numel(), 0)
+        self.assertEqual(
+            batch.sequence_mulval_lengths[BASE_DATA_GROUP].values().numel(), 0
+        )
+
     @parameterized.expand(
         [param("implicit", default=""), param("explicit", default="7")],
         name_func=parameterized_name_func,

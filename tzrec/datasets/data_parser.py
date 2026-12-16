@@ -769,8 +769,9 @@ class DataParser:
         elif key in self._sequence_keys:
             lengths = torch.ones_like(weight, dtype=torch.int32)
         else:
-            lengths = input_data[f"{key}.lengths"]
-        return _normalize_weight(weight, lengths)
+            return _normalize_weight(weight, input_data[f"{key}.lengths"])
+        # A trailing empty bag keeps segment_reduce valid for zero-step batches.
+        return _normalize_weight(weight, torch.nn.functional.pad(lengths, (0, 1)))
 
     def _pack_sparse_features(
         self,

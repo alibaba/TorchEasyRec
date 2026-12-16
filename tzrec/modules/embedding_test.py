@@ -39,6 +39,7 @@ from tzrec.modules.embedding import (
     HardSearchInputTileExpander,
     SequenceEmbeddingGroupImpl,
     _pool_sequence_values,
+    _pool_sequence_values_by_group,
     build_embedding_bag_configs,
     build_embedding_collection_configs,
 )
@@ -409,6 +410,20 @@ class SequencePoolingTest(unittest.TestCase):
             "hist.sequence_length": torch.tensor([2, 1]),
         }
         traced = symbolic_trace(model)
+        marks = {
+            node.args[0]: len(node.args)
+            for node in traced.graph.nodes
+            if node.op == "call_function" and node.target == fx_mark_seq_ec_jt
+        }
+        self.assertEqual(marks, {"query": 2, "seq__ids": 2, "seq__tags": 3})
+        # Query and unweighted sequence share a SUM reduction. Tags use weights.
+        pool_groups = [
+            (len(node.args[0]), len(node.args[2]), node.args[3])
+            for node in traced.graph.nodes
+            if node.op == "call_function"
+            and node.target == _pool_sequence_values_by_group
+        ]
+        self.assertCountEqual(pool_groups, [(2, 0, "sum"), (1, 1, "sum")])
         for module in [model, traced, torch.jit.script(traced)]:
             actual = module(data)
             torch.testing.assert_close(actual, expected)
@@ -456,11 +471,52 @@ class SequencePoolingTest(unittest.TestCase):
         dense, _ = _rewrite_dense_serving_graph(
             traced.graph, traced, sparse_attrs, device
         )
-        self.assertIn("_pool_sequence_values", dense.code)
+        self.assertIn("_pool_sequence_values_by_group", dense.code)
+        self.assertIn("seq__tags.weights", dense.code)
+        self.assertNotIn("query.weights", dense.code)
         for f in features:
             self.assertNotIn(f.name + ".values", dense.code)
         torch.testing.assert_close(
             torch.jit.script(dense)(dense_inputs, device), expected
+        )
+
+    @parameterized.expand(
+        [("sum", False), ("mean", False), ("sum", True)],
+        name_func=parameterized_name_func,
+    )
+    def test_grouped_sequence_pooling_gradients(self, pooling, weighted):
+        lengths = [
+            torch.tensor([2, 0, 1]),
+            torch.tensor([0, 2]),
+            torch.empty(0, dtype=torch.long),
+        ]
+        values = [torch.randn(n, 4, requires_grad=True) for n in (3, 2, 0)]
+        weights = (
+            [torch.tensor([0.25, 0.75, 0.0]), torch.tensor([-1.0, 2.0]), torch.empty(0)]
+            if weighted
+            else []
+        )
+        pooled = _pool_sequence_values_by_group(values, lengths, weights, pooling)
+        expected = []
+        for i, value in enumerate(values):
+            if weighted:
+                value = value * weights[i].unsqueeze(1)
+            bags = value.split(lengths[i].tolist())
+            expected.append(
+                torch.stack(
+                    [
+                        bag.mean(0) if pooling == "mean" and bag.size(0) else bag.sum(0)
+                        for bag in bags
+                    ]
+                )
+                if bags
+                else value[:0]
+            )
+        torch.testing.assert_close(pooled, expected)
+        grad = [torch.randn_like(t) for t in expected]
+        torch.testing.assert_close(
+            torch.autograd.grad(pooled, values, grad),
+            torch.autograd.grad(expected, values, grad),
         )
 
     @parameterized.expand(
