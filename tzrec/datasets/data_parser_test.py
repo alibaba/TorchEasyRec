@@ -25,6 +25,7 @@ from torchrec.sparse.jagged_tensor import (
 )
 
 from tzrec.datasets.data_parser import DataParser
+from tzrec.datasets.utils import BASE_DATA_GROUP
 from tzrec.features.feature import FgMode, create_features
 from tzrec.protos import feature_pb2
 from tzrec.utils.test_util import parameterized_name_func
@@ -96,6 +97,64 @@ class DataParserTest(unittest.TestCase):
         os.environ.pop("INPUT_TILE", None)
         os.environ.pop("INPUT_TILE_3_ONLINE", None)
         os.environ.pop("HARD_SEARCH_INPUT_TILE", None)
+
+    @parameterized.expand(
+        [
+            (mode, tile)
+            for mode in (FgMode.FG_NONE, FgMode.FG_NORMAL, FgMode.FG_DAG)
+            for tile in ("0", "2", "3")
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_passthrough_roundtrip(self, mode, tile):
+        os.environ["INPUT_TILE"] = tile
+        seq = feature_pb2.SequenceFeature(sequence_name="events", sequence_length=8)
+        for name in ("sid", "tags"):
+            feature = seq.features.add().id_feature
+            feature.feature_name = name
+            feature.expression = "item:" + name
+            feature.num_buckets = 100
+            feature.value_dim = 2
+            if name == "tags":
+                feature.embedding_dim = 8
+        configs = [
+            feature_pb2.FeatureConfig(sequence_feature=seq),
+            feature_pb2.FeatureConfig(
+                id_feature=feature_pb2.IdFeature(
+                    feature_name="session",
+                    expression="item:session",
+                    num_buckets=2**63 - 1,
+                    value_dim=1,
+                )
+            ),
+        ]
+        parser = DataParser(create_features(configs, fg_mode=mode))
+        data = parser.parse(
+            {
+                "events__sid": pa.array([[[1, 2], [3]], [[4, 5]]]),
+                "events__tags": pa.array([[[6], [7, 8]], [[9]]]),
+                "session": pa.array([2**53 + 1, 2**53 + 2]),
+            }
+        )
+        batch = parser.to_batch(data).to(torch.device("cpu"))
+        suffix = "_user" if tile == "3" else ""
+        self.assertEqual(
+            batch.sparse_features[BASE_DATA_GROUP + suffix].keys(), ["events__tags"]
+        )
+        self.assertEqual(
+            batch.sequence_mulval_lengths[
+                BASE_DATA_GROUP + "_passthrough" + suffix
+            ].keys(),
+            ["events__sid"],
+        )
+        result = batch.to_dict(sparse_dtype=torch.int32)
+        self.assertEqual(result["events__tags.values"].dtype, torch.int32)
+        for name in ("session", "events__sid"):
+            key = name + ".values"
+            self.assertEqual(result[key].dtype, torch.int64)
+            torch.testing.assert_close(result[key], data[key])
+        self.assertEqual(result["events__sid.lengths"].tolist(), [2, 1])
+        self.assertEqual(result["events__sid.key_lengths"].tolist(), [2, 1, 2])
 
     def test_nofg(self):
         feature_cfgs = [
@@ -395,39 +454,45 @@ class DataParserTest(unittest.TestCase):
                 [[7, 27, 37], [8, 28, 38], [9, 29, 39]], dtype=torch.float32
             ),
         )
+        expected_weighted_feat = KeyedJaggedTensor.from_lengths_sync(
+            keys=["cat_a", "cat_a1", "tag_b", "tag_b1"],
+            values=torch.tensor([1, 2, 3, 1, 0, 3, 4, 5, 6, 4, 5, 0, 6]),
+            lengths=torch.tensor(
+                [1, 1, 1, 1, 1, 1, 2, 0, 1, 2, 1, 1], dtype=torch.int32
+            ),
+            weights=torch.tensor(
+                [
+                    2.0,
+                    1.0,
+                    3.5,
+                    2.0,
+                    1.0,
+                    3.5,
+                    2.3,
+                    2.4,
+                    2.5,
+                    2.3,
+                    2.4,
+                    1.0,
+                    2.5,
+                ],
+                dtype=torch.float32,
+            ),
+        )
         expected_sparse_feat = KeyedJaggedTensor.from_lengths_sync(
             keys=["click_seq__cat_a"],
-            values=torch.tensor([10, 11, 12, 13]),
-            lengths=torch.tensor([3, 1, 0], dtype=torch.int32),
+            values=expected_seq_cat_a_values,
+            lengths=expected_seq_cat_a_seq_lengths,
         )
         expected_seq_dense_feat = JaggedTensor(
             values=torch.tensor([[14], [15], [16], [17], [0]], dtype=torch.float32),
             lengths=torch.tensor([3, 1, 1], dtype=torch.int32),
         )
         batch = data_parser.to_batch(data)
-        weighted = batch.sparse_features["__BASE___weighted"]
-        self.assertEqual(weighted.keys(), ["cat_a", "cat_a1", "tag_b", "tag_b1"])
-        torch.testing.assert_close(
-            weighted.weights(),
-            torch.cat(
-                [
-                    expected_cat_a_weights,
-                    expected_cat_a1_weights,
-                    expected_tag_b_weights,
-                    expected_tag_b1_weights,
-                ]
-            ),
-        )
-        torch.testing.assert_close(
-            weighted.values(),
-            torch.cat(
-                [
-                    expected_cat_a_values,
-                    expected_cat_a1_values,
-                    expected_tag_b_values,
-                    expected_tag_b1_values,
-                ]
-            ),
+        self.assertTrue(
+            kjt_is_equal(
+                batch.sparse_features["__BASE___weighted"], expected_weighted_feat
+            )
         )
         self.assertNotIn("click_seq__cat_a.weights", batch.to_dict())
         torch.testing.assert_close(
@@ -723,6 +788,9 @@ class DataParserTest(unittest.TestCase):
             )
             weighted = batch.sparse_features["__BASE___weighted"]
             self.assertEqual(weighted.keys(), ["f_tag_b"])
+            torch.testing.assert_close(
+                weighted.lengths(), torch.tensor([2, 0, 1], dtype=torch.int32)
+            )
             idx = weighted.values().argsort()
             torch.testing.assert_close(weighted.values()[idx], torch.tensor([4, 5, 6]))
             torch.testing.assert_close(
@@ -908,6 +976,69 @@ class DataParserTest(unittest.TestCase):
             "u_m": pa.array(["1\x032\x033"] * 3),
             "i_s": pa.array(["7", "8", "9"]),
         }
+
+    @parameterized.expand(
+        [
+            param("tile", tile="2", force_no_tile=False),
+            param("no_tile", tile="2", force_no_tile=True),
+            param("tile_emb", tile="3", force_no_tile=False),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_weighted_sequence_input_tile(self, name, tile, force_no_tile):
+        os.environ["INPUT_TILE"] = tile
+        os.environ["INPUT_TILE_3_ONLINE"] = "1"
+        seq = feature_pb2.SequenceFeature(
+            sequence_name="seq", sequence_length=4, sequence_delim=";"
+        )
+        for key, dim in [("tags", 0), ("id", 1)]:
+            seq.features.add().id_feature.CopyFrom(
+                feature_pb2.IdFeature(
+                    feature_name=key,
+                    expression="item:" + key,
+                    num_buckets=100,
+                    embedding_dim=8,
+                    value_dim=dim,
+                    pooling="mean",
+                    weighted=True,
+                    use_weight=True,
+                )
+            )
+        features = create_features([feature_pb2.FeatureConfig(sequence_feature=seq)])
+        parser = DataParser(features + self._weighted_input_tile_features())
+        data = {
+            "batch_size": torch.tensor(3),
+            "seq__tags.values": torch.tensor([1, 2, 3]),
+            "seq__tags.weights": torch.tensor([1.0, 3.0, 2.0]),
+            "seq__tags.lengths": torch.tensor([3], dtype=torch.int32),
+            "seq__tags.key_lengths": torch.tensor([2, 0, 1], dtype=torch.int32),
+            "seq__id.values": torch.tensor([4, 5, 6]),
+            "seq__id.weights": torch.tensor([2.0, 0.0, -1.0]),
+            "seq__id.lengths": torch.tensor([3], dtype=torch.int32),
+            "u_w.values": torch.tensor([7]),
+            "u_w.weights": torch.tensor([2.0]),
+            "u_w.lengths": torch.tensor([1], dtype=torch.int32),
+            "u_m.values": torch.tensor([8]),
+            "u_m.lengths": torch.tensor([1], dtype=torch.int32),
+            "i_s.values": torch.tensor([9, 10, 11]),
+            "i_s.lengths": torch.ones(3, dtype=torch.int32),
+        }
+        batch = parser.to_batch(data, force_no_tile=force_no_tile)
+        repeat = 3 if tile == "2" and not force_no_tile else 1
+        suffix = "" if repeat == 3 else "_user"
+        weighted = batch.sparse_features["__BASE___weighted" + suffix]
+        self.assertEqual(weighted.keys(), ["u_w", "seq__tags", "seq__id"])
+        self.assertEqual(weighted.stride(), repeat)
+        torch.testing.assert_close(
+            weighted.weights(),
+            torch.tensor(
+                [1.0] * repeat + [0.25, 0.75, 1.0] * repeat + [1.0, 0.0, 1.0] * repeat
+            ),
+        )
+        steps = batch.sequence_mulval_lengths["__BASE__" + suffix]
+        self.assertEqual(steps.keys(), ["seq__tags"])
+        self.assertEqual(steps.lengths().tolist(), [3] * repeat)
+        self.assertEqual(steps.values().tolist(), [2, 0, 1] * repeat)
 
     def test_weighted_id_mean_pooling_input_tile(self):
         # INPUT_TILE=2: user weights are normalized on the untiled bag and only

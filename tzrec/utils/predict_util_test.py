@@ -1811,11 +1811,31 @@ def _predict_batch() -> Batch:
                 weights=torch.rand(n),
             )
         },
+        passthrough_features={
+            "deep": KeyedJaggedTensor(
+                keys=["session"],
+                values=torch.arange(5) + 2**53 + 1,
+                lengths=torch.ones(5, dtype=torch.int32),
+            )
+        },
         additional_infos={"info": torch.rand(5)},
     )
 
 
 class WrapBatchPredictModelTest(unittest.TestCase):
+    def test_passthrough_dense_inputs(self):
+        batch = _predict_batch()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        inputs = predict_util._prepare_dense_inputs(
+            {}, {}, {}, {}, {}, batch.passthrough_features, {}, None, device
+        )
+        torch.testing.assert_close(
+            inputs["session.values"], torch.arange(5, device=device) + 2**53 + 1
+        )
+        torch.testing.assert_close(
+            inputs["session.lengths"], torch.ones(5, dtype=torch.int64, device=device)
+        )
+
     def test_scripted_model(self):
         batch, device = _predict_batch(), torch.device("cpu")
         model = _reload(_Model())

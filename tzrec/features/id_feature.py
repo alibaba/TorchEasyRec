@@ -39,6 +39,16 @@ class IdFeature(BaseFeature):
             )
             self._use_weight = self._is_weighted and self.config.use_weight
 
+            if self.is_passthrough and (
+                self.config.HasField("zch")
+                or self.config.HasField("dynamicemb")
+                or self.config.use_weight
+            ):
+                raise ValueError(
+                    f"Passthrough feature {self.name} cannot use zch, dynamicemb "
+                    "or use_weight."
+                )
+
     @property
     def value_dim(self) -> int:
         """Fg value dimension of the feature."""
@@ -51,9 +61,18 @@ class IdFeature(BaseFeature):
             return 0
 
     @property
+    def has_embedding(self) -> bool:
+        """ID and token features may omit their embedding table."""
+        if isinstance(
+            self.config, (feature_pb2.IdFeature, feature_pb2.TokenizeFeature)
+        ):
+            return self.config.HasField("embedding_dim")
+        return super().has_embedding
+
+    @property
     def output_dim(self) -> int:
-        """Output dimension of the feature after embedding."""
-        return self.config.embedding_dim
+        """Output width of the embedding or the fixed-width IDs."""
+        return self.config.embedding_dim if self.has_embedding else self.value_dim
 
     @property
     def is_sparse(self) -> bool:

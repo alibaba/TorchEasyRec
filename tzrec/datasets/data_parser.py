@@ -177,6 +177,7 @@ class DataParser:
         self.dense_keys = defaultdict(list)
         self.dense_length_per_key = defaultdict(list)
         self.sparse_keys = defaultdict(list)
+        self._passthrough_groups: Dict[str, str] = {}
         self.sequence_mulval_sparse_keys = defaultdict(set)
         self.sequence_dense_keys = []
         self.has_weight_keys = defaultdict(set)
@@ -190,11 +191,16 @@ class DataParser:
                 continue
             if feature.is_sparse:
                 dg = feature.data_group
+                if feature.is_passthrough:
+                    dg += "_passthrough"
+                    self._passthrough_groups[dg] = feature.data_group
                 self.sparse_keys[dg].append(feature.name)
                 if feature.is_sequence:
                     sequence_keys.add(feature.name)
                 if feature.is_sequence and feature.value_dim != 1:
                     self.sequence_mulval_sparse_keys[dg].add(feature.name)
+                if feature.is_passthrough:
+                    continue
             elif feature.is_sequence:
                 self.sequence_dense_keys.append(feature.name)
             else:
@@ -207,8 +213,10 @@ class DataParser:
 
         self._sequence_keys = sequence_keys
         for dg, keys in self.sparse_keys.items():
-            if self.has_weight_keys[dg]:
-                keys.sort(key=sequence_keys.__contains__)
+            weighted = self.has_weight_keys[dg]
+            if weighted:
+                # Each KJT needs a non-sequence prefix for EBC input slicing.
+                keys.sort(key=lambda key: (key in weighted, key in sequence_keys))
 
         if self._fg_mode in [FgMode.FG_DAG, FgMode.FG_BUCKETIZE]:
             self._init_fg_hander()
@@ -608,17 +616,45 @@ class DataParser:
         if input_tile:
             tile_size = self._resolve_tile_size(input_data)
 
-        dense_features = (
-            self._to_dense_features_user1_itemb(input_data)
-            if input_tile
-            else self._to_dense_features(input_data)
-        )
-        sparse_features, sequence_mulval_lengths = self._to_sparse_features(
-            input_data,
-            split_user=input_tile_emb or (input_tile and force_no_tile),
-            tile_user=input_tile and not input_tile_emb and not force_no_tile,
-            tile_size=tile_size,
-        )
+        if input_tile_emb:
+            # For INPUT_TILE = 3 mode, batch_size of user features for sparse and dense
+            # are all equal to 1, we tile it after embedding lookup in EmbeddingGroup
+            dense_features = self._to_dense_features_user1_itemb(input_data)
+            sparse_features, sequence_mulval_lengths = (
+                self._to_sparse_features_user1_itemb(input_data)
+            )
+        elif input_tile:
+            # For INPUT_TILE = 2 mode,
+            # batch_size of user features for sparse are all equal to 1, we tile it
+            #   here to B and do not tile in EmbeddingGroup
+            # batch_size of item features for dense are all equal to 1, we tile it
+            #   in EmbeddingGroup
+            dense_features = self._to_dense_features_user1_itemb(input_data)
+            if force_no_tile:
+                # we prevent tile twice in PREDICT mode.
+                sparse_features, sequence_mulval_lengths = (
+                    self._to_sparse_features_user1_itemb(input_data)
+                )
+            else:
+                sparse_features, sequence_mulval_lengths = (
+                    self._to_sparse_features_user1tile_itemb(
+                        input_data, tile_size=tile_size
+                    )
+                )
+        else:
+            dense_features = self._to_dense_features(input_data)
+            sparse_features, sequence_mulval_lengths = self._to_sparse_features(
+                input_data
+            )
+
+        # Keep the second-order lengths separate from lookup inputs for FX pruning.
+        passthrough_features = {}
+        for group, dg in self._passthrough_groups.items():
+            for suffix in ("", "_user"):
+                if group + suffix in sparse_features:
+                    passthrough_features[dg + suffix] = sparse_features.pop(
+                        group + suffix
+                    )
 
         sequence_dense_features = {}
         for key in self.sequence_dense_keys:
@@ -672,6 +708,7 @@ class DataParser:
         batch = Batch(
             dense_features=dense_features,
             sparse_features=sparse_features,
+            passthrough_features=passthrough_features,
             sequence_mulval_lengths=sequence_mulval_lengths,
             sequence_dense_features=sequence_dense_features,
             labels=labels,
@@ -707,92 +744,115 @@ class DataParser:
             dense_features[dg] = dense_feature
         return dense_features
 
-    def _to_sparse_features(
-        self,
-        input_data: Dict[str, torch.Tensor],
-        split_user: bool = False,
-        tile_user: bool = False,
-        tile_size: int = -1,
-    ) -> Tuple[Dict[str, KeyedJaggedTensor], Dict[str, KeyedJaggedTensor]]:
-        """Pack IDs by weight and side, preserving per-step lengths separately.
+    def _sparse_weight(
+        self, input_data: Dict[str, torch.Tensor], dg: str, key: str
+    ) -> torch.Tensor:
+        """Normalize weighted means per step before any user-side tiling."""
+        weight = input_data[f"{key}.weights"]
+        if key not in self.mean_pooling_keys[dg]:
+            return weight
+        if key in self.sequence_mulval_sparse_keys[dg]:
+            lengths = input_data[f"{key}.key_lengths"]
+        elif key in self._sequence_keys:
+            lengths = torch.ones_like(weight, dtype=torch.int32)
+        else:
+            lengths = input_data[f"{key}.lengths"]
+        return _normalize_weight(weight, lengths)
 
-        All ID KJTs have request stride. The second-order KJT has one entry
-        per multi-value step, regardless of whether that step carries weights.
-        INPUT_TILE=2 repeats user inputs before lookup; INPUT_TILE=3 keeps
-        their single row in a separate KJT.
+    def _pack_sparse_features(
+        self,
+        dg: str,
+        keys: List[str],
+        values: List[torch.Tensor],
+        lengths: List[torch.Tensor],
+        weights: List[torch.Tensor],
+        suffix: str = "",
+    ) -> Dict[str, KeyedJaggedTensor]:
+        """Pack the weighted suffix separately without padding plain IDs with ones."""
+        result = {}
+        split = len(keys) - len(weights)
+        if split:
+            result[dg + suffix] = KeyedJaggedTensor(
+                keys=keys[:split],
+                values=torch.cat(values[:split]),
+                lengths=torch.cat(lengths[:split]),
+                stride=lengths[0].size(0),
+                length_per_key=[x.numel() for x in values[:split]],
+            )
+        if weights:
+            result[dg + "_weighted" + suffix] = KeyedJaggedTensor(
+                keys=keys[split:],
+                values=torch.cat(values[split:]),
+                lengths=torch.cat(lengths[split:]),
+                weights=torch.cat(weights),
+                stride=lengths[split].size(0),
+                length_per_key=[x.numel() for x in values[split:]],
+            )
+        return result
+
+    def _to_sparse_features(
+        self, input_data: Dict[str, torch.Tensor]
+    ) -> Tuple[Dict[str, KeyedJaggedTensor], Dict[str, KeyedJaggedTensor]]:
+        """Convert to batch sparse features.
+
+        Args:
+            input_data (dict): input tensor dict.
+
+        Returns:
+            sparse_features: a dict of KeyedJaggedTensor .
+            sequence_mulval_lengths: a dict of KeyedJaggedTensor,
+                kjt.values is key_lengths, kjt.lengths is seq_lengths.
         """
         sparse_features = {}
         sequence_mulval_lengths = {}
-        for dg, all_keys in self.sparse_keys.items():
-            for side in ["_user", ""] if split_user else [""]:
-                mulval_keys = []
-                seq_lengths = []
-                key_lengths = []
-                weighted = self.has_weight_keys[dg]
-                for use_weight in [False, True] if weighted else [False]:
-                    keys = []
-                    values = []
-                    lengths = []
-                    weights = []
-                    for key in all_keys:
-                        if split_user and (key in self.user_feats) != (side == "_user"):
-                            continue
-                        if (key in weighted) != use_weight:
-                            continue
-                        value = input_data[f"{key}.values"]
-                        length = input_data[f"{key}.lengths"]
-                        tile = tile_user and key in self.user_feats
-                        if key in self._hard_search_input_tile_features:
-                            sequence = self._hard_search_input_tile_features[key]
-                            length = _pad_hard_search_input_tile_lengths(
-                                length, input_data[f"{sequence}__inverse_indices"]
-                            )
-                        if key in self.sequence_mulval_sparse_keys[dg]:
-                            step_length = input_data[f"{key}.key_lengths"]
-                            mulval_keys.append(key)
-                            seq_lengths.append(
-                                length.tile(tile_size) if tile else length
-                            )
-                            key_lengths.append(
-                                step_length.tile(tile_size) if tile else step_length
-                            )
-                            offsets = torch.nn.functional.pad(length.cumsum(0), (1, 0))
-                            length = torch.segment_reduce(
-                                step_length.float(), "sum", offsets=offsets
-                            ).to(length.dtype)
-                        keys.append(key)
-                        values.append(value.tile(tile_size) if tile else value)
-                        lengths.append(length.tile(tile_size) if tile else length)
-                        if use_weight:
-                            weight = input_data[f"{key}.weights"]
-                            if key in self.mean_pooling_keys[dg]:
-                                if key in self.sequence_mulval_sparse_keys[dg]:
-                                    bag_lengths = input_data[f"{key}.key_lengths"]
-                                elif key in self._sequence_keys:
-                                    bag_lengths = torch.ones_like(
-                                        value, dtype=torch.int32
-                                    )
-                                else:
-                                    bag_lengths = input_data[f"{key}.lengths"]
-                                weight = _normalize_weight(weight, bag_lengths)
-                            weights.append(weight.tile(tile_size) if tile else weight)
-                    if keys:
-                        name = dg + ("_weighted" if use_weight else "") + side
-                        sparse_features[name] = KeyedJaggedTensor(
-                            keys=keys,
-                            values=torch.cat(values),
-                            lengths=torch.cat(lengths),
-                            weights=torch.cat(weights) if use_weight else None,
-                            stride=lengths[0].size(0),
-                            length_per_key=[x.numel() for x in values],
-                        )
-                if mulval_keys:
-                    sequence_mulval_lengths[dg + side] = KeyedJaggedTensor(
-                        keys=mulval_keys,
-                        values=torch.cat(key_lengths),
-                        lengths=torch.cat(seq_lengths),
-                        length_per_key=[x.numel() for x in key_lengths],
+        for dg, keys in self.sparse_keys.items():
+            values = []
+            lengths = []
+            weights = []
+            mulval_keys = []
+            mulval_seq_lengths = []
+            mulval_key_lengths = []
+
+            dg_has_weight_keys = self.has_weight_keys[dg]
+            dg_sequence_mulval_sparse_keys = self.sequence_mulval_sparse_keys[dg]
+            for key in keys:
+                values.append(input_data[f"{key}.values"])
+                length = input_data[f"{key}.lengths"]
+                if key in self._hard_search_input_tile_features:
+                    sequence = self._hard_search_input_tile_features[key]
+                    length = _pad_hard_search_input_tile_lengths(
+                        length, input_data[f"{sequence}__inverse_indices"]
                     )
+                if key in dg_sequence_mulval_sparse_keys:
+                    # for multi-value sequence we flatten the sequence first
+                    seq_length = length
+                    key_length = input_data[f"{key}.key_lengths"]
+                    # TODO: remove to_float when segment_reduce support int values
+                    length = torch.segment_reduce(
+                        key_length.float(),
+                        "sum",
+                        offsets=torch.nn.functional.pad(seq_length.cumsum(0), (1, 0)),
+                    ).to(length.dtype)
+                    mulval_keys.append(key)
+                    mulval_seq_lengths.append(seq_length)
+                    mulval_key_lengths.append(key_length)
+                lengths.append(length)
+                if key in dg_has_weight_keys:
+                    weight = self._sparse_weight(input_data, dg, key)
+                    weights.append(weight)
+
+            sparse_features.update(
+                self._pack_sparse_features(dg, keys, values, lengths, weights)
+            )
+            if len(mulval_keys) > 0:
+                sequence_mulval_length = KeyedJaggedTensor(
+                    keys=mulval_keys,
+                    values=torch.cat(mulval_key_lengths, dim=-1),
+                    lengths=torch.cat(mulval_seq_lengths, dim=-1),
+                    stride=mulval_seq_lengths[0].size(0),
+                    length_per_key=[x.numel() for x in mulval_key_lengths],
+                )
+                sequence_mulval_lengths[dg] = sequence_mulval_length
         return sparse_features, sequence_mulval_lengths
 
     def _to_dense_features_user1_itemb(
@@ -849,6 +909,209 @@ class DataParser:
                 )
                 dense_features[dg] = dense_feature_item
         return dense_features
+
+    def _to_sparse_features_user1tile_itemb(
+        self,
+        input_data: Dict[str, torch.Tensor],
+        tile_size: int,
+    ) -> Tuple[Dict[str, KeyedJaggedTensor], Dict[str, KeyedJaggedTensor]]:
+        """Convert batch sparse features user_bs = 1 then tile and item_bs = B.
+
+        User feature and item feature use one KeyedJaggedTensor.
+        In input data, batch_size of **user** features = **1**, we **tile** it with
+        batch_size and combine it with item features into one KeyedJaggedTensor.
+
+        Args:
+            input_data (dict): input tensor dict.
+            tile_size (int): pre-resolved tile factor.
+
+        Returns:
+            sparse_features: a dict of KeyedJaggedTensor .
+            sequence_mulval_lengths: a dict of KeyedJaggedTensor,
+                kjt.values is key_lengths, kjt.lengths is seq_lengths.
+        """
+        sparse_features = {}
+        sequence_mulval_lengths = {}
+
+        for dg, keys in self.sparse_keys.items():
+            values = []
+            lengths = []
+            weights = []
+            mulval_keys = []
+            mulval_seq_lengths = []
+            mulval_key_lengths = []
+
+            dg_has_weight_keys = self.has_weight_keys[dg]
+            dg_sequence_mulval_sparse_keys = self.sequence_mulval_sparse_keys[dg]
+
+            for key in keys:
+                value = input_data[f"{key}.values"]
+                length = input_data[f"{key}.lengths"]
+                if key in self._hard_search_input_tile_features:
+                    sequence = self._hard_search_input_tile_features[key]
+                    length = _pad_hard_search_input_tile_lengths(
+                        length, input_data[f"{sequence}__inverse_indices"]
+                    )
+                if key in dg_sequence_mulval_sparse_keys:
+                    seq_length = length
+                    key_length = input_data[f"{key}.key_lengths"]
+                    # TODO: remove to_float when segment_reduce support int values
+                    length = torch.segment_reduce(
+                        key_length.float(),
+                        "sum",
+                        offsets=torch.nn.functional.pad(seq_length.cumsum(0), (1, 0)),
+                    ).to(length.dtype)
+                    if key in self.user_feats:
+                        seq_length = seq_length.tile(tile_size)
+                        key_length = key_length.tile(tile_size)
+                    mulval_keys.append(key)
+                    mulval_seq_lengths.append(seq_length)
+                    mulval_key_lengths.append(key_length)
+                if key in self.user_feats:
+                    value = value.tile(tile_size)
+                    length = length.tile(tile_size)
+
+                values.append(value)
+                lengths.append(length)
+
+                if key in dg_has_weight_keys:
+                    weight = self._sparse_weight(input_data, dg, key)
+                    if key in self.user_feats:
+                        weight = weight.tile(tile_size)
+                    weights.append(weight)
+
+            sparse_features.update(
+                self._pack_sparse_features(dg, keys, values, lengths, weights)
+            )
+            if len(mulval_keys) > 0:
+                sequence_mulval_length = KeyedJaggedTensor(
+                    keys=mulval_keys,
+                    values=torch.cat(mulval_key_lengths, dim=-1),
+                    lengths=torch.cat(mulval_seq_lengths, dim=-1),
+                    stride=mulval_seq_lengths[0].size(0),
+                    length_per_key=[x.numel() for x in mulval_key_lengths],
+                )
+                sequence_mulval_lengths[dg] = sequence_mulval_length
+        return sparse_features, sequence_mulval_lengths
+
+    def _to_sparse_features_user1_itemb(
+        self, input_data: Dict[str, torch.Tensor]
+    ) -> Tuple[Dict[str, KeyedJaggedTensor], Dict[str, KeyedJaggedTensor]]:
+        """Convert to batch sparse features user_bs = 1 and item_bs = B.
+
+        User feature and item feature use separate KeyedJaggedTensor.  because
+            user and item with different batch_size.
+        User feature use batch_size = 1 with suffix _user.
+        Item feature use batch_size = actual batch size with suffix _item.
+
+        Args:
+            input_data (dict): input tensor dict.
+
+        Returns:
+            sparse_features: a dict of KeyedJaggedTensor .
+            sequence_mulval_lengths: a dict of KeyedJaggedTensor,
+                kjt.values is key_lengths, kjt.lengths is seq_lengths.
+        """
+        sparse_features = {}
+        sequence_mulval_lengths = {}
+
+        for dg, keys in self.sparse_keys.items():
+            values_item = []
+            lengths_item = []
+            weights_item = []
+            keys_item = []
+            mulval_keys_item = []
+            mulval_seq_lengths_item = []
+            mulval_key_lengths_item = []
+
+            values_user = []
+            lengths_user = []
+            weights_user = []
+            keys_user = []
+            mulval_keys_user = []
+            mulval_seq_lengths_user = []
+            mulval_key_lengths_user = []
+
+            dg_has_weight_keys = self.has_weight_keys[dg]
+            dg_sequence_mulval_sparse_keys = self.sequence_mulval_sparse_keys[dg]
+            for key in keys:
+                value = input_data[f"{key}.values"]
+                length = input_data[f"{key}.lengths"]
+                if key in self._hard_search_input_tile_features:
+                    sequence = self._hard_search_input_tile_features[key]
+                    length = _pad_hard_search_input_tile_lengths(
+                        length, input_data[f"{sequence}__inverse_indices"]
+                    )
+                if key in dg_sequence_mulval_sparse_keys:
+                    # for multi-value sequence we flatten the sequence first
+                    seq_length = length
+                    key_length = input_data[f"{key}.key_lengths"]
+                    # TODO: remove to_float when segment_reduce support int values
+                    length = torch.segment_reduce(
+                        key_length.float(),
+                        "sum",
+                        offsets=torch.nn.functional.pad(seq_length.cumsum(0), (1, 0)),
+                    ).to(length.dtype)
+                if key in self.user_feats:
+                    values_user.append(value)
+                    lengths_user.append(length)
+                    keys_user.append(key)
+                    if key in dg_sequence_mulval_sparse_keys:
+                        mulval_keys_user.append(key)
+                        # pyre-ignore [61]
+                        mulval_seq_lengths_user.append(seq_length)
+                        # pyre-ignore [61]
+                        mulval_key_lengths_user.append(key_length)
+                else:
+                    values_item.append(value)
+                    lengths_item.append(length)
+                    keys_item.append(key)
+                    if key in dg_sequence_mulval_sparse_keys:
+                        mulval_keys_item.append(key)
+                        # pyre-ignore [61]
+                        mulval_seq_lengths_item.append(seq_length)
+                        # pyre-ignore [61]
+                        mulval_key_lengths_item.append(key_length)
+
+                if key in dg_has_weight_keys:
+                    weight = self._sparse_weight(input_data, dg, key)
+                    if key in self.user_feats:
+                        weights_user.append(weight)
+                    else:
+                        weights_item.append(weight)
+
+            if len(keys_user) > 0:
+                sparse_features.update(
+                    self._pack_sparse_features(
+                        dg, keys_user, values_user, lengths_user, weights_user, "_user"
+                    )
+                )
+            if len(keys_item) > 0:
+                sparse_features.update(
+                    self._pack_sparse_features(
+                        dg, keys_item, values_item, lengths_item, weights_item
+                    )
+                )
+            if len(mulval_keys_user) > 0:
+                sequence_mulval_length_user = KeyedJaggedTensor(
+                    keys=mulval_keys_user,
+                    values=torch.cat(mulval_key_lengths_user, dim=-1),
+                    lengths=torch.cat(mulval_seq_lengths_user, dim=-1),
+                    stride=mulval_seq_lengths_user[0].size(0),
+                    length_per_key=[x.numel() for x in mulval_key_lengths_user],
+                )
+                sequence_mulval_lengths[dg + "_user"] = sequence_mulval_length_user
+            if len(mulval_keys_item) > 0:
+                sequence_mulval_length_item = KeyedJaggedTensor(
+                    keys=mulval_keys_item,
+                    values=torch.cat(mulval_key_lengths_item, dim=-1),
+                    lengths=torch.cat(mulval_seq_lengths_item, dim=-1),
+                    stride=mulval_seq_lengths_item[0].size(0),
+                    length_per_key=[x.numel() for x in mulval_key_lengths_item],
+                )
+                sequence_mulval_lengths[dg] = sequence_mulval_length_item
+
+        return sparse_features, sequence_mulval_lengths
 
     def dump_parsed_inputs(self, input_data: Dict[str, torch.Tensor]) -> pa.Array:
         """Dump parsed inputs for debug."""

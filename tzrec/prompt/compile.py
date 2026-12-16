@@ -104,17 +104,6 @@ def _slot_width(
     return Width(WidthKind.BOUNDED, max(caps) * per_item)
 
 
-def _fills_inline(member: BaseFeature) -> bool:
-    """Whether one sequence member carries LM-ready ids rather than an embedding.
-
-    An id or tokenize feature says so by omitting ``embedding_dim``; a raw
-    sequence feature by having no dense embedding.
-    """
-    if isinstance(member.config, (feature_pb2.IdFeature, feature_pb2.TokenizeFeature)):
-        return not member.config.HasField("embedding_dim")
-    return not member.has_embedding
-
-
 def _derive_slot_layout(
     name: str, members: Sequence[BaseFeature]
 ) -> Tuple["FeatureGroupType.ValueType", FillMode]:
@@ -132,7 +121,7 @@ def _derive_slot_layout(
     )
     fill_mode = (
         FillMode.INLINE
-        if is_sequence and len(members) == 1 and _fills_inline(members[0])
+        if is_sequence and len(members) == 1 and not members[0].has_embedding
         else FillMode.PROJECTED
     )
     return group_type, fill_mode
