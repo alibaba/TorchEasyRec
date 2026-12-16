@@ -238,7 +238,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._sampler = None
         self._sampler_inited = False
 
-        self._reader = None
+        self._data_reader: Optional["BaseReader"] = None
         self._sample_shuffle: Optional[SampleShuffleHandle] = None
 
     def _plan_preprocessor(self) -> None:
@@ -259,14 +259,19 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             )
         self._selected_input_names = self._source_names
 
-    def _bind_preprocessor(self) -> None:
-        """Check the reader projection before starting workers or sampling."""
-        if self._runner is not None or not self._data_config.HasField(
-            "sample_preprocessor"
-        ):
+    @property
+    def _reader(self) -> Optional["BaseReader"]:
+        """Return the reader created by the dataset subclass."""
+        return self._data_reader
+
+    @_reader.setter
+    def _reader(self, reader: "BaseReader") -> None:
+        """Bind the preprocessor when the subclass supplies its reader schema."""
+        self._data_reader = reader
+        if not self._data_config.HasField("sample_preprocessor"):
             return
         config = self._data_config.sample_preprocessor
-        names = self._reader.schema.names
+        names = reader.schema.names
         managed = set(names)
         conflicts = set(config.output_columns) & (
             managed | {self._data_config.sample_cost_field}
@@ -384,7 +389,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._reader.load_state_dict(state)
 
     def __iter__(self) -> Iterator[Batch]:
-        self._bind_preprocessor()
         if self._sampler is not None and not self._sampler_inited:
             self._sampler.init()
             self._sampler_inited = True
@@ -999,7 +1003,6 @@ def create_dataloader(
         debug_level=debug_level,
         compiled_prompt=compiled_prompt,
     )
-    dataset._bind_preprocessor()
     if checkpoint_state:
         dataset.load_state_dict(dict(checkpoint_state))
 

@@ -147,6 +147,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
         dataset = ParquetDataset(
             *self.dataset_args, reserved_columns=reserved, mode=Mode.PREDICT
         )
+        self.assertIsNone(dataset._runner._plugin)
         batch = next(iter(dataset))
         self.assertCountEqual(dataset._runner._plugin.inputs, inputs or ["value", "id"])
         self.assertFalse(batch.labels or batch.sample_weights)
@@ -170,8 +171,8 @@ class DatasetPreprocessorTest(unittest.TestCase):
             mode=Mode.PREDICT,
             reserved_columns=["ALL_COLUMNS"],
         )
-        dataset._bind_preprocessor()
         fields = [pa.field("value", pa.int64()), pa.field("id", pa.string())]
+        self.assertIsNotNone(dataset._runner)
         self.assertEqual(dataset.input_fields, fields)
 
     @parameterized.expand(
@@ -187,7 +188,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
     def test_invalid_columns(self, field, name):
         getattr(self.plugin, field).append(name)
         with self.assertRaisesRegex(ValueError, name):
-            create_dataloader(*self.dataset_args)
+            ParquetDataset(*self.dataset_args)
 
     def test_lazy_reuse_and_passthrough(self):
         runner = PreprocessorRunner(self.plugin, Mode.TRAIN, ["value"])
@@ -269,7 +270,6 @@ class DatasetPreprocessorTest(unittest.TestCase):
         sampler.attr_fields.append("value")
         sampler.layer_num_sample.extend([0, 1, 1])
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
-        dataset._bind_preprocessor()
         dataset.launch_sampler_cluster(
             cluster={"server": "localhost", "client_count": 1}
         )
