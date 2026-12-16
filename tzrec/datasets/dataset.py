@@ -24,6 +24,7 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from tzrec.acc import utils as acc_utils
 from tzrec.constant import Mode
 from tzrec.datasets.data_parser import DataParser
+from tzrec.datasets.sample_preprocessor import PreprocessorRunner
 from tzrec.datasets.sample_shuffle import (
     ReadPlan,
     SampleShuffleHandle,
@@ -44,6 +45,7 @@ from tzrec.datasets.utils import (
     calc_slice_intervals,
     combine_negs_to_candidate_sequence,
     expand_tdm_sample,
+    get_input_fields_proto,
     remove_nullable,
 )
 from tzrec.features.feature import BaseFeature
@@ -64,6 +66,19 @@ _WRITER_CLASS_MAP = {}
 _dataset_meta_cls = get_register_class_meta(_DATASET_CLASS_MAP)
 _reader_meta_cls = get_register_class_meta(_READER_CLASS_MAP)
 _writer_meta_cls = get_register_class_meta(_WRITER_CLASS_MAP)
+
+_INTERNAL_FIELDS = {
+    CKPT_SOURCE_ID,
+    CKPT_ROW_IDX,
+    DATA_TIMESTAMP,
+    C_SAMPLE_MASK,
+    C_NEG_SAMPLE_MASK,
+    HARD_NEG_INDICES,
+    CAND_POS_LENGTHS,
+    "__features__",
+    "ALL_COLUMNS",
+    "ALL_EFFECTIVE_COLUMNS",
+}
 
 AVAILABLE_PA_TYPES = {
     pa.int64(),
@@ -189,12 +204,10 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             ):
                 self._selected_input_names.add(sampler_config.user_id_field)
                 self._sampler_user_id_field = sampler_config.user_id_field
-        # if set selected_input_names to None,
-        # all columns will be reserved.
-        if (
-            len(self._reserved_columns) > 0
-            and self._reserved_columns[0] == "ALL_COLUMNS"
-        ):
+        self._runner: Optional[PreprocessorRunner] = None
+        if data_config.HasField("sample_preprocessor"):
+            self._plan_preprocessor()
+        if self._reserved_columns[:1] == ["ALL_COLUMNS"]:
             self._selected_input_names = None
 
         # Sequence state when item_id_field is a grouped sequence sub-feature.
@@ -241,6 +254,48 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._reader = None
         self._sample_shuffle: Optional[SampleShuffleHandle] = None
 
+    def _plan_preprocessor(self) -> None:
+        """Resolve physical columns without letting plugin visibility drive I/O."""
+        config = self._data_config.sample_preprocessor
+        for key in ("input_columns", "output_columns"):
+            names = getattr(config, key)
+            if len(set(names)) != len(names) or any(not name.strip() for name in names):
+                raise ValueError(f"Duplicate or blank {key}: {list(names)}")
+        outputs = set(config.output_columns)
+        sources = {f.input_name for f in get_input_fields_proto(self._data_config)}
+        self._effective_names = self._selected_input_names - {"ALL_COLUMNS"}
+        self._source_names = (self._effective_names - outputs) | sources
+        if not self._source_names and self._reserved_columns[:1] != ["ALL_COLUMNS"]:
+            raise ValueError(
+                "No source columns selected. Declare plugin-only sources in "
+                f"data_config.input_fields. Inputs: {list(config.input_columns)}"
+            )
+        self._selected_input_names = self._source_names
+
+    def _bind_preprocessor(self) -> None:
+        """Check the reader projection before starting workers or sampling."""
+        if self._runner is not None or not self._data_config.HasField(
+            "sample_preprocessor"
+        ):
+            return
+        config = self._data_config.sample_preprocessor
+        names = self._reader.schema.names
+        managed = set(names) - _INTERNAL_FIELDS
+        conflicts = set(config.output_columns) & (
+            managed | _INTERNAL_FIELDS | {self._data_config.sample_cost_field}
+        )
+        if conflicts:
+            raise ValueError(f"Conflicting output_columns: {sorted(conflicts)}")
+        if self._selected_input_names is not None:
+            managed &= self._selected_input_names
+        missing = (self._source_names | set(config.input_columns)) - managed
+        if missing or not managed:
+            raise ValueError(
+                f"{self._mode.name}: missing TZRec input columns {sorted(missing)}"
+            )
+        visible = list(config.input_columns) or [n for n in names if n in managed]
+        self._runner = PreprocessorRunner(config, self._mode, visible)
+
     def launch_sampler_cluster(
         self,
         num_client_per_rank: int = 1,
@@ -259,6 +314,20 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 sampler_config.attr_fields[:] = [
                     self._sampler_seq_prefix + a for a in sampler_config.attr_fields
                 ]
+
+            if self._data_config.HasField("sample_preprocessor"):
+                attrs = set(sampler_config.attr_fields)
+                if sampler_type == "tdm_sampler":
+                    # TDMSampler inserts the item ID even when attr_fields omits it.
+                    attrs.add(sampler_config.item_id_field)
+                unknown = attrs.intersection(
+                    self._data_config.sample_preprocessor.output_columns
+                )
+                if unknown:
+                    raise ValueError(
+                        f"Sampler attributes require types before preprocessing: "
+                        f"{sorted(unknown)}"
+                    )
 
             # Strip the per-row positive-grouping outer list on attr_fields
             # columns so the sampler emits scalar negs.
@@ -345,6 +414,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._reader.load_state_dict(state)
 
     def __iter__(self) -> Iterator[Batch]:
+        self._bind_preprocessor()
         if self._sampler is not None and not self._sampler_inited:
             self._sampler.init()
             self._sampler_inited = True
@@ -359,6 +429,18 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             yield self._build_batch(input_data)
         # pass complete: clear the resume state so later epochs do full passes
         self._reader.load_state_dict(None)
+
+    def _reserve_columns(
+        self, source: Dict[str, pa.Array], data: Dict[str, pa.Array]
+    ) -> Dict[str, pa.Array]:
+        """Select raw, effective or explicitly requested prediction columns."""
+        if self._reserved_columns[:1] == ["ALL_COLUMNS"]:
+            return source
+        if self._reserved_columns[:1] == ["ALL_EFFECTIVE_COLUMNS"]:
+            if self._runner is None:
+                return data
+            return {k: v for k, v in data.items() if k in self._effective_names}
+        return {k: data[k] for k in self._reserved_columns}
 
     def _build_batch(self, input_data: Dict[str, pa.Array]) -> Batch:
         """Process input data and build batch.
@@ -396,6 +478,17 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             if max_ts is not None:
                 data_timestamp = max_ts
 
+        source_data = input_data
+        if self._runner is not None:
+            try:
+                input_data = self._runner.apply(input_data)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Preprocessor {self._runner.class_path} failed in "
+                    f"{self._mode.name}, rank={self._rank}, "
+                    f"worker={self.get_worker_info()[0]}: {exc}"
+                ) from exc
+
         use_sample_mask = self._mode == Mode.TRAIN and (
             self._data_config.negative_sample_mask_prob > 0
             or self._data_config.sample_mask_prob > 0
@@ -415,15 +508,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         output_data = self._data_parser.parse(input_data)
         if self._mode == Mode.PREDICT:
             batch = self._data_parser.to_batch(output_data, force_no_tile=True)
-            reserved_data = {}
-            if len(self._reserved_columns) > 0 and self._reserved_columns[0] in (
-                "ALL_COLUMNS",
-                "ALL_EFFECTIVE_COLUMNS",
-            ):
-                reserved_data = input_data
-            else:
-                for k in self._reserved_columns:
-                    reserved_data[k] = input_data[k]
+            reserved_data = self._reserve_columns(source_data, input_data)
             if self._debug_level > 0:
                 reserved_data["__features__"] = self._data_parser.dump_parsed_inputs(
                     output_data
@@ -939,6 +1024,7 @@ def create_dataloader(
         debug_level=debug_level,
         compiled_prompt=compiled_prompt,
     )
+    dataset._bind_preprocessor()
     if checkpoint_state:
         dataset.load_state_dict(dict(checkpoint_state))
 

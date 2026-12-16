@@ -83,25 +83,14 @@ class OdpsDatasetV1(BaseDataset):
         self._reader = OdpsReaderV1(
             input_path,
             self._batch_size,
-            list(self._selected_input_names),
+            list(self._selected_input_names) if self._selected_input_names else None,
             self._data_config.drop_remainder,
             shuffle=self._data_config.shuffle and self._mode == Mode.TRAIN,
         )
 
     def _init_input_fields(self) -> None:
         """Init input fields info."""
-        self._input_fields = []
-        typedict = {
-            "bigint": pa.int64(),
-            "double": pa.float64(),
-            "boolean": pa.int64(),
-            "string": pa.string(),
-            "datetime": pa.int64(),
-        }
-        for s in self._reader.schema:
-            self._input_fields.append(
-                pa.field(name=s["colname"], type=typedict[s["typestr"]])
-            )
+        self._input_fields = list(self._reader.schema)
         # prevent graph-learn parse odps config hang
         os.environ["END_POINT"] = os.environ["ODPS_ENDPOINT"]
 
@@ -144,7 +133,7 @@ class OdpsReaderV1(BaseReader):
         fields = []
         for field in reader.get_schema():
             if not selected_cols or field["colname"] in selected_cols:
-                fields.append(field)
+                fields.append(pa.field(field["colname"], TYPE2PA[field["typestr"]]))
                 self._ordered_cols.append(field["colname"])
         self._schema = pa.schema(fields)
         reader.close()

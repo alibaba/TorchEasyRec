@@ -16,18 +16,25 @@ import tempfile
 import unittest
 from collections import OrderedDict
 from typing import Any, Dict, Iterator, List, Optional
+from unittest import mock
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 from graphlearn.python.nn.pytorch.data import utils
 from parameterized import param, parameterized
+from pyarrow import parquet
 from torch.utils.data import DataLoader
 
 from tzrec.constant import Mode
 from tzrec.datasets.dataset import BaseDataset, BaseReader, create_dataloader
+from tzrec.datasets.parquet_dataset import ParquetDataset
+from tzrec.datasets.sample_preprocessor import BaseSamplePreprocessor
 from tzrec.datasets.utils import (
     BASE_DATA_GROUP,
     CAND_POS_LENGTHS,
+    CKPT_ROW_IDX,
+    CKPT_SOURCE_ID,
     DATA_TIMESTAMP,
     HARD_NEG_INDICES,
     NEG_DATA_GROUP,
@@ -35,12 +42,185 @@ from tzrec.datasets.utils import (
 from tzrec.features.feature import BaseFeature, create_features
 from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
+from tzrec.tests.utils import stop_sample
 from tzrec.utils.test_util import (
     ci_resources,
     create_genrec_test_prompt,
     make_test_dir,
     parameterized_name_func,
 )
+
+
+class _DeriveColumns(BaseSamplePreprocessor):
+    def transform(self, columns):
+        if set(columns) != set(self.params["visible"]):
+            raise ValueError(f"Unexpected columns {list(columns)}")
+        source = columns["value"]
+        added = {"doubled": pc.multiply(source, 2.0)}
+        if self.mode != Mode.PREDICT:
+            added["label"] = pc.cast(pc.greater(source, 1), pa.int64())
+            added["weight"] = pc.cast(source, pa.float32())
+        return added
+
+
+class DatasetPreprocessorTest(unittest.TestCase):
+    def setUp(self):
+        directory = make_test_dir()
+        self.path = os.path.join(directory, "*.parquet")
+        for i in range(2):
+            values = [2 * i + 1, 2 * i + 2]
+            table = pa.table({"value": values, "id": values, "unused": values})
+            parquet.write_table(table, os.path.join(directory, f"{i}.parquet"))
+        self.config = data_pb2.DataConfig(
+            dataset_type=data_pb2.ParquetDataset,
+            batch_size=2,
+            num_workers=0,
+            fg_mode=data_pb2.FG_NONE,
+            label_fields=["label"],
+            sample_weight_fields=["weight"],
+        )
+        self.config.input_fields.add(input_name="value", input_type=data_pb2.INT64)
+        self.plugin = self.config.sample_preprocessor
+        self.plugin.class_path = f"{__name__}._DeriveColumns"
+        self.plugin.input_columns.append("value")
+        self.plugin.output_columns.extend(["doubled", "label", "weight"])
+        self.plugin.params.update({"visible": ["value"]})
+        self.features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    raw_feature=feature_pb2.RawFeature(feature_name="doubled")
+                )
+            ]
+        )
+
+    def _dataset(self, mode=Mode.TRAIN, reserved=None):
+        return ParquetDataset(
+            self.config, self.features, self.path, mode=mode, reserved_columns=reserved
+        )
+
+    @parameterized.expand(
+        [(Mode.TRAIN, 0), (Mode.EVAL, 2)], name_func=parameterized_name_func
+    )
+    def test_generated_supervision(self, mode, workers):
+        self.config.num_workers = workers
+        loader = create_dataloader(self.config, self.features, self.path, mode=mode)
+        self.assertEqual(loader.dataset._selected_input_names, {"value"})
+        seen = []
+        for batch in loader.get_iterator():
+            x = batch.to_dict()["doubled.values"].reshape(-1).tolist()
+            weights = batch.sample_weights["weight"].tolist()
+            self.assertEqual(x, [2 * v for v in weights])
+            self.assertEqual(
+                batch.labels["label"].tolist(), [int(v > 1) for v in weights]
+            )
+            seen.extend(weights)
+        self.assertEqual(sorted(seen), [1, 2, 3, 4])
+
+    def test_sample_shuffle(self):
+        self.config.shuffle = True
+        self.config.shuffle_mode = "SAMPLE_WINDOW"
+        self.config.shuffle_buffer_size = 2
+        loader = create_dataloader(self.config, self.features, self.path)
+        iterator = loader.get_iterator()
+        seen = []
+        try:
+            for batch in iterator:
+                values = batch.to_dict()["doubled.values"].reshape(-1).tolist()
+                self.assertEqual(
+                    values, [2 * v for v in batch.sample_weights["weight"].tolist()]
+                )
+                seen.extend(values)
+        finally:
+            stop_sample(loader, iterator)
+        self.assertEqual(sorted(seen), [2, 4, 6, 8])
+
+    @parameterized.expand(
+        [
+            (["id", "doubled"], ["id", "doubled"], ["value"]),
+            (["ALL_COLUMNS"], ["value", "id", "unused"], ["value"]),
+            (["ALL_EFFECTIVE_COLUMNS", "id"], ["doubled", "id"], ["value", "id"]),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_predict(self, reserved, expected, visible):
+        self.plugin.output_columns[:] = ["doubled"]
+        if len(visible) > 1:
+            self.plugin.ClearField("input_columns")
+            self.plugin.params.update({"visible": visible})
+        batch = next(iter(self._dataset(Mode.PREDICT, reserved)))
+        self.assertFalse(batch.labels)
+        self.assertFalse(batch.sample_weights)
+        result = batch.reserves.get().to_pydict()
+        self.assertCountEqual(result.keys(), expected)
+        self.assertEqual(
+            batch.to_dict()["doubled.values"].reshape(-1).tolist(),
+            [2 * v for v in result["id"]],
+        )
+
+    def test_before_sampling_and_after_metadata(self):
+        dataset = self._dataset()
+        dataset._bind_preprocessor()
+        dataset._sampler = mock.Mock()
+        dataset._sampler.get.return_value = {}
+        batch = dataset._build_batch(
+            {
+                "value": pa.array([1, 2]),
+                CKPT_SOURCE_ID: pa.array(["src", "src"]),
+                CKPT_ROW_IDX: pa.array([3, 4]),
+                DATA_TIMESTAMP: pa.array([10, 12]),
+            }
+        )
+        sampled = dataset._sampler.get.call_args.args[0]
+        self.assertEqual(sampled["doubled"].to_pylist(), [2.0, 4.0])
+        self.assertNotIn(DATA_TIMESTAMP, sampled)
+        self.assertEqual(batch.data_timestamp, 12)
+        self.assertEqual(batch.checkpoint_info, {"src": 4})
+
+    @parameterized.expand(
+        [
+            ("input_columns", "unused"),
+            ("input_columns", "absent"),
+            ("input_columns", "value"),
+            ("output_columns", "value"),
+            ("output_columns", "doubled"),
+            ("output_columns", DATA_TIMESTAMP),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_invalid_columns(self, field, name):
+        getattr(self.plugin, field).append(name)
+        with self.assertRaisesRegex(ValueError, name):
+            create_dataloader(self.config, self.features, self.path)
+
+    def test_missing_source(self):
+        self.config.input_fields.add(input_name="missing")
+        with self.assertRaisesRegex(ValueError, "missing"):
+            next(iter(self._dataset()))
+
+    def test_all_columns_protects_unselected_source(self):
+        self.plugin.output_columns.append("unused")
+        with self.assertRaisesRegex(ValueError, "unused"):
+            next(iter(self._dataset(Mode.PREDICT, ["ALL_COLUMNS"])))
+
+    @parameterized.expand(
+        [(["value"],), (["doubled", "value"],)], name_func=parameterized_name_func
+    )
+    def test_tdm_requires_physical_item_id(self, attrs):
+        sampler = self.config.tdm_sampler
+        sampler.item_id_field = "doubled"
+        sampler.attr_fields.extend(attrs)
+        with mock.patch("tzrec.datasets.dataset.BaseSampler.create_class") as create:
+            with self.assertRaisesRegex(ValueError, "doubled"):
+                self._dataset().launch_sampler_cluster()
+            create.assert_not_called()
+
+    def test_plugin_error_context(self):
+        self.plugin.class_path = "builtins.dict"
+        with self.assertRaisesRegex(
+            RuntimeError, "builtins.dict.*TRAIN.*worker="
+        ) as ctx:
+            next(iter(self._dataset()))
+        self.assertIsInstance(ctx.exception.__cause__, TypeError)
 
 
 class _TestReader(BaseReader):

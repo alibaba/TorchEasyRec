@@ -465,6 +465,41 @@ data_config {
 
 注意: 如果同时设置了`input_fields_str`和`input_fields`，`input_fields_str`优先级更高。
 
+### 样本预处理插件
+
+在 `data_config` 中配置 `sample_preprocessor`。TZRec 组批后、采样和 FG 前调用一次 `transform`。未配置时沿用原有流程。
+
+```protobuf
+data_config {
+    dataset_type: ParquetDataset
+    input_fields { input_name: "duration" input_type: INT64 }
+    label_fields: "click"
+    sample_preprocessor {
+        class_path: "customer.duration.PyDuration"
+        input_columns: "duration"
+        output_columns: "duration_filled"
+        output_columns: "has_watch"
+    }
+}
+```
+
+- `class_path` 指向可导入的 `BaseSamplePreprocessor` 子类。插件通过 `self.mode` 和 `self.params` 获取运行模式和可选参数。
+- `input_columns` 只控制插件能看到的列。留空时传入 TZRec 已选的全部业务列。插件单独需要的物理列在 `input_fields` 或 `input_fields_str` 中登记。若 TZRec 未选入指定列，启动时会报错。
+- `transform(columns)` 接收只读的 Arrow 列映射，只返回 `output_columns` 声明的新增列。每列都是 `pyarrow.Array`，保持原行数、行序和跨批类型一致。原列由 TZRec 透传。示例中 `click` 直接作为标签，插件只读取时长。
+- 预测时通过 `reserved_columns` 保留指定列。`ALL_COLUMNS` 保留原始列，`ALL_EFFECTIVE_COLUMNS` 保留下游使用的列。若预测表缺少训练时的反馈列，请同步调整源列、插件输入和输出配置。
+- 组批成本列和采样器初始化时需要类型的属性列须由源数据提供。
+
+从仓库根目录运行 `examples/sample_preprocessor` 中的示例。脚本会生成临时 Parquet 文件，并核对训练、评估和预测的输出。
+
+```bash
+export PYTHONPATH=.
+python examples/sample_preprocessor/demo.py python
+python examples/sample_preprocessor/build_cpp.py
+python examples/sample_preprocessor/demo.py cpp
+```
+
+C++ 版将 `class_path` 换为 `customer.duration.CppDuration`。在目标镜像中用 C++20 编译器构建 `customer/_duration*.so`，构建脚本使用当前环境的 PyArrow 和 PyTorch 自带的 pybind11 头文件。实际作业需保证每个 worker 都能导入 `customer` 包。
+
 ### 更多配置
 
 - [参考文档](../proto.html#tzrec.protos.DataConfig)
