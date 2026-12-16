@@ -482,23 +482,26 @@ data_config {
 - 插件只返回新增列，列名须与 `output_columns` 完全一致。每列须保持输入的行数和行序，同一列在不同批次中的 Arrow 类型须一致。
 - TorchEasyRec 保留原有列。采样器、特征、标签和样本权重可直接引用新增列。`sample_cost_field` 用于组批，必须来自源数据。
 
-#### Python 接口
+#### 插件接口
 
-插件继承 `tzrec.datasets.preprocessor.sample_preprocessor.BaseSamplePreprocessor`，实现 `transform(self, columns)`。
+Python 和 C++ 示例均继承 `tzrec.datasets.preprocessor.sample_preprocessor.BaseSamplePreprocessor`，使用相同的构造函数和批处理接口。
 
-- 构造参数 `mode` 为 `Mode.TRAIN`、`Mode.EVAL` 或 `Mode.PREDICT`。
-- TorchEasyRec 自动解包 `config` 并传入构造函数。插件通过 `self.config` 读取自定义消息，未配置时为 `None`。
+`__init__(self, mode, config)`
+
+- `mode` 为 `Mode.TRAIN`、`Mode.EVAL` 或 `Mode.PREDICT`。
+- `config` 为 TorchEasyRec 解包后的自定义 Protobuf 消息，未配置时为 `None`。
+
+`transform(self, columns)`
+
 - 入参 `columns` 为只读的 `Mapping[str, pyarrow.Array]`，键为源列名。
 - 返回值为 `dict[str, pyarrow.Array]`，键为新增列名。
 
-#### C++ 接口
-
-Python 封装类继承 `tzrec.datasets.preprocessor.sample_preprocessor.CppSamplePreprocessor`，通过 `module` 指定编译后的扩展模块路径。
+#### C++ 扩展接口
 
 `arrow::Status Transform(const Columns& input, Columns& output)`
 
 - `input` 为只读的源列，`output` 用于写入新增列。两者均为 `tzrec::Columns`，将列名映射到 `std::shared_ptr<arrow::Array>`。
-- 自定义参数声明在 `input` 和 `output` 之间。封装类的 `param_names` 按参数顺序列出 `config` 中的字段名。指定 `config_type` 后，省略 `config` 时使用该消息类型的默认值。
+- 如需自定义参数，可在 `input` 和 `output` 之间声明。插件调用编译后的扩展函数时，按顺序传入列字典和自定义参数，接收新增列字典。
 - 返回值为 `arrow::Status`，成功时返回 `arrow::Status::OK()`。
 
 参见[配置示例](../../../examples/sample_preprocessor/config/duration.config)和 [Python、C++ 运行示例](../../../examples/sample_preprocessor/README.md)。

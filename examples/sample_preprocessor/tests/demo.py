@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check the plugin's two features on one TZRec training batch."""
+"""Check the two duration features on one TorchEasyRec training batch."""
 
 import argparse
 from pathlib import Path
@@ -24,28 +24,45 @@ from tzrec.features.feature import create_features
 from tzrec.utils.config_util import load_pipeline_config
 from tzrec.utils.logging_util import logger
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("engine", choices=["python", "cpp"])
-    engine = parser.parse_args().engine
-    config = Path(__file__).resolve().parents[1] / "config" / "duration.config"
+
+def run_demo(engine: str) -> None:
+    """Check how the plugin handles missing values and the threshold boundary."""
+    example_dir = Path(__file__).resolve().parents[1]
+    config_path = example_dir / "config" / "duration.config"
+    pipeline = load_pipeline_config(str(config_path))
+    data_config = pipeline.data_config
+    if engine == "cpp":
+        data_config.sample_preprocessor.class_path = (
+            "sample_preprocessor.cpp.duration.CppDuration"
+        )
+
+    features = create_features(
+        list(pipeline.feature_configs),
+        fg_mode=data_config.fg_mode,
+    )
+    samples = pa.table({"duration": [None, 3, 8], "click": [1, 0, 0]})
+
     with TemporaryDirectory() as directory:
-        path = Path(directory) / "demo.config"
-        text = config.read_text()
-        if engine == "cpp":
-            text = text.replace(
-                "python.duration.PyDuration", "cpp.duration.CppDuration"
-            )
-        path.write_text(text)
-        cfg = load_pipeline_config(str(path))
-        data = cfg.data_config
-        assert f".{engine}.duration." in data.sample_preprocessor.class_path
-        features = create_features(list(cfg.feature_configs), fg_mode=data.fg_mode)
-        train = str(Path(directory) / "train.parquet")
-        pq.write_table(pa.table({"duration": [None, 3, 8], "click": [1, 0, 0]}), train)
-        loader = create_dataloader(data, features, train, mode=Mode.TRAIN)
+        train_path = Path(directory) / "train.parquet"
+        pq.write_table(samples, train_path)
+        loader = create_dataloader(
+            data_config,
+            features,
+            str(train_path),
+            mode=Mode.TRAIN,
+        )
         batch = next(loader.get_iterator()).to_dict()
-        values = batch["duration_filled.values"].flatten().tolist()
-        flags = batch["has_watch.values"].flatten().tolist()
-        assert values == [0, 3, 8] and flags == [0, 0, 1]
-        logger.info("%s PASS: duration_filled=%s has_watch=%s", engine, values, flags)
+
+    duration_filled = batch["duration_filled.values"].flatten().tolist()
+    has_watch = batch["has_watch.values"].flatten().tolist()
+    assert duration_filled == [0, 3, 8]
+    assert has_watch == [0, 0, 1]
+    logger.info(
+        "%s PASS: duration_filled=%s has_watch=%s", engine, duration_filled, has_watch
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("engine", choices=["python", "cpp"])
+    run_demo(parser.parse_args().engine)

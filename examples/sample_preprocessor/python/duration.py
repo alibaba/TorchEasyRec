@@ -9,22 +9,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Dict, Mapping, Optional
+
 import pyarrow as pa
 import pyarrow.compute as pc
+from google.protobuf.message import Message
 
+from tzrec.constant import Mode
 from tzrec.datasets.preprocessor.sample_preprocessor import BaseSamplePreprocessor
 
-from ..config.duration_pb2 import DurationConfig
+from ..config import duration_pb2  # noqa: F401 - Register the protobuf message.
 
 
 class PyDuration(BaseSamplePreprocessor):
     """Derive two integer features with PyArrow Compute."""
 
-    def __init__(self, mode, config):
-        super().__init__(mode, config or DurationConfig())
+    def __init__(self, mode: Mode, config: Optional[Message]) -> None:
+        super().__init__(mode, config)
+        self.watch_threshold = config.watch_threshold if config is not None else 0
 
-    def transform(self, columns):
-        """Fill missing durations and flag times above the configured threshold."""
-        duration = pc.fill_null(columns["duration"], 0)
-        watched = pc.cast(pc.greater(duration, self.config.watch_threshold), pa.int64())
-        return {"duration_filled": duration, "has_watch": watched}
+    def transform(self, columns: Mapping[str, pa.Array]) -> Dict[str, pa.Array]:
+        """Fill missing durations and flag durations above the watch threshold."""
+        duration_filled = pc.fill_null(columns["duration"], 0)
+        exceeds_threshold = pc.greater(duration_filled, self.watch_threshold)
+        has_watch = pc.cast(exceeds_threshold, pa.int64())
+
+        return {
+            "duration_filled": duration_filled,
+            "has_watch": has_watch,
+        }

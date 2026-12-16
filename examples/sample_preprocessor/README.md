@@ -5,8 +5,15 @@
 - `class_path` 在 Python 示例中为 `sample_preprocessor.python.duration.PyDuration`，在 C++ 示例中为 [`sample_preprocessor.cpp.duration.CppDuration`](cpp/duration.py)。
 - 输入列 `duration` 为可空的 `int64`。
 - [duration.proto](config/duration.proto) 中的包名为 `customer`，消息名为 `DurationConfig`，因此 `config` 的类型写作 `[type.googleapis.com/customer.DurationConfig]`。
-- 参数 `watch_threshold` 为 `int64`，默认值为 0，示例设为 3。Python 插件通过 `self.config.watch_threshold` 读取，C++ 插件通过 `Transform` 的同名参数接收。
+- 参数 `watch_threshold` 为 `int64`，默认值为 0，示例设为 3。
 - 输出列 `duration_filled` 将缺失时长补为 0。`has_watch` 在 `duration_filled` 大于阈值时为 1，否则为 0。两列均为 `int64`。
+
+## 配置参数如何传入插件
+
+两个插件都导入 `duration_pb2` 注册消息类型。TorchEasyRec 解包 `config` 后调用插件的 `__init__(mode, config)`。本例中 `config.watch_threshold` 为 3。省略整个 `config` 时，两个插件都使用阈值 0。
+
+- Python 插件保存阈值，供 `transform(columns)` 使用。
+- C++ 示例在 `transform(columns)` 中调用编译后的 `_duration.transform`，将列和阈值传给 C++ 函数 `Transform(input, 3, output)`。
 
 ## 运行示例
 
@@ -39,4 +46,4 @@ python -m tzrec.tools.build_sample_preprocessor src/click.cc \
 - `--name` 指定扩展模块名，默认为源文件名去掉扩展名。
 - `--output_dir` 指定输出目录，默认为源文件所在目录。
 
-将工程根目录加入 `PYTHONPATH`。上例生成的扩展模块路径为 `my_plugins._click`，填入 Python 封装类的 `module` 属性。`class_path` 填写封装类的完整导入路径。
+将工程根目录加入 `PYTHONPATH`。上例生成的扩展模块为 `my_plugins._click`。在插件中调用 `_click.transform`，`class_path` 填写 Python 插件类的完整导入路径。

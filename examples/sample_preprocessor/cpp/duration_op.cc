@@ -12,17 +12,24 @@
 #include <tzrec/datasets/preprocessor/sample_preprocessor.h>
 #include <arrow/compute/api.h>
 
+namespace compute = arrow::compute;
 using tzrec::Columns;
 
-arrow::Status Transform(const Columns& input, int64_t watch_threshold, Columns& output) {
-  namespace ac = arrow::compute;
+arrow::Status Transform(const Columns& input, int64_t watch_threshold,
+                        Columns& output) {
+  const arrow::Datum duration = input.at("duration");
   const arrow::Datum zero(int64_t{0});
-  ARROW_ASSIGN_OR_RAISE(auto duration,
-      ac::CallFunction("coalesce", {input.at("duration"), zero}));
-  ARROW_ASSIGN_OR_RAISE(auto positive,
-      ac::CallFunction("greater", {duration, arrow::Datum(watch_threshold)}));
-  ARROW_ASSIGN_OR_RAISE(auto watched, ac::Cast(positive, arrow::int64()));
-  output["duration_filled"] = duration.make_array();
-  output["has_watch"] = watched.make_array();
+  const arrow::Datum threshold(watch_threshold);
+
+  ARROW_ASSIGN_OR_RAISE(auto duration_filled,
+                        compute::CallFunction("coalesce", {duration, zero}));
+  ARROW_ASSIGN_OR_RAISE(
+      auto exceeds_threshold,
+      compute::CallFunction("greater", {duration_filled, threshold}));
+  ARROW_ASSIGN_OR_RAISE(auto has_watch,
+                        compute::Cast(exceeds_threshold, arrow::int64()));
+
+  output["duration_filled"] = duration_filled.make_array();
+  output["has_watch"] = has_watch.make_array();
   return arrow::Status::OK();
 }
