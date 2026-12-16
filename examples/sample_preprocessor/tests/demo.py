@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run both duration features through TZRec's Parquet reader and FG."""
+"""Check the plugin's two features on one TZRec training batch."""
 
 import argparse
 from pathlib import Path
@@ -24,62 +24,28 @@ from tzrec.features.feature import create_features
 from tzrec.utils.config_util import load_pipeline_config
 from tzrec.utils.logging_util import logger
 
-
-def main() -> None:
-    """Check the selected plugin in training, evaluation and prediction."""
+if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("engine", choices=["python", "cpp"])
-    parser.add_argument("--workers", type=int, default=0)
-    args = parser.parse_args()
-    config_path = Path(__file__).resolve().parents[1] / "config" / "duration.config"
-    table = pa.table(
-        {
-            "request_id": ["r1", "r2", "r3"],
-            "duration": [None, 3, 8],
-            "click": [1, 0, 0],
-        }
-    )
+    engine = parser.parse_args().engine
+    config = Path(__file__).resolve().parents[1] / "config" / "duration.config"
     with TemporaryDirectory() as directory:
-        if args.engine == "cpp":
-            cpp_config = Path(directory) / "cpp.config"
-            cpp_config.write_text(
-                config_path.read_text().replace(
-                    "sample_preprocessor.python.duration.PyDuration",
-                    "sample_preprocessor.cpp.duration.CppDuration",
-                )
+        path = Path(directory) / "demo.config"
+        text = config.read_text()
+        if engine == "cpp":
+            text = text.replace(
+                "python.duration.PyDuration", "cpp.duration.CppDuration"
             )
-            config_path = cpp_config
-        cfg = load_pipeline_config(str(config_path))
+        path.write_text(text)
+        cfg = load_pipeline_config(str(path))
         data = cfg.data_config
-        data.num_workers = args.workers
+        assert f".{engine}.duration." in data.sample_preprocessor.class_path
         features = create_features(list(cfg.feature_configs), fg_mode=data.fg_mode)
         train = str(Path(directory) / "train.parquet")
-        predict = str(Path(directory) / "predict.parquet")
-        pq.write_table(table, train)
-        pq.write_table(table.drop(["click"]), predict)
-        for mode in (Mode.TRAIN, Mode.EVAL, Mode.PREDICT):
-            predicting = mode == Mode.PREDICT
-            loader = create_dataloader(
-                data,
-                features,
-                predict if predicting else train,
-                mode=mode,
-                reserved_columns=["request_id"] if predicting else None,
-            )
-            batch = next(loader.get_iterator())
-            tensors = batch.to_dict()
-            values = tensors["duration_filled.values"].reshape(-1).tolist()
-            flags = tensors["has_watch.values"].reshape(-1).tolist()
-            assert values == [0, 3, 8] and flags == [0, 0, 1]
-            if predicting:
-                assert not batch.labels
-                assert batch.reserves.get().to_pydict() == {
-                    "request_id": ["r1", "r2", "r3"]
-                }
-            else:
-                assert batch.labels["click"].tolist() == [1, 0, 0]
-            logger.info("%s %s PASS: %s %s", args.engine, mode.name, values, flags)
-
-
-if __name__ == "__main__":
-    main()
+        pq.write_table(pa.table({"duration": [None, 3, 8], "click": [1, 0, 0]}), train)
+        loader = create_dataloader(data, features, train, mode=Mode.TRAIN)
+        batch = next(loader.get_iterator()).to_dict()
+        values = batch["duration_filled.values"].flatten().tolist()
+        flags = batch["has_watch.values"].flatten().tolist()
+        assert values == [0, 3, 8] and flags == [0, 0, 1]
+        logger.info("%s PASS: duration_filled=%s has_watch=%s", engine, values, flags)

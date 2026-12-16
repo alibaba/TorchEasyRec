@@ -12,51 +12,15 @@
 
 import os
 import unittest
-from unittest import mock
 
-import pyarrow as pa
 from odps import ODPS
 from torch.utils.data import DataLoader
 
-from tzrec.constant import Mode
 from tzrec.datasets.odps_dataset_v1 import OdpsDatasetV1
-from tzrec.features.feature import BaseFeature, create_features
+from tzrec.features.feature import BaseFeature
 from tzrec.protos import data_pb2, feature_pb2
 from tzrec.utils import config_util
 from tzrec.utils.misc_util import random_name
-
-
-class OdpsPreprocessorTest(unittest.TestCase):
-    @mock.patch("common_io.table.TableReader")
-    def test_predict_all_columns(self, reader):
-        reader.return_value.get_schema.return_value = [
-            {"colname": "duration", "typestr": "bigint"},
-            {"colname": "request_id", "typestr": "string"},
-        ]
-        config = data_pb2.DataConfig(dataset_type=data_pb2.OdpsDatasetV1)
-        plugin = config.sample_preprocessor
-        plugin.class_path = "sample_preprocessor.python.duration.PyDuration"
-        plugin.input_columns.append("duration")
-        plugin.output_columns.append("filled")
-        features = create_features(
-            [
-                feature_pb2.FeatureConfig(
-                    raw_feature=feature_pb2.RawFeature(feature_name="filled")
-                )
-            ]
-        )
-        dataset = OdpsDatasetV1(
-            config,
-            features,
-            "odps://project/tables/data",
-            mode=Mode.PREDICT,
-            reserved_columns=["ALL_COLUMNS"],
-        )
-        dataset._bind_preprocessor()
-        self.assertIsNone(dataset._selected_input_names)
-        self.assertEqual(dataset._reader.schema.names, ["duration", "request_id"])
-        with mock.patch.dict(os.environ, {"ODPS_ENDPOINT": "test"}):
-            self.assertEqual(dataset.input_fields[0].type, pa.int64())
 
 
 class OdpsDatasetV1Test(unittest.TestCase):

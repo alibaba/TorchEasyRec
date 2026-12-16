@@ -3,7 +3,7 @@
 - [python/](python/duration.py) 包含 PyArrow 实现，`class_path` 为 `sample_preprocessor.python.duration.PyDuration`。
 - [cpp/](cpp/) 包含 [C++ 实现](cpp/duration_op.cc)、Python 包装类和编译脚本，`class_path` 为 `sample_preprocessor.cpp.duration.CppDuration`。
 - [config/](config/) 存放两种实现共用的 [pipeline 配置](config/duration.config) 和 [DurationConfig](config/duration.proto)。
-- [tests/](tests/demo.py) 验证训练、评估和预测的输出。
+- [tests/](tests/demo.py) 用一个训练批次验证两列特征的输出。
 
 以下命令在 TZRec 仓库根目录执行。编译 C++ 示例需要支持 C++17 的编译器。
 自定义插件也可以放在自己的工程中，将插件包的上级目录加入 `PYTHONPATH` 即可导入。
