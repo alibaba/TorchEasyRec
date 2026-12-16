@@ -1638,7 +1638,6 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
             raw_sample["u_seq__mv.key_lengths"] = torch.tensor(
                 [0, 0], dtype=torch.int64, device=device
             )
-            raw_sample["u_seq__mv.weights"] = torch.empty(0, device=device)
             raw_sample["u_seq__mv.values"] = torch.empty(
                 0, dtype=torch.int64, device=device
             )
@@ -1648,8 +1647,14 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
             self.assertEqual(padded["u_seq__mv.key_lengths"].tolist(), [2, 0])
             self.assertEqual(padded["u_seq__mv"].shape[0], 2)
             self.assertEqual(padded["u_seq__mv.values"].shape[0], 2)
-            self.assertEqual(padded["u_seq__mv.weights"].tolist(), [1.0, 1.0])
             self.assertEqual(padded["u_seq__mv__lengths"].tolist(), [0, 2])
+
+            weighted_sample = dict(raw_sample)
+            weighted_sample["u_seq__mv.weights"] = torch.empty(0, device=device)
+            weighted_padded = _pad_distributed_dense_sample_inputs(
+                weighted_sample, seq_jts, features, feature_groups
+            )
+            self.assertEqual(weighted_padded["u_seq__mv.weights"].tolist(), [1.0, 1.0])
 
             shapes = _build_distributed_dense_dynamic_shapes(
                 sample_data=sample_data,

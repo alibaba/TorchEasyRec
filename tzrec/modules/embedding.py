@@ -237,6 +237,30 @@ class HardSearchInputTileExpander(nn.Module):
 
 @torch.fx.wrap
 def _pool_sequence_values(
+    values: torch.Tensor, lengths: torch.Tensor, pooling: str
+) -> torch.Tensor:
+    """Pool sequence values, including a batch with empty lengths."""
+    exporting = False
+    if not torch.jit.is_scripting():
+        exporting = torch.compiler.is_exporting()
+
+    if exporting:
+        # Trailing 0-length segment keeps empty and non-empty lengths on one
+        # path during torch.export; [:-1] drops the sentinel output.
+        lengths = torch.nn.functional.pad(lengths, (0, 1))
+    elif lengths.numel() == 0:
+        return values[:0]
+
+    pooled = torch.segment_reduce(values, pooling, lengths=lengths)
+    if exporting:
+        pooled = pooled[:-1]
+    if pooling == "mean":
+        pooled = torch.nan_to_num(pooled, nan=0.0)
+    return pooled
+
+
+@torch.fx.wrap
+def _pool_sequence_values_by_group(
     values: List[torch.Tensor],
     lengths: List[torch.Tensor],
     weights: List[torch.Tensor],
@@ -345,7 +369,12 @@ class EmbeddingGroup(nn.Module):
         # TorchRec traces only direct children of a sharded module's parent as leaves.
         self._unweighted_inputs = set()
         self._weighted_inputs = {}
-        for dg in set(self.emb_impls.keys()) | set(self.seq_emb_impls.keys()):
+        weighted_sequence_groups = {
+            f.data_group
+            for f in features
+            if f.is_sequence and f.use_weight and not f.stub_type
+        }
+        for dg in weighted_sequence_groups:
             for user_side in [False, True] if is_input_tile_emb() else [False]:
                 suffix = "_user" if user_side else ""
                 key = dg + suffix
@@ -1767,7 +1796,7 @@ class SequenceEmbeddingGroupImpl(nn.Module):
                     value_dim=feature.value_dim,
                     is_user=is_user_feat,
                     is_sequence=feature.is_sequence,
-                    use_weight=feature.use_weight,
+                    use_weight=feature.is_sequence and feature.use_weight,
                 )
                 if (
                     feature.has_embedding
@@ -1777,14 +1806,17 @@ class SequenceEmbeddingGroupImpl(nn.Module):
                     self._lookup_info[shared_name] = shared_info
                     if feature.use_weight:
                         self.weighted_names.add(name)
+                    if shared_info.use_weight:
                         if need_input_tile_emb and feature.is_user_feat:
                             self._weighted_user = True
                         else:
                             self._weighted = True
-                    if feature.value_dim != 1 or feature.use_weight:
-                        mode = "sum" if feature.use_weight else shared_info.pooling
+                    if feature.is_sequence and (
+                        feature.value_dim != 1 or shared_info.use_weight
+                    ):
+                        mode = "sum" if shared_info.use_weight else shared_info.pooling
                         self._pool_groups[
-                            (output_dim, mode, feature.use_weight)
+                            (output_dim, mode, shared_info.use_weight)
                         ].append(shared_info)
                 if feature.is_sequence:
                     shared_sequence.append(shared_info)
@@ -2007,26 +2039,23 @@ class SequenceEmbeddingGroupImpl(nn.Module):
             for info in infos:
                 jt = jt_dict[info.name]
                 values.append(jt.values())
-                if info.is_sequence and info.value_dim != 1:
+                if info.value_dim != 1:
                     length_jt = seq_mulval_length_jt_dict[info.raw_name]
                     bag_lengths.append(length_jt.values())
                     lengths = length_jt.lengths()
                     if info.raw_name in self._hard_search_input_tile_features:
                         lengths = additional_infos[f"{info.raw_name}.lengths"]
-                elif info.is_sequence:
+                else:
                     bag_lengths.append(
                         jt.values().new_ones(
                             (jt.values().size(0),), dtype=jt.lengths().dtype
                         )
                     )
                     lengths = jt.lengths()
-                else:
-                    bag_lengths.append(jt.lengths())
-                    lengths = torch.ones_like(jt.lengths())
                 output_lengths.append(lengths)
                 if use_weight:
                     weights.append(local_weights[info.name])
-            pooled = _pool_sequence_values(values, bag_lengths, weights, mode)
+            pooled = _pool_sequence_values_by_group(values, bag_lengths, weights, mode)
             for i, info in enumerate(infos):
                 jt_dict[info.name] = JaggedTensor(
                     values=pooled[i], lengths=output_lengths[i]
@@ -2130,10 +2159,13 @@ class SequenceEmbeddingGroupImpl(nn.Module):
                         query_t = passthrough_features[key][info.name].to_padded_dense(
                             info.value_dim
                         )
-                    elif info.value_dim == 1 and not info.use_weight:
+                    elif info.value_dim == 1:
                         query_t = jt_dict[info.name].to_padded_dense(1).squeeze(1)
                     else:
-                        query_t = jt_dict[info.name].values()
+                        query_jt = jt_dict[info.name]
+                        query_t = _pool_sequence_values(
+                            query_jt.values(), query_jt.lengths(), info.pooling
+                        )
                     if info.is_user and need_input_tile_emb:
                         query_t = query_t.tile(tile_size, 1)
                     if info.raw_name in self._hard_search_input_tile_features:

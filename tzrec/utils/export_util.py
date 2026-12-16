@@ -3606,7 +3606,7 @@ def _get_sparse_embedding_tensor(
         if feat_name_impl.endswith("__ec"):
             raw_name = feat_name_impl.removesuffix("__ec").split("@")[0]
             feature = name_to_feature.get(raw_name)
-            if feature is not None and feature.use_weight:
+            if feature is not None and feature.is_sequence and feature.use_weight:
                 t_meta["dense_weight_pooling"] = feature.pooling_type.name
         feat_meta[feat_name_impl] = t_meta
     return out, dynamic_out, emb_meta, feat_meta

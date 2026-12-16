@@ -72,9 +72,7 @@ def _normalize_weight(weight: torch.Tensor, lengths: torch.Tensor) -> torch.Tens
     Returns:
         per value weight normalized by the weight sum of its bag.
     """
-    weight = weight.float()
-    offsets = torch.nn.functional.pad(lengths.cumsum(0), (1, 0))
-    weight_sum = torch.segment_reduce(weight, "sum", offsets=offsets)
+    weight_sum = torch.segment_reduce(weight, "sum", lengths=lengths)
     weight_sum = torch.where(weight_sum == 0, torch.ones_like(weight_sum), weight_sum)
     return weight / torch.repeat_interleave(
         weight_sum, lengths.long(), output_size=weight.numel()
@@ -208,13 +206,19 @@ class DataParser:
                 self.dense_length_per_key[feature.data_group].append(feature.value_dim)
             if feature.use_weight:
                 self.has_weight_keys[feature.data_group].add(feature.name)
-                if feature.pooling_type == PoolingType.MEAN:
-                    self.mean_pooling_keys[feature.data_group].add(feature.name)
+            if (
+                feature.is_sparse
+                and (not feature.is_sequence or feature.use_weight)
+                and feature.pooling_type == PoolingType.MEAN
+            ):
+                self.mean_pooling_keys[feature.data_group].add(feature.name)
 
         self._sequence_keys = sequence_keys
+        self._weighted_sequence_groups = set()
         for dg, keys in self.sparse_keys.items():
             dg_has_weight_keys = self.has_weight_keys[dg]
-            if dg_has_weight_keys:
+            if not dg_has_weight_keys.isdisjoint(sequence_keys):
+                self._weighted_sequence_groups.add(dg)
                 # EBC slices the non-sequence features from the start of each KJT.
                 keys.sort(
                     key=lambda key: (key in dg_has_weight_keys, key in sequence_keys)
@@ -318,8 +322,8 @@ class DataParser:
         else:
             self._parse_feature_normal(input_data, output_data)
 
-        for keys in self.has_weight_keys.values():
-            for name in keys & self._sequence_keys:
+        for dg in self._weighted_sequence_groups:
+            for name in self.has_weight_keys[dg] & self._sequence_keys:
                 if (
                     output_data[f"{name}.weights"].numel()
                     != output_data[f"{name}.values"].numel()
@@ -370,11 +374,13 @@ class DataParser:
             if pa.types.is_list(weight.type) and pa.types.is_floating(
                 weight.type.value_type
             ):
-                lengths = pc.list_value_length(weight).fill_null(0).to_numpy()
-                for label in self._labels:
+                # A multi-task parser does not know which weight belongs to which label.
+                if len(self._labels) == 1 and len(self._sample_weights) == 1:
+                    label = self._labels[0]
                     label_lengths = output_data.get(f"{label}.lengths")
                     if label_lengths is not None and not np.array_equal(
-                        lengths, label_lengths.numpy()
+                        pc.list_value_length(weight).fill_null(0).to_numpy(),
+                        label_lengths.numpy(),
                     ):
                         raise ValueError(
                             f"sample weight [{weight_name}] and label [{label}] "
@@ -748,9 +754,14 @@ class DataParser:
 
     def _get_sparse_weight(
         self, input_data: Dict[str, torch.Tensor], dg: str, key: str
-    ) -> torch.Tensor:
-        """Get weights for pooling, normalizing each bag before input tiling."""
-        weight = input_data[f"{key}.weights"]
+    ) -> Optional[torch.Tensor]:
+        """Normalize each bag before tiling and keep ordinary weighted KJTs intact."""
+        if key in self.has_weight_keys[dg]:
+            weight = input_data[f"{key}.weights"]
+        elif dg in self._weighted_sequence_groups:
+            return None
+        else:
+            weight = torch.ones_like(input_data[f"{key}.values"], dtype=torch.float32)
         if key not in self.mean_pooling_keys[dg]:
             return weight
         if key in self.sequence_mulval_sparse_keys[dg]:
@@ -770,7 +781,7 @@ class DataParser:
         weights: List[torch.Tensor],
         suffix: str = "",
     ) -> Dict[str, KeyedJaggedTensor]:
-        """Build separate KJTs for unweighted and weighted sparse features."""
+        """Split weighted IDs only for groups with weighted sequence features."""
         result = {}
         split = len(keys) - len(weights)
         if split:
@@ -782,7 +793,8 @@ class DataParser:
                 length_per_key=[x.numel() for x in values[:split]],
             )
         if weights:
-            result[dg + "_weighted" + suffix] = KeyedJaggedTensor(
+            name = dg + "_weighted" if dg in self._weighted_sequence_groups else dg
+            result[name + suffix] = KeyedJaggedTensor(
                 keys=keys[split:],
                 values=torch.cat(values[split:]),
                 lengths=torch.cat(lengths[split:]),
@@ -831,16 +843,16 @@ class DataParser:
                     key_length = input_data[f"{key}.key_lengths"]
                     # TODO: remove to_float when segment_reduce support int values
                     length = torch.segment_reduce(
-                        key_length.float(),
-                        "sum",
-                        offsets=torch.nn.functional.pad(seq_length.cumsum(0), (1, 0)),
+                        key_length.float(), "sum", lengths=seq_length
                     ).to(length.dtype)
                     mulval_keys.append(key)
                     mulval_seq_lengths.append(seq_length)
                     mulval_key_lengths.append(key_length)
                 lengths.append(length)
-                if key in dg_has_weight_keys:
+                if dg_has_weight_keys:
                     weight = self._get_sparse_weight(input_data, dg, key)
+                    if weight is None:
+                        continue
                     weights.append(weight)
 
             sparse_features.update(
@@ -959,9 +971,7 @@ class DataParser:
                     key_length = input_data[f"{key}.key_lengths"]
                     # TODO: remove to_float when segment_reduce support int values
                     length = torch.segment_reduce(
-                        key_length.float(),
-                        "sum",
-                        offsets=torch.nn.functional.pad(seq_length.cumsum(0), (1, 0)),
+                        key_length.float(), "sum", lengths=seq_length
                     ).to(length.dtype)
                     if key in self.user_feats:
                         seq_length = seq_length.tile(tile_size)
@@ -976,8 +986,10 @@ class DataParser:
                 values.append(value)
                 lengths.append(length)
 
-                if key in dg_has_weight_keys:
+                if dg_has_weight_keys:
                     weight = self._get_sparse_weight(input_data, dg, key)
+                    if weight is None:
+                        continue
                     if key in self.user_feats:
                         weight = weight.tile(tile_size)
                     weights.append(weight)
@@ -1050,9 +1062,7 @@ class DataParser:
                     key_length = input_data[f"{key}.key_lengths"]
                     # TODO: remove to_float when segment_reduce support int values
                     length = torch.segment_reduce(
-                        key_length.float(),
-                        "sum",
-                        offsets=torch.nn.functional.pad(seq_length.cumsum(0), (1, 0)),
+                        key_length.float(), "sum", lengths=seq_length
                     ).to(length.dtype)
                 if key in self.user_feats:
                     values_user.append(value)
@@ -1075,8 +1085,10 @@ class DataParser:
                         # pyre-ignore [61]
                         mulval_key_lengths_item.append(key_length)
 
-                if key in dg_has_weight_keys:
+                if dg_has_weight_keys:
                     weight = self._get_sparse_weight(input_data, dg, key)
+                    if weight is None:
+                        continue
                     if key in self.user_feats:
                         weights_user.append(weight)
                     else:

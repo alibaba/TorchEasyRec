@@ -90,7 +90,7 @@ def _parse_fg_encoded_sparse_feature_impl(
     default_value: Optional[List[int]] = None,
     is_weighted: bool = False,
     use_weight: bool = False,
-    default_weight: float = 1.0,
+    default_weights: Optional[List[float]] = None,
 ) -> SparseData:
     """Parse fg encoded sparse feature.
 
@@ -101,7 +101,7 @@ def _parse_fg_encoded_sparse_feature_impl(
         default_value (list): default value.
         is_weighted (bool): input feature is weighted or not.
         use_weight (bool): output weight of the weighted feature or not.
-        default_weight (float): weight for each filled ID.
+        default_weights (list): weights for default IDs in a sequence.
 
     Returns:
         an instance of SparseData.
@@ -154,8 +154,8 @@ def _parse_fg_encoded_sparse_feature_impl(
 
         if default_value is not None:
             feat = feat.fill_null(default_value)
-            if weight is not None:
-                weight = weight.fill_null([default_weight] * len(default_value))
+            if weight:
+                weight = weight.fill_null(default_weights or [1.0])
 
         feat_values = feat.values.to_numpy()
         feat_offsets = feat.offsets.to_numpy()
@@ -236,6 +236,7 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
     default_value: Optional[List[int]] = None,
     is_weighted: bool = False,
     use_weight: bool = False,
+    value_dim: int = 0,
 ) -> SequenceSparseData:
     """Parse fg encoded sequence sparse feature.
 
@@ -247,6 +248,7 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
         default_value (list): default IDs.
         is_weighted (bool): parse a map or ID-weight pairs for each sequence element.
         use_weight (bool): keep weights for pooling.
+        value_dim (int): a value of one requires exactly one ID per step.
 
     Returns:
         an instance of SequenceSparseFeature.
@@ -263,8 +265,10 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
             is_empty = pa.compute.equal(pa.compute.list_value_length(feat), 0)
             feat = pa.compute.if_else(is_empty, None, feat).fill_null([None])
         list_feat = pa.compute.list_flatten(feat)
-        if list_feat.offset:
-            list_feat = list_feat.take(np.arange(len(list_feat)))
+        if value_dim == 1 and default_value and pa.types.is_map(list_feat.type):
+            offsets = list_feat.offsets
+            empty = pa.compute.equal(offsets[1:], offsets[:-1])
+            list_feat = pa.compute.if_else(empty, None, list_feat)
         parsed_feat = _parse_fg_encoded_sparse_feature_impl(
             name,
             list_feat,
@@ -272,8 +276,13 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
             default_value=default_value,
             is_weighted=True,
             use_weight=use_weight,
-            default_weight=0.0,
+            default_weights=[0.0] * len(default_value) if default_value else None,
         )
+        if value_dim == 1 and np.any(parsed_feat.lengths != 1):
+            raise ValueError(
+                f"{name} expects one ID per step. "
+                "Set value_dim: 0 for multi-value or empty bags."
+            )
         return SequenceSparseData(
             name,
             parsed_feat.values,
@@ -304,9 +313,8 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
                 feat = feat.fill_null([default_value])
             seq_offsets = feat.offsets.to_numpy()
             seq_lengths = seq_offsets[1:] - seq_offsets[:-1]
-            list_feat = pa.compute.list_flatten(feat)
-            feat_values = pa.compute.list_flatten(list_feat).to_numpy()
-            feat_offsets = list_feat.offsets.to_numpy()
+            feat_values = feat.values.values.to_numpy()
+            feat_offsets = feat.values.offsets.to_numpy()
             feat_lengths = feat_offsets[1:] - feat_offsets[:-1]
         else:
             # dtype = list<int> or others can cast to list<int>
@@ -317,7 +325,7 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
                 feat = feat.fill_null(default_value)
             seq_offsets = feat.offsets.to_numpy()
             seq_lengths = seq_offsets[1:] - seq_offsets[:-1]
-            feat_values = pa.compute.list_flatten(feat).to_numpy()
+            feat_values = feat.values.to_numpy()
             feat_lengths = np.ones_like(feat_values, dtype=np.int32)
     else:
         raise ValueError(
@@ -373,10 +381,7 @@ def _parse_fg_encoded_sequence_dense_feature_impl(
                 feat = feat.fill_null([default_value])
             seq_offsets = feat.offsets.to_numpy()
             seq_lengths = seq_offsets[1:] - seq_offsets[:-1]
-            list_feat = pa.compute.list_flatten(feat)
-            feat_values = (
-                pa.compute.list_flatten(list_feat).to_numpy().reshape(-1, value_dim)
-            )
+            feat_values = feat.values.values.to_numpy().reshape(-1, value_dim)
         else:
             # dtype = list<float> or others can cast to list<float>
             feat = feat.cast(pa.list_(pa.float32()), safe=False)
@@ -386,9 +391,7 @@ def _parse_fg_encoded_sequence_dense_feature_impl(
                 feat = feat.fill_null(default_value)
             seq_offsets = feat.offsets.to_numpy()
             seq_lengths = seq_offsets[1:] - seq_offsets[:-1]
-            feat_values = (
-                pa.compute.list_flatten(feat).to_numpy().reshape(-1, value_dim)
-            )
+            feat_values = feat.values.to_numpy().reshape(-1, value_dim)
     else:
         raise ValueError(
             f"{name} only support str|list<float>|list<float<float>> dtype input,"
@@ -1052,6 +1055,13 @@ class BaseFeature(object, metaclass=_meta_cls):
             # input feature is already lookuped
             feat = input_data[self.name]
             if self.is_sequence:
+                # Arrow .values includes the backing rows outside a list slice.
+                if pa.types.is_list(feat.type) and (
+                    feat.offset
+                    or feat.values.offset
+                    or feat.offsets[-1].as_py() != len(feat.values)
+                ):
+                    feat = pa.concat_arrays([feat])
                 if self.is_sparse:
                     parsed_feat = _parse_fg_encoded_sequence_sparse_feature_impl(
                         self.name,
@@ -1059,17 +1069,9 @@ class BaseFeature(object, metaclass=_meta_cls):
                         sequence_delim=self.sequence_delim,
                         is_weighted=self._is_weighted,
                         use_weight=self._use_weight,
+                        value_dim=self.value_dim,
                         **self._fg_encoded_kwargs,
                     )
-                    if (
-                        self._is_weighted
-                        and self.value_dim == 1
-                        and np.any(parsed_feat.key_lengths != 1)
-                    ):
-                        raise ValueError(
-                            f"{self.name} expects one ID per step. "
-                            "Set value_dim: 0 for multi-value or empty bags."
-                        )
                 else:
                     parsed_feat = _parse_fg_encoded_sequence_dense_feature_impl(
                         self.name,

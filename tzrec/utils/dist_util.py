@@ -285,8 +285,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         execute_all_batches: bool = True,
         apply_jit: bool = False,
         context_type: Type[TrainPipelineContext] = TrainPipelineContext,
-        # keep for backward compatibility
-        pipeline_postproc: bool = False,
+        pipeline_postproc: Optional[bool] = None,
         custom_model_fwd: Optional[
             Callable[[Optional[In]], Tuple[torch.Tensor, Out]]
         ] = None,
@@ -295,6 +294,10 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         check_all_workers_data_status: bool = False,
         rocksdb: Optional["RocksDBRuntime"] = None,
     ) -> None:
+        if pipeline_postproc is None:
+            pipeline_postproc = isinstance(
+                model, _DistributedModelParallel
+            ) and has_sparse_input_postproc(model.module)
         # All ranks must agree on enabling prefetch because it shifts
         # wait_sparse_data_dist ahead of forward.
         prefetch_rocksdb = (
@@ -503,7 +506,6 @@ def create_train_pipeline(
             optimizer,
             model.device,
             execute_all_batches=True,
-            pipeline_postproc=has_sparse_input_postproc(model.module),
             check_all_workers_data_status=check_all_workers_data_status,
             rocksdb=rocksdb,
         )

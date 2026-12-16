@@ -256,6 +256,62 @@ def _create_shared_table_feature_configs(
 
 
 class SequencePoolingTest(unittest.TestCase):
+    @parameterized.expand(
+        [("sum", 7.0), ("mean", 3.5)], name_func=parameterized_name_func
+    )
+    def test_weighted_query_keeps_ec_pooling(self, pooling, expected):
+        features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    id_feature=feature_pb2.IdFeature(
+                        feature_name="query",
+                        embedding_dim=4,
+                        num_buckets=20,
+                        value_dim=0,
+                        weighted=True,
+                        use_weight=True,
+                        pooling=pooling,
+                    )
+                ),
+                feature_pb2.FeatureConfig(
+                    sequence_feature=feature_pb2.SequenceFeature(
+                        sequence_name="s",
+                        sequence_length=3,
+                        features=[
+                            feature_pb2.SeqFeatureConfig(
+                                id_feature=feature_pb2.IdFeature(
+                                    feature_name="id", embedding_dim=4, num_buckets=20
+                                )
+                            )
+                        ],
+                    )
+                ),
+            ]
+        )
+        group = model_pb2.FeatureGroupConfig(
+            group_name="hist",
+            feature_names=["query", "s__id"],
+            group_type=model_pb2.JAGGED_SEQUENCE,
+        )
+        model = EmbeddingGroup(features, [group], device=torch.device("cpu"))
+        self.assertFalse(has_sparse_input_postproc(model))
+        with torch.no_grad():
+            for table in model.parameters():
+                table.copy_(torch.arange(20).view(-1, 1).expand_as(table))
+        batch = DataParser(features).to_batch(
+            {
+                "query.values": torch.tensor([3, 4]),
+                "query.lengths": torch.tensor([0, 2]),
+                "query.weights": torch.tensor([2.0, 3.0]),
+                "s__id.values": torch.tensor([1, 2]),
+                "s__id.lengths": torch.tensor([1, 1]),
+            }
+        )
+        self.assertEqual(list(batch.sparse_features), ["__BASE__"])
+        torch.testing.assert_close(
+            model(batch)["hist.query"], torch.tensor([[0.0], [expected]]).expand(2, 4)
+        )
+
     def test_weighted_sequence_and_query(self):
         def feature(name, weighted, pooling):
             return feature_pb2.IdFeature(
@@ -348,7 +404,8 @@ class SequencePoolingTest(unittest.TestCase):
             "hist.sequence": torch.tensor(
                 [[7.0, 1.0], [0.0, 7.0], [0.0, 0.0]]
             ).repeat_interleave(4, dim=1),
-            "hist.query": torch.tensor([[0.0], [18.0]]).expand(2, 4),
+            # The same query uses weights in the EBC but ordinary pooling in the EC.
+            "hist.query": torch.tensor([[0.0], [7.0]]).expand(2, 4),
             "hist.sequence_length": torch.tensor([2, 1]),
         }
         traced = symbolic_trace(model)
@@ -375,7 +432,7 @@ class SequencePoolingTest(unittest.TestCase):
             self.assertEqual(meta[key]["pooling"], "NONE")
             self.assertFalse(meta[key]["use_weight"])
         self.assertEqual(meta["seq__tags__ec"]["dense_weight_pooling"], "MEAN")
-        self.assertEqual(meta["query__ec"]["dense_weight_pooling"], "SUM")
+        self.assertNotIn("dense_weight_pooling", meta["query__ec"])
         self.assertNotIn("dense_weight_pooling", meta["seq__ids__ec"])
         self.assertTrue(meta["query__ebc"]["use_weight"])
 
@@ -424,7 +481,7 @@ class SequencePoolingTest(unittest.TestCase):
         values = torch.tensor(values, dtype=torch.float32).reshape(-1, 2)
         lengths = torch.tensor(lengths, dtype=torch.int64)
         expected = torch.tensor(expected, dtype=torch.float32).reshape(-1, 2)
-        result = _pool_sequence_values([values], [lengths], [], pooling)[0]
+        result = _pool_sequence_values(values, lengths, pooling)
         torch.testing.assert_close(result, expected)
         self.assertTrue(torch.isfinite(result).all())
 

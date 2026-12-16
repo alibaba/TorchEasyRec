@@ -70,7 +70,6 @@ from tzrec.models.model import (
 )
 from tzrec.models.tdm import TDM, TDMEmbedding
 from tzrec.modules.embedding import EmbeddingGroup
-from tzrec.modules.sparse_input import has_sparse_input_postproc
 from tzrec.ops import Kernel
 from tzrec.optim import optimizer_builder
 from tzrec.optim.ema import DenseEMA, EMAOptimizer
@@ -2079,7 +2078,6 @@ def predict_checkpoint(
             model.device,
             execute_all_batches=True,
             rocksdb=runtime.rocksdb,
-            pipeline_postproc=has_sparse_input_postproc(model.module),
         )
         iterator = predict_dataloader.get_iterator()  # pyre-ignore[16]
         step_iter = range(predict_steps) if predict_steps else itertools.count(0)

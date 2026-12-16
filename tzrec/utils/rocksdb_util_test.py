@@ -396,7 +396,6 @@ class RocksDBRuntimeTest(unittest.TestCase):
         from torchrec.distributed.types import NoWait, ShardedModule
 
         sharded = mock.Mock(spec=ShardedModule)
-        sharded.modules.return_value = [sharded]
         model = SimpleNamespace(
             module=sharded,
             device=torch.device("cuda:0"),
@@ -423,7 +422,6 @@ class RocksDBRuntimeTest(unittest.TestCase):
                 model, optimizer, rocksdb=runtime
             )
             self.assertIsInstance(pipeline, dist_util.TrainPipelineSparseDist)
-            self.assertFalse(pipeline._pipeline_postproc)
             self.assertIs(pipeline._rocksdb, runtime)
             self.assertGreater(
                 pipeline_2._prefetch_pipeline_id, pipeline._prefetch_pipeline_id

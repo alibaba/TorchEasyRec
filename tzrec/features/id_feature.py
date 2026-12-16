@@ -39,6 +39,17 @@ class IdFeature(BaseFeature):
             )
             self._use_weight = self._is_weighted and self.config.use_weight
 
+            if (
+                self._is_weighted
+                and self.is_sequence
+                and not self.is_grouped_sequence
+                and feature_config.HasField("id_feature")
+            ):
+                raise ValueError(
+                    f"{self.name} requires sequence_id_feature or a sequence group "
+                    "for weighted sequence inputs."
+                )
+
             if self.is_passthrough and (
                 self.config.HasField("zch")
                 or self.config.HasField("dynamicemb")
