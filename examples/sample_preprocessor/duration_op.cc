@@ -11,13 +11,13 @@
 
 #include "arrow_bridge.h"
 
-arrow::Status Transform(const Columns& input, Columns& output) {
+arrow::Status Transform(const Columns& input, int64_t watch_threshold, Columns& output) {
   namespace ac = arrow::compute;
   const arrow::Datum zero(int64_t{0});
   ARROW_ASSIGN_OR_RAISE(auto duration,
       ac::CallFunction("coalesce", {input.at("duration"), zero}));
   ARROW_ASSIGN_OR_RAISE(auto positive,
-      ac::CallFunction("greater", {duration, zero}));
+      ac::CallFunction("greater", {duration, arrow::Datum(watch_threshold)}));
   ARROW_ASSIGN_OR_RAISE(auto watched, ac::Cast(positive, arrow::int64()));
   output["duration_filled"] = duration.make_array();
   output["has_watch"] = watched.make_array();

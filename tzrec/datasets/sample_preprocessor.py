@@ -11,13 +11,14 @@
 
 from abc import ABC, abstractmethod
 from types import MappingProxyType
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Dict, Mapping, Optional, Sequence
 
 import pyarrow as pa
-from google.protobuf.json_format import MessageToDict
+from google.protobuf.message import Message
 
 from tzrec.constant import Mode
 from tzrec.protos import data_pb2
+from tzrec.utils.config_util import unpack_any
 from tzrec.utils.load_class import import_class
 
 
@@ -26,12 +27,12 @@ class BaseSamplePreprocessor(ABC):
 
     Args:
         mode: Current training, evaluation or prediction mode.
-        params: Plugin-specific parameters from the data configuration.
+        config: Unpacked plugin configuration, or None if omitted.
     """
 
-    def __init__(self, mode: Mode, params: Dict[str, Any]) -> None:
+    def __init__(self, mode: Mode, config: Optional[Message]) -> None:
         self.mode = mode
-        self.params = params
+        self.config = config
 
     @abstractmethod
     def transform(self, columns: Mapping[str, pa.Array]) -> Dict[str, pa.Array]:
@@ -49,7 +50,7 @@ class PreprocessorRunner:
         self, config: data_pb2.SamplePreprocessor, mode: Mode, visible: Sequence[str]
     ) -> None:
         self.class_path = config.class_path
-        self._params = MessageToDict(config.params)
+        self._config = config.config
         self._mode = mode
         self._visible = tuple(visible)
         self._outputs = set(config.output_columns)
@@ -62,7 +63,7 @@ class PreprocessorRunner:
             plugin_cls = import_class(self.class_path)
             if not issubclass(plugin_cls, BaseSamplePreprocessor):
                 raise TypeError(f"{self.class_path} must extend BaseSamplePreprocessor")
-            self._plugin = plugin_cls(self._mode, self._params)
+            self._plugin = plugin_cls(self._mode, unpack_any(self._config))
         return self._plugin
 
     def _validate(self, added: Dict[str, pa.Array], rows: int) -> None:

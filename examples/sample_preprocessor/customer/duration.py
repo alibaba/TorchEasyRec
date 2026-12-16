@@ -14,26 +14,31 @@ import pyarrow.compute as pc
 
 from tzrec.datasets.sample_preprocessor import BaseSamplePreprocessor
 
+from .duration_pb2 import DurationConfig
+
 
 class PyDuration(BaseSamplePreprocessor):
     """Derive two integer features with PyArrow Compute."""
 
+    def __init__(self, mode, config):
+        super().__init__(mode, config or DurationConfig())
+
     def transform(self, columns):
-        """Fill missing durations and mark positive watch times."""
+        """Fill missing durations and flag times above the configured threshold."""
         duration = pc.fill_null(columns["duration"], 0)
-        watched = pc.cast(pc.greater(duration, 0), pa.int64())
+        watched = pc.cast(pc.greater(duration, self.config.watch_threshold), pa.int64())
         return {"duration_filled": duration, "has_watch": watched}
 
 
-class CppDuration(BaseSamplePreprocessor):
+class CppDuration(PyDuration):
     """Use the native extension built by build_cpp.py."""
 
-    def __init__(self, mode, params):
-        super().__init__(mode, params)
+    def __init__(self, mode, config):
+        super().__init__(mode, config)
         from ._duration import transform
 
         self.run = transform
 
     def transform(self, columns):
         """Pass array references to the extension once per batch."""
-        return self.run(dict(columns))
+        return self.run(dict(columns), self.config.watch_threshold)

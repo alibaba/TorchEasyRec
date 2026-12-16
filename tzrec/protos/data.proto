@@ -1,7 +1,7 @@
 syntax = "proto2";
 package tzrec.protos;
 
-import "google/protobuf/struct.proto";
+import "google/protobuf/any.proto";
 import "tzrec/protos/sampler.proto";
 
 enum DatasetType {
@@ -70,7 +70,8 @@ message Field {
 message SamplePreprocessor {
     // Importable Python class, including for wrappers around native extensions.
     required string class_path = 1;
-    optional google.protobuf.Struct params = 2;
+    // The plugin module imports its generated *_pb2 to register this type.
+    optional google.protobuf.Any config = 2;
     // Restrict visibility within the selected source columns. Empty means all.
     repeated string input_columns = 3;
     // New columns returned by transform, excluded from the reader projection.

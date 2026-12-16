@@ -20,4 +20,4 @@
 #include <string>
 
 using Columns = std::map<std::string, std::shared_ptr<arrow::Array>>;
-arrow::Status Transform(const Columns& input, Columns& output);
+arrow::Status Transform(const Columns& input, int64_t watch_threshold, Columns& output);

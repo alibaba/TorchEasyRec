@@ -40,7 +40,7 @@ def main() -> None:
     table = pa.table(
         {
             "request_id": ["r1", "r2", "r3"],
-            "duration": [None, 0, 8],
+            "duration": [None, 3, 8],
             "click": [1, 0, 0],
         }
     )
@@ -62,7 +62,7 @@ def main() -> None:
             tensors = batch.to_dict()
             values = tensors["duration_filled.values"].reshape(-1).tolist()
             flags = tensors["has_watch.values"].reshape(-1).tolist()
-            assert values == [0, 0, 8] and flags == [0, 0, 1]
+            assert values == [0, 3, 8] and flags == [0, 0, 1]
             if predicting:
                 assert not batch.labels
                 assert batch.reserves.get().to_pydict() == {

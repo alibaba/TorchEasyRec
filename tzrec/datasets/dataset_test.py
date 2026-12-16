@@ -21,6 +21,7 @@ from unittest import mock
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+from google.protobuf.wrappers_pb2 import BoolValue
 from graphlearn.python.nn.pytorch.data import utils
 from parameterized import param, parameterized
 from pyarrow import parquet
@@ -53,14 +54,13 @@ from tzrec.utils.test_util import (
 
 class _DeriveColumns(BaseSamplePreprocessor):
     def transform(self, columns):
-        if set(columns) != set(self.params["visible"]):
-            raise ValueError(f"Unexpected columns {list(columns)}")
+        self.visible = list(columns)
         source = columns["value"]
         added = {"doubled": pc.multiply(source, 2)}
         if self.mode != Mode.PREDICT:
             added["label"] = pc.cast(pc.greater(source, 1), pa.int64())
             added["weight"] = pc.cast(source, pa.float32())
-        if self.params.get("hard_negatives"):
+        if self.config is not None and self.config.value:
             added[HARD_NEG_INDICES] = pa.array([[i, 0] for i in range(len(source))])
         return added
 
@@ -86,7 +86,6 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.plugin.class_path = f"{__name__}._DeriveColumns"
         self.plugin.input_columns.append("value")
         self.plugin.output_columns.extend(["doubled", "label", "weight"])
-        self.plugin.params.update({"visible": ["value"]})
         self.features = create_features(
             [
                 feature_pb2.FeatureConfig(
@@ -148,8 +147,9 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.plugin.output_columns[:] = ["doubled"]
         if len(visible) > 1:
             self.plugin.ClearField("input_columns")
-            self.plugin.params.update({"visible": visible})
-        batch = next(iter(self._dataset(Mode.PREDICT, reserved)))
+        dataset = self._dataset(Mode.PREDICT, reserved)
+        batch = next(iter(dataset))
+        self.assertCountEqual(dataset._runner._plugin.visible, visible)
         self.assertFalse(batch.labels)
         self.assertFalse(batch.sample_weights)
         result = batch.reserves.get().to_pydict()
@@ -162,7 +162,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
     def test_before_sampling_and_after_metadata(self):
         self.config.hard_negative_sampler.item_id_field = "doubled"
         self.plugin.output_columns.append(HARD_NEG_INDICES)
-        self.plugin.params.update({"hard_negatives": True})
+        self.plugin.config.Pack(BoolValue(value=True))
         dataset = self._dataset()
         dataset._bind_preprocessor()
         dataset._sampler = mock.Mock()

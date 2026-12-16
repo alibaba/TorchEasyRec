@@ -9,11 +9,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import pyarrow as pa
 import pyarrow.compute as pc
+from google.protobuf.wrappers_pb2 import Int64Value
+from grpc_tools import protoc
 from parameterized import parameterized
 
 from tzrec.constant import Mode
@@ -22,14 +26,15 @@ from tzrec.datasets.sample_preprocessor import (
     PreprocessorRunner,
 )
 from tzrec.protos import data_pb2
-from tzrec.utils.test_util import parameterized_name_func
+from tzrec.utils.config_util import load_pipeline_config
+from tzrec.utils.test_util import make_test_dir, parameterized_name_func
 
 
 class OffsetPlugin(BaseSamplePreprocessor):
     def transform(self, columns):
         if tuple(columns) != ("value",):
             raise RuntimeError("unexpected input")
-        return {"offset": pc.add(columns["value"], int(self.params["offset"]))}
+        return {"offset": pc.add(columns["value"], self.config.value)}
 
 
 class PreprocessorRunnerTest(unittest.TestCase):
@@ -39,7 +44,7 @@ class PreprocessorRunnerTest(unittest.TestCase):
             input_columns=["value"],
             output_columns=["offset"],
         )
-        config.params.update({"offset": 2})
+        config.config.Pack(Int64Value(value=2))
         self.runner = PreprocessorRunner(config, Mode.TRAIN, config.input_columns)
         self.batch = {
             "value": pa.array([0, 1, None, 3]).slice(1, 2),
@@ -51,6 +56,7 @@ class PreprocessorRunnerTest(unittest.TestCase):
         merged = self.runner.apply(self.batch)
         plugin = self.runner._plugin
         self.assertIs(plugin.mode, Mode.TRAIN)
+        self.assertIsInstance(plugin.config, Int64Value)
         self.assertEqual(merged["offset"].to_pylist(), [3, None])
         self.assertNotIn("offset", self.batch)
         for name, array in self.batch.items():
@@ -59,6 +65,47 @@ class PreprocessorRunnerTest(unittest.TestCase):
             batch = {k: v.slice(0, size) for k, v in self.batch.items()}
             self.assertEqual(len(self.runner.apply(batch)["offset"]), size)
             self.assertIs(self.runner._plugin, plugin)
+
+    def test_without_config(self):
+        config = data_pb2.SamplePreprocessor(class_path=f"{__name__}.OffsetPlugin")
+        runner = PreprocessorRunner(config, Mode.EVAL, ["value"])
+        self.assertIsNone(runner._get_plugin().config)
+
+    @parameterized.expand([("config",), ("json",)], name_func=parameterized_name_func)
+    def test_load_external_config(self, extension):
+        root = Path(make_test_dir())
+        module = f"offset_{extension}"
+        proto = root / f"{module}.proto"
+        proto.write_text(
+            f'syntax = "proto2"; package {module};\n'
+            "message OffsetConfig { optional int64 value = 1; }\n"
+        )
+        self.assertEqual(
+            protoc.main(["protoc", f"-I{root}", f"--python_out={root}", str(proto)]), 0
+        )
+        (root / f"{module}.py").write_text(
+            f"import {module}_pb2\nfrom {__name__} import OffsetPlugin\n"
+        )
+        path = root / f"pipeline.{extension}"
+        type_url = f"type.googleapis.com/{module}.OffsetConfig"
+        if extension == "json":
+            path.write_text(
+                '{"dataConfig":{"samplePreprocessor":{'
+                f'"classPath":"{module}.OffsetPlugin","outputColumns":["offset"],'
+                f'"config":{{"@type":"{type_url}","value":"7"}}'
+                "}}}"
+            )
+        else:
+            path.write_text(
+                "data_config { sample_preprocessor { "
+                f'class_path: "{module}.OffsetPlugin" output_columns: "offset" '
+                f"config {{ [{type_url}] {{ value: 7 }} }} "
+                "} }"
+            )
+        with mock.patch.object(sys, "path", [str(root), *sys.path]):
+            config = load_pipeline_config(str(path)).data_config.sample_preprocessor
+            runner = PreprocessorRunner(config, Mode.TRAIN, ["value"])
+            self.assertEqual(runner.apply(self.batch)["offset"].to_pylist(), [8, None])
 
     def test_inputs_are_read_only(self):
         with mock.patch.object(OffsetPlugin, "transform") as transform:

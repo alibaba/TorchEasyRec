@@ -18,7 +18,7 @@
 
 namespace py = pybind11;
 
-py::dict Run(py::dict columns) {
+py::dict Run(py::dict columns, int64_t watch_threshold) {
   Columns input, output;
   for (auto entry : columns) {
     auto array = arrow::py::unwrap_array(entry.second.ptr());
@@ -28,7 +28,7 @@ py::dict Run(py::dict columns) {
   arrow::Status status;
   {
     py::gil_scoped_release release;
-    status = Transform(input, output);
+    status = Transform(input, watch_threshold, output);
   }
   if (status.IsInvalid()) throw py::value_error(status.message());
   if (!status.ok()) throw std::runtime_error(status.ToString());
