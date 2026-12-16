@@ -474,7 +474,7 @@ data_config {
     dataset_type: ParquetDataset
     input_fields { input_name: "duration" input_type: INT64 }
     sample_preprocessor {
-        class_path: "customer.duration.PyDuration"
+        class_path: "sample_preprocessor.python.duration.PyDuration"
         input_columns: "duration"
         output_columns: "duration_filled"
         output_columns: "has_watch"
@@ -483,13 +483,13 @@ data_config {
 }
 ```
 
-在 `customer/duration.py` 中实现 `class_path` 指定的插件类。
+在 `sample_preprocessor/python/duration.py` 中实现 `class_path` 指定的插件类。
 
 ```python
 import pyarrow as pa
 import pyarrow.compute as pc
 from tzrec.datasets.sample_preprocessor import BaseSamplePreprocessor
-from .duration_pb2 import DurationConfig
+from ..config.duration_pb2 import DurationConfig
 
 
 class PyDuration(BaseSamplePreprocessor):

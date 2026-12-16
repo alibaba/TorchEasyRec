@@ -31,12 +31,7 @@ def main() -> None:
     parser.add_argument("engine", choices=["python", "cpp"])
     parser.add_argument("--workers", type=int, default=0)
     args = parser.parse_args()
-    cfg = load_pipeline_config(str(Path(__file__).with_name("duration.config")))
-    data = cfg.data_config
-    data.num_workers = args.workers
-    if args.engine == "cpp":
-        data.sample_preprocessor.class_path = "customer.duration.CppDuration"
-    features = create_features(list(cfg.feature_configs), fg_mode=data.fg_mode)
+    config_path = Path(__file__).resolve().parents[1] / "config" / "duration.config"
     table = pa.table(
         {
             "request_id": ["r1", "r2", "r3"],
@@ -45,6 +40,19 @@ def main() -> None:
         }
     )
     with TemporaryDirectory() as directory:
+        if args.engine == "cpp":
+            cpp_config = Path(directory) / "cpp.config"
+            cpp_config.write_text(
+                config_path.read_text().replace(
+                    "sample_preprocessor.python.duration.PyDuration",
+                    "sample_preprocessor.cpp.duration.CppDuration",
+                )
+            )
+            config_path = cpp_config
+        cfg = load_pipeline_config(str(config_path))
+        data = cfg.data_config
+        data.num_workers = args.workers
+        features = create_features(list(cfg.feature_configs), fg_mode=data.fg_mode)
         train = str(Path(directory) / "train.parquet")
         predict = str(Path(directory) / "predict.parquet")
         pq.write_table(table, train)

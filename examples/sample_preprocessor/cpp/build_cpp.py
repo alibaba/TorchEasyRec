@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Build customer._duration against the current Python and PyArrow wheel."""
+"""Build the local _duration extension against Python and PyArrow."""
 
 import os
 import subprocess
@@ -60,7 +60,7 @@ subprocess.run(
         str(arrow),
         f"-Wl,-rpath,{lib}",
         "-o",
-        f"customer/_duration{suffix}",
+        f"_duration{suffix}",
     ],
     cwd=root,
     check=True,

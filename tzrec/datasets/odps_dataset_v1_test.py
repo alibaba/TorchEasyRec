@@ -35,7 +35,7 @@ class OdpsPreprocessorTest(unittest.TestCase):
         ]
         config = data_pb2.DataConfig(dataset_type=data_pb2.OdpsDatasetV1)
         plugin = config.sample_preprocessor
-        plugin.class_path = "customer.duration.PyDuration"
+        plugin.class_path = "sample_preprocessor.python.duration.PyDuration"
         plugin.input_columns.append("duration")
         plugin.output_columns.append("filled")
         features = create_features(
