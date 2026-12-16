@@ -13,7 +13,9 @@ import copy
 import dataclasses
 import math
 import os
-from typing import Any, Dict, List, NamedTuple, Optional, Type, cast
+from contextlib import ExitStack, contextmanager
+from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Type, cast
+from unittest.mock import patch
 
 import torch
 from torchrec import optim as trec_optim
@@ -706,6 +708,30 @@ def _log_dynamicemb_table_plan(
         f"local_dram={dram_gib:.3f}GiB"
         f"{row_cache_suffix}"
     )
+
+
+def get_dynamicemb_modules(model: torch.nn.Module) -> List[torch.nn.Module]:
+    """Return all DynamicEmb modules in the model, or an empty list if unavailable."""
+    if not has_dynamicemb:
+        return []
+
+    from dynamicemb.dump_load import get_dynamic_emb_module
+
+    return get_dynamic_emb_module(model)
+
+
+@contextmanager
+def skip_dynamicemb_flush(modules: Iterable[torch.nn.Module]) -> Iterator[None]:
+    """Temporarily skip cache writeback on the selected DynamicEmb instances.
+
+    Args:
+        modules: DynamicEmb modules whose flush methods can be skipped. The
+            caller must exclude concurrent flushes on these instances.
+    """
+    with ExitStack() as stack:
+        for module in modules:
+            stack.enter_context(patch.object(module, "flush", new=lambda: None))
+        yield
 
 
 @torch.no_grad()

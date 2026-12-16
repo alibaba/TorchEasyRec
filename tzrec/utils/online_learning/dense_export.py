@@ -81,7 +81,7 @@ from torch.distributed._tensor import DTensor
 from tzrec.acc import utils as acc_utils
 from tzrec.optim.ema import DenseEMA
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
-from tzrec.utils import config_util
+from tzrec.utils import config_util, dynamicemb_util
 from tzrec.utils.checkpoint_util import remap_input_tile_user_key
 from tzrec.utils.export_util import (
     build_dense_graph_module,
@@ -428,6 +428,7 @@ class OnlineDenseExportManager:
                 ),
             )
 
+        self._dynamicemb_modules = dynamicemb_util.get_dynamicemb_modules(model)
         state_pairs: List[Tuple[str, str]] = []
         if self._rank == 0:
             state_pairs = self._build_export_graph(model)
@@ -477,6 +478,11 @@ class OnlineDenseExportManager:
     def enabled(self) -> bool:
         """Whether ONLINE_DENSE_EXPORT is enabled for this process."""
         return self._enabled
+
+    def _dense_source_state_dict(self, model: nn.Module) -> Dict[str, Any]:
+        """Read training state without TorchRec flushing unrelated sparse caches."""
+        with dynamicemb_util.skip_dynamicemb_flush(self._dynamicemb_modules):
+            return model.state_dict()
 
     def _build_export_graph(self, model: nn.Module) -> List[Tuple[str, str]]:
         """Build the resident dense export graph once, before training starts.
@@ -568,7 +574,7 @@ class OnlineDenseExportManager:
                 # the worker stream.
                 torch.cuda.synchronize(device)
 
-        source_keys = model.state_dict()
+        source_keys = self._dense_source_state_dict(model)
         pairs: List[Tuple[str, str]] = []
         missing: List[str] = []
         # gm keys match the DMP state_dict namespace directly (both wrappers
@@ -616,7 +622,7 @@ class OnlineDenseExportManager:
         Guards against rank-skewed state_dict structure; the pairs were
         resolved against rank zero's model (or broadcast from it).
         """
-        source_keys = set(model.state_dict().keys())
+        source_keys = set(self._dense_source_state_dict(model).keys())
         missing = [
             source for _, source in self._state_pairs if source not in source_keys
         ]
@@ -749,7 +755,7 @@ class OnlineDenseExportManager:
         is_rank_zero = self._rank == 0
         gathered: Dict[str, torch.Tensor] = {}
         if self._state_pairs:
-            source_state = model.state_dict()
+            source_state = self._dense_source_state_dict(model)
             ema_state = dense_ema.state_dict() if dense_ema is not None else {}
             for gm_key, source_key in self._state_pairs:
                 value = ema_state.get(source_key, source_state[source_key])

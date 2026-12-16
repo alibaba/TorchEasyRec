@@ -35,6 +35,54 @@ from tzrec.utils.test_util import (
 )
 
 
+class DynamicEmbModuleTest(unittest.TestCase):
+    def test_get_modules_without_dynamicemb(self):
+        with (
+            mock.patch.object(dynamicemb_util, "has_dynamicemb", False),
+            mock.patch.dict("sys.modules", {"dynamicemb.dump_load": None}),
+        ):
+            self.assertEqual(
+                dynamicemb_util.get_dynamicemb_modules(torch.nn.Module()), []
+            )
+
+    @mark_ci_scope("gpu")
+    @unittest.skipUnless(dynamicemb_util.has_dynamicemb, "DynamicEmb is required.")
+    def test_get_modules_from_lookups(self):
+        from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+
+        tables = [mock.Mock(spec=BatchedDynamicEmbeddingTablesV2) for _ in range(2)]
+        model = torch.nn.Module()
+        model._lookups = tables
+        self.assertEqual(dynamicemb_util.get_dynamicemb_modules(model), tables)
+
+        with mock.patch(
+            "dynamicemb.dump_load.get_dynamic_emb_module",
+            side_effect=RuntimeError("discovery failed"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "discovery failed"):
+                dynamicemb_util.get_dynamicemb_modules(model)
+
+    def test_nested_flush_scope(self):
+        class Table(torch.nn.Module):
+            def flush(self):
+                return True
+
+        selected, other = Table(), Table()
+        with dynamicemb_util.skip_dynamicemb_flush([]):
+            self.assertTrue(selected.flush())
+        with dynamicemb_util.skip_dynamicemb_flush([selected, selected]):
+            self.assertIsNone(selected.flush())
+            self.assertTrue(other.flush())
+            with self.assertRaisesRegex(RuntimeError, "snapshot failed"):
+                with dynamicemb_util.skip_dynamicemb_flush([selected, other]):
+                    self.assertIsNone(other.flush())
+                    raise RuntimeError("snapshot failed")
+            self.assertIsNone(selected.flush())
+            self.assertTrue(other.flush())
+        self.assertTrue(selected.flush())
+        self.assertNotIn("flush", vars(selected))
+
+
 def _table_options(rows, dim, **config):
     return dynamicemb_util.build_dynamicemb_constraints(
         feature_pb2.DynamicEmbedding(max_capacity=rows, **config),

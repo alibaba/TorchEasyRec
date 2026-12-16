@@ -38,7 +38,7 @@ import hashlib
 import os
 import shutil
 import time
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -52,6 +52,7 @@ from typing import (
     cast,
 )
 
+from torch import distributed as dist
 from torch import nn
 
 from tzrec.protos import train_pb2
@@ -498,6 +499,55 @@ class RocksDBRuntime:
         """Adjust the background I/O rate according to compaction pressure."""
         if self.session is not None:
             self.session.refresh_background_io_rate()
+
+    def use_parallel_checkpoint(self) -> bool:
+        """Select parallel I/O only for compatible single-rank training groups."""
+        if (
+            not self.config.enable_parallel_checkpoint
+            or not self.groups
+            or self.mode != "train"
+        ):
+            return False
+        if dist.is_initialized() and dist.get_world_size() != 1:
+            return False
+        # Earlier writers depend on flush to capture GPU rows.
+        return hasattr(self.session, "parallel_checkpoint_export") and all(
+            group.tables.supports_parallel_checkpoint() for group in self.groups
+        )
+
+    @contextmanager
+    def checkpoint_save(
+        self, checkpoint_dir: str, with_optimizer: bool
+    ) -> Iterator[None]:
+        """Keep the snapshot and flush policy active throughout model serialization.
+
+        Args:
+            checkpoint_dir: Final checkpoint path.
+            with_optimizer: Whether the checkpoint includes optimizer state.
+        """
+        from tzrec.utils.dynamicemb_util import skip_dynamicemb_flush
+
+        with self.io_phase("checkpoint_save"):
+            if not with_optimizer or not self.use_parallel_checkpoint():
+                yield
+                return
+            logger.info("Saving parallel RocksDB checkpoint to %s", checkpoint_dir)
+            os.makedirs(checkpoint_dir, exist_ok=False)
+            try:
+                with (
+                    self.session.parallel_checkpoint_export(),
+                    skip_dynamicemb_flush(self.groups),
+                ):
+                    yield
+            except BaseException:
+                shutil.rmtree(checkpoint_dir, ignore_errors=True)
+                raise
+
+    def checkpoint_restore(self, with_optimizer: bool) -> AbstractContextManager:
+        """Finish deferred table imports before returning to training."""
+        if with_optimizer and self.use_parallel_checkpoint():
+            return self.session.parallel_checkpoint_load()
+        return nullcontext()
 
     def reset_for_import(self, model: nn.Module) -> None:
         """Start RocksDB tables from a fresh empty DB before ``DynamicEmbLoad``.

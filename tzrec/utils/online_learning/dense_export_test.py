@@ -55,7 +55,7 @@ from tzrec.protos.models import rank_model_pb2
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.tools.online_dense_export import export_online_dense_model
 from tzrec.tools.online_dense_export import main as online_dense_export_main
-from tzrec.utils import checkpoint_util, config_util, misc_util
+from tzrec.utils import checkpoint_util, config_util, dynamicemb_util, misc_util
 from tzrec.utils.online_learning.dense_export import (
     OnlineDenseExportManager,
     _atomic_write_json,
@@ -760,13 +760,19 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                         gather.assert_called_once()
                 finally:
                     mgr.close()
-            with mock.patch.dict(os.environ, {}, clear=True):
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(
+                    dynamicemb_util, "get_dynamicemb_modules"
+                ) as discover,
+            ):
                 mgr = OnlineDenseExportManager(
                     model_dir=tmp_dir,
                     pipeline_config_path=os.path.join(tmp_dir, "pipeline.config"),
                     model=_mock_model({}),
                 )
                 self.assertFalse(mgr.enabled)
+                discover.assert_not_called()
                 # no gather/publish state at all; all must be pure no-ops
                 mgr.maybe_export(1, -1.0, _mock_model({}), final=True)
                 mgr.poll_publish((1, []))
@@ -1128,9 +1134,43 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                 self.assertFalse(os.path.exists(current_path))
                 mgr.close()
 
+    def test_dense_state_reads_skip_only_dynamicemb_flush(self) -> None:
+        table = mock.Mock()
+        model = _TinyModel()
+        model.register_buffer("running", torch.ones(2))
+        hook = mock.Mock(side_effect=lambda *_: table.flush())
+        model.register_state_dict_pre_hook(hook)
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.dict(os.environ, _base_env(tmp_dir), clear=True),
+            mock.patch.object(
+                dynamicemb_util, "get_dynamicemb_modules", return_value=[table]
+            ) as discover,
+            mock.patch.object(
+                OnlineDenseExportManager,
+                "_build_export_graph",
+                return_value=[("running", "running")],
+            ),
+        ):
+            manager = OnlineDenseExportManager(tmp_dir, "pipeline.config", model)
+            try:
+                with mock.patch.object(manager, "_enqueue") as enqueue:
+                    manager.maybe_export(25, 42.0, model, force=True)
+                torch.testing.assert_close(
+                    enqueue.call_args.args[2]["running"], model.running
+                )
+                discover.assert_called_once_with(model)
+                self.assertEqual(hook.call_count, 2)
+                table.flush.assert_not_called()
+                model.state_dict()
+                table.flush.assert_called_once_with()
+            finally:
+                manager.close()
+
     def test_gather_uses_ema_parameters_and_live_buffers(self) -> None:
         manager = OnlineDenseExportManager.__new__(OnlineDenseExportManager)
         manager._rank = 0
+        manager._dynamicemb_modules = []
         manager._state_pairs = [
             ("w", "model.w"),
             ("running", "model.running"),
