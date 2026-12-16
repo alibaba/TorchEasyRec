@@ -343,7 +343,7 @@ class DataParser:
                 label.values.type
             ):
                 output_data[f"{label_name}.values"] = _to_tensor(
-                    pc.list_flatten(label).cast(pa.float32(), safe=False).to_numpy()
+                    label.values.cast(pa.float32(), safe=False).to_numpy()
                 )
                 offsets = label.offsets.to_numpy()
                 output_data[f"{label_name}.lengths"] = _to_tensor(
@@ -353,7 +353,7 @@ class DataParser:
                 label.values.type
             ):
                 output_data[f"{label_name}.values"] = _to_tensor(
-                    pc.list_flatten(label).cast(pa.int64(), safe=False).to_numpy()
+                    label.values.cast(pa.int64(), safe=False).to_numpy()
                 )
                 offsets = label.offsets.to_numpy()
                 output_data[f"{label_name}.lengths"] = _to_tensor(

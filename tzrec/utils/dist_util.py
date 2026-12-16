@@ -66,6 +66,7 @@ from torchrec.distributed.types import (
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 from tzrec.acc import utils as acc_utils
+from tzrec.modules.sparse_input import has_sparse_input_postproc
 from tzrec.utils.logging_util import logger
 
 if TYPE_CHECKING:
@@ -285,7 +286,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         apply_jit: bool = False,
         context_type: Type[TrainPipelineContext] = TrainPipelineContext,
         # keep for backward compatibility
-        pipeline_postproc: bool = True,
+        pipeline_postproc: bool = False,
         custom_model_fwd: Optional[
             Callable[[Optional[In]], Tuple[torch.Tensor, Out]]
         ] = None,
@@ -502,6 +503,7 @@ def create_train_pipeline(
             optimizer,
             model.device,
             execute_all_batches=True,
+            pipeline_postproc=has_sparse_input_postproc(model.module),
             check_all_workers_data_status=check_all_workers_data_status,
             rocksdb=rocksdb,
         )

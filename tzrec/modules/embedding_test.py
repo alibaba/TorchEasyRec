@@ -42,6 +42,7 @@ from tzrec.modules.embedding import (
     build_embedding_bag_configs,
     build_embedding_collection_configs,
 )
+from tzrec.modules.sparse_input import has_sparse_input_postproc
 from tzrec.protos import (
     feature_pb2,
     loss_pb2,
@@ -322,6 +323,7 @@ class SequencePoolingTest(unittest.TestCase):
                 }
 
         model = ScriptWrapper(Model())
+        self.assertTrue(has_sparse_input_postproc(model))
         tables = list(model.parameters())
         self.assertEqual(len(tables), 2)
         with torch.no_grad():

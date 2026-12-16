@@ -1216,22 +1216,38 @@ def _build_distributed_dense_dynamic_shapes(
                     prefix = key[: -len(suffix)]
                     break
             feat = feat_by_name.get(prefix)
-            if (
-                key.endswith((".values", ".weights"))
-                and prefix in seq_feat_names
-                and prefix not in mulval_seq_names
-            ):
-                dynamic_shapes[key] = {0: _get_total_sequence_length_dim(prefix)}
-            elif key.endswith(".weights") or (
-                key.endswith(".values") and feat is not None and feat.is_sparse
-            ):
-                dynamic_shapes[key] = {0: _get_or_create_prefix_dim(prefix)}
+            if key.endswith(".values"):
+                if prefix in seq_feat_names and feat is not None and not feat.is_sparse:
+                    dynamic_shapes[key] = {0: _get_total_sequence_length_dim(prefix)}
+                elif prefix in seq_feat_names and feat is not None and feat.is_sparse:
+                    if prefix in mulval_seq_names:
+                        dynamic_shapes[key] = {0: _get_or_create_prefix_dim(prefix)}
+                    else:
+                        dynamic_shapes[key] = {
+                            0: _get_total_sequence_length_dim(prefix)
+                        }
+                elif feat is not None and feat.is_sparse:
+                    dynamic_shapes[key] = {0: _get_or_create_prefix_dim(prefix)}
+                elif resolved_input_tile and prefix in resolved_hsk:
+                    dynamic_shapes[key] = _hsk_batch_shape(key, prefix, tensor)
+                elif resolved_input_tile and prefix in user_feat_names:
+                    dynamic_shapes[key] = _user_batch_shape(key, tensor)
+                else:
+                    dynamic_shapes[key] = {0: batch}
+            elif key.endswith(".lengths"):
+                if resolved_input_tile and prefix in resolved_hsk:
+                    dynamic_shapes[key] = _hsk_batch_shape(key, prefix, tensor)
+                elif resolved_input_tile and prefix in user_feat_names:
+                    dynamic_shapes[key] = _user_batch_shape(key, tensor)
+                else:
+                    dynamic_shapes[key] = {0: batch}
             elif key.endswith(".key_lengths"):
                 dynamic_shapes[key] = {0: _get_total_sequence_length_dim(prefix)}
-            elif resolved_input_tile and prefix in resolved_hsk:
-                dynamic_shapes[key] = _hsk_batch_shape(key, prefix, tensor)
-            elif resolved_input_tile and prefix in user_feat_names:
-                dynamic_shapes[key] = _user_batch_shape(key, tensor)
+            elif key.endswith(".weights"):
+                if prefix in seq_feat_names and prefix not in mulval_seq_names:
+                    dynamic_shapes[key] = {0: _get_total_sequence_length_dim(prefix)}
+                else:
+                    dynamic_shapes[key] = {0: _get_or_create_prefix_dim(prefix)}
             else:
                 dynamic_shapes[key] = {0: batch}
 

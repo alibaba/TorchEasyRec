@@ -129,3 +129,11 @@ class SparseECInputPostproc(nn.Module):
     ) -> KeyedJaggedTensor:
         """Concatenate IDs and lengths without transferring pooling weights."""
         return _ec_inputs(plain, weighted)
+
+
+def has_sparse_input_postproc(model: nn.Module) -> bool:
+    """Enable TorchRec postprocessing only for models that assemble sparse inputs."""
+    return any(
+        isinstance(module, (SparseEBCInputPostproc, SparseECInputPostproc))
+        for module in model.modules()
+    )

@@ -401,6 +401,78 @@ class DataParserTest(unittest.TestCase):
             torch.tensor([4, 5, 6], dtype=torch.int64),
         )
 
+    def test_list_labels_with_sample_weights(self):
+        feature = feature_pb2.FeatureConfig(
+            id_feature=feature_pb2.IdFeature(
+                feature_name="id", embedding_dim=4, num_buckets=16
+            )
+        )
+        parser = DataParser(
+            create_features([feature]),
+            labels=["click", "score"],
+            sample_weights=["item_weight", "sample_weight"],
+        )
+        inputs = {
+            "id": pa.array([1, 2, 3]),
+            "click": pa.array([[1, 0], [], [1]], type=pa.list_(pa.int32())),
+            "score": pa.array([[0.5, 1.5], [], [2.5]], type=pa.list_(pa.float64())),
+            "item_weight": pa.array([[9.0], [0.25, 0.5], [], [1.0]]).slice(1),
+            "sample_weight": pa.array([0.5, 0.25, 1.0]),
+        }
+        batch = parser.to_batch(parser.parse(inputs))
+        for name, values in [
+            ("click", torch.tensor([1, 0, 1], dtype=torch.int64)),
+            ("score", torch.tensor([0.5, 1.5, 2.5], dtype=torch.float32)),
+        ]:
+            label = batch.jagged_labels[name]
+            self.assertEqual(label.lengths().tolist(), [2, 0, 1])
+            torch.testing.assert_close(label.values(), values)
+        torch.testing.assert_close(
+            batch.sample_weights["item_weight"], torch.tensor([0.25, 0.5, 1.0])
+        )
+        torch.testing.assert_close(
+            batch.sample_weights["sample_weight"], torch.tensor([0.5, 0.25, 1.0])
+        )
+
+    def test_fg_encoded_mixed_sequence_slice(self):
+        seq = feature_pb2.SequenceFeature(sequence_name="s", sequence_length=3)
+        for name, dim in [("id", 1), ("tags", 0), ("weighted", 0)]:
+            seq.features.add().id_feature.CopyFrom(
+                feature_pb2.IdFeature(
+                    feature_name=name,
+                    embedding_dim=4,
+                    num_buckets=16,
+                    value_dim=dim,
+                    weighted=name == "weighted",
+                    use_weight=name == "weighted",
+                )
+            )
+        for name, dim in [("score", 1), ("vec", 2)]:
+            seq.features.add().raw_feature.CopyFrom(
+                feature_pb2.RawFeature(feature_name=name, value_dim=dim)
+            )
+        parser = DataParser(
+            create_features([feature_pb2.FeatureConfig(sequence_feature=seq)])
+        )
+        inputs = {
+            "s__id": pa.array([[9], [1, 2], [], [3], [9]]),
+            "s__tags": pa.array([[[9]], [[1], []], [], [[3]], [[9]]]),
+            "s__weighted": pa.array(
+                [[{9: 1.0}], [{1: 0.5}, {}], [], [{3: 1.0}], [{9: 1.0}]],
+                type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+            ),
+            "s__score": pa.array(
+                [[9], [1, 2], [], [3], [9]], type=pa.list_(pa.float32())
+            ),
+            "s__vec": pa.array(
+                [[[9, 9]], [[1, 1], [2, 2]], [], [[3, 3]], [[9, 9]]],
+                type=pa.list_(pa.list_(pa.float32())),
+            ),
+        }
+        sliced = parser.parse({k: v.slice(1, 3) for k, v in inputs.items()})
+        compact = parser.parse({k: v.take([1, 2, 3]) for k, v in inputs.items()})
+        torch.testing.assert_close(sliced, compact)
+
     def test_fg_encoded_id_with_weight(self):
         feature_cfgs = [
             feature_pb2.FeatureConfig(
