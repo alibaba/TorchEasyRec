@@ -56,10 +56,12 @@ class _DeriveColumns(BaseSamplePreprocessor):
         if set(columns) != set(self.params["visible"]):
             raise ValueError(f"Unexpected columns {list(columns)}")
         source = columns["value"]
-        added = {"doubled": pc.multiply(source, 2.0)}
+        added = {"doubled": pc.multiply(source, 2)}
         if self.mode != Mode.PREDICT:
             added["label"] = pc.cast(pc.greater(source, 1), pa.int64())
             added["weight"] = pc.cast(source, pa.float32())
+        if self.params.get("hard_negatives"):
+            added[HARD_NEG_INDICES] = pa.array([[i, 0] for i in range(len(source))])
         return added
 
 
@@ -158,6 +160,9 @@ class DatasetPreprocessorTest(unittest.TestCase):
         )
 
     def test_before_sampling_and_after_metadata(self):
+        self.config.hard_negative_sampler.item_id_field = "doubled"
+        self.plugin.output_columns.append(HARD_NEG_INDICES)
+        self.plugin.params.update({"hard_negatives": True})
         dataset = self._dataset()
         dataset._bind_preprocessor()
         dataset._sampler = mock.Mock()
@@ -171,7 +176,11 @@ class DatasetPreprocessorTest(unittest.TestCase):
             }
         )
         sampled = dataset._sampler.get.call_args.args[0]
-        self.assertEqual(sampled["doubled"].to_pylist(), [2.0, 4.0])
+        self.assertEqual(sampled["doubled"].to_pylist(), [2, 4])
+        self.assertEqual(sampled[HARD_NEG_INDICES].to_pylist(), [[0, 0], [1, 0]])
+        self.assertEqual(
+            batch.additional_infos[HARD_NEG_INDICES].tolist(), [[0, 0], [1, 0]]
+        )
         self.assertNotIn(DATA_TIMESTAMP, sampled)
         self.assertEqual(batch.data_timestamp, 12)
         self.assertEqual(batch.checkpoint_info, {"src": 4})
@@ -183,7 +192,6 @@ class DatasetPreprocessorTest(unittest.TestCase):
             ("input_columns", "value"),
             ("output_columns", "value"),
             ("output_columns", "doubled"),
-            ("output_columns", DATA_TIMESTAMP),
         ],
         name_func=parameterized_name_func,
     )
@@ -202,17 +210,53 @@ class DatasetPreprocessorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unused"):
             next(iter(self._dataset(Mode.PREDICT, ["ALL_COLUMNS"])))
 
-    @parameterized.expand(
-        [(["value"],), (["doubled", "value"],)], name_func=parameterized_name_func
-    )
-    def test_tdm_requires_physical_item_id(self, attrs):
+    def test_generated_sampler_attribute(self):
+        self.config.num_workers = 1
+        sampler = self.config.negative_sampler
+        sampler.input_path = os.path.join(os.path.dirname(self.path), "items.tsv")
+        with open(sampler.input_path, "w") as items:
+            items.write("id:int64\tweight:float\tattrs:string\n")
+            for i in range(10, 60):
+                items.write(f"{i}\t1\t{i}\n")
+        sampler.item_id_field = "doubled"
+        sampler.attr_fields.append("doubled")
+        sampler.num_sample = 2
+        sampler.num_eval_sample = 2
+        loader = create_dataloader(
+            self.config, self.features, self.path, mode=Mode.EVAL
+        )
+        batches = list(loader.get_iterator())
+        self.assertEqual(len(batches), 2)
+        for batch in batches:
+            values = batch.to_dict()["doubled.values"].reshape(-1).tolist()
+            self.assertEqual(
+                values[:2], [2 * w for w in batch.sample_weights["weight"].tolist()]
+            )
+            self.assertEqual(len(values), 4)
+            self.assertTrue(all(10 <= x < 60 for x in values[2:]))
+
+    @mock.patch("tzrec.datasets.sampler.gl.Graph")
+    def test_tdm_uses_implicit_generated_item_id(self, graph):
         sampler = self.config.tdm_sampler
         sampler.item_id_field = "doubled"
-        sampler.attr_fields.extend(attrs)
-        with mock.patch("tzrec.datasets.dataset.BaseSampler.create_class") as create:
-            with self.assertRaisesRegex(ValueError, "doubled"):
-                self._dataset().launch_sampler_cluster()
-            create.assert_not_called()
+        sampler.attr_fields.append("value")
+        sampler.layer_num_sample.extend([0, 1, 1])
+        dataset = self._dataset()
+        dataset._bind_preprocessor()
+        dataset.launch_sampler_cluster(
+            cluster={"server": "localhost", "client_count": 1}
+        )
+        with mock.patch.object(dataset._sampler, "get") as get:
+            get.return_value = (
+                {"doubled": pa.array([3, 5])},
+                {"doubled": pa.array([7, 9])},
+            )
+            batch = dataset._build_batch({"value": pa.array([1, 2])})
+        self.assertIn("doubled", dataset._sampler._valid_attr_names)
+        self.assertEqual(dataset._sampler._attr_types[1], pa.int64())
+        self.assertEqual(
+            batch.to_dict()["doubled.values"].reshape(-1).tolist(), [2, 4, 3, 5, 7, 9]
+        )
 
     def test_plugin_error_context(self):
         self.plugin.class_path = "builtins.dict"

@@ -54,7 +54,7 @@ class PreprocessorRunner:
         self._visible = tuple(visible)
         self._outputs = set(config.output_columns)
         self._plugin: Optional[BaseSamplePreprocessor] = None
-        self._types: Optional[Dict[str, pa.DataType]] = None
+        self.output_types: Optional[Dict[str, pa.DataType]] = None
 
     def _get_plugin(self) -> BaseSamplePreprocessor:
         """Defer loading native code and other resources until after worker startup."""
@@ -78,12 +78,12 @@ class PreprocessorRunner:
                 raise TypeError(f"{name}: expected pa.Array, got {type(column)}")
             if len(column) != rows:
                 raise ValueError(f"{name}: expected {rows} rows, got {len(column)}")
-            if self._types is not None and column.type != self._types[name]:
+            if self.output_types is not None and column.type != self.output_types[name]:
                 raise TypeError(
-                    f"{name}: expected {self._types[name]}, got {column.type}"
+                    f"{name}: expected {self.output_types[name]}, got {column.type}"
                 )
-        if self._types is None:
-            self._types = {name: col.type for name, col in added.items()}
+        if self.output_types is None:
+            self.output_types = {name: col.type for name, col in added.items()}
 
     def apply(self, batch: Dict[str, pa.Array]) -> Dict[str, pa.Array]:
         """Expose only requested inputs and reuse all original Arrow arrays."""

@@ -67,19 +67,6 @@ _dataset_meta_cls = get_register_class_meta(_DATASET_CLASS_MAP)
 _reader_meta_cls = get_register_class_meta(_READER_CLASS_MAP)
 _writer_meta_cls = get_register_class_meta(_WRITER_CLASS_MAP)
 
-_INTERNAL_FIELDS = {
-    CKPT_SOURCE_ID,
-    CKPT_ROW_IDX,
-    DATA_TIMESTAMP,
-    C_SAMPLE_MASK,
-    C_NEG_SAMPLE_MASK,
-    HARD_NEG_INDICES,
-    CAND_POS_LENGTHS,
-    "__features__",
-    "ALL_COLUMNS",
-    "ALL_EFFECTIVE_COLUMNS",
-}
-
 AVAILABLE_PA_TYPES = {
     pa.int64(),
     pa.float64(),
@@ -280,9 +267,9 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             return
         config = self._data_config.sample_preprocessor
         names = self._reader.schema.names
-        managed = set(names) - _INTERNAL_FIELDS
+        managed = set(names)
         conflicts = set(config.output_columns) & (
-            managed | _INTERNAL_FIELDS | {self._data_config.sample_cost_field}
+            managed | {self._data_config.sample_cost_field}
         )
         if conflicts:
             raise ValueError(f"Conflicting output_columns: {sorted(conflicts)}")
@@ -315,33 +302,12 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                     self._sampler_seq_prefix + a for a in sampler_config.attr_fields
                 ]
 
-            if self._data_config.HasField("sample_preprocessor"):
-                attrs = set(sampler_config.attr_fields)
-                if sampler_type == "tdm_sampler":
-                    # TDMSampler inserts the item ID even when attr_fields omits it.
-                    attrs.add(sampler_config.item_id_field)
-                unknown = attrs.intersection(
-                    self._data_config.sample_preprocessor.output_columns
-                )
-                if unknown:
-                    raise ValueError(
-                        f"Sampler attributes require types before preprocessing: "
-                        f"{sorted(unknown)}"
-                    )
-
-            # Strip the per-row positive-grouping outer list on attr_fields
-            # columns so the sampler emits scalar negs.
             sampler_fields = self.input_fields
-            if self._sampler_seq_delim:
-                sampler_attrs = set(sampler_config.attr_fields)
-                sampler_fields = [
-                    pa.field(f.name, f.type.value_type)
-                    if (
-                        f.name in sampler_attrs
-                        and (pa.types.is_list(f.type) or pa.types.is_large_list(f.type))
-                    )
-                    else f
-                    for f in self.input_fields
+            if self._data_config.HasField("sample_preprocessor"):
+                # GraphLearn reads strings. The first batch supplies Arrow types.
+                sampler_fields = sampler_fields + [
+                    pa.field(name, pa.string())
+                    for name in self._data_config.sample_preprocessor.output_columns
                 ]
 
             # pyre-ignore [16]
@@ -354,6 +320,10 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 if self._fg_mode == data_pb2.FgMode.FG_NONE
                 else chr(29),
             )
+            if self._sampler_seq_delim:
+                self._sampler.bind_attr_types(
+                    {f.name: f.type for f in self.input_fields}, grouped=True
+                )
             self._sampler.init_cluster(num_client_per_rank, client_id_bias, cluster)
             if cluster is None:
                 self._sampler.launch_server()
@@ -480,6 +450,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
 
         source_data = input_data
         if self._runner is not None:
+            first_batch = self._runner.output_types is None
             try:
                 input_data = self._runner.apply(input_data)
             except Exception as exc:
@@ -488,6 +459,10 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                     f"{self._mode.name}, rank={self._rank}, "
                     f"worker={self.get_worker_info()[0]}: {exc}"
                 ) from exc
+            if first_batch and self._sampler is not None:
+                self._sampler.bind_attr_types(
+                    self._runner.output_types, bool(self._sampler_seq_delim)
+                )
 
         use_sample_mask = self._mode == Mode.TRAIN and (
             self._data_config.negative_sample_mask_prob > 0

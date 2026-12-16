@@ -487,7 +487,8 @@ data_config {
 - `input_columns` 只控制插件能看到的列。留空时传入 TZRec 已选的全部业务列。插件单独需要的物理列在 `input_fields` 或 `input_fields_str` 中登记。若 TZRec 未选入指定列，启动时会报错。
 - `transform(columns)` 接收只读的 Arrow 列映射，只返回 `output_columns` 声明的新增列。每列都是 `pyarrow.Array`，保持原行数、行序和跨批类型一致。原列由 TZRec 透传。示例中 `click` 直接作为标签，插件只读取时长。
 - 预测时通过 `reserved_columns` 保留指定列。`ALL_COLUMNS` 保留原始列，`ALL_EFFECTIVE_COLUMNS` 保留下游使用的列。若预测表缺少训练时的反馈列，请同步调整源列、插件输入和输出配置。
-- 组批成本列和采样器初始化时需要类型的属性列须由源数据提供。
+- 采样器可以直接用插件返回的列名配置 `item_id_field`、`user_id_field` 和 `attr_fields`。采样属性的类型以首批输出为准。若采样器生成了同名的 `hard_neg_indices`，下游使用采样器的结果。
+- `sample_cost_field` 在组批时使用，须由源数据提供。
 
 从仓库根目录运行 `examples/sample_preprocessor` 中的示例。脚本会生成临时 Parquet 文件，并核对训练、评估和预测的输出。
 
