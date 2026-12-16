@@ -713,6 +713,11 @@ def _write_export_metadata(
         additional_export_config=additional_export_config,
         hard_search_input_tile_features=hard_search_input_tile_features,
     )
+    passthrough = [f.name for f in features if f.is_passthrough and not f.stub_type]
+    if passthrough:
+        # Processor uses one sparse input dtype, even with custom export settings.
+        acc_config["SPARSE_INT64"] = "1"
+        acc_config["passthrough_features"] = passthrough
     with open(os.path.join(save_dir, "model_acc.json"), "w") as output:
         json.dump(acc_config, output, indent=4)
     has_fg_asset = False
@@ -909,7 +914,7 @@ def _classify_serving_batch_node(
             if feat.is_sequence:
                 return "user" if feat.is_user_feat else "item"
             return None
-        if feat.is_sequence and feat.value_dim != 1:
+        if feat.is_passthrough or (feat.is_sequence and feat.value_dim != 1):
             return "user" if feat.is_user_feat else "item"
         return None
     return None
@@ -1001,7 +1006,7 @@ def _verify_no_raw_sparse_keys(
         return
     disallowed: Set[str] = set()
     for feat in features:
-        if not feat.is_sparse or feat.stub_type:
+        if not feat.is_sparse or feat.is_passthrough or feat.stub_type:
             continue
         disallowed.add(f"{feat.name}.values")
         disallowed.add(f"{feat.name}.weights")
@@ -2914,13 +2919,14 @@ def _collect_dense_export_tile_input_keys(
                 item_keys.add(key)
 
     for feat in features:
-        if feat.is_sparse or feat.is_sequence:
+        if (feat.is_sparse or feat.is_sequence) and not feat.is_passthrough:
             continue
         side = _classify_confirmed_feature_side(feat, hard_search_features)
+        key = f"{feat.name}.lengths" if feat.is_passthrough else f"{feat.name}.values"
         if side == "user":
-            user_keys.add(f"{feat.name}.values")
+            user_keys.add(key)
         elif side == "item":
-            item_keys.add(f"{feat.name}.values")
+            item_keys.add(key)
 
     for seq_name in set(hard_search_features.values()):
         item_keys.add(f"{seq_name}__inverse_indices")
