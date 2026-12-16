@@ -711,7 +711,11 @@ def _log_dynamicemb_table_plan(
 
 
 def get_dynamicemb_modules(model: torch.nn.Module) -> List[torch.nn.Module]:
-    """Return all DynamicEmb modules in the model, or an empty list if unavailable."""
+    """Return all DynamicEmb modules in the model.
+
+    Returns an empty list if DynamicEmb is unavailable or the model has no
+    DynamicEmb modules.
+    """
     if not has_dynamicemb:
         return []
 
@@ -724,9 +728,12 @@ def get_dynamicemb_modules(model: torch.nn.Module) -> List[torch.nn.Module]:
 def skip_dynamicemb_flush(modules: Iterable[torch.nn.Module]) -> Iterator[None]:
     """Temporarily skip cache writeback on the selected DynamicEmb instances.
 
+    Calls to ``flush()`` on these instances are no-ops in every thread until
+    the scope exits. The caller must prevent concurrent operations that need
+    writeback, including dumps and checkpoint saves that call ``flush()`` indirectly.
+
     Args:
-        modules: DynamicEmb modules whose flush methods can be skipped. The
-            caller must exclude concurrent flushes on these instances.
+        modules: DynamicEmb instances whose cache writeback can be skipped.
     """
     with ExitStack() as stack:
         for module in modules:

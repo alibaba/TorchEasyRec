@@ -319,6 +319,11 @@ class OnlineDenseExportManager:
     cross-rank sparse upload watermark covering its pairing step, so serving
     never sees dense ahead of sparse.
 
+    The training thread serializes checkpoint saves and dense snapshots.
+    Reading the training state temporarily suppresses DynamicEmb flushes on
+    the selected instances across all threads. The background worker applies
+    the CPU snapshot to a separate export graph.
+
     Every collective the manager enters (group creation, the startup
     key-list broadcast, the per-export weight gather, the per-step publish
     poll and its flip-time probe gather) is called identically on all ranks:
@@ -362,6 +367,7 @@ class OnlineDenseExportManager:
         # published by the training thread's poll_publish.
         self._publish_lock = Lock()
         self._ready: Optional[Dict[str, Any]] = None
+        self._dynamicemb_modules: List[nn.Module] = []
         # (gm state key, DMP state_dict source key) pairs, sorted; identical
         # on all ranks after the startup broadcast. The gather iterates them
         # in this order on every rank so collectives stay in lockstep.

@@ -82,6 +82,78 @@ class DynamicEmbModuleTest(unittest.TestCase):
         self.assertTrue(selected.flush())
         self.assertNotIn("flush", vars(selected))
 
+    @mark_ci_scope("gpu")
+    @unittest.skipUnless(
+        dynamicemb_util.has_dynamicemb and torch.cuda.is_available(),
+        "DynamicEmb and CUDA are required.",
+    )
+    def test_skip_flush_on_sharded_embedding_bag_collection(self):
+        import torch.distributed as dist
+        from dynamicemb import DynamicEmbTableOptions
+        from dynamicemb.planner import DynamicEmbParameterSharding
+        from dynamicemb.shard import DynamicEmbeddingBagCollectionSharder
+        from torchrec.distributed.sharding_plan import (
+            construct_module_sharding_plan,
+            row_wise,
+        )
+        from torchrec.distributed.types import ShardingEnv
+        from torchrec.modules.embedding_modules import EmbeddingBagCollection
+
+        if not dist.is_initialized():
+            dist.init_process_group(
+                "gloo", store=dist.HashStore(), rank=0, world_size=1
+            )
+            self.addCleanup(dist.destroy_process_group)
+
+        table = EmbeddingBagConfig(
+            num_embeddings=8192, embedding_dim=8, name="t", feature_names=["f"]
+        )
+        ebc = EmbeddingBagCollection(tables=[table], device=torch.device("meta"))
+        sharder = DynamicEmbeddingBagCollectionSharder()
+        plan = construct_module_sharding_plan(
+            ebc,
+            {
+                "t": row_wise(
+                    compute_kernel=EmbeddingComputeKernel.CUSTOMIZED_KERNEL.value
+                )
+            },
+            sharder=sharder,
+            local_size=1,
+        )
+        options = DynamicEmbTableOptions(
+            dim=table.embedding_dim,
+            max_capacity=table.num_embeddings,
+            embedding_dtype=torch.float32,
+            index_type=torch.int64,
+            caching=True,
+            local_hbm_for_values=1024 * table.embedding_dim * torch.float32.itemsize,
+        )
+        plan["t"] = DynamicEmbParameterSharding.with_options(plan["t"], options)
+        model = sharder.shard(
+            ebc,
+            plan,
+            ShardingEnv.from_process_group(dist.group.WORLD),
+            device=torch.device("cuda", torch.cuda.current_device()),
+        )
+        modules = dynamicemb_util.get_dynamicemb_modules(model)
+        (module,) = modules
+        self.assertIsNotNone(module.cache)
+        with mock.patch.object(module, "flush", wraps=module.flush) as flush:
+            model.state_dict()
+            flush.assert_called_once_with()
+            with dynamicemb_util.skip_dynamicemb_flush(modules):
+                model.state_dict()
+            self.assertEqual(flush.call_count, 1)
+            model.state_dict()
+            self.assertEqual(flush.call_count, 2)
+            with self.assertRaisesRegex(RuntimeError, "snapshot failed"):
+                with dynamicemb_util.skip_dynamicemb_flush(modules):
+                    model.state_dict()
+                    raise RuntimeError("snapshot failed")
+            self.assertEqual(flush.call_count, 2)
+            model.state_dict()
+            self.assertEqual(flush.call_count, 3)
+
 
 def _table_options(rows, dim, **config):
     return dynamicemb_util.build_dynamicemb_constraints(

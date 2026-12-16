@@ -772,6 +772,7 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                     model=_mock_model({}),
                 )
                 self.assertFalse(mgr.enabled)
+                self.assertEqual(mgr._dynamicemb_modules, [])
                 discover.assert_not_called()
                 # no gather/publish state at all; all must be pure no-ops
                 mgr.maybe_export(1, -1.0, _mock_model({}), final=True)
@@ -1138,6 +1139,8 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
         table = mock.Mock()
         model = _TinyModel()
         model.register_buffer("running", torch.ones(2))
+        gm = nn.Module()
+        gm.register_buffer("running", torch.zeros(2))
         hook = mock.Mock(side_effect=lambda *_: table.flush())
         model.register_state_dict_pre_hook(hook)
         with (
@@ -1146,21 +1149,31 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
             mock.patch.object(
                 dynamicemb_util, "get_dynamicemb_modules", return_value=[table]
             ) as discover,
-            mock.patch.object(
-                OnlineDenseExportManager,
-                "_build_export_graph",
-                return_value=[("running", "running")],
+            mock.patch(
+                _BUILD_PATCHES.format("config_util.load_pipeline_config"),
+                return_value=_dummy_pipeline_config(),
             ),
+            mock.patch("tzrec.main._create_features", return_value=[]),
+            mock.patch("tzrec.main._create_model"),
+            mock.patch("tzrec.models.model.ScriptWrapper"),
+            mock.patch(_BUILD_PATCHES.format("create_dense_export_warmup_data")),
+            mock.patch(
+                _BUILD_PATCHES.format("build_dense_graph_module"),
+                return_value=(gm, mock.Mock(), {}),
+            ),
+            mock.patch(_BUILD_PATCHES.format("finalize_dense_export")),
         ):
             manager = OnlineDenseExportManager(tmp_dir, "pipeline.config", model)
             try:
+                self.assertEqual(hook.call_count, 2)
+                table.flush.assert_not_called()
                 with mock.patch.object(manager, "_enqueue") as enqueue:
                     manager.maybe_export(25, 42.0, model, force=True)
                 torch.testing.assert_close(
                     enqueue.call_args.args[2]["running"], model.running
                 )
                 discover.assert_called_once_with(model)
-                self.assertEqual(hook.call_count, 2)
+                self.assertEqual(hook.call_count, 3)
                 table.flush.assert_not_called()
                 model.state_dict()
                 table.flush.assert_called_once_with()
