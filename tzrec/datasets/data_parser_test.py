@@ -14,6 +14,7 @@ import os
 import unittest
 
 import pyarrow as pa
+import pyfg
 import torch
 from parameterized import param, parameterized
 from torchrec.sparse.jagged_tensor import (
@@ -26,7 +27,7 @@ from torchrec.sparse.jagged_tensor import (
 
 from tzrec.datasets.data_parser import DataParser
 from tzrec.datasets.utils import BASE_DATA_GROUP
-from tzrec.features.feature import FgMode, create_features
+from tzrec.features.feature import FgMode, create_features, create_fg_json
 from tzrec.protos import feature_pb2
 from tzrec.utils.test_util import parameterized_name_func
 
@@ -77,21 +78,111 @@ class DataParserTest(unittest.TestCase):
         batch = parser.to_batch(parser.parse(inputs))
         self.assertEqual(list(batch.sparse_features), ["__BASE___weighted"])
         weighted = batch.sparse_features["__BASE___weighted"]
-        index = weighted.values().argsort()
-        self.assertEqual(weighted.values()[index].tolist(), [1, 2, 3])
-        torch.testing.assert_close(
-            weighted.weights()[index], torch.tensor([0.25, 0.75, 1.0])
-        )
-        self.assertEqual(weighted.lengths().tolist(), [3, 0, 0])
         steps = batch.sequence_mulval_lengths["__BASE__"]
-        self.assertEqual(steps.values().tolist(), [2, 0, 1, 0])
-        self.assertEqual(steps.lengths().tolist(), [3, 0, 1])
+        if mode == FgMode.FG_NONE:
+            counts, widths, lengths = [3, 0, 0], [2, 0, 1, 0], [3, 0, 1]
+        elif mode == FgMode.FG_BUCKETIZE:
+            counts, widths, lengths = [4, 0, 1], [2, 1, 1, 1], [3, 0, 1]
+        else:
+            counts, widths, lengths = [4, 1, 1], [2, 1, 1, 1, 1], [3, 1, 1]
+        num_defaults = sum(counts) - 3
+        index = weighted.values().argsort()
+        self.assertEqual(
+            weighted.values()[index].tolist(), [0] * num_defaults + [1, 2, 3]
+        )
+        torch.testing.assert_close(
+            weighted.weights()[index],
+            torch.tensor([0.0] * num_defaults + [0.25, 0.75, 1.0]),
+        )
+        self.assertEqual(weighted.lengths().tolist(), counts)
+        self.assertEqual(steps.values().tolist(), widths)
+        self.assertEqual(steps.lengths().tolist(), lengths)
         torch.testing.assert_close(
             batch.sample_weights["w"], torch.tensor([0.25, 0.5, 1.0])
         )
         inputs["w"] = pa.array([[0.25], [0.5], [1.0]])
         with self.assertRaisesRegex(ValueError, "lengths differ"):
             parser.parse(inputs)
+
+    @parameterized.expand(
+        [param("implicit", default=""), param("explicit", default="7")],
+        name_func=parameterized_name_func,
+    )
+    def test_mixed_sequence_default_alignment(self, name, default):
+        seq = feature_pb2.SequenceFeature(
+            sequence_name="s", sequence_length=3, sequence_delim=";"
+        )
+        for key, kwargs in [
+            ("plain", {}),
+            ("single", {}),
+            ("paired", {"weight_expression": "context:w", "use_weight": True}),
+            ("tags", {"weighted": True, "use_weight": True}),
+        ]:
+            seq.features.add().id_feature.CopyFrom(
+                feature_pb2.IdFeature(
+                    feature_name=key,
+                    expression="context:" + key,
+                    embedding_dim=8,
+                    num_buckets=100,
+                    value_dim=1 if key == "single" else 0,
+                    separator="|",
+                    default_value=default,
+                    **kwargs,
+                )
+            )
+        configs = [feature_pb2.FeatureConfig(sequence_feature=seq)]
+        raw = {
+            "s__plain": [[], ["8", "", "9", "99"], [""], ["7"]],
+            "s__paired": [[], ["8|8", "", "9", "99"], [""], ["7"]],
+            "s__w": [[], ["1|2", "", "0.5", "42"], [""], ["2"]],
+            "s__tags": [[], [{8: 3.0}, {}, {9: 0.5}, {99: 42.0}], [{}], [{7: 2.0}]],
+        }
+        raw["s__single"] = raw["s__plain"]
+        map_type = pa.list_(pa.map_(pa.int64(), pa.float32()))
+        inputs = {
+            k: pa.array(v, type=map_type if k == "s__tags" else None)
+            for k, v in raw.items()
+        }
+        features = create_features(configs, fg_mode=FgMode.FG_DAG)
+        offline = pyfg.FgHandler(create_fg_json(features, remove_bucketizer=True), 1)
+        encoded, status = offline(raw)
+        self.assertTrue(status.ok(), status.message())
+        for key in ("s__tags", "s__paired"):
+            encoded[key] = pa.array(
+                encoded[key], type=pa.list_(pa.map_(pa.string(), pa.float32()))
+            )
+        for key in ("s__plain", "s__single"):
+            encoded[key] = pa.array(encoded[key])
+        d = int(default or "0")
+        for mode in (FgMode.FG_DAG, FgMode.FG_NORMAL, FgMode.FG_BUCKETIZE):
+            with self.subTest(mode=mode):
+                parser = DataParser(create_features(configs, fg_mode=mode))
+                data = parser.parse(
+                    dict(encoded if mode == FgMode.FG_BUCKETIZE else inputs)
+                )
+                batch = parser.to_batch(data)
+                for key in ("s__plain", "s__paired", "s__tags"):
+                    self.assertEqual(data[key + ".lengths"].tolist(), [1, 3, 1, 1])
+                    self.assertEqual(data[key + ".key_lengths"].tolist(), [1] * 6)
+                    self.assertEqual(data[key + ".values"].tolist(), [d, 8, d, 9, d, 7])
+                    self.assertEqual(
+                        batch.sequence_mulval_lengths[BASE_DATA_GROUP][key]
+                        .lengths()
+                        .tolist(),
+                        [1, 3, 1, 1],
+                    )
+                torch.testing.assert_close(
+                    data["s__single.lengths"], data["s__plain.lengths"]
+                )
+                torch.testing.assert_close(
+                    data["s__single.values"], data["s__plain.values"]
+                )
+                self.assertNotIn("s__single.key_lengths", data)
+                self.assertNotIn("s__plain.weights", data)
+                for key in ("s__paired", "s__tags"):
+                    self.assertEqual(
+                        data[key + ".weights"].tolist(), [0, 3, 0, 0.5, 0, 2]
+                    )
 
     def tearDown(self):
         os.environ.pop("INPUT_TILE", None)
@@ -541,7 +632,6 @@ class DataParserTest(unittest.TestCase):
                         expression="item:tag_b",
                         embedding_dim=8,
                         num_buckets=1000,
-                        default_value="0",
                         value_dim=0,
                     )
                 ),

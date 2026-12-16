@@ -724,10 +724,41 @@ class SequenceIdFeatureTest(unittest.TestCase):
                 )
             }
         parsed = feature.parse(inputs)
-        np.testing.assert_array_equal(parsed.values, [4, 2])
-        np.testing.assert_array_equal(parsed.weights, [1.0, -1.0])
-        np.testing.assert_array_equal(parsed.key_lengths, [1, 0, 1])
-        np.testing.assert_array_equal(parsed.seq_lengths, [3, 0])
+        np.testing.assert_array_equal(parsed.values, [4, 0, 2, 0])
+        np.testing.assert_array_equal(parsed.weights, [1.0, 0.0, -1.0, 0.0])
+        np.testing.assert_array_equal(parsed.key_lengths, [1, 1, 1, 1])
+        np.testing.assert_array_equal(parsed.seq_lengths, [3, 1])
+
+    def test_encoded_weighted_sequence_default_has_zero_weight(self):
+        config = feature_pb2.FeatureConfig(
+            id_feature=feature_pb2.IdFeature(
+                feature_name="tags",
+                embedding_dim=4,
+                value_dim=0,
+                weighted=True,
+                use_weight=True,
+                fg_encoded_default_value="7",
+            )
+        )
+        feature = id_feature_lib.IdFeature(
+            config,
+            is_sequence=True,
+            sequence_name="s",
+            sequence_length=3,
+            sequence_delim=";",
+        )
+        for column in (
+            pa.array(["", "7:2;3:0.5", None]),
+            pa.array(
+                [[], [{7: 2.0}, {3: 0.5}], None],
+                type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+            ),
+        ):
+            parsed = feature.parse({"s__tags": column})
+            np.testing.assert_array_equal(parsed.seq_lengths, [1, 2, 1])
+            np.testing.assert_array_equal(parsed.key_lengths, [1, 1, 1, 1])
+            np.testing.assert_array_equal(parsed.values, [7, 7, 3, 7])
+            np.testing.assert_array_equal(parsed.weights, [0.0, 2.0, 0.5, 0.0])
 
     def test_encoded_weighted_sequence_requires_multi_value_dimension(self):
         config = feature_pb2.FeatureConfig(
@@ -852,7 +883,7 @@ class SequenceIdFeatureTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ["", 0, [33, 44, 66, 66], [2, 1, 1], [2, 0, 1]],
+            ["", 0, [33, 44, 66, 26, 66], [2, 1, 1, 1], [2, 1, 1]],
             ["xyz", 0, [33, 44, 66, 13, 66], [2, 1, 1, 1], [2, 1, 1]],
             ["", 1, [33, 66, 26, 66], [1, 1, 1, 1], [2, 1, 1]],
             ["xyz", 1, [33, 66, 13, 66], [1, 1, 1, 1], [2, 1, 1]],
@@ -907,7 +938,7 @@ class SequenceIdFeatureTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ["", 0, [33, 44, 66, 66], [2, 1, 1], [2, 0, 1]],
+            ["", 0, [33, 44, 66, 26, 66], [2, 1, 1, 1], [2, 1, 1]],
             ["xyz", 0, [33, 44, 66, 13, 66], [2, 1, 1, 1], [2, 1, 1]],
             ["", 1, [33, 66, 26, 66], [1, 1, 1, 1], [2, 1, 1]],
             ["xyz", 1, [33, 66, 13, 66], [1, 1, 1, 1], [2, 1, 1]],
@@ -965,25 +996,25 @@ class SequenceIdFeatureTest(unittest.TestCase):
                 "",
                 0,
                 ["1;2", "", "3", "4\0355;6"],
-                [1, 2, 3, 4, 5, 6],
-                [1, 1, 1, 2, 1],
-                [2, 0, 1, 2],
+                [1, 2, 0, 3, 4, 5, 6],
+                [1, 1, 1, 1, 2, 1],
+                [2, 1, 1, 2],
             ],
             [
                 "",
                 0,
                 [["1", "2"], None, ["3"], ["4\0355", "6"]],
-                [1, 2, 3, 4, 5, 6],
-                [1, 1, 1, 2, 1],
-                [2, 0, 1, 2],
+                [1, 2, 0, 3, 4, 5, 6],
+                [1, 1, 1, 1, 2, 1],
+                [2, 1, 1, 2],
             ],
             [
                 "",
                 0,
                 [[1, 2], [], [3], [4, 6]],
-                [1, 2, 3, 4, 6],
-                [1, 1, 1, 1, 1],
-                [2, 0, 1, 2],
+                [1, 2, 0, 3, 4, 6],
+                [1, 1, 1, 1, 1, 1],
+                [2, 1, 1, 2],
             ],
             [
                 "0",

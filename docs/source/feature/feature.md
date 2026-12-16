@@ -866,7 +866,9 @@ feature_configs {
 - 在 `FG_DAG` 下，样本列 `candidates__tag_ids` 可以为 `[[4, 8], [], [9]]`，对应的 `candidates__tag_weights` 为 `[[1.0, 3.0], [], [2.0]]`。两列的物品数和各物品的标签数都要对齐。模型特征名为 `candidates__tags`。
 - 如果每个物品的标签已经是一个 Map，可使用 `ARRAY<MAP<BIGINT,FLOAT>>` 单列，配置 `weighted: true`，去掉 `weight_expression`，并将 `expression` 指向该列。使用 `FG_NONE` 时提供已编码 ID 和权重组成的 Map 序列。
 - `sum` 计算加权和。`mean` 按每个物品的权重和归一化，权重和为零时除数取 1。上例第一个物品的两个标签系数为 0.25 和 0.75。
-- 多值 ID 未指定默认值时，`[]` 表示没有物品，`[[]]` 表示一个没有标签的物品，其池化结果为零向量。同一序列组内所有特征的物品数须一致。需要用默认 ID 填补空值时显式配置 `default_value`。
+- `FG_DAG` 和 `FG_NORMAL` 保留序列原有的默认值规则。未设置 `default_value` 或设为空串时，分桶前的默认值为 `"0"`，也适用于 `value_dim: 0`。整条空序列会补一步，序列内的空时间步会保留。带权 ID 用默认值填充时权重为 0，真实 ID 即使与默认值相同也保留输入权重。
+- 同一序列组的所有特征应提供相同的时间步数。上例的第二步补入默认 ID，权重为 0，池化结果为零向量。时间步数由 `lengths` 记录，每步的 ID 数由 `key_lengths` 记录，满足 `sum(lengths) == len(key_lengths)`。
+- `FG_BUCKETIZE` 读取离线 FG 生成的未分桶列，保留已编码的时间步数。离线和在线应使用相同的 `sequence_length` 和 `default_value`。`FG_NONE` 读取已经分桶的序列，仅在配置了 `fg_encoded_default_value` 或使用掩码时补默认值。
 - 启用带权序列时，训练和在线推理都需要支持序列权重的 FG 版本。请同步升级 Processor 并重新导出模型。分布式推理时，EC 按 ID 查表，模型使用与训练相同的权重和分步池化逻辑。
 
 ### 分组序列特征
