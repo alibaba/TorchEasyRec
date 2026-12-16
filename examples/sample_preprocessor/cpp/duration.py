@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from tzrec.datasets.preprocessor import CppSamplePreprocessor
+from tzrec.datasets.preprocessor.sample_preprocessor import CppSamplePreprocessor
 
 from ..config.duration_pb2 import DurationConfig
 

@@ -32,7 +32,7 @@ from torch.utils.data import DataLoader
 from tzrec.constant import Mode
 from tzrec.datasets.dataset import BaseDataset, BaseReader, create_dataloader
 from tzrec.datasets.parquet_dataset import ParquetDataset
-from tzrec.datasets.preprocessor import (
+from tzrec.datasets.preprocessor.sample_preprocessor import (
     BaseSamplePreprocessor,
     PreprocessorRunner,
 )

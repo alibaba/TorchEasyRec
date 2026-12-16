@@ -484,7 +484,7 @@ data_config {
 
 #### Python 接口
 
-插件继承 `tzrec.datasets.preprocessor.BaseSamplePreprocessor`，实现 `transform(self, columns)`。
+插件继承 `tzrec.datasets.preprocessor.sample_preprocessor.BaseSamplePreprocessor`，实现 `transform(self, columns)`。
 
 - 构造参数 `mode` 为 `Mode.TRAIN`、`Mode.EVAL` 或 `Mode.PREDICT`。
 - TorchEasyRec 自动解包 `config` 并传入构造函数。插件通过 `self.config` 读取自定义消息，未配置时为 `None`。
@@ -493,7 +493,7 @@ data_config {
 
 #### C++ 接口
 
-Python 封装类继承 `tzrec.datasets.preprocessor.CppSamplePreprocessor`，通过 `module` 指定编译后的扩展模块路径。
+Python 封装类继承 `tzrec.datasets.preprocessor.sample_preprocessor.CppSamplePreprocessor`，通过 `module` 指定编译后的扩展模块路径。
 
 `arrow::Status Transform(const Columns& input, Columns& output)`
 
