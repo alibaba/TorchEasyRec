@@ -132,7 +132,9 @@ feature_configs {
   - 与**expression**按位置一一对应，两列均支持array类型或按**separator**分隔的字符串；同一行id与权重个数须相同（id为空的行忽略权重），array中不能有null元素
   - 重复的id会累加权重
 
-- **use_weight**: 默认值为 false。使用 `weighted: true` 或 `weight_expression` 时，设置 `use_weight: true` 让权重参与池化。关闭时仍解析 ID，权重不传入模型。启用带权序列的数据组单独打包带权特征。其他数据组沿用原有的稀疏特征打包方式。
+- **use_weight**: 默认值为 false。使用 `weighted: true` 或 `weight_expression` 时，设置 `use_weight: true` 让权重参与池化。关闭时仍解析 ID，权重不传入模型。
+
+- **pooling**: 设置 `use_weight: true` 时，`sum` 计算加权和，`mean` 将加权和除以权重之和。权重之和为 0 时，除数取 1。序列特征在每个时间步分别池化。
 
 - **value_dim**：普通 ID 特征默认值为 0，序列 ID 特征默认值为 1。取 0 时支持变长多值 ID。
 
@@ -836,42 +838,6 @@ feature_configs {
 
 序列特征分为**分组序列特征**和**普通序列特征**两种
 
-### 带权多值 ID 序列
-
-当一次请求有多个候选物品、每个物品有多个带权标签时，可以把普通 ID 特征放入 `sequence_feature`，并显式设置 `value_dim: 0`。模型按特征组选择查表方式。普通的 `DEEP`、`WIDE` 组使用 EBC，`SEQUENCE`、`JAGGED_SEQUENCE` 组使用 EC，序列内每个物品独立池化。无需按特征名后缀选择查表模块。
-
-```protobuf
-feature_configs {
-  sequence_feature {
-    sequence_name: "candidates"
-    sequence_length: 100
-    sequence_pk: "context:item_ids"
-    sequence_delim: ";"
-    features {
-      id_feature {
-        feature_name: "tags"
-        expression: "context:tag_ids"
-        weight_expression: "context:tag_weights"
-        use_weight: true
-        value_dim: 0
-        embedding_dim: 8
-        hash_bucket_size: 10000
-        pooling: "mean"
-      }
-    }
-  }
-}
-```
-
-- 在 `FG_DAG` 下，样本列 `candidates__tag_ids` 可以为 `[[4, 8], [], [9]]`，对应的 `candidates__tag_weights` 为 `[[1.0, 3.0], [], [2.0]]`。两列的物品数和各物品的标签数都要对齐。模型特征名为 `candidates__tags`。
-- 如果每个物品的标签已经是一个 Map，可使用 `ARRAY<MAP<BIGINT,FLOAT>>` 单列，配置 `weighted: true`，去掉 `weight_expression`，并将 `expression` 指向该列。使用 `FG_NONE` 时提供已编码 ID 和权重组成的 Map 序列。
-- `sum` 计算加权和。`mean` 按每个物品的权重和归一化，权重和为零时除数取 1。上例第一个物品的两个标签系数为 0.25 和 0.75。
-- `FG_DAG` 和 `FG_NORMAL` 保留序列原有的默认值规则。未设置 `default_value` 或设为空串时，分桶前的默认值为 `"0"`，也适用于 `value_dim: 0`。整条空序列会补一步，序列内的空时间步会保留。带权 ID 用默认值填充时权重为 0，真实 ID 即使与默认值相同也保留输入权重。
-- 同一序列组的所有特征应提供相同的时间步数。上例使用双列输入，第二步补入默认 ID，权重为 0。使用多值 Map 输入时，空 Map 保留该步且包含 0 个 ID。两种情况的池化结果均为零向量。单值序列要求每步恰好一个 ID。时间步数由 `lengths` 记录，每步的 ID 数由 `key_lengths` 记录，满足 `sum(lengths) == len(key_lengths)`。
-- `FG_BUCKETIZE` 读取离线 FG 生成的未分桶列，保留已编码的时间步数。离线和在线应使用相同的 `sequence_length` 和 `default_value`。`FG_NONE` 读取已经分桶的序列，仅在配置了 `fg_encoded_default_value` 或使用掩码时补默认值。
-- 普通 ID 作为序列组的 query 时，EC 沿用原有的非加权池化。该特征同时用于普通特征组时，EBC 仍按 `use_weight` 配置池化。
-- 启用带权序列时，训练和在线推理都需要支持序列权重的 FG 版本。请同步升级 Processor 并重新导出模型。分布式推理时，EC 按 ID 查表，模型使用与训练相同的权重和分步池化逻辑。
-
 ### 分组序列特征
 
 分组序列特征的子序列格式一般为`XX;XX;XX`，如用户点击的Item的序列特征为`item_id1;item_id2;item_id3`，其中`;`为序列分隔符，也支持ARRAY类型，详建下文。
@@ -993,6 +959,40 @@ feature_configs {
   - 支持array\<string>或array\<bigint>类型为`[item_id1,item_id2,item_id3]`（建议，性能更好）；
   - 支持多值序列array\<array\<string>>或array\<array\<bigint>>类型，多值序列需设置value_dim=0，通常情况下训练推理性能比单值序列差一些。
   - 支持array\<float>为`[price1,price2,price3]`或者array\<array\<float>>类型为`[[emb11,emb12],[emb21,emb22]]`（建议，性能更好）。
+
+**带权多值 ID 序列**
+
+当每个候选物品有多个带权标签时，可在分组序列的 `id_feature` 中设置 `value_dim: 0` 和 `use_weight: true`，其余配置同上文的 IdFeature。
+
+```protobuf
+feature_configs {
+  sequence_feature {
+    sequence_name: "candidates"
+    sequence_length: 100
+    sequence_pk: "context:item_ids"
+    sequence_delim: ";"
+    features {
+      id_feature {
+        feature_name: "tags"
+        expression: "context:tag_ids"
+        weight_expression: "context:tag_weights"
+        use_weight: true
+        value_dim: 0
+        embedding_dim: 8
+        hash_bucket_size: 10000
+        pooling: "mean"
+      }
+    }
+  }
+}
+```
+
+- 以上述配置为例，样本列 `candidates__tag_ids` 为 `[[4, 8], [], [9]]`，对应的 `candidates__tag_weights` 为 `[[1.0, 3.0], [], [2.0]]`。两列按物品和标签一一对应。特征名为 `candidates__tags`，第一个物品的两个标签按 0.25 和 0.75 加权平均。
+- 如果每个物品的标签已存为 Map，可使用 `ARRAY<MAP<BIGINT,FLOAT>>` 单列输入。设置 `weighted: true`，去掉 `weight_expression`，将 `expression` 指向该列。
+- 在 `FG_DAG` 和 `FG_NORMAL` 下，未设置 `default_value` 或设为空串时，分桶前的默认值为 `"0"`。整条空序列补一步。上例中第二个物品补入默认 ID，权重为 0。输入的 ID 即使与默认值相同，也保留原有权重。使用多值 Map 输入时，空 Map 保留该步且不补 ID。两种情况的池化结果均为零向量。
+- `FG_BUCKETIZE` 读取离线 FG 生成的未分桶列，保留原有的时间步数。`FG_NONE` 读取已分桶的 ID 和权重组成的 Map 序列。各模式的输入格式详见[数据格式](./data.md)中的 `fg_mode`。
+
+使用带权序列时，请将 pyfg 升级到 1.1.2 或以上版本，同步升级 TorchEasyRec Processor 并重新导出模型。
 
 <a id="hard-search-sequences"></a>
 
