@@ -40,7 +40,7 @@ from tzrec.modules.dense_embedding_collection import (
     DenseEmbeddingCollection,
 )
 from tzrec.modules.sequence import create_seq_encoder
-from tzrec.modules.sparse_input import SparseEBCInputPostproc, SparseECInputPostproc
+from tzrec.modules.sparse_input import EBCInputPostproc, ECInputPostproc
 from tzrec.protos import model_pb2
 from tzrec.protos.model_pb2 import FeatureGroupConfig, SeqGroupConfig
 from tzrec.utils import init_util
@@ -399,27 +399,27 @@ class EmbeddingGroup(nn.Module):
                     unweighted_features = [
                         f for f in inputs if not f.is_sequence and not f.use_weight
                     ]
-                    weighted_count = sum(
+                    num_weighted_features = sum(
                         f.use_weight and not f.is_sequence for f in inputs
                     )
-                    mean_indices = [
+                    mean_pooling_indices = [
                         i
                         for i, f in enumerate(unweighted_features)
                         if f.pooling_type.name == "MEAN" and f._in_weighted_group
                     ]
-                    if weighted_count or mean_indices:
+                    if num_weighted_features or mean_pooling_indices:
                         self.add_module(
                             f"ebc_input_postproc_{key}",
-                            SparseEBCInputPostproc(
-                                len(unweighted_features), weighted_count, mean_indices
+                            EBCInputPostproc(
+                                len(unweighted_features),
+                                num_weighted_features,
+                                mean_pooling_indices,
                             ),
                         )
                 if dg in self.seq_emb_impls:
                     weighted_names = self.seq_emb_impls[dg].weighted_names
                     if any(f.name in weighted_names for f in inputs):
-                        self.add_module(
-                            f"ec_input_postproc_{key}", SparseECInputPostproc()
-                        )
+                        self.add_module(f"ec_input_postproc_{key}", ECInputPostproc())
 
         self._group_name_to_seq_encoders = nn.ModuleDict()
         for (

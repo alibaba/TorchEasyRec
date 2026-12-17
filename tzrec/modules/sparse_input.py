@@ -17,55 +17,74 @@ from torchrec import KeyedJaggedTensor
 
 
 @torch.fx.wrap
-def _bag_inputs(
-    plain: Optional[KeyedJaggedTensor],
-    weighted: Optional[KeyedJaggedTensor],
-    plain_count: int,
-    weighted_count: int,
-    mean_indices: List[int],
+def _build_ebc_kjt(
+    unweighted_kjt: Optional[KeyedJaggedTensor],
+    weighted_kjt: Optional[KeyedJaggedTensor],
+    num_unweighted_features: int,
+    num_weighted_features: int,
+    mean_pooling_indices: List[int],
 ) -> KeyedJaggedTensor:
-    """Use length_per_key to select the non-sequence features for the EBC."""
+    """Build the EBC input from the non-sequence features of both KJTs.
+
+    Args:
+        unweighted_kjt: Sparse features without per-ID weights.
+        weighted_kjt: Sparse features with per-ID weights.
+        num_unweighted_features: Number of non-sequence keys in unweighted_kjt.
+        num_weighted_features: Number of non-sequence keys in weighted_kjt.
+        mean_pooling_indices: Indices of unweighted features that need MEAN
+            pooling compensation in a weighted EBC.
+
+    Returns:
+        A KJT with non-sequence IDs, lengths and optional per-ID weights.
+    """
     keys: List[str] = []
     length_per_key: List[int] = []
     values: List[torch.Tensor] = []
     lengths: List[torch.Tensor] = []
     weights: List[torch.Tensor] = []
-    if plain is not None and plain_count:
-        length_per_key = plain.length_per_key()[:plain_count]
-        keys = plain.keys()[:plain_count]
-        unweighted_values = plain.values()[: sum(length_per_key)]
-        unweighted_lengths = plain.lengths()[: plain_count * plain.stride()]
+    if unweighted_kjt is not None and num_unweighted_features:
+        length_per_key = unweighted_kjt.length_per_key()[:num_unweighted_features]
+        keys = unweighted_kjt.keys()[:num_unweighted_features]
+        unweighted_values = unweighted_kjt.values()[: sum(length_per_key)]
+        unweighted_lengths = unweighted_kjt.lengths()[
+            : num_unweighted_features * unweighted_kjt.stride()
+        ]
         values.append(unweighted_values)
         lengths.append(unweighted_lengths)
-        if weighted_count or mean_indices:
-            if mean_indices:
-                per_bag = torch.ones_like(unweighted_lengths, dtype=torch.float32).view(
-                    plain_count, -1
-                )
-                for idx in mean_indices:
-                    per_bag[idx] = (
-                        unweighted_lengths.view(plain_count, -1)[idx]
+        if num_weighted_features or mean_pooling_indices:
+            if mean_pooling_indices:
+                # A weighted EBC uses SUM, so scale MEAN bags before expanding to IDs.
+                bag_weights = torch.ones_like(
+                    unweighted_lengths, dtype=torch.float32
+                ).view(num_unweighted_features, -1)
+                for feature_idx in mean_pooling_indices:
+                    bag_weights[feature_idx] = (
+                        unweighted_lengths.view(num_unweighted_features, -1)[
+                            feature_idx
+                        ]
                         .float()
                         .clamp_min(1)
                         .reciprocal()
                     )
                 weights.append(
                     torch.repeat_interleave(
-                        per_bag.flatten(),
+                        bag_weights.flatten(),
                         unweighted_lengths.long(),
                         output_size=unweighted_values.numel(),
                     )
                 )
             else:
                 weights.append(torch.ones_like(unweighted_values, dtype=torch.float32))
-    if weighted is not None and weighted_count:
-        weighted_length_per_key = weighted.length_per_key()[:weighted_count]
+    if weighted_kjt is not None and num_weighted_features:
+        weighted_length_per_key = weighted_kjt.length_per_key()[:num_weighted_features]
         num_weighted_values = sum(weighted_length_per_key)
         length_per_key += weighted_length_per_key
-        keys += weighted.keys()[:weighted_count]
-        lengths.append(weighted.lengths()[: weighted_count * weighted.stride()])
-        values.append(weighted.values()[:num_weighted_values])
-        weights.append(weighted.weights()[:num_weighted_values])
+        keys += weighted_kjt.keys()[:num_weighted_features]
+        lengths.append(
+            weighted_kjt.lengths()[: num_weighted_features * weighted_kjt.stride()]
+        )
+        values.append(weighted_kjt.values()[:num_weighted_values])
+        weights.append(weighted_kjt.weights()[:num_weighted_values])
     return KeyedJaggedTensor(
         keys=keys,
         values=values[0] if len(values) == 1 else torch.cat(values),
@@ -78,62 +97,76 @@ def _bag_inputs(
 
 
 @torch.fx.wrap
-def _ec_inputs(
-    plain: Optional[KeyedJaggedTensor],
-    weighted: KeyedJaggedTensor,
+def _build_ec_kjt(
+    unweighted_kjt: Optional[KeyedJaggedTensor],
+    weighted_kjt: KeyedJaggedTensor,
 ) -> KeyedJaggedTensor:
-    """Keep per-ID weights on the originating rank when distributing EC inputs."""
-    keys = weighted.keys()
-    length_per_key = weighted.length_per_key()
-    values = weighted.values()
-    lengths = weighted.lengths()
-    if plain is not None:
-        keys = plain.keys() + keys
-        length_per_key = plain.length_per_key() + length_per_key
-        values = torch.cat([plain.values(), values])
-        lengths = torch.cat([plain.lengths(), lengths])
+    """Combine IDs and lengths for EC lookup without distributing weights.
+
+    The originating rank keeps the original weights for sequence pooling.
+    """
+    keys = weighted_kjt.keys()
+    length_per_key = weighted_kjt.length_per_key()
+    values = weighted_kjt.values()
+    lengths = weighted_kjt.lengths()
+    if unweighted_kjt is not None:
+        keys = unweighted_kjt.keys() + keys
+        length_per_key = unweighted_kjt.length_per_key() + length_per_key
+        values = torch.cat([unweighted_kjt.values(), values])
+        lengths = torch.cat([unweighted_kjt.lengths(), lengths])
     return KeyedJaggedTensor(
         keys=keys,
         values=values,
         lengths=lengths,
-        stride=weighted.stride(),
+        stride=weighted_kjt.stride(),
         length_per_key=length_per_key,
     )
 
 
-class SparseEBCInputPostproc(nn.Module):
-    """Assemble mixed weighted bags on the TorchRec input distribution stream."""
+class EBCInputPostproc(nn.Module):
+    """Prepare EBC inputs on the TorchRec input distribution stream."""
 
     def __init__(
-        self, plain_count: int, weighted_count: int, mean_indices: List[int]
+        self,
+        num_unweighted_features: int,
+        num_weighted_features: int,
+        mean_pooling_indices: List[int],
     ) -> None:
         super().__init__()
-        self.plain_count = plain_count
-        self.weighted_count = weighted_count
-        self.mean_indices = mean_indices
+        self.num_unweighted_features = num_unweighted_features
+        self.num_weighted_features = num_weighted_features
+        self.mean_pooling_indices = mean_pooling_indices
 
     def forward(
-        self, plain: Optional[KeyedJaggedTensor], weighted: Optional[KeyedJaggedTensor]
+        self,
+        unweighted_kjt: Optional[KeyedJaggedTensor],
+        weighted_kjt: Optional[KeyedJaggedTensor],
     ) -> KeyedJaggedTensor:
-        """Prepare IDs and per-sample weights for non-sequence features."""
-        return _bag_inputs(
-            plain, weighted, self.plain_count, self.weighted_count, self.mean_indices
+        """Build the EBC input for the configured non-sequence features."""
+        return _build_ebc_kjt(
+            unweighted_kjt,
+            weighted_kjt,
+            self.num_unweighted_features,
+            self.num_weighted_features,
+            self.mean_pooling_indices,
         )
 
 
-class SparseECInputPostproc(nn.Module):
+class ECInputPostproc(nn.Module):
     """Prepare the unweighted lookup shared by EC tables and dimensions."""
 
     def forward(
-        self, plain: Optional[KeyedJaggedTensor], weighted: KeyedJaggedTensor
+        self,
+        unweighted_kjt: Optional[KeyedJaggedTensor],
+        weighted_kjt: KeyedJaggedTensor,
     ) -> KeyedJaggedTensor:
         """Concatenate IDs and lengths without transferring pooling weights."""
-        return _ec_inputs(plain, weighted)
+        return _build_ec_kjt(unweighted_kjt, weighted_kjt)
 
 
 def has_sparse_input_postproc(model: nn.Module) -> bool:
-    """Enable TorchRec postprocessing only for models that assemble sparse inputs."""
+    """Return whether the model contains an EBC or EC input postprocessor."""
     return any(
-        isinstance(module, (SparseEBCInputPostproc, SparseECInputPostproc))
+        isinstance(module, (EBCInputPostproc, ECInputPostproc))
         for module in model.modules()
     )
