@@ -138,7 +138,8 @@ class ReadPlan:
 
     Args:
         tasks: read tasks, each assigned to one reader slot.
-        schema: exact schema of the raw batches the tasks yield.
+        schema: raw schema, or None when the task already returns preprocessed
+            batches with a schema determined by the plugin.
         is_finite: whether every task ends after a bounded amount of data.
         planned_rows: exact row count this plan allocates, already rank-aligned
             and tail-trimmed by the reader, or None when the source cannot
@@ -147,7 +148,7 @@ class ReadPlan:
     """
 
     tasks: List[ReadTask]
-    schema: pa.Schema
+    schema: Optional[pa.Schema]
     is_finite: bool
     planned_rows: Optional[int]
     num_readers: int
@@ -505,12 +506,13 @@ def _reader_process_main(
                         return
                     if batch.num_rows == 0:
                         continue
-                    batch = _conform_batch(batch, schema)
-                    if preprocessor is not None:
-                        raw_rows += batch.num_rows
-                        batch = preprocessor.apply_chunk(batch, reader_id)
-                        if batch is None:
-                            continue
+                    if schema is not None:
+                        batch = _conform_batch(batch, schema)
+                        if preprocessor is not None:
+                            raw_rows += batch.num_rows
+                            batch = preprocessor.apply_chunk(batch, reader_id)
+                            if batch is None:
+                                continue
                     payload = batch.serialize().to_pybytes()
                     if send_schema:
                         payload = (batch.schema, payload)

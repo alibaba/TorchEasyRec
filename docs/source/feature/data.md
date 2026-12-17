@@ -1,7 +1,7 @@
 # 数据格式
 
 TorchEasyRec作为阿里云PAI的推荐算法包，可以无缝对接MaxCompute的数据表，也可以读取OSS、NAS或Local环境中的CSV, Parquet文件，同时支持Kafka和Datahub的流式消息。
-TorchEasyRec的OdpsDataset, ParquetDataset, KafkaDataset进一步可支持训练断点续训功能，当训练中断后可以从上次的数据位置继续训练，避免重复处理已消费的数据。启用[前置预处理](#sample_preprocessor)时，请从完整 epoch 结束时的检查点恢复。
+TorchEasyRec的OdpsDataset, ParquetDataset, KafkaDataset进一步可支持训练断点续训功能，当训练中断后可以从上次的数据位置继续训练，避免重复处理已消费的数据。启用[样本预处理](#sample_preprocessor)时，请注意各数据源的续训限制。
 
 **一个最简单的data config的配置**
 
@@ -470,7 +470,9 @@ data_config {
 
 `data_config.sample_preprocessor` 用于配置样本预处理插件，支持新增或改写列、过滤、重排和扩行。
 
-Parquet、ODPS 和 CSV 在样本打散和组批前调用插件，按处理后的样本组批。Kafka 和 ODPS V1 在组批后调用插件。
+Parquet、ODPS、CSV 和 Kafka 在样本打散和组批前调用插件。`OdpsDatasetV1` 不支持样本预处理。
+
+Kafka 每条消息调用一次插件，只传入业务列。输出行继承原消息的事件时间，批次时间取该批保留样本的最大事件时间。
 
 #### 配置参数
 
@@ -498,7 +500,10 @@ Python 插件和 C++ 封装类均继承 `tzrec.datasets.preprocessor.sample_prep
 - 返回 `dict[str, pyarrow.Array]`，包含下游所需的全部列。各列须等长、逐行对齐，非空结果的列名和 Arrow 类型须保持一致。
 - 全部过滤时，保留所需列名并返回零长度数组。
 
-分布式训练按固定行数组批时，请确保过滤或扩行后各 rank 的训练步数一致。启用前置预处理后，仅支持从完整 epoch 结束时的检查点续训。
+分布式训练按固定行数组批时，请确保过滤或扩行后各 rank 的训练步数一致。
+
+- Parquet、ODPS 和 CSV 启用预处理后，仅支持从完整 epoch 结束时的检查点续训。
+- Kafka 按分区 offset 续训，不保证精确恢复。整条消息被过滤时不会单独更新位点。消息跨批或样本打散后，恢复时可能跳过尚未训练的样本。
 
 #### C++ 扩展接口
 

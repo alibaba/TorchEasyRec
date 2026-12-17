@@ -174,6 +174,11 @@ class DatasetPreprocessorTest(unittest.TestCase):
         (batch,) = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
         self.assertEqual(batch.sample_weights["weight"].tolist(), [1] * 4)
 
+    def test_odps_v1_rejects_preprocessor(self):
+        self.data.dataset_type = data_pb2.OdpsDatasetV1
+        with self.assertRaisesRegex(ValueError, "OdpsDatasetV1.*sample_preprocessor"):
+            create_dataloader(*self.dataset_args, mode=Mode.TRAIN)
+
     def test_generated_cost(self):
         self.data.sample_cost_field = "weight"
         self.data.batch_cost_size = 5
@@ -232,7 +237,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
         dataset = ParquetDataset(
             *self.dataset_args, reserved_columns=reserved, mode=Mode.PREDICT
         )
-        self.assertIsNone(dataset._runner._plugin)
+        self.assertIsNone(dataset._reader._preprocessor._plugin)
 
         def expand(plugin, columns):
             indices = pa.array([1, 0, 1])
@@ -361,8 +366,8 @@ class DatasetPreprocessorTest(unittest.TestCase):
         with mock.patch.object(dataset._sampler, "get") as get:
             get.return_value = ({"item": pa.array([3, 5])}, {"item": pa.array([7, 9])})
             result = next(iter(dataset))
-        self.assertNotIn(CKPT_SOURCE_ID, dataset._runner._plugin.inputs)
-        self.assertNotIn(CKPT_ROW_IDX, dataset._runner._plugin.inputs)
+        self.assertNotIn(CKPT_SOURCE_ID, dataset._reader._preprocessor._plugin.inputs)
+        self.assertNotIn(CKPT_ROW_IDX, dataset._reader._preprocessor._plugin.inputs)
         with self.assertRaisesRegex(ValueError, "epoch-end"):
             dataset.load_state_dict(result.checkpoint_info)
         self.assertEqual(dataset._sampler._attr_types[1], pa.int64())

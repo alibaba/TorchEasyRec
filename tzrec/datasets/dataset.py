@@ -192,7 +192,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             ):
                 self._selected_input_names.add(sampler_config.user_id_field)
                 self._sampler_user_id_field = sampler_config.user_id_field
-        self._runner: Optional[PreprocessorRunner] = None
         self._sampler_types_bound = False
         if data_config.HasField("sample_cost_field"):
             self._selected_input_names.add(data_config.sample_cost_field)
@@ -252,6 +251,8 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
 
     def _plan_preprocessor(self) -> None:
         """Separate required batch columns from physical reader columns."""
+        if self._data_config.dataset_type == data_pb2.OdpsDatasetV1:
+            raise ValueError("OdpsDatasetV1 does not support sample_preprocessor")
         config = self._data_config.sample_preprocessor
         names = config.output_columns
         outputs = set(names)
@@ -293,13 +294,9 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         required = self._effective_names
         if self._selected_input_names is None:
             required = self._effective_names | names
-        self._runner = PreprocessorRunner(config, self._mode, required, self._rank)
-        # Kafka owns message offsets and ODPS V1 bypasses the Arrow reader.
-        if self._data_config.dataset_type not in (
-            data_pb2.KafkaDataset,
-            data_pb2.OdpsDatasetV1,
-        ):
-            reader._preprocessor = self._runner
+        reader._preprocessor = PreprocessorRunner(
+            config, self._mode, required, self._rank
+        )
 
     def launch_sampler_cluster(
         self,
@@ -414,15 +411,11 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             worker_info = get_worker_info()
             consumer_id = 0 if worker_info is None else worker_info.id
             for input_data in self._sample_shuffle.batches(consumer_id):
-                batch = self._build_batch(input_data)
-                if batch is not None:
-                    yield batch
+                yield self._build_batch(input_data)
             return
         worker_id, num_workers, world_size = self.get_worker_info()
         for input_data in self._reader.to_batches(worker_id, num_workers, world_size):
-            batch = self._build_batch(input_data)
-            if batch is not None:
-                yield batch
+            yield self._build_batch(input_data)
         # pass complete: clear the resume state so later epochs do full passes
         self._reader.load_state_dict(None)
 
@@ -431,23 +424,23 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         if not self._reserved_columns:
             return {}
         if self._reserved_columns[0] == "ALL_COLUMNS":
-            if self._runner is None:
+            if self._reader._preprocessor is None:
                 return data
             return {k: data[k] for k in self._reader.schema.names}
         if self._reserved_columns[0] == "ALL_EFFECTIVE_COLUMNS":
-            if self._runner is None:
+            if self._reader._preprocessor is None:
                 return data
             return {k: v for k, v in data.items() if k in self._effective_names}
         return {k: data[k] for k in self._reserved_columns}
 
-    def _build_batch(self, input_data: Dict[str, pa.Array]) -> Optional[Batch]:
+    def _build_batch(self, input_data: Dict[str, pa.Array]) -> Batch:
         """Process input data and build batch.
 
         Args:
             input_data (dict): raw input data.
 
         Returns:
-            The parsed batch, or None if preprocessing filtered out every row.
+            The parsed batch.
         """
         # Extract checkpoint info if present
         checkpoint_info = None
@@ -476,13 +469,8 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             if max_ts is not None:
                 data_timestamp = max_ts
 
-        if self._runner is not None:
-            if self._reader._preprocessor is None:
-                processed = self._runner.apply(input_data, self.get_worker_info()[0])
-                if processed is None:
-                    return None
-                input_data = processed
-            elif self._mode == Mode.TRAIN:
+        if self._reader._preprocessor is not None:
+            if self._mode == Mode.TRAIN and checkpoint_info is None:
                 # Raw offsets can advance beyond buffered, unconsumed rows.
                 checkpoint_info = {_PREPROCESSOR_IN_PROGRESS: 1}
             if self._sampler is not None and not self._sampler_types_bound:
@@ -815,7 +803,7 @@ class BaseReader(metaclass=_reader_meta_cls):
         return data, buff_data
 
     def _arrow_reader_iter(
-        self, reader: Iterator[pa.RecordBatch]
+        self, reader: Iterator[pa.RecordBatch], *, preprocessed: bool = False
     ) -> Iterator[Dict[str, pa.Array]]:
         shuffle_buffer = []
         buff_data = None
@@ -825,7 +813,7 @@ class BaseReader(metaclass=_reader_meta_cls):
             if buff_data is None or len(buff_data) < self._batch_size:
                 try:
                     read_data = next(reader)
-                    if self._preprocessor is not None:
+                    if self._preprocessor is not None and not preprocessed:
                         read_data = self._preprocessor.apply_chunk(
                             read_data, worker.id if worker else 0
                         )
