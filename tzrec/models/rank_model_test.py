@@ -94,6 +94,102 @@ class RankModelTest(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "Missing grouping ID missing"):
             _group_ids({}, batch, "missing", 3)
 
+    @parameterized.expand([(1,), (2,)], name_func=parameterized_name_func)
+    def test_weighted_gauc_epoch_lifecycle(self, num_class):
+        config = model_pb2.ModelConfig(
+            num_class=num_class,
+            train_metrics=[
+                metric_pb2.TrainMetricConfig(auc=metric_pb2.AUC(), decay_step=1),
+                metric_pb2.TrainMetricConfig(
+                    weighted_gauc=metric_pb2.WeightedGAUC(grouping_key="user_id")
+                ),
+            ],
+            metrics=[
+                metric_pb2.MetricConfig(
+                    weighted_gauc=metric_pb2.WeightedGAUC(grouping_key="user_id")
+                )
+            ],
+        )
+        model = _TestClassficationModel(config, [], ["label"])
+        model.init_metric()
+        batch = Batch(
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["user_id"],
+                    values=torch.tensor([1, 1]),
+                    lengths=torch.tensor([1, 1]),
+                )
+            },
+            labels={"label": torch.tensor([0, 1])},
+        )
+        key = "probs" if num_class == 1 else "probs1"
+        predictions = {key: torch.tensor([0.1, 0.9])}
+        model.update_train_metric(predictions, batch)
+        self.assertEqual(set(model.compute_train_metric()), {"auc"})
+        self.assertEqual(set(model.compute_train_metric()), {"auc"})
+        model.update_metric({key: torch.tensor([0.9, 0.1])}, batch)
+        self.assertEqual(model.compute_metric()["weighted_gauc"].item(), 0.0)
+        result = model.compute_epoch_train_metric()
+        self.assertEqual(result["weighted_gauc"].item(), 1.0)
+        self.assertEqual(result["weighted_gauc_valid_samples"].item(), 2)
+        model.update_train_metric({key: torch.tensor([0.5, 0.5])}, batch)
+        self.assertEqual(
+            model.compute_epoch_train_metric()["weighted_gauc"].item(), 0.5
+        )
+        model.update_train_metric(predictions, batch)
+        model.reset_train_metric()
+        self.assertTrue(
+            torch.isnan(model.compute_epoch_train_metric()["weighted_gauc"])
+        )
+
+    def test_weighted_gauc_repeated_candidates(self):
+        config = model_pb2.ModelConfig(
+            metrics=[
+                metric_pb2.MetricConfig(
+                    weighted_gauc=metric_pb2.WeightedGAUC(grouping_key="user_id")
+                )
+            ],
+            train_metrics=[
+                metric_pb2.TrainMetricConfig(
+                    weighted_gauc=metric_pb2.WeightedGAUC(grouping_key="user_id")
+                )
+            ],
+        )
+        model = _TestClassficationModel(config, [], ["label"])
+        model.init_metric()
+        batch = Batch(
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["user_id"],
+                    values=torch.tensor([5, 6]),
+                    lengths=torch.tensor([1, 1]),
+                )
+            },
+            labels={"label": torch.tensor([0, 1, 0, 0, 1, 1])},
+        )
+        predictions = {
+            "probs": torch.tensor([0.1, 0.9, 0.9, 0.9, 0.1, 0.1]),
+            TARGET_REPEAT_INTERLEAVE_KEY: torch.tensor([2, 4]),
+        }
+        model.update_metric(predictions, batch)
+        model.update_train_metric(predictions, batch)
+        self.assertAlmostEqual(model.compute_metric()["weighted_gauc"].item(), 1 / 3)
+        self.assertAlmostEqual(
+            model.compute_epoch_train_metric()["weighted_gauc"].item(), 1 / 3
+        )
+
+    def test_weighted_gauc_rejects_decay(self):
+        config = model_pb2.ModelConfig(
+            train_metrics=[
+                metric_pb2.TrainMetricConfig(
+                    weighted_gauc=metric_pb2.WeightedGAUC(grouping_key="user_id"),
+                    decay_step=100,
+                )
+            ]
+        )
+        with self.assertRaisesRegex(ValueError, "epoch based"):
+            _TestClassficationModel(config, [], ["label"]).init_metric()
+
     @parameterized.expand(
         [
             [TestGraphType.NORMAL, False],

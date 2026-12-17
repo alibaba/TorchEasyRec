@@ -49,6 +49,55 @@ class _TestMultiTaskRankModel(MultiTaskRank):
 
 
 class MultiTaskRankTest(unittest.TestCase):
+    def test_weighted_gauc_per_task(self):
+        config = model_pb2.ModelConfig(
+            simple_multi_task=multi_task_rank_pb2.SimpleMultiTask(
+                task_towers=[
+                    TaskTower(
+                        tower_name=name,
+                        label_name=name,
+                        metrics=[
+                            metric_pb2.MetricConfig(
+                                weighted_gauc=metric_pb2.WeightedGAUC(
+                                    grouping_key="user_id"
+                                )
+                            )
+                        ],
+                        train_metrics=[
+                            metric_pb2.TrainMetricConfig(
+                                weighted_gauc=metric_pb2.WeightedGAUC(
+                                    grouping_key="user_id"
+                                )
+                            )
+                        ],
+                    )
+                    for name in ["click", "play"]
+                ]
+            )
+        )
+        model = _TestMultiTaskRankModel(config, [], ["click", "play"])
+        model.init_metric()
+        batch = Batch(
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["user_id"],
+                    values=torch.tensor([1, 1]),
+                    lengths=torch.tensor([1, 1]),
+                )
+            },
+            labels={"click": torch.tensor([0, 1]), "play": torch.tensor([1, 0])},
+        )
+        predictions = {
+            "probs_click": torch.tensor([0.1, 0.9]),
+            "probs_play": torch.tensor([0.1, 0.9]),
+        }
+        model.update_metric(predictions, batch)
+        model.update_train_metric(predictions, batch)
+        for result in [model.compute_metric(), model.compute_epoch_train_metric()]:
+            self.assertEqual(result["weighted_gauc_click"].item(), 1.0)
+            self.assertEqual(result["weighted_gauc_play"].item(), 0.0)
+            self.assertEqual(result["weighted_gauc_click_valid_samples"].item(), 2)
+
     @parameterized.expand(
         [
             [TestGraphType.NORMAL, 1.0, True],

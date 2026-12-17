@@ -30,6 +30,7 @@ from tzrec.datasets.data_parser import DataParser
 from tzrec.datasets.utils import Batch
 from tzrec.features.feature import BaseFeature
 from tzrec.loss.pe_mtl_loss import ParetoEfficientMultiTaskLoss
+from tzrec.metrics.weighted_gauc import WeightedGAUC
 from tzrec.modules.utils import BaseModule
 from tzrec.prompt.assembler import OUTPUT_KEYS, PromptAssembler
 from tzrec.prompt.hole_keys import HOLE_KEYS, HoleKeyBuilder
@@ -85,6 +86,7 @@ class BaseModel(BaseModule, metaclass=_meta_cls):
             self._sample_weights = sample_weights
 
         self._train_metric_modules = nn.ModuleDict()
+        self._epoch_train_metric_modules = nn.ModuleDict()
 
     @property
     def features(self) -> List[BaseFeature]:
@@ -176,6 +178,9 @@ class BaseModel(BaseModule, metaclass=_meta_cls):
         metric_results = {}
         for metric_name, metric in self._metric_modules.items():
             metric_results[metric_name] = metric.compute()
+            if isinstance(metric, WeightedGAUC):
+                metric_results[metric_name + "_valid_groups"] = metric.valid_groups
+                metric_results[metric_name + "_valid_samples"] = metric.valid_samples
             metric.reset()
         return metric_results
 
@@ -190,6 +195,19 @@ class BaseModel(BaseModule, metaclass=_meta_cls):
         """Reset train metric state."""
         for metric in self._train_metric_modules.values():
             metric.reset()
+        for metric in self._epoch_train_metric_modules.values():
+            metric.reset()
+
+    def compute_epoch_train_metric(self) -> Dict[str, torch.Tensor]:
+        """Compute and reset metrics accumulated over the training epoch."""
+        metric_results = {}
+        for metric_name, metric in self._epoch_train_metric_modules.items():
+            metric_results[metric_name] = metric.compute()
+            if isinstance(metric, WeightedGAUC):
+                metric_results[metric_name + "_valid_groups"] = metric.valid_groups
+                metric_results[metric_name + "_valid_samples"] = metric.valid_samples
+            metric.reset()
+        return metric_results
 
     def on_train_end(self) -> None:
         """Hook fired once after the train_eval loop exits.

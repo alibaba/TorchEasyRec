@@ -12,6 +12,7 @@
 import copy
 import itertools
 import json
+import math
 import os
 import socket
 from collections import OrderedDict
@@ -234,7 +235,7 @@ def _evaluate(
     global_epoch: Optional[int] = None,
     check_all_workers_data_status: bool = False,
     rocksdb: Optional[Any] = None,
-) -> Dict[str, torch.Tensor]:
+) -> Dict[str, Union[torch.Tensor, float, None]]:
     """Evaluate the model."""
     is_rank_zero = int(os.environ.get("RANK", 0)) == 0
     is_local_rank_zero = int(os.environ.get("LOCAL_RANK", 0)) == 0
@@ -285,6 +286,10 @@ def _evaluate(
         metric_str = " ".join([f"{k}:{v:0.6f}" for k, v in metric_result.items()])
         logger.info(f"Eval Result{desc_suffix}: {metric_str}")
         metric_result = {k: v.item() for k, v in metric_result.items()}
+        metric_result = {
+            k: None if k.startswith("weighted_gauc") and not math.isfinite(v) else v
+            for k, v in metric_result.items()
+        }
         if eval_result_filename:
             with open(eval_result_filename, "a") as f:
                 metric_json = OrderedDict(
@@ -293,7 +298,8 @@ def _evaluate(
                 f.write(json.dumps(metric_json) + "\n")
         if eval_summary_writer:
             for k, v in metric_result.items():
-                eval_summary_writer.add_scalar(f"metric/{k}", v, global_step or 0)
+                if v is not None:
+                    eval_summary_writer.add_scalar(f"metric/{k}", v, global_step or 0)
     return metric_result
 
 
@@ -439,6 +445,26 @@ def _create_train_profiler(
         profile_memory=profiler_config.profile_memory,
         with_stack=profiler_config.with_stack,
     )
+
+
+def _log_epoch_train_metrics(
+    metrics: Dict[str, torch.Tensor],
+    epoch: int,
+    step: int,
+    model_dir: str,
+    summary_writer: Optional[SummaryWriter],
+) -> None:
+    """Write the rank-zero epoch summary independently of checkpoint cadence."""
+    results = {k: v.item() for k, v in metrics.items()}
+    results = {k: v if math.isfinite(v) else None for k, v in results.items()}
+    record = {"global_epoch": epoch, "global_step": step, **results}
+    logger.info(f"Train Epoch Result: {json.dumps(record)}")
+    with open(os.path.join(model_dir, "train_epoch_result.jsonl"), "a") as f:
+        f.write(json.dumps(record, allow_nan=False) + "\n")
+    if summary_writer is not None:
+        for name, value in results.items():
+            if value is not None:
+                summary_writer.add_scalar(f"epoch_metric/{name}", value, epoch)
 
 
 def _train_and_evaluate(
@@ -742,6 +768,12 @@ def _train_and_evaluate(
 
             if handed_over:
                 break
+
+            epoch_train_metrics = _model.compute_epoch_train_metric()
+            if epoch_train_metrics and is_rank_zero:
+                _log_epoch_train_metrics(
+                    epoch_train_metrics, i_epoch, i_step, model_dir, summary_writer
+                )
 
             if not (use_step and i_step >= train_config.num_steps - 1):
                 for lr in lr_scheduler:

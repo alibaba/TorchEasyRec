@@ -1,5 +1,7 @@
 # 训练
 
+按 epoch 汇总的用户样本数加权指标，参见[加权 GAUC](weighted_gauc.md)。
+
 ## 训练命令
 
 ```bash

@@ -12,6 +12,7 @@
 """Tests for tzrec.main orchestration and the train-loop step counter."""
 
 import itertools
+import json
 import os
 import runpy
 import shutil
@@ -31,6 +32,8 @@ from tzrec.datasets.utils import Batch, RecordBatchTensor
 from tzrec.main import (
     _create_model,
     _create_train_profiler,
+    _evaluate,
+    _log_epoch_train_metrics,
     _train_and_evaluate,
     evaluate,
     export,
@@ -93,6 +96,92 @@ class MainTest(unittest.TestCase):
     def setUp(self):
         self.test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, self.test_dir)
+
+    @parameterized.expand([(0,), (1,)], name_func=parameterized_name_func)
+    def test_epoch_metric_flush_without_checkpoint(self, rank):
+        model = mock.Mock()
+        model.module.model.compute_epoch_train_metric.return_value = {
+            "weighted_gauc": torch.tensor(0.75)
+        }
+        batch = SimpleNamespace(checkpoint_info=None, data_timestamp=-1.0)
+        loader = mock.Mock()
+        loader.get_iterator.side_effect = lambda: iter([batch, batch])
+        pipeline = mock.Mock()
+        pipeline.progress.side_effect = lambda iterator: (
+            {"loss": torch.tensor(1.0)},
+            {},
+            next(iterator),
+        )
+        manager = mock.Mock()
+        manager.maybe_save.return_value = False
+        with (
+            mock.patch.dict(os.environ, {"RANK": str(rank), "LOCAL_RANK": "1"}),
+            mock.patch("tzrec.main.create_train_pipeline", return_value=pipeline),
+            mock.patch(
+                "tzrec.main.OnlineDenseExportManager",
+                return_value=mock.Mock(enabled=False),
+            ),
+            mock.patch("tzrec.main._log_epoch_train_metrics") as log_epoch,
+        ):
+            _train_and_evaluate(
+                model,
+                mock.Mock(),
+                loader,
+                None,
+                [],
+                self.test_dir,
+                _train_config(num_steps=0, num_epochs=2),
+                EvalConfig(),
+                ShardedModelRuntime(manager, None),
+            )
+        self.assertEqual(model.module.model.compute_epoch_train_metric.call_count, 2)
+        self.assertEqual(log_epoch.call_count, 2 if rank == 0 else 0)
+        if rank == 0:
+            self.assertEqual(
+                [call.args[1:3] for call in log_epoch.call_args_list], [(0, 1), (1, 3)]
+            )
+
+    def test_epoch_metric_json_and_tensorboard(self):
+        writer = mock.Mock()
+        _log_epoch_train_metrics(
+            {
+                "weighted_gauc": torch.tensor(float("nan")),
+                "weighted_gauc_valid_samples": torch.tensor(0),
+            },
+            0,
+            1,
+            self.test_dir,
+            writer,
+        )
+        with open(os.path.join(self.test_dir, "train_epoch_result.jsonl")) as f:
+            record = json.loads(f.read())
+        self.assertIsNone(record["weighted_gauc"])
+        self.assertEqual(record["global_epoch"], 0)
+        self.assertEqual(record["global_step"], 1)
+        writer.add_scalar.assert_called_once_with(
+            "epoch_metric/weighted_gauc_valid_samples", 0, 0
+        )
+
+    def test_eval_undefined_weighted_gauc(self):
+        model = mock.Mock()
+        model.module.model.compute_metric.return_value = {
+            "weighted_gauc": torch.tensor(float("nan"))
+        }
+        loader = mock.Mock()
+        loader.get_iterator.return_value = iter([])
+        pipeline = mock.Mock()
+        pipeline.progress.side_effect = StopIteration
+        filename = os.path.join(self.test_dir, "eval.jsonl")
+        with (
+            mock.patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "1"}),
+            mock.patch("tzrec.main.create_train_pipeline", return_value=pipeline),
+        ):
+            result = _evaluate(
+                model, loader, EvalConfig(), eval_result_filename=filename
+            )
+        self.assertIsNone(result["weighted_gauc"])
+        with open(filename) as f:
+            self.assertIsNone(json.loads(f.read())["weighted_gauc"])
 
     @parameterized.expand([(False,), (True,)], name_func=parameterized_name_func)
     def test_train_cli_ignore_restore_lr_scheduler(self, ignore):
@@ -294,6 +383,7 @@ class MainTest(unittest.TestCase):
         model = mock.Mock()
         model.named_parameters.return_value = []
         model.module.model.compute_train_metric.return_value = {}
+        model.module.model.compute_epoch_train_metric.return_value = {}
         builder = mock.Mock()
         builder.create_sparse_optimizer.return_value = (torch.optim.SGD, {})
         builder.create_dense_optimizer.return_value = (torch.optim.SGD, {})
@@ -517,6 +607,7 @@ class MainTest(unittest.TestCase):
 
         model = mock.Mock()
         model.module.model.compute_train_metric.return_value = {}
+        model.module.model.compute_epoch_train_metric.return_value = {}
         optimizer = mock.Mock()
         optimizer.params = {}
         optimizer.param_groups = []
@@ -630,6 +721,7 @@ class MainTest(unittest.TestCase):
         """
         model = mock.Mock()
         model.module.model.compute_train_metric.return_value = {}
+        model.module.model.compute_epoch_train_metric.return_value = {}
         optimizer = mock.Mock()
         optimizer.params = {}
         optimizer.param_groups = []
@@ -1020,6 +1112,7 @@ class KafkaOffsetLogTest(unittest.TestCase):
     ):
         model = mock.Mock()
         model.module.model.compute_train_metric.return_value = {}
+        model.module.model.compute_epoch_train_metric.return_value = {}
         loader = mock.Mock()
         loader.get_iterator.return_value = iter(batches)
         data_config = DataConfig(
@@ -1484,6 +1577,7 @@ class OnlineLearningHandoverTest(unittest.TestCase):
         """
         model = mock.Mock()
         model.module.model.compute_train_metric.return_value = {}
+        model.module.model.compute_epoch_train_metric.return_value = {}
         optimizer = mock.Mock()
         optimizer.params = {}
         optimizer.param_groups = []
