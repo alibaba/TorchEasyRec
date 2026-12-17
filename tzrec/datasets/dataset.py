@@ -24,6 +24,7 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from tzrec.acc import utils as acc_utils
 from tzrec.constant import Mode
 from tzrec.datasets.data_parser import DataParser
+from tzrec.datasets.preprocessor.sample_preprocessor import PreprocessorRunner
 from tzrec.datasets.sample_shuffle import (
     ReadPlan,
     SampleShuffleHandle,
@@ -44,6 +45,7 @@ from tzrec.datasets.utils import (
     calc_slice_intervals,
     combine_negs_to_candidate_sequence,
     expand_tdm_sample,
+    get_input_fields_proto,
     remove_nullable,
 )
 from tzrec.features.feature import BaseFeature
@@ -57,6 +59,9 @@ from tzrec.protos import data_pb2
 from tzrec.utils import config_util
 from tzrec.utils.load_class import get_register_class_meta
 from tzrec.utils.logging_util import logger
+
+# Cleared with the rest of the dataloader state at each completed epoch.
+_PREPROCESSOR_IN_PROGRESS = "__preprocessor_in_progress__"
 
 _DATASET_CLASS_MAP = {}
 _READER_CLASS_MAP = {}
@@ -172,8 +177,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         else:
             self._selected_input_names |= set(data_config.label_fields)
             self._selected_input_names |= set(data_config.sample_weight_fields)
-        if data_config.HasField("sample_cost_field"):
-            self._selected_input_names.add(data_config.sample_cost_field)
         self._sampler_item_id_field: Optional[str] = None
         self._sampler_user_id_field: Optional[str] = None
         if self._data_config.HasField("sampler") and self._mode != Mode.PREDICT:
@@ -189,6 +192,11 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             ):
                 self._selected_input_names.add(sampler_config.user_id_field)
                 self._sampler_user_id_field = sampler_config.user_id_field
+        self._sampler_types_bound = False
+        if data_config.HasField("sample_cost_field"):
+            self._selected_input_names.add(data_config.sample_cost_field)
+        if data_config.HasField("sample_preprocessor"):
+            self._plan_preprocessor()
         # if set selected_input_names to None,
         # all columns will be reserved.
         if (
@@ -238,8 +246,57 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._sampler = None
         self._sampler_inited = False
 
-        self._reader = None
+        self._data_reader: Optional["BaseReader"] = None
         self._sample_shuffle: Optional[SampleShuffleHandle] = None
+
+    def _plan_preprocessor(self) -> None:
+        """Separate required batch columns from physical reader columns."""
+        if self._data_config.dataset_type == data_pb2.OdpsDatasetV1:
+            raise ValueError("OdpsDatasetV1 does not support sample_preprocessor")
+        config = self._data_config.sample_preprocessor
+        names = config.output_columns
+        outputs = set(names)
+        if len(outputs) != len(names) or any(not name.strip() for name in names):
+            raise ValueError(f"Duplicate or blank output_columns: {list(names)}")
+        sources = {f.input_name for f in get_input_fields_proto(self._data_config)}
+        self._effective_names = self._selected_input_names - {"ALL_COLUMNS"}
+        self._source_names = (self._effective_names - outputs) | sources
+        if not self._source_names and (
+            not self._reserved_columns or self._reserved_columns[0] != "ALL_COLUMNS"
+        ):
+            raise ValueError(
+                "No source columns selected. Declare plugin-only sources in "
+                "data_config.input_fields."
+            )
+        self._selected_input_names = self._source_names
+
+    @property
+    def _reader(self) -> Optional["BaseReader"]:
+        """Return the reader created by the dataset subclass."""
+        return self._data_reader
+
+    @_reader.setter
+    def _reader(self, reader: "BaseReader") -> None:
+        """Bind the preprocessor when the subclass supplies its reader schema."""
+        self._data_reader = reader
+        if not self._data_config.HasField("sample_preprocessor"):
+            return
+        config = self._data_config.sample_preprocessor
+        names = set(reader.schema.names)
+        conflicts = set(config.output_columns) & names
+        if conflicts:
+            raise ValueError(f"Conflicting output_columns: {sorted(conflicts)}")
+        missing = self._source_names - names
+        if missing or not names:
+            raise ValueError(
+                f"{self._mode.name}: missing TZRec input columns {sorted(missing)}"
+            )
+        required = self._effective_names
+        if self._selected_input_names is None:
+            required = self._effective_names | names
+        reader._preprocessor = PreprocessorRunner(
+            config, self._mode, required, self._rank
+        )
 
     def launch_sampler_cluster(
         self,
@@ -260,19 +317,12 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                     self._sampler_seq_prefix + a for a in sampler_config.attr_fields
                 ]
 
-            # Strip the per-row positive-grouping outer list on attr_fields
-            # columns so the sampler emits scalar negs.
             sampler_fields = self.input_fields
-            if self._sampler_seq_delim:
-                sampler_attrs = set(sampler_config.attr_fields)
-                sampler_fields = [
-                    pa.field(f.name, f.type.value_type)
-                    if (
-                        f.name in sampler_attrs
-                        and (pa.types.is_list(f.type) or pa.types.is_large_list(f.type))
-                    )
-                    else f
-                    for f in self.input_fields
+            if self._data_config.HasField("sample_preprocessor"):
+                # GraphLearn reads strings. The first batch supplies Arrow types.
+                sampler_fields = sampler_fields + [
+                    pa.field(name, pa.string())
+                    for name in self._data_config.sample_preprocessor.output_columns
                 ]
 
             # pyre-ignore [16]
@@ -285,6 +335,10 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 if self._fg_mode == data_pb2.FgMode.FG_NONE
                 else chr(29),
             )
+            if self._sampler_seq_delim:
+                self._sampler.bind_attr_types(
+                    {f.name: f.type for f in self.input_fields}, grouped=True
+                )
             self._sampler.init_cluster(num_client_per_rank, client_id_bias, cluster)
             if cluster is None:
                 self._sampler.launch_server()
@@ -342,6 +396,11 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             state: dict mapping source_key to max consumed row index.
         """
         assert self._reader is not None
+        if state and state.get(_PREPROCESSOR_IN_PROGRESS):
+            raise ValueError(
+                "Cannot resume a partially consumed preprocessed epoch. "
+                "Use an epoch-end checkpoint."
+            )
         self._reader.load_state_dict(state)
 
     def __iter__(self) -> Iterator[Batch]:
@@ -360,6 +419,20 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         # pass complete: clear the resume state so later epochs do full passes
         self._reader.load_state_dict(None)
 
+    def _reserve_columns(self, data: Dict[str, pa.Array]) -> Dict[str, pa.Array]:
+        """Select reserved columns in the transformed batch's row order."""
+        if not self._reserved_columns:
+            return {}
+        if self._reserved_columns[0] == "ALL_COLUMNS":
+            if self._reader._preprocessor is None:
+                return data
+            return {k: data[k] for k in self._reader.schema.names}
+        if self._reserved_columns[0] == "ALL_EFFECTIVE_COLUMNS":
+            if self._reader._preprocessor is None:
+                return data
+            return {k: v for k, v in data.items() if k in self._effective_names}
+        return {k: data[k] for k in self._reserved_columns}
+
     def _build_batch(self, input_data: Dict[str, pa.Array]) -> Batch:
         """Process input data and build batch.
 
@@ -367,7 +440,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             input_data (dict): raw input data.
 
         Returns:
-            an instance of Batch.
+            The parsed batch.
         """
         # Extract checkpoint info if present
         checkpoint_info = None
@@ -396,6 +469,17 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             if max_ts is not None:
                 data_timestamp = max_ts
 
+        if self._reader._preprocessor is not None:
+            if self._mode == Mode.TRAIN and checkpoint_info is None:
+                # Raw offsets can advance beyond buffered, unconsumed rows.
+                checkpoint_info = {_PREPROCESSOR_IN_PROGRESS: 1}
+            if self._sampler is not None and not self._sampler_types_bound:
+                self._sampler.bind_attr_types(
+                    {name: col.type for name, col in input_data.items()},
+                    bool(self._sampler_seq_delim),
+                )
+                self._sampler_types_bound = True
+
         use_sample_mask = self._mode == Mode.TRAIN and (
             self._data_config.negative_sample_mask_prob > 0
             or self._data_config.sample_mask_prob > 0
@@ -415,15 +499,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         output_data = self._data_parser.parse(input_data)
         if self._mode == Mode.PREDICT:
             batch = self._data_parser.to_batch(output_data, force_no_tile=True)
-            reserved_data = {}
-            if len(self._reserved_columns) > 0 and self._reserved_columns[0] in (
-                "ALL_COLUMNS",
-                "ALL_EFFECTIVE_COLUMNS",
-            ):
-                reserved_data = input_data
-            else:
-                for k in self._reserved_columns:
-                    reserved_data[k] = input_data[k]
+            reserved_data = self._reserve_columns(input_data)
             if self._debug_level > 0:
                 reserved_data["__features__"] = self._data_parser.dump_parsed_inputs(
                     output_data
@@ -610,6 +686,7 @@ class BaseReader(metaclass=_reader_meta_cls):
         self._batch_cost_size = batch_cost_size
         self._world_size = acc_utils.get_world_size()
         self._rank = acc_utils.get_rank()
+        self._preprocessor: Optional[PreprocessorRunner] = None
         self._use_sample_cost = False
         self._checkpoint_state: Optional[Dict[str, Any]] = None
         if self._batch_cost_size is not None and self._batch_cost_size > 0:
@@ -659,6 +736,7 @@ class BaseReader(metaclass=_reader_meta_cls):
             self._min_batch_size,
             checkpoint_state=self._checkpoint_state,
             world_size=world_size,
+            defer_tail_trim=self._preprocessor is not None,
         )
 
     def create_read_plan(
@@ -709,6 +787,11 @@ class BaseReader(metaclass=_reader_meta_cls):
             slice_size = pc.sum(
                 pc.less_equal(cumsum_sample_cost, self._batch_cost_size)
             ).as_py()
+            if slice_size == 0 and len(buff_data):
+                raise ValueError(
+                    f"Cannot batch {self._sample_cost_field}={sample_cost[0]} "
+                    f"with batch_cost_size={self._batch_cost_size}"
+                )
         else:
             slice_size = self._batch_size
         if len(buff_data) <= slice_size:
@@ -720,15 +803,22 @@ class BaseReader(metaclass=_reader_meta_cls):
         return data, buff_data
 
     def _arrow_reader_iter(
-        self, reader: Iterator[pa.RecordBatch]
+        self, reader: Iterator[pa.RecordBatch], *, preprocessed: bool = False
     ) -> Iterator[Dict[str, pa.Array]]:
         shuffle_buffer = []
         buff_data = None
+        worker = get_worker_info()
         while True:
             data = None
             if buff_data is None or len(buff_data) < self._batch_size:
                 try:
                     read_data = next(reader)
+                    if self._preprocessor is not None and not preprocessed:
+                        read_data = self._preprocessor.apply_chunk(
+                            read_data, worker.id if worker else 0
+                        )
+                        if read_data is None:
+                            continue
                     if buff_data is None:
                         buff_data = pa.Table.from_batches([read_data])
                     else:

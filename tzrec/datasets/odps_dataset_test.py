@@ -1035,6 +1035,7 @@ class OdpsSamplePlanTest(unittest.TestCase):
         reader._is_orderby_partition = False
         reader._equalize_rank_steps = True
         reader._min_batch_size = 0
+        reader._preprocessor = None
         reader._checkpoint_state = None
         reader._ordered_cols = ["id", "label"]
         reader._schema = pa.schema(

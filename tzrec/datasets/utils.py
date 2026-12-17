@@ -907,6 +907,7 @@ def plan_rank_worker_intervals(
     batch_size: int,
     equalize_rank_steps: bool = False,
     min_batch_size: int = 0,
+    defer_tail_trim: bool = False,
 ) -> List[List[Tuple[int, int]]]:
     """Plan the row intervals one dataloader worker reads from every source.
 
@@ -930,7 +931,8 @@ def plan_rank_worker_intervals(
        one contiguous chunk per source, and only the holder ever buffers a
        partial batch, so a rank ends a pass with at most one.
 
-    Dropped rows are never read.
+    With preprocessing, only align an extra row that would add a step for
+    row-preserving transforms. Readers trim tails after transformation.
 
     Args:
         source_rows (list): row count of every source, in read order.
@@ -941,6 +943,7 @@ def plan_rank_worker_intervals(
         batch_size (int): batch size.
         equalize_rank_steps (bool): make every rank yield the same number of batches.
         min_batch_size (int): drop a final batch with fewer rows, 0 disables.
+        defer_tail_trim: leave tail trimming to the reader after preprocessing.
 
     Returns:
         for every source, a list holding the (start, end) interval this worker
@@ -966,7 +969,10 @@ def plan_rank_worker_intervals(
     base = prefix // world_size
 
     cut = 0
-    if equalize_rank_steps:
+    if defer_tail_trim:
+        if equalize_rank_steps and base % batch_size + 1 == max(1, min_batch_size):
+            cut = total - base
+    elif equalize_rank_steps:
         if base % batch_size == 0:
             cut = total - base
         elif base % batch_size < min_batch_size:
@@ -1042,6 +1048,7 @@ def calc_slice_intervals(
     min_batch_size: int = 0,
     checkpoint_state: Optional[Dict[str, int]] = None,
     world_size: Optional[int] = None,
+    defer_tail_trim: bool = False,
 ) -> List[List[Tuple[int, int]]]:
     """Assign the row intervals of every source to one of ``num_workers`` slices.
 
@@ -1061,6 +1068,7 @@ def calc_slice_intervals(
         min_batch_size (int): drop a final batch with fewer rows, 0 disables.
         checkpoint_state (dict): dict mapping source_id to max consumed row index.
         world_size (int, optional): number of ranks the slices are grouped into.
+        defer_tail_trim: leave tail trimming to the reader after preprocessing.
 
     Returns:
         for every source, in the order of ``sources``, the (start, end) intervals
@@ -1094,6 +1102,7 @@ def calc_slice_intervals(
         batch_size,
         equalize_rank_steps,
         min_batch_size,
+        defer_tail_trim,
     )
     result = [
         [
