@@ -24,13 +24,13 @@ export PYTHONPATH=.:examples:${PYTHONPATH}
 demo=examples/sample_preprocessor
 python -m grpc_tools.protoc -I examples --python_out=examples "$demo/config/duration.proto"
 
-python "$demo/tests/demo.py" python
+python "$demo/tests/duration_example.py" python
 
 python -m tzrec.tools.build_sample_preprocessor "$demo/cpp/duration_op.cc" --name _duration
-python "$demo/tests/demo.py" cpp
+python "$demo/tests/duration_example.py" cpp
 ```
 
-[示例测试](tests/demo.py)的输入为 `[null, 3, 8]`，预期输出为 `duration_filled = [0, 3, 8]` 和 `has_watch = [0, 0, 1]`。
+[示例测试](tests/duration_example.py)的输入为 `[null, 3, 8]`，预期输出为 `duration_filled = [0, 3, 8]` 和 `has_watch = [0, 0, 1]`。
 
 部署时确保每个 worker 都能导入 `sample_preprocessor` 包和 `config/duration_pb2.py`。C++ 版还需包含在目标环境编译的 `cpp/_duration*.so`。
 

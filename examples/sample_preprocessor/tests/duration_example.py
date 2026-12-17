@@ -25,13 +25,13 @@ from tzrec.utils.config_util import load_pipeline_config
 from tzrec.utils.logging_util import logger
 
 
-def run_demo(engine: str) -> None:
+def run_example(implementation: str) -> None:
     """Check how the plugin handles missing values and the threshold boundary."""
     example_dir = Path(__file__).resolve().parents[1]
     config_path = example_dir / "config" / "duration.config"
     pipeline = load_pipeline_config(str(config_path))
     data_config = pipeline.data_config
-    if engine == "cpp":
+    if implementation == "cpp":
         data_config.sample_preprocessor.class_path = (
             "sample_preprocessor.cpp.duration.CppDuration"
         )
@@ -58,11 +58,14 @@ def run_demo(engine: str) -> None:
     assert duration_filled == [0, 3, 8]
     assert has_watch == [0, 0, 1]
     logger.info(
-        "%s PASS: duration_filled=%s has_watch=%s", engine, duration_filled, has_watch
+        "%s PASS: duration_filled=%s has_watch=%s",
+        implementation,
+        duration_filled,
+        has_watch,
     )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("engine", choices=["python", "cpp"])
-    run_demo(parser.parse_args().engine)
+    parser.add_argument("implementation", choices=["python", "cpp"])
+    run_example(parser.parse_args().implementation)
