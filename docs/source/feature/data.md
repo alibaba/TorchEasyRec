@@ -359,6 +359,18 @@ pipeline.global-job-parameters: |
   - 对于DlrmHSTU模型，cost列一般可以考虑设置为进入模型的token数 (contextual feature num + uih seq length + cand seq length)
 - 注：需将data_config.batch_size设置得较大一些，来保证有足够的数据裁切够batch_cost_size
 
+### batch_group_field
+
+- 分组字段名，默认为空（不分组）；非空时自动在训练（`Mode.TRAIN`）中启用同值组批，不能仅包含空白字符；评估和预测不分组，也不丢弃尾部数据
+- 分组列须为非null整数，无需声明在`label_fields`中
+- 若模型需要在训练、评估或推理中读取分组值选塔，可将该列同时配置在`feature_configs`中（如1维`RawFeature`），统一从特征组读取
+- 每个数据读取worker按组凑满`batch_size`行后输出；每轮结束时，`drop_remainder=true`丢弃各组尾批，否则保留行数不小于`max(min_batch_size, 1)`的尾批
+- 不能与`batch_cost_size`同时使用；多rank训练时，任一rank耗尽可用batch后，本轮共同结束，其余rank的剩余数据不再训练
+
+### max_batch_groups
+
+- 每个数据读取worker每轮允许遇到的不同分组值数量上限，默认为16；须大于0，超过上限时报错
+
 ### num_workers
 
 - 每个`proc`上的读数据并发度，`nproc-per-node * num_workers`建议小于单机CPU核数

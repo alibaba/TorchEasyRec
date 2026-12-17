@@ -44,6 +44,7 @@ from tzrec.constant import (
     Mode,
 )
 from tzrec.datasets.dataset import (
+    BaseDataset,
     BaseWriter,
     create_dataloader,
     create_writer,
@@ -93,6 +94,7 @@ from tzrec.utils import (
 )
 from tzrec.utils.dist_util import (
     PredictPipelineSparseDist,
+    _sync_min_int,
     create_train_pipeline,
     init_process_group,
 )
@@ -620,16 +622,33 @@ def _train_and_evaluate(
 
     # this rank's last consumed event-time, reused by the epoch / final saves
     data_timestamp = -1.0
+    train_dataset = train_dataloader.dataset
+    batch_grouped = (
+        isinstance(train_dataset, BaseDataset) and train_dataset._enable_batch_group
+    )
+    first_pass = True
     try:
         for i_epoch in epoch_iter:
+            unchecked_batches = (
+                _sync_min_int(
+                    train_dataset.guaranteed_batches(
+                        train_dataloader.num_workers, first_pass=first_pass
+                    ),
+                    model.device,
+                )
+                if batch_grouped
+                else 0
+            )
             pipeline = create_train_pipeline(
                 model,
                 optimizer,
                 check_all_workers_data_status=(
                     check_all_workers_data_status
+                    or batch_grouped
                     or is_finite_kafka_replay(train_reader)
                 ),
                 rocksdb=runtime.rocksdb,
+                unchecked_batches=unchecked_batches,
             )
             if plogger is not None:
                 plogger.set_description(f"Training Epoch {i_epoch}")
@@ -684,6 +703,7 @@ def _train_and_evaluate(
                             i_step, allow_dump=not is_final_step
                         )
                 except StopIteration:
+                    first_pass = False
                     # Input exhaustion is reported after the pipeline drains.
                     # Run maintenance before the pass-end saves.
                     runtime.maintain(global_step=i_step)

@@ -13,6 +13,7 @@ import copy
 import random
 import weakref
 from collections import OrderedDict
+from itertools import chain
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
@@ -39,11 +40,13 @@ from tzrec.datasets.utils import (
     DATA_TIMESTAMP,
     HARD_NEG_INDICES,
     Batch,
+    GroupBatchBuffer,
     RecordBatchTensor,
     build_sampler_input,
     calc_slice_intervals,
     combine_negs_to_candidate_sequence,
     expand_tdm_sample,
+    guaranteed_batch_count,
     remove_nullable,
 )
 from tzrec.features.feature import BaseFeature
@@ -223,14 +226,24 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         else:
             self._batch_size = data_config.batch_size
         # only training drops tail batches; eval and predict keep every row
-        if mode == Mode.TRAIN:
+        self._enable_batch_group = self._mode == Mode.TRAIN and bool(
+            data_config.batch_group_field
+        )
+        if self._enable_batch_group:
+            self._batch_group_field_selected = (
+                self._selected_input_names is None
+                or data_config.batch_group_field in self._selected_input_names
+            )
+            if self._selected_input_names is not None:
+                self._selected_input_names.add(data_config.batch_group_field)
+        if mode == Mode.TRAIN and data_config.min_batch_size > self._batch_size:
+            raise ValueError(
+                f"data_config.min_batch_size[{data_config.min_batch_size}] must not "
+                f"exceed the batch size[{self._batch_size}]."
+            )
+        if mode == Mode.TRAIN and not self._enable_batch_group:
             self._drop_remainder = data_config.drop_remainder
             self._min_batch_size = data_config.min_batch_size
-            if self._min_batch_size > self._batch_size:
-                raise ValueError(
-                    f"data_config.min_batch_size[{self._min_batch_size}] must not "
-                    f"exceed the batch size[{self._batch_size}]."
-                )
         else:
             self._drop_remainder = False
             self._min_batch_size = 0
@@ -344,6 +357,43 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         assert self._reader is not None
         self._reader.load_state_dict(state)
 
+    def guaranteed_batches(self, num_workers: int, first_pass: bool = True) -> int:
+        """Bound the grouped batches available in this pass, including kept tails.
+
+        Args:
+            num_workers: Number of local DataLoader workers.
+            first_pass: Whether to account for the initial resume state.
+
+        Returns:
+            A guaranteed batch count, or zero when row counts are unknown.
+        """
+        if not self._enable_batch_group or self._reader is None:
+            return 0
+        workers = max(num_workers, 1)
+        if self._sample_shuffle is not None:
+            plan = (
+                self._sample_shuffle._first_plan
+                if first_pass
+                else self._sample_shuffle._full_plan
+            )
+        else:
+            if not first_pass:
+                self._reader.load_state_dict(None)
+            rank, _, world_size = self.get_worker_info()
+            try:
+                plan = self._reader.create_read_plan(rank, world_size, workers)
+            except (NotImplementedError, ValueError):
+                return 0
+        if plan.planned_rows is None:
+            return 0
+        config = self._data_config
+        return guaranteed_batch_count(
+            plan.planned_rows,
+            self._batch_size,
+            self._batch_size if config.drop_remainder else config.min_batch_size,
+            num_buckets=workers * config.max_batch_groups,
+        )
+
     def __iter__(self) -> Iterator[Batch]:
         if self._sampler is not None and not self._sampler_inited:
             self._sampler.init()
@@ -351,14 +401,32 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         if self._sample_shuffle is not None:
             worker_info = get_worker_info()
             consumer_id = 0 if worker_info is None else worker_info.id
-            for input_data in self._sample_shuffle.batches(consumer_id):
-                yield self._build_batch(input_data)
-            return
-        worker_id, num_workers, world_size = self.get_worker_info()
-        for input_data in self._reader.to_batches(worker_id, num_workers, world_size):
+            raw_batches = self._sample_shuffle.batches(consumer_id)
+        else:
+            worker_id, num_workers, world_size = self.get_worker_info()
+            self._reader._raw_batches = self._enable_batch_group
+            raw_batches = self._reader.to_batches(worker_id, num_workers, world_size)
+        if self._enable_batch_group:
+            group_buffer = GroupBatchBuffer(
+                self._batch_size,
+                self._data_config.batch_group_field,
+                self._data_config.max_batch_groups,
+                drop_remainder=self._data_config.drop_remainder,
+                min_batch_size=self._data_config.min_batch_size,
+            )
+            raw_batches = chain(
+                (
+                    grouped_batch
+                    for raw_batch in raw_batches
+                    for grouped_batch in group_buffer.add(raw_batch)
+                ),
+                group_buffer.flush(),
+            )
+        for input_data in raw_batches:
             yield self._build_batch(input_data)
         # pass complete: clear the resume state so later epochs do full passes
-        self._reader.load_state_dict(None)
+        if self._sample_shuffle is None:
+            self._reader.load_state_dict(None)
 
     def _build_batch(self, input_data: Dict[str, pa.Array]) -> Batch:
         """Process input data and build batch.
@@ -369,6 +437,8 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         Returns:
             an instance of Batch.
         """
+        if self._enable_batch_group and not self._batch_group_field_selected:
+            input_data.pop(self._data_config.batch_group_field)
         # Extract checkpoint info if present
         checkpoint_info = None
         if CKPT_SOURCE_ID in input_data and CKPT_ROW_IDX in input_data:
@@ -611,6 +681,7 @@ class BaseReader(metaclass=_reader_meta_cls):
         self._world_size = acc_utils.get_world_size()
         self._rank = acc_utils.get_rank()
         self._use_sample_cost = False
+        self._raw_batches = False
         self._checkpoint_state: Optional[Dict[str, Any]] = None
         if self._batch_cost_size is not None and self._batch_cost_size > 0:
             assert (
@@ -722,6 +793,19 @@ class BaseReader(metaclass=_reader_meta_cls):
     def _arrow_reader_iter(
         self, reader: Iterator[pa.RecordBatch]
     ) -> Iterator[Dict[str, pa.Array]]:
+        """Yield raw or buffered Arrow batches from the reader.
+
+        Args:
+            reader: Iterator of source record batches.
+
+        Yields:
+            Column arrays for each output batch.
+        """
+        if self._raw_batches and not self._shuffle and not self._use_sample_cost:
+            for read_data in reader:
+                if len(read_data) > 0:
+                    yield dict(zip(read_data.schema.names, read_data.columns))
+            return
         shuffle_buffer = []
         buff_data = None
         while True:
@@ -913,6 +997,15 @@ def create_dataloader(
     Return:
         dataloader (dataloader): a DataLoader.
     """
+    if mode == Mode.TRAIN and data_config.batch_group_field:
+        if not data_config.batch_group_field.strip():
+            raise ValueError("batch_group_field must not contain only whitespace.")
+        if data_config.max_batch_groups <= 0:
+            raise ValueError("max_batch_groups must be greater than 0.")
+        if data_config.batch_cost_size != 0:
+            raise ValueError(
+                "batch_group_field cannot be combined with batch_cost_size."
+            )
     if data_config.shuffle_mode not in ("BATCH", "SAMPLE_WINDOW", "SAMPLE_ROLLING"):
         raise ValueError(
             "shuffle_mode must be one of BATCH, SAMPLE_WINDOW or SAMPLE_ROLLING, "
