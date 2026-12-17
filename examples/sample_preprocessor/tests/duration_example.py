@@ -26,7 +26,7 @@ from tzrec.utils.logging_util import logger
 
 
 def run_example(implementation: str) -> None:
-    """Verify that filtering keeps features and labels aligned."""
+    """Verify that filtering leaves one full batch with aligned features and labels."""
     example_dir = Path(__file__).resolve().parents[1]
     config_path = example_dir / "config" / "duration.config"
     pipeline = load_pipeline_config(str(config_path))
@@ -40,7 +40,7 @@ def run_example(implementation: str) -> None:
         list(pipeline.feature_configs),
         fg_mode=data_config.fg_mode,
     )
-    samples = pa.table({"duration": [None, -1, 3, 8], "click": [1, 1, 0, 1]})
+    samples = pa.table({"duration": [None, -1, 3, 8, 2], "click": [1, 1, 0, 1, 0]})
 
     with TemporaryDirectory() as directory:
         train_path = Path(directory) / "train.parquet"
@@ -51,15 +51,16 @@ def run_example(implementation: str) -> None:
             str(train_path),
             mode=Mode.TRAIN,
         )
-        batch = next(loader.get_iterator())
+        (batch,) = loader.get_iterator()
 
     values = batch.to_dict()
     duration_filled = values["duration_filled.values"].flatten().tolist()
     has_watch = values["has_watch.values"].flatten().tolist()
     click = batch.labels["click"].tolist()
-    assert duration_filled == [0, 3, 8]
-    assert has_watch == [0, 0, 1]
-    assert click == [1, 0, 1]
+    assert len(click) == data_config.batch_size
+    assert duration_filled == [0, 3, 8, 2]
+    assert has_watch == [0, 0, 1, 0]
+    assert click == [1, 0, 1, 0]
     logger.info(
         "%s PASS: duration_filled=%s has_watch=%s click=%s",
         implementation,

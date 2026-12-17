@@ -348,16 +348,17 @@ pipeline.global-job-parameters: |
 ### min_batch_size
 
 - 训练时，丢弃掉最后一个行数小于`min_batch_size`的batch，默认为0（不丢弃）；评估和预测时不生效
-- 未启用预处理时，OdpsDataset 和 ParquetDataset 按 rank 规划尾批，CsvDataset 按数据读取进程处理尾批。启用[前置预处理](#sample_preprocessor)时，按处理后的行数判断尾批。
+- 启用[前置预处理](#sample_preprocessor)时，按处理后的行数判断尾批。
 - 须满足`min_batch_size <= batch_size`，否则训练时报错
 - 使用BatchNorm等要求batch内至少2行样本的模型时，建议设置为2，避免样本表行数恰好使最后一个batch只剩1行导致训练失败
 
 ### batch_cost_size
 
 - 用于限制一个batch数据的最大cost，主要适用于变长序列的模型（如DlrmHSTU）同步训练时，不同worker间由于序列长度差异过大，导致workload不一样导致的
-- 通过 `data_config.sample_cost_field` 指定样本成本列。该列可以来自源表，也可以由[前置预处理插件](#sample_preprocessor)生成。每批累计成本不超过 `batch_cost_size`。
+- 通过 `data_config.sample_cost_field` 指定样本成本列。该列可以来自源表，也可以由[前置预处理插件](#sample_preprocessor)生成。单行成本不能超过 `batch_cost_size`。
   - 对于DlrmHSTU模型，cost列一般可以考虑设置为进入模型的token数 (contextual feature num + uih seq length + cand seq length)
 - 注：需将data_config.batch_size设置得较大一些，来保证有足够的数据裁切够batch_cost_size
+- 按成本组批时，批次可能小于 `min_batch_size`，且不能同时使用样本级打散。
 
 ### num_workers
 
@@ -467,7 +468,9 @@ data_config {
 
 ### sample_preprocessor
 
-`data_config.sample_preprocessor` 用于配置样本预处理插件。使用 Parquet、ODPS 或 CSV 时，TorchEasyRec 在样本打散和组批前，对每个原始 Arrow 数据块调用一次插件。组批后再进行负采样和特征生成（FG）。Kafka 和 ODPS V1 仍在组批后调用插件。
+`data_config.sample_preprocessor` 用于配置样本预处理插件，支持新增或改写列、过滤、重排和扩行。
+
+Parquet、ODPS 和 CSV 在样本打散和组批前调用插件，按处理后的样本组批。Kafka 和 ODPS V1 在组批后调用插件。
 
 #### 配置参数
 
@@ -477,14 +480,12 @@ data_config {
 | `output_columns` | `repeated string`     | 有新增列时必填 | 插件返回的全部新增列名，每列声明一次，不能与源列重名。                    |
 | `config`         | `google.protobuf.Any` | 否             | 插件自定义的 Protobuf 消息。使用时需在插件模块中导入对应的 `*_pb2` 模块。 |
 
-- 插件接收全部已选源列。仅供插件使用的源列需在 `data_config.input_fields` 或 `data_config.input_fields_str` 中声明。
-- 只在 `output_columns` 中声明新增列，读取时会排除这些列。改写原列、过滤或扩行无需重复声明原列。
-- 插件须返回组批、采样、特征、标签、权重和预测保留列所需的全部字段。各列等长且逐行对应，非空结果的列名和 Arrow 类型须保持一致。
-- 使用负采样时，若新增列用作候选物品特征，需将对应属性加入采样器的 `attr_fields`，并在采样数据中提供该属性。否则该列只有正样本的值，无法与负样本对齐。
+- 仅供插件使用的源列需在 `data_config.input_fields` 或 `data_config.input_fields_str` 中声明。
+- 新增列用作负采样的候选物品特征时，需将其加入采样器的 `attr_fields`，并在采样数据中提供该属性。
 
 #### 插件接口
 
-Python 和 C++ 示例均继承 `tzrec.datasets.preprocessor.sample_preprocessor.BaseSamplePreprocessor`，使用相同的构造函数和批处理接口。
+Python 插件和 C++ 封装类均继承 `tzrec.datasets.preprocessor.sample_preprocessor.BaseSamplePreprocessor`。
 
 `__init__(self, mode, config)`
 
@@ -493,16 +494,11 @@ Python 和 C++ 示例均继承 `tzrec.datasets.preprocessor.sample_preprocessor.
 
 `transform(self, columns)`
 
-- 入参 `columns` 为只读的 `Mapping[str, pyarrow.Array]`，键为源列名。输入行数由 Reader 决定，可能与 `batch_size` 不同。
-- 返回值为 `dict[str, pyarrow.Array]`，可新增或改写列、过滤、重排或扩行。
-- 过滤掉整个数据块时，返回包含所需列的零长度数组。框架跳过空块并保留已缓存的样本，每个 worker 对连续空块只告警一次。
+- `columns` 为只读的 `Mapping[str, pyarrow.Array]`，包含全部已选源列。输入行数可能与 `batch_size` 不同。
+- 返回 `dict[str, pyarrow.Array]`，包含下游所需的全部列。各列须等长、逐行对齐，非空结果的列名和 Arrow 类型须保持一致。
+- 全部过滤时，保留所需列名并返回零长度数组。
 
-#### 前置预处理的组批规则
-
-- 按处理后的行数组批。例如 `batch_size=4` 时，连续三个数据块分别输出 3、0、5 行，最终得到两个 4 行的批次。训练尾批沿用 `min_batch_size` 和 `drop_remainder`。普通模式按 worker 处理尾批，样本级打散按 rank 处理尾批。
-- 插件生成的 `sample_cost_field` 列需在 `output_columns` 中声明。单行成本不能超过 `batch_cost_size`。按成本组批时，批次可能小于 `min_batch_size`，且不能同时使用样本级打散。
-- 分布式训练仍按源数据分片。过滤或扩行可能改变各 rank 的训练步数。使用固定行数组批时，请确保各 rank 的有效批次数一致，避免训练阻塞。
-- 断点续训请使用完整 epoch 结束时的检查点，可配置 `train_config.save_checkpoints_epochs: 1`。缓存中尚未消费的样本无法通过源行号恢复。
+分布式训练按固定行数组批时，请确保过滤或扩行后各 rank 的训练步数一致。启用前置预处理后，仅支持从完整 epoch 结束时的检查点续训。
 
 #### C++ 扩展接口
 
@@ -531,14 +527,7 @@ python -m tzrec.tools.build_sample_preprocessor "$demo/cpp/duration_op.cc" --nam
 python "$demo/tests/duration_example.py" cpp
 ```
 
-[示例测试](../../../examples/sample_preprocessor/tests/duration_example.py)读取可空的 `int64` 时长列 `duration` 和标签列 `click`。插件过滤时长为负的样本，保留原列并新增两个 `int64` 列。`duration_filled` 将缺失时长补为 0，`has_watch` 在填充后的时长大于 `watch_threshold` 时为 1，否则为 0。
-
-| 列名              | 输入             | 输出         |
-| ----------------- | ---------------- | ------------ |
-| `duration`        | [null, -1, 3, 8] | [null, 3, 8] |
-| `click`           | [1, 1, 0, 1]     | [1, 0, 1]    |
-| `duration_filled` | —                | [0, 3, 8]    |
-| `has_watch`       | —                | [0, 0, 1]    |
+[示例测试](../../../examples/sample_preprocessor/tests/duration_example.py)输入 5 条样本，过滤 1 条负时长样本后，剩余 4 条组成一个训练批次。`duration_filled` 将缺失时长补为 0，`has_watch` 表示时长是否大于 `watch_threshold`。
 
 #### 在自己的工程中编译 C++ 插件
 
