@@ -176,6 +176,10 @@ message DataConfig {
     // main ranks log cumulative offset progress every log_step_count_steps
     optional uint32 kafka_log_every_n_messages = 32 [default = 0];
 
+    // Balance per-step sample costs across training ranks at fixed batch size.
+    // Uses sample_cost_field: numeric value, list length or string length.
+    optional bool is_rank_cost_balance = 33 [default = false];
+
     // negative sampler
     oneof sampler {
         NegativeSampler negative_sampler = 101;
