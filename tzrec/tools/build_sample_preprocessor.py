@@ -13,6 +13,7 @@
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 import sysconfig
@@ -32,7 +33,7 @@ def build(
     include_dirs: Sequence[Path] = (),
     output_dir: Optional[Path] = None,
 ) -> None:
-    """Compile Transform and the TZRec Python binding into one extension.
+    """Compile Transform and the TorchEasyRec Python binding into one extension.
 
     Args:
         source: C++ source or header defining Transform.
@@ -63,9 +64,10 @@ def build(
     binding = f"PYBIND11_MODULE({name}, m) {{ tzrec::Bind(m, &Transform); }}\n"
     subprocess.run(
         [
-            os.getenv("CXX", "c++"),
+            *shlex.split(os.getenv("CXX", "c++")),
             "-std=c++17",
             "-O2",
+            "-DNDEBUG",
             "-fPIC",
             "-fvisibility=hidden",
             *flags,

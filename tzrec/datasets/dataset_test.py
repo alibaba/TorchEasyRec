@@ -93,12 +93,25 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.features = create_features([feature])
         self.dataset_args = (self.data, self.features, path)
 
+    def _stop_sampler_server(self, sampler):
+        server = sampler._server_proc
+        if server is not None:
+            # The watchdog treats an intentional termination as a server failure.
+            sampler._server_watchdog_stop.set()
+            server.terminate()
+            server.join(timeout=5)
+            self.assertFalse(server.is_alive())
+
     def _check_batches(self, mode, negatives=0):
         loader = create_dataloader(*self.dataset_args, mode=mode)
-        self.assertEqual(loader.dataset._selected_input_names, {"value"})
+        if loader.dataset._sampler is not None:
+            self.addCleanup(self._stop_sampler_server, loader.dataset._sampler)
         batches = loader.get_iterator()
         if self.data.shuffle:
             self.addCleanup(stop_sample, loader, batches)
+        elif loader.num_workers:
+            self.addCleanup(batches._shutdown_workers)
+        self.assertEqual(loader.dataset._selected_input_names, {"value"})
         seen = []
         for batch in batches:
             weights = batch.sample_weights["weight"].tolist()

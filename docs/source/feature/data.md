@@ -481,6 +481,7 @@ data_config {
 - `input_columns` 只限制插件可见的列。仅供插件使用的源列需在 `data_config.input_fields` 或 `data_config.input_fields_str` 中声明。
 - 插件只返回新增列，列名须与 `output_columns` 完全一致。每列须保持输入的行数和行序，同一列在不同批次中的 Arrow 类型须一致。
 - TorchEasyRec 保留原有列。采样器、特征、标签和样本权重可直接引用新增列。`sample_cost_field` 用于组批，必须来自源数据。
+- 使用负采样时，若新增列用作候选物品特征，需将对应属性加入采样器的 `attr_fields`，并在采样数据中提供该属性。否则该列只有正样本的值，无法与负样本对齐。
 
 #### 插件接口
 

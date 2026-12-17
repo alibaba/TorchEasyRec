@@ -10,9 +10,8 @@
 # limitations under the License.
 
 from abc import ABC, abstractmethod
-from importlib import import_module
 from types import MappingProxyType
-from typing import Dict, Mapping, Optional, Sequence, Type
+from typing import Dict, Mapping, Optional, Sequence
 
 import pyarrow as pa
 from google.protobuf.message import Message
@@ -42,25 +41,6 @@ class BaseSamplePreprocessor(ABC):
         Args:
             columns: Read-only view of the selected input arrays.
         """
-
-
-class CppSamplePreprocessor(BaseSamplePreprocessor):
-    """Load a native extension in the worker and pass config fields in order."""
-
-    module: str
-    config_type: Optional[Type[Message]] = None
-    param_names: Sequence[str] = ()
-
-    def __init__(self, mode: Mode, config: Optional[Message]) -> None:
-        if config is None and self.config_type is not None:
-            config = self.config_type()
-        super().__init__(mode, config)
-        self._run = import_module(self.module).transform
-        self._params = tuple(getattr(config, name) for name in self.param_names)
-
-    def transform(self, columns: Mapping[str, pa.Array]) -> Dict[str, pa.Array]:
-        """Pass Arrow array references and the configured arguments to C++."""
-        return self._run(dict(columns), *self._params)
 
 
 class PreprocessorRunner:
