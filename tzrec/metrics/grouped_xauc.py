@@ -9,160 +9,129 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-from typing import List, Tuple
+from typing import Any, List, Union
 
 import torch
 from torch import distributed as dist
 from torchmetrics import Metric
 
 from tzrec.metrics.xauc import sampling_xauc
-from tzrec.utils.logging_util import logger
-
-
-def custom_reduce_fx(
-    data_list: List[torch.Tensor],
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Custom reduce func for distributed training. Distribute data to different GPUs.
-
-    Args:
-            data_list (list): list of tensors,
-                    each tensor is a 2d-tensor of shape (3, num_samples).
-
-    Returns:
-            Tensor: a 2d-tensor of shape (3, num_samples_on_one_gpu).
-    """
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-    local_rank = int(os.environ.get("RANK", 0))
-
-    pred_reduce = []
-    target_reduce = []
-    key_reduce = []
-    for data in data_list:
-        for i in range(world_size):
-            key_mask = (
-                data["grouping_key"][i] % world_size == local_rank  # pyre-ignore [6]
-            )
-            pred_selected = torch.masked_select(
-                data["preds"][i],  # pyre-ignore [6]
-                key_mask,
-            )
-            target_selected = torch.masked_select(
-                data["target"][i],  # pyre-ignore [6]
-                key_mask,
-            )
-            key_selected = torch.masked_select(
-                data["grouping_key"][i],  # pyre-ignore [6]
-                key_mask,
-            )
-
-            pred_reduce.append(pred_selected)
-            target_reduce.append(target_selected)
-            key_reduce.append(key_selected)
-    return torch.cat(pred_reduce), torch.cat(target_reduce), torch.cat(key_reduce)
 
 
 class GroupedXAUC(Metric):
-    """Grouped XAUC."""
+    """Sampled pairwise ordering accuracy grouped by a sparse feature.
 
-    def __init__(self, max_pairs_per_group: int) -> None:
-        super().__init__()
+    Samples are detached and retained on CPU until compute. Distributed compute
+    routes each complete group to one rank via a single all-to-all exchange,
+    then reduces the sample-count-weighted totals.
+    """
 
-        self.max_pairs_per_group = (
-            int(max_pairs_per_group) if max_pairs_per_group else 100
-        )
+    preds: List[torch.Tensor]
+    target: List[torch.Tensor]
+    grouping_key: List[torch.Tensor]
 
-        self.add_state("eval_data", default=[], dist_reduce_fx=custom_reduce_fx)
+    def __init__(
+        self, max_pairs_per_group: Union[int, str] = 100, **kwargs: Any
+    ) -> None:
+        super().__init__(sync_on_compute=False, **kwargs)
+        max_pairs_per_group = int(max_pairs_per_group)
+        if max_pairs_per_group <= 0:
+            raise ValueError("max_pairs_per_group must be greater than 0")
+        self.max_pairs_per_group = max_pairs_per_group
+        self.add_state("preds", default=[], dist_reduce_fx=None)
+        self.add_state("target", default=[], dist_reduce_fx=None)
+        self.add_state("grouping_key", default=[], dist_reduce_fx=None)
 
     # pyre-ignore [14]
     def update(
         self, preds: torch.Tensor, target: torch.Tensor, grouping_key: torch.Tensor
     ) -> None:
-        """Update the metric.
-
-        Args:
-            preds (Tensor): a float 1d-tensor of predictions.
-            target (Tensor): a integer 1d-tensor of target.
-            grouping_key (Tensor): a integer 1d-tensor with group id.
-        """
-        self.eval_data.append(
-            {"preds": preds, "target": target, "grouping_key": grouping_key}
+        """Accumulate prediction, target, and group key tensors on CPU."""
+        self.preds.append(preds.detach().reshape(-1).to("cpu", torch.float32))
+        self.target.append(target.detach().reshape(-1).to("cpu", torch.float32))
+        self.grouping_key.append(
+            grouping_key.detach().reshape(-1).to("cpu", torch.int64)
         )
 
-    def compute(self) -> torch.Tensor:
-        """Compute the metric."""
-        logger.info("grouped_xauc computing...")
-        if not dist.is_initialized():
-            preds = torch.cat(
-                [data["preds"] for data in self.eval_data]  # pyre-ignore [29]
+    def _merge_groups(
+        self, values: List[torch.Tensor], device: torch.device
+    ) -> List[torch.Tensor]:
+        """Route samples to group owners via a single all-to-all exchange."""
+        world_size = dist.get_world_size()
+        destinations = values[2].remainder(world_size)
+        order = torch.argsort(destinations)
+        input_splits = torch.bincount(destinations, minlength=world_size).to(device)
+        output_splits = torch.empty_like(input_splits)
+        dist.all_to_all_single(output_splits, input_splits)
+        send_sizes, recv_sizes = input_splits.tolist(), output_splits.tolist()
+        outputs = []
+        for value in values:
+            output = torch.empty(sum(recv_sizes), dtype=value.dtype, device=device)
+            dist.all_to_all_single(
+                output,
+                value[order].to(device),
+                output_split_sizes=recv_sizes,
+                input_split_sizes=send_sizes,
             )
-            target = torch.cat(
-                [data["target"] for data in self.eval_data]  # pyre-ignore [29]
-            )
-            grouping_key = torch.cat(
-                [data["grouping_key"] for data in self.eval_data]  # pyre-ignore [29]
-            )
-        else:
-            preds, target, grouping_key = (
-                self.eval_data[0],  # pyre-ignore [29]
-                self.eval_data[1],  # pyre-ignore [29]
-                self.eval_data[2],  # pyre-ignore [29]
-            )
+            outputs.append(output.cpu())
+        return outputs
+
+    def _local_stats(
+        self,
+        preds: torch.Tensor,
+        target: torch.Tensor,
+        grouping_key: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute weighted XAUC numerator and sample count on local groups."""
+        stats = torch.zeros(2, dtype=torch.float64)
+        if preds.numel() == 0:
+            return stats
 
         sorted_grouping_key, indices = torch.sort(grouping_key)
         sorted_preds = preds[indices]
         sorted_target = target[indices]
-
         _, counts = torch.unique_consecutive(sorted_grouping_key, return_counts=True)
-        counts = counts.tolist()
 
-        grouped_preds = torch.split(sorted_preds, counts)
-        grouped_target = torch.split(sorted_target, counts)
-
-        xaucs = []
-        group_weight = []
-        for preds, target in zip(grouped_preds, grouped_target):
-            if preds.shape[0] > 1:
-                g_xauc = sampling_xauc(
-                    preds, target, int(preds.shape[0]), self.max_pairs_per_group
+        offset = 0
+        for count in counts.tolist():
+            if count > 1:
+                group_preds = sorted_preds[offset : offset + count]
+                group_target = sorted_target[offset : offset + count]
+                group_xauc = sampling_xauc(
+                    group_preds,
+                    group_target,
+                    count,
+                    self.max_pairs_per_group,
                 )
-                xaucs.append(g_xauc)
-                group_weight.append(int(preds.shape[0]))
+                stats[0] += group_xauc.to(torch.float64) * count
+                stats[1] += count
+            offset += count
+        return stats
 
-        group_weight = torch.Tensor(group_weight)
-        weigted_sum_gxauc = torch.sum(torch.Tensor(xaucs) * group_weight)
+    def compute(self) -> torch.Tensor:
+        """Compute sample-count-weighted GroupedXAUC across all ranks."""
+        values = [
+            torch.cat(self.preds)
+            if self.preds
+            else torch.empty(0, dtype=torch.float32),
+            torch.cat(self.target)
+            if self.target
+            else torch.empty(0, dtype=torch.float32),
+            torch.cat(self.grouping_key)
+            if self.grouping_key
+            else torch.empty(0, dtype=torch.int64),
+        ]
+        distributed = dist.is_initialized() and dist.get_world_size() > 1
+        device = torch.device("cpu")
+        if distributed:
+            if dist.get_backend() == "nccl":
+                device = torch.device("cuda", torch.cuda.current_device())
+            values = self._merge_groups(values, device)
 
-        # gather metric data across processes
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            # group_cnt = len(xaucs)
-            gather_metric_list = [
-                torch.empty_like(weigted_sum_gxauc.cuda())
-                if dist.get_backend() == "nccl"
-                else torch.empty_like(weigted_sum_gxauc)
-                for _ in range(dist.get_world_size())
-            ]
-            gather_weight_list = [
-                torch.empty_like(group_weight.cuda())
-                if dist.get_backend() == "nccl"
-                else torch.empty_like(group_weight)
-                for _ in range(dist.get_world_size())
-            ]
+        stats = self._local_stats(*values).to(device)
+        if distributed:
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM)
 
-            dist.all_gather(
-                gather_metric_list,
-                weigted_sum_gxauc.cuda()
-                if dist.get_backend() == "nccl"
-                else weigted_sum_gxauc,
-            )
-            dist.all_gather(
-                gather_weight_list,
-                group_weight.cuda() if dist.get_backend() == "nccl" else group_weight,
-            )
-
-            total_sum_gauc = torch.sum(torch.stack(gather_metric_list))
-            total_weight = torch.sum(torch.stack(gather_weight_list))
-
-            mean_gxauc = total_sum_gauc / total_weight
-        else:
-            mean_gxauc = weigted_sum_gxauc / torch.sum(group_weight)
-        return mean_gxauc
+        if stats[1] == 0:
+            return torch.tensor(float("nan"), dtype=torch.float32, device=self.device)
+        return (stats[0] / stats[1]).to(self.device, torch.float32)
