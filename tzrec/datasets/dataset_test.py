@@ -70,6 +70,13 @@ class _DeriveColumns(BaseSamplePreprocessor):
         return result
 
 
+class _RepeatRows(_DeriveColumns):
+    def transform(self, columns):
+        counts = columns["value"].to_numpy()
+        indices = pa.array(np.repeat(np.arange(len(counts)), counts))
+        return {k: pc.take(v, indices) for k, v in super().transform(columns).items()}
+
+
 class DatasetPreprocessorTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(make_test_dir())
@@ -133,17 +140,54 @@ class DatasetPreprocessorTest(unittest.TestCase):
             self.data.shuffle_buffer_size = 2
         self._check_batches(Mode.TRAIN)
 
-    @parameterized.expand([(False,), (True,)], name_func=parameterized_name_func)
-    def test_skip_empty_batches(self, shuffle):
-        self.data.batch_size = 1
-        self.data.shuffle = shuffle
-        if shuffle:
-            self.data.shuffle_mode = "SAMPLE_WINDOW"
-            self.data.shuffle_buffer_size = 2
+    @parameterized.expand(
+        [("BATCH",), ("SAMPLE_WINDOW",), ("SAMPLE_ROLLING",)],
+        name_func=parameterized_name_func,
+    )
+    def test_batch_transformed_rows(self, shuffle_mode):
+        self.data.shuffle = shuffle_mode != "BATCH"
+        if self.data.shuffle:
+            self.data.num_workers = 2
+        self.data.shuffle_mode = shuffle_mode
+        self.data.shuffle_buffer_size = 2
+        self.plugin.class_path = f"{__name__}._RepeatRows"
+        # Three source chunks produce one, zero and four rows.
+        parquet.write_table(
+            pa.table({"value": [1, 0, 0, 0, 3, 1]}), self.dataset_args[2]
+        )
         loader = create_dataloader(*self.dataset_args, mode=Mode.TRAIN)
-        batches = loader.get_iterator()
-        if shuffle:
-            self.addCleanup(stop_sample, loader, batches)
+        for epoch in range(2):
+            batches = loader.get_iterator()
+            if epoch == 0 and self.data.shuffle:
+                self.addCleanup(stop_sample, loader, batches)
+            weights = [b.sample_weights["weight"].tolist() for b in batches]
+            self.assertCountEqual([len(w) for w in weights], [2, 2, 1])
+            self.assertCountEqual(sum(weights, []), [1, 3, 3, 3, 1])
+
+    def test_drop_remainder_after_transform(self):
+        self.data.batch_size = 4
+        self.data.drop_remainder = True
+        self.plugin.class_path = f"{__name__}._RepeatRows"
+        parquet.write_table(
+            pa.table({"value": [1, 1, 1, 0, 1, 1]}), self.dataset_args[2]
+        )
+        (batch,) = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        self.assertEqual(batch.sample_weights["weight"].tolist(), [1] * 4)
+
+    def test_generated_cost(self):
+        self.data.sample_cost_field = "weight"
+        self.data.batch_cost_size = 5
+        self.data.batch_size = 4
+        batches = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        weights = [b.sample_weights["weight"].tolist() for b in batches]
+        self.assertEqual(weights, [[1, 2], [3], [4]])
+        self.data.batch_cost_size = 2
+        with self.assertRaisesRegex(ValueError, "batch_cost_size"):
+            list(ParquetDataset(*self.dataset_args, mode=Mode.TRAIN))
+
+    def test_skip_empty_chunks(self):
+        self.data.batch_size = 1
+        batches = iter(ParquetDataset(*self.dataset_args, mode=Mode.TRAIN))
         empty = {name: pa.array([], pa.int64()) for name in self.plugin.output_columns}
         kept = {
             "item": pa.array([7]),
@@ -154,7 +198,9 @@ class DatasetPreprocessorTest(unittest.TestCase):
             mock.patch.object(
                 _DeriveColumns, "transform", side_effect=[empty, empty, kept, empty]
             ),
-            mock.patch("tzrec.datasets.dataset.logger.warning") as warning,
+            mock.patch(
+                "tzrec.datasets.preprocessor.sample_preprocessor.logger.warning"
+            ) as warning,
         ):
             (batch,) = batches
         self.assertEqual(warning.call_count, 2)
@@ -195,13 +241,17 @@ class DatasetPreprocessorTest(unittest.TestCase):
             return data
 
         with mock.patch.object(_DeriveColumns, "transform", expand):
-            batch = next(iter(dataset))
-        self.assertFalse(batch.labels or batch.sample_weights)
-        result = batch.reserves.get().to_pydict()
-        self.assertCountEqual(result, expected)
-        self.assertEqual(result["id"], [2, 1, 2])
-        items = batch.to_dict()["item.values"].flatten().tolist()
-        self.assertEqual(items, [2 * x for x in result["id"]])
+            batches = list(dataset)
+        ids = []
+        for batch in batches:
+            self.assertFalse(batch.labels or batch.sample_weights)
+            result = batch.reserves.get().to_pydict()
+            self.assertCountEqual(result, expected)
+            self.assertEqual(len(result["id"]), 2)
+            ids.extend(result["id"])
+            items = batch.to_dict()["item.values"].flatten().tolist()
+            self.assertEqual(items, [2 * x for x in result["id"]])
+        self.assertEqual(ids, [2, 1, 2, 4, 3, 4])
 
     @parameterized.expand(
         [
@@ -308,18 +358,13 @@ class DatasetPreprocessorTest(unittest.TestCase):
         dataset.launch_sampler_cluster(
             cluster={"server": "localhost", "client_count": 1}
         )
-        batch = {
-            "value": pa.array([1, 2]),
-            CKPT_SOURCE_ID: pa.array(["src", "src"]),
-            CKPT_ROW_IDX: pa.array([3, 4]),
-            DATA_TIMESTAMP: pa.array([10, 12]),
-        }
         with mock.patch.object(dataset._sampler, "get") as get:
             get.return_value = ({"item": pa.array([3, 5])}, {"item": pa.array([7, 9])})
-            result = dataset._build_batch(batch)
-        self.assertNotIn(DATA_TIMESTAMP, get.call_args.args[0])
-        self.assertEqual(result.checkpoint_info, {"src": 4})
-        self.assertEqual(result.data_timestamp, 12)
+            result = next(iter(dataset))
+        self.assertNotIn(CKPT_SOURCE_ID, dataset._runner._plugin.inputs)
+        self.assertNotIn(CKPT_ROW_IDX, dataset._runner._plugin.inputs)
+        with self.assertRaisesRegex(ValueError, "epoch-end"):
+            dataset.load_state_dict(result.checkpoint_info)
         self.assertEqual(dataset._sampler._attr_types[1], pa.int64())
         items = result.to_dict()["item.values"].flatten().tolist()
         self.assertEqual(items, [2, 4, 3, 5, 7, 9])

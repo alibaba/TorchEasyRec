@@ -17,13 +17,15 @@ import pyarrow as pa
 from google.protobuf.message import Message
 
 from tzrec.constant import Mode
+from tzrec.datasets.utils import CKPT_ROW_IDX, CKPT_SOURCE_ID
 from tzrec.protos import data_pb2
 from tzrec.utils.config_util import unpack_any
 from tzrec.utils.load_class import import_class
+from tzrec.utils.logging_util import logger
 
 
 class BaseSamplePreprocessor(ABC):
-    """Transform a complete Arrow batch before sampling and feature generation.
+    """Transform an Arrow chunk before sampling and feature generation.
 
     Args:
         mode: Current training, evaluation or prediction mode.
@@ -39,26 +41,32 @@ class BaseSamplePreprocessor(ABC):
         """Return a complete batch with all output columns aligned row by row.
 
         Args:
-            columns: Read-only view of all selected source arrays.
+            columns: Read-only view of the selected source arrays. Row count may vary.
 
         Returns:
             A complete batch. Apply the same filter or row indices to features,
-            labels and weights. Return zero-length arrays to skip a batch.
+            labels and weights. Return zero-length arrays to skip a chunk.
         """
 
 
 class PreprocessorRunner:
-    """Load one plugin per consuming worker and validate its Arrow outputs."""
+    """Load one plugin per reader process and validate its Arrow outputs."""
 
     def __init__(
-        self, config: data_pb2.SamplePreprocessor, mode: Mode, required: Set[str]
+        self,
+        config: data_pb2.SamplePreprocessor,
+        mode: Mode,
+        required: Set[str],
+        rank: int = 0,
     ) -> None:
         self.class_path = config.class_path
         self._config = config.config
         self._mode = mode
         self._required = required.union(config.output_columns)
         self._plugin: Optional[BaseSamplePreprocessor] = None
-        self.output_types: Optional[Dict[str, pa.DataType]] = None
+        self._rank = rank
+        self._in_empty_run = False
+        self._types: Optional[Dict[str, pa.DataType]] = None
 
     def _get_plugin(self) -> BaseSamplePreprocessor:
         """Defer loading native code and other resources until after worker startup."""
@@ -69,9 +77,31 @@ class PreprocessorRunner:
             self._plugin = plugin_cls(self._mode, unpack_any(self._config))
         return self._plugin
 
-    def apply(self, batch: Dict[str, pa.Array]) -> Optional[Dict[str, pa.Array]]:
+    def apply_chunk(
+        self, batch: pa.RecordBatch, worker_id: int
+    ) -> Optional[pa.RecordBatch]:
+        """Transform business columns before buffering or sample shuffle."""
+        columns = dict(zip(batch.schema.names, batch.columns))
+        # Raw positions do not track rows after filtering, expansion or shuffling.
+        columns.pop(CKPT_SOURCE_ID, None)
+        columns.pop(CKPT_ROW_IDX, None)
+        data = self.apply(columns, worker_id)
+        if data is None:
+            return None
+        # A stable order lets readers share one IPC schema.
+        return pa.record_batch({name: data[name] for name in sorted(data)})
+
+    def apply(
+        self, batch: Dict[str, pa.Array], worker_id: int = 0
+    ) -> Optional[Dict[str, pa.Array]]:
         """Validate the transformed batch, returning None for zero rows."""
-        data = self._get_plugin().transform(MappingProxyType(batch))
+        try:
+            data = self._get_plugin().transform(MappingProxyType(batch))
+        except Exception as exc:
+            raise RuntimeError(
+                f"Preprocessor {self.class_path} failed in {self._mode.name}, "
+                f"rank={self._rank}, worker={worker_id}: {exc}"
+            ) from exc
         if not isinstance(data, dict):
             raise TypeError(f"transform must return a dict, got {type(data)}")
         missing = self._required - data.keys()
@@ -84,10 +114,20 @@ class PreprocessorRunner:
         if len(lengths) != 1:
             raise ValueError(f"Inconsistent preprocessor column lengths: {lengths}")
         if lengths == {0}:
+            if not self._in_empty_run:
+                logger.warning(
+                    "Preprocessor %s returned 0 rows in %s, rank=%s, worker=%s",
+                    self.class_path,
+                    self._mode.name,
+                    self._rank,
+                    worker_id,
+                )
+                self._in_empty_run = True
             return None
-        types = {name: data[name].type for name in self._required}
-        if self.output_types is None:
-            self.output_types = types
-        elif types != self.output_types:
-            raise TypeError(f"Expected column types {self.output_types}, got {types}")
+        self._in_empty_run = False
+        types = {name: col.type for name, col in data.items()}
+        if self._types is None:
+            self._types = types
+        elif types != self._types:
+            raise TypeError(f"Expected column types {self._types}, got {types}")
         return data

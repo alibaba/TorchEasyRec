@@ -380,6 +380,20 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(coord._pool._chunks, [])
         self.assertEqual(coord._pool._arena_chunk.size, 0)
 
+    @parameterized.expand(
+        [(10, sample_shuffle._END), (9, sample_shuffle._ERROR)],
+        name_func=parameterized_name_func,
+    )
+    def test_all_filtered_source_count(self, rows, expected):
+        plan = _plan(10)
+        coord = self._make_coordinator(plan, plan)
+        coord._preprocessor = mock.Mock()
+        coord._start_pass(plan)
+        coord._input_q.put((sample_shuffle._EOF, 0, rows))
+        self._settle_input(coord)
+        self._request(coord)
+        self.assertEqual(self._next_response(coord)[0], expected)
+
     def test_end_waits_for_eof_after_quota(self):
         coord = self._coordinator(planned_rows=16)
         _feed_batch(coord, 16)
@@ -399,6 +413,7 @@ class CoordinatorTest(unittest.TestCase):
         """Refills between two batches only use reads that cannot block."""
         plan = _plan(None, is_finite=False)
         coord = self._make_coordinator(plan, plan, mode=_WINDOW, num_consumers=2)
+        coord._start_pass(plan)
         # NOTE: Synchronous queues make the order of responses and reads observable.
         coord._input_q = queue.Queue()
         coord._response_queues = [queue.Queue(), queue.Queue()]
@@ -684,6 +699,7 @@ class HandleTest(unittest.TestCase):
     def _mock_reader(self, *plans, checkpoint_state=None):
         reader = mock.Mock()
         reader._min_batch_size = 0
+        reader._preprocessor = None
         reader._checkpoint_state = checkpoint_state
         reader.create_read_plan.side_effect = list(plans)
         return reader
