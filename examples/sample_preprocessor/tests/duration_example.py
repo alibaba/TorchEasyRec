@@ -26,7 +26,7 @@ from tzrec.utils.logging_util import logger
 
 
 def run_example(implementation: str) -> None:
-    """Check how the plugin handles missing values and the threshold boundary."""
+    """Verify that filtering keeps features and labels aligned."""
     example_dir = Path(__file__).resolve().parents[1]
     config_path = example_dir / "config" / "duration.config"
     pipeline = load_pipeline_config(str(config_path))
@@ -40,7 +40,7 @@ def run_example(implementation: str) -> None:
         list(pipeline.feature_configs),
         fg_mode=data_config.fg_mode,
     )
-    samples = pa.table({"duration": [None, 3, 8], "click": [1, 0, 0]})
+    samples = pa.table({"duration": [None, -1, 3, 8], "click": [1, 1, 0, 1]})
 
     with TemporaryDirectory() as directory:
         train_path = Path(directory) / "train.parquet"
@@ -51,17 +51,21 @@ def run_example(implementation: str) -> None:
             str(train_path),
             mode=Mode.TRAIN,
         )
-        batch = next(loader.get_iterator()).to_dict()
+        batch = next(loader.get_iterator())
 
-    duration_filled = batch["duration_filled.values"].flatten().tolist()
-    has_watch = batch["has_watch.values"].flatten().tolist()
+    values = batch.to_dict()
+    duration_filled = values["duration_filled.values"].flatten().tolist()
+    has_watch = values["has_watch.values"].flatten().tolist()
+    click = batch.labels["click"].tolist()
     assert duration_filled == [0, 3, 8]
     assert has_watch == [0, 0, 1]
+    assert click == [1, 0, 1]
     logger.info(
-        "%s PASS: duration_filled=%s has_watch=%s",
+        "%s PASS: duration_filled=%s has_watch=%s click=%s",
         implementation,
         duration_filled,
         has_watch,
+        click,
     )
 
 

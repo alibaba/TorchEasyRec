@@ -474,13 +474,12 @@ data_config {
 | 参数             | 类型                  | 是否必填       | 说明                                                                      |
 | ---------------- | --------------------- | -------------- | ------------------------------------------------------------------------- |
 | `class_path`     | `string`              | 是             | 插件类的完整 Python 导入路径。C++ 插件填写 Python 封装类的路径。          |
-| `input_columns`  | `repeated string`     | 否             | 传给插件的源列名。留空时传入全部已选源列，指定未选中的列会报错。          |
 | `output_columns` | `repeated string`     | 有新增列时必填 | 插件返回的全部新增列名，每列声明一次，不能与源列重名。                    |
 | `config`         | `google.protobuf.Any` | 否             | 插件自定义的 Protobuf 消息。使用时需在插件模块中导入对应的 `*_pb2` 模块。 |
 
-- `input_columns` 只限制插件可见的列。仅供插件使用的源列需在 `data_config.input_fields` 或 `data_config.input_fields_str` 中声明。
-- 插件只返回新增列，列名须与 `output_columns` 完全一致。每列须保持输入的行数和行序，同一列在不同批次中的 Arrow 类型须一致。
-- TorchEasyRec 保留原有列。采样器、特征、标签和样本权重可直接引用新增列。`sample_cost_field` 用于组批，必须来自源数据。
+- 插件接收全部已选源列。仅供插件使用的源列需在 `data_config.input_fields` 或 `data_config.input_fields_str` 中声明。`sample_cost_field` 用于组批，必须来自源数据。
+- 只在 `output_columns` 中声明新增列，读取时会排除这些列。改写原列、过滤或扩行无需重复声明原列。
+- 插件返回完整批次，须保留采样、特征、标签、权重和预测保留列所需的字段。各列等长且逐行对应，同一字段的 Arrow 类型须跨批一致。
 - 使用负采样时，若新增列用作候选物品特征，需将对应属性加入采样器的 `attr_fields`，并在采样数据中提供该属性。否则该列只有正样本的值，无法与负样本对齐。
 
 #### 插件接口
@@ -495,14 +494,17 @@ Python 和 C++ 示例均继承 `tzrec.datasets.preprocessor.sample_preprocessor.
 `transform(self, columns)`
 
 - 入参 `columns` 为只读的 `Mapping[str, pyarrow.Array]`，键为源列名。
-- 返回值为 `dict[str, pyarrow.Array]`，键为新增列名。
+- 返回值为 `dict[str, pyarrow.Array]`，可新增或改写列、过滤、重排或扩行。非空结果按一个批次处理，即使行数超过 `batch_size` 也不拆分。
+- 整批过滤后，返回包含所需列的零长度数组。框架在采样和 FG 前跳过该批，每个 worker 对连续空批只告警一次。
+
+分布式训练时，过滤后各 rank 的有效批次数不同可能导致训练阻塞。请确保有效批次数一致。各卡样本数不同时，按卡平均的梯度与按样本平均的梯度可能不同。
 
 #### C++ 扩展接口
 
 `arrow::Status Transform(const Columns& input, Columns& output)`
 
-- `input` 为只读的源列，`output` 用于写入新增列。两者均为 `tzrec::Columns`，将列名映射到 `std::shared_ptr<arrow::Array>`。
-- 如需自定义参数，可在 `input` 和 `output` 之间声明。插件调用编译后的扩展函数时，按顺序传入列字典和自定义参数，接收新增列字典。
+- `input` 为只读的源列，`output` 用于写入完整批次。两者均为 `tzrec::Columns`，将列名映射到 `std::shared_ptr<arrow::Array>`。
+- 如需自定义参数，可在 `input` 和 `output` 之间声明。插件调用编译后的扩展函数时，按顺序传入列字典和自定义参数，接收完整列字典。
 - 返回值为 `arrow::Status`，成功时返回 `arrow::Status::OK()`。
 
 参见[配置示例](../../../examples/sample_preprocessor/config/duration.config)和 [Python、C++ 运行示例](../../../examples/sample_preprocessor/README.md)。

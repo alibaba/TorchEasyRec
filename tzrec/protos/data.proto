@@ -72,8 +72,7 @@ message SamplePreprocessor {
     required string class_path = 1;
     // The plugin module imports its generated *_pb2 to register this type.
     optional google.protobuf.Any config = 2;
-    // Restrict visibility within the selected source columns. Empty means all.
-    repeated string input_columns = 3;
+    reserved 3;
     // New columns returned by transform, excluded from the reader projection.
     repeated string output_columns = 4;
 }
@@ -189,7 +188,7 @@ message DataConfig {
     // main ranks log cumulative offset progress every log_step_count_steps
     optional uint32 kafka_log_every_n_messages = 32 [default = 0];
 
-    // Row-preserving Arrow transformation before sampling and feature generation.
+    // Transform a complete Arrow batch before sampling and feature generation.
     optional SamplePreprocessor sample_preprocessor = 33;
 
     // negative sampler

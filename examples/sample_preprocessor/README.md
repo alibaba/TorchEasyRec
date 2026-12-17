@@ -3,10 +3,10 @@
 [Python 插件](python/duration.py)和 [C++ 插件](cpp/duration_op.cc)共用一份[示例配置](config/duration.config)。
 
 - `class_path` 在 Python 示例中为 `sample_preprocessor.python.duration.PyDuration`，在 C++ 示例中为 [`sample_preprocessor.cpp.duration.CppDuration`](cpp/duration.py)。
-- 输入列 `duration` 为可空的 `int64`。
+- `duration` 为可空的 `int64`，`click` 为标签。两版插件都过滤负时长，并对所有列应用相同的过滤条件。
 - [duration.proto](config/duration.proto) 中的包名为 `customer`，消息名为 `DurationConfig`，因此 `config` 的类型写作 `[type.googleapis.com/customer.DurationConfig]`。
 - 参数 `watch_threshold` 为 `int64`，默认值为 0，示例设为 3。
-- 输出列 `duration_filled` 将缺失时长补为 0。`has_watch` 在 `duration_filled` 大于阈值时为 1，否则为 0。两列均为 `int64`。
+- 返回过滤后的完整批次，保留原列并新增两个 `int64` 列。`duration_filled` 将缺失时长补为 0。`has_watch` 在 `duration_filled` 大于阈值时为 1，否则为 0。
 
 ## 配置参数如何传入插件
 
@@ -30,7 +30,14 @@ python -m tzrec.tools.build_sample_preprocessor "$demo/cpp/duration_op.cc" --nam
 python "$demo/tests/duration_example.py" cpp
 ```
 
-[示例测试](tests/duration_example.py)的输入为 `[null, 3, 8]`，预期输出为 `duration_filled = [0, 3, 8]` 和 `has_watch = [0, 0, 1]`。
+[示例测试](tests/duration_example.py)读取 4 行，过滤第 2 行后得到以下结果。
+
+| 列名              | 输入             | 输出         |
+| ----------------- | ---------------- | ------------ |
+| `duration`        | [null, -1, 3, 8] | [null, 3, 8] |
+| `click`           | [1, 1, 0, 1]     | [1, 0, 1]    |
+| `duration_filled` | —                | [0, 3, 8]    |
+| `has_watch`       | —                | [0, 0, 1]    |
 
 部署时确保每个 worker 都能导入 `sample_preprocessor` 包和 `config/duration_pb2.py`。C++ 版还需包含在目标环境编译的 `cpp/_duration*.so`。
 

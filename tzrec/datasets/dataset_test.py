@@ -62,11 +62,12 @@ class _DeriveColumns(BaseSamplePreprocessor):
     def transform(self, columns):
         self.inputs = columns
         x = columns["value"]
-        item = pc.multiply(x, self.config.factor if self.config else 2)
-        if self.mode == Mode.PREDICT:
-            return {"item": item}
-        label = pc.greater(x, 1).cast(pa.int64())
-        return {"item": item, "label": label, "weight": x.cast(pa.float32())}
+        result = dict(columns)
+        result["item"] = pc.multiply(x, self.config.factor if self.config else 2)
+        if self.mode != Mode.PREDICT:
+            result["label"] = pc.greater(x, 1).cast(pa.int64())
+            result["weight"] = x.cast(pa.float32())
+        return result
 
 
 class DatasetPreprocessorTest(unittest.TestCase):
@@ -86,7 +87,6 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.data.input_fields.add(input_name="value", input_type=data_pb2.INT64)
         self.plugin = self.data.sample_preprocessor
         self.plugin.class_path = f"{__name__}._DeriveColumns"
-        self.plugin.input_columns.append("value")
         self.plugin.output_columns.extend(["item", "label", "weight"])
         feature = feature_pb2.FeatureConfig()
         feature.raw_feature.feature_name = "item"
@@ -133,6 +133,34 @@ class DatasetPreprocessorTest(unittest.TestCase):
             self.data.shuffle_buffer_size = 2
         self._check_batches(Mode.TRAIN)
 
+    @parameterized.expand([(False,), (True,)], name_func=parameterized_name_func)
+    def test_skip_empty_batches(self, shuffle):
+        self.data.batch_size = 1
+        self.data.shuffle = shuffle
+        if shuffle:
+            self.data.shuffle_mode = "SAMPLE_WINDOW"
+            self.data.shuffle_buffer_size = 2
+        loader = create_dataloader(*self.dataset_args, mode=Mode.TRAIN)
+        batches = loader.get_iterator()
+        if shuffle:
+            self.addCleanup(stop_sample, loader, batches)
+        empty = {name: pa.array([], pa.int64()) for name in self.plugin.output_columns}
+        kept = {
+            "item": pa.array([7]),
+            "label": pa.array([1]),
+            "weight": pa.array([0.5]),
+        }
+        with (
+            mock.patch.object(
+                _DeriveColumns, "transform", side_effect=[empty, empty, kept, empty]
+            ),
+            mock.patch("tzrec.datasets.dataset.logger.warning") as warning,
+        ):
+            (batch,) = batches
+        self.assertEqual(warning.call_count, 2)
+        self.assertEqual(batch.to_dict()["item.values"].flatten().tolist(), [7])
+        self.assertEqual(batch.sample_weights["weight"].tolist(), [0.5])
+
     def test_eval_with_generated_sampler_attribute(self):
         self.data.num_workers = 1
         sampler = self.data.negative_sampler
@@ -147,44 +175,48 @@ class DatasetPreprocessorTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            (["id", "item"], ["id", "item"], ["value"]),
-            (["ALL_COLUMNS"], ["value", "id", "unused"], ["value"]),
-            (["ALL_EFFECTIVE_COLUMNS", "id"], ["item", "id"], []),
+            (["id", "item"], ["id", "item"]),
+            (["ALL_COLUMNS"], ["value", "id", "unused"]),
+            (["ALL_EFFECTIVE_COLUMNS", "id"], ["item", "id"]),
         ],
         name_func=parameterized_name_func,
     )
-    def test_predict(self, reserved, expected, inputs):
-        self.plugin.input_columns[:] = inputs
+    def test_predict(self, reserved, expected):
         self.plugin.output_columns[:] = ["item"]
         dataset = ParquetDataset(
             *self.dataset_args, reserved_columns=reserved, mode=Mode.PREDICT
         )
         self.assertIsNone(dataset._runner._plugin)
-        batch = next(iter(dataset))
-        self.assertCountEqual(dataset._runner._plugin.inputs, inputs or ["value", "id"])
+
+        def expand(plugin, columns):
+            indices = pa.array([1, 0, 1])
+            data = {k: pc.take(v, indices) for k, v in columns.items()}
+            data["item"] = pc.multiply(data["value"], 2)
+            return data
+
+        with mock.patch.object(_DeriveColumns, "transform", expand):
+            batch = next(iter(dataset))
         self.assertFalse(batch.labels or batch.sample_weights)
         result = batch.reserves.get().to_pydict()
         self.assertCountEqual(result, expected)
+        self.assertEqual(result["id"], [2, 1, 2])
         items = batch.to_dict()["item.values"].flatten().tolist()
         self.assertEqual(items, [2 * x for x in result["id"]])
 
     @parameterized.expand(
         [
-            ("input_columns", "unused"),
-            ("input_columns", "absent"),
-            ("input_columns", "value"),
-            ("output_columns", "value"),
-            ("output_columns", "item"),
+            ("value",),
+            ("item",),
         ],
         name_func=parameterized_name_func,
     )
-    def test_invalid_columns(self, field, name):
-        getattr(self.plugin, field).append(name)
+    def test_invalid_columns(self, name):
+        self.plugin.output_columns.append(name)
         with self.assertRaisesRegex(ValueError, name):
             ParquetDataset(*self.dataset_args)
 
     def test_lazy_reuse_and_passthrough(self):
-        runner = PreprocessorRunner(self.plugin, Mode.TRAIN, ["value"])
+        runner = PreprocessorRunner(self.plugin, Mode.TRAIN, {"other"})
         source = {"value": pa.array([1, None]), "other": pa.array(["a", "b"])}
         self.assertIsNone(runner._plugin)
         result = runner.apply(source)
@@ -195,23 +227,33 @@ class DatasetPreprocessorTest(unittest.TestCase):
             plugin.inputs["value"] = source["other"]
         self.assertIs(result["other"], source["other"])
         self.assertEqual(result["item"].to_pylist(), [2, None])
-        runner.apply({"value": source["value"].slice(0, 0)})
+        self.assertIsNone(runner.apply({k: v.slice(0, 0) for k, v in source.items()}))
         self.assertIs(plugin, runner._plugin)
+
+    def test_filter_without_new_columns(self):
+        self.plugin.ClearField("output_columns")
+        runner = PreprocessorRunner(self.plugin, Mode.TRAIN, {"id"})
+        source = {"value": pa.array([0, 1]), "id": pa.array([1, 2])}
+        with mock.patch.object(
+            _DeriveColumns, "transform", return_value={"id": pa.array([20])}
+        ):
+            result = runner.apply(source)
+        self.assertEqual(result, {"id": pa.array([20])})
 
     @parameterized.expand(
         [
             (None, TypeError),
             ({}, ValueError),
-            ({"item": pa.array([1]), "extra": pa.array([2])}, ValueError),
+            ({"other": pa.array([1])}, ValueError),
             ({"item": [1]}, TypeError),
-            ({"item": pa.array([1, 2])}, ValueError),
+            ({"item": pa.array([1, 2]), "other": pa.array([1])}, ValueError),
             ({"item": pa.array([1.0])}, TypeError),
         ],
         name_func=parameterized_name_func,
     )
     def test_invalid_result(self, result, error):
         self.plugin.output_columns[:] = ["item"]
-        runner = PreprocessorRunner(self.plugin, Mode.PREDICT, ["value"])
+        runner = PreprocessorRunner(self.plugin, Mode.PREDICT, set())
         batch = {"value": pa.array([1])}
         runner.apply(batch)
         with mock.patch.object(_DeriveColumns, "transform", return_value=result):
@@ -252,7 +294,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
         path.write_text(text % (cls, url))
         with mock.patch.object(sys, "path", [str(self.root), *sys.path]):
             plugin = load_pipeline_config(str(path)).data_config.sample_preprocessor
-            runner = PreprocessorRunner(plugin, Mode.PREDICT, ["value"])
+            runner = PreprocessorRunner(plugin, Mode.PREDICT, set())
             result = runner.apply({"value": pa.array([2])})
             self.assertEqual(result["item"].to_pylist(), [6])
 

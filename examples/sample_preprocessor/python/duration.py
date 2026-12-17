@@ -29,12 +29,11 @@ class PyDuration(BaseSamplePreprocessor):
         self.watch_threshold = config.watch_threshold if config is not None else 0
 
     def transform(self, columns: Mapping[str, pa.Array]) -> Dict[str, pa.Array]:
-        """Fill missing durations and flag durations above the watch threshold."""
-        duration_filled = pc.fill_null(columns["duration"], 0)
-        exceeds_threshold = pc.greater(duration_filled, self.watch_threshold)
-        has_watch = pc.cast(exceeds_threshold, pa.int64())
-
-        return {
-            "duration_filled": duration_filled,
-            "has_watch": has_watch,
-        }
+        """Drop negative durations and return the aligned batch with two features."""
+        duration = pc.fill_null(columns["duration"], 0)
+        keep = pc.greater_equal(duration, 0)
+        result = {name: pc.filter(values, keep) for name, values in columns.items()}
+        result["duration_filled"] = pc.filter(duration, keep)
+        watched = pc.greater(result["duration_filled"], self.watch_threshold)
+        result["has_watch"] = pc.cast(watched, pa.int64())
+        return result

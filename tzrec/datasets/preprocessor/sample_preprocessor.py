@@ -11,7 +11,7 @@
 
 from abc import ABC, abstractmethod
 from types import MappingProxyType
-from typing import Dict, Mapping, Optional, Sequence
+from typing import Dict, Mapping, Optional, Set
 
 import pyarrow as pa
 from google.protobuf.message import Message
@@ -23,7 +23,7 @@ from tzrec.utils.load_class import import_class
 
 
 class BaseSamplePreprocessor(ABC):
-    """Append Arrow columns to a batch before sampling and feature generation.
+    """Transform a complete Arrow batch before sampling and feature generation.
 
     Args:
         mode: Current training, evaluation or prediction mode.
@@ -36,10 +36,14 @@ class BaseSamplePreprocessor(ABC):
 
     @abstractmethod
     def transform(self, columns: Mapping[str, pa.Array]) -> Dict[str, pa.Array]:
-        """Return only the declared new columns, preserving row count and order.
+        """Return a complete batch with all output columns aligned row by row.
 
         Args:
-            columns: Read-only view of the selected input arrays.
+            columns: Read-only view of all selected source arrays.
+
+        Returns:
+            A complete batch. Apply the same filter or row indices to features,
+            labels and weights. Return zero-length arrays to skip a batch.
         """
 
 
@@ -47,13 +51,12 @@ class PreprocessorRunner:
     """Load one plugin per consuming worker and validate its Arrow outputs."""
 
     def __init__(
-        self, config: data_pb2.SamplePreprocessor, mode: Mode, visible: Sequence[str]
+        self, config: data_pb2.SamplePreprocessor, mode: Mode, required: Set[str]
     ) -> None:
         self.class_path = config.class_path
         self._config = config.config
         self._mode = mode
-        self._visible = tuple(visible)
-        self._outputs = set(config.output_columns)
+        self._required = required.union(config.output_columns)
         self._plugin: Optional[BaseSamplePreprocessor] = None
         self.output_types: Optional[Dict[str, pa.DataType]] = None
 
@@ -66,31 +69,25 @@ class PreprocessorRunner:
             self._plugin = plugin_cls(self._mode, unpack_any(self._config))
         return self._plugin
 
-    def _validate(self, added: Dict[str, pa.Array], rows: int) -> None:
-        """Check the output contract before merging any new column."""
-        if not isinstance(added, dict):
-            raise TypeError(f"transform must return a dict, got {type(added)}")
-        if added.keys() != self._outputs:
-            raise ValueError(
-                f"Expected output_columns {sorted(self._outputs)}, got {list(added)}"
-            )
-        for name, column in added.items():
+    def apply(self, batch: Dict[str, pa.Array]) -> Optional[Dict[str, pa.Array]]:
+        """Validate the transformed batch, returning None for zero rows."""
+        data = self._get_plugin().transform(MappingProxyType(batch))
+        if not isinstance(data, dict):
+            raise TypeError(f"transform must return a dict, got {type(data)}")
+        missing = self._required - data.keys()
+        if missing or not data:
+            raise ValueError(f"Missing preprocessor columns: {sorted(missing)}")
+        for name, column in data.items():
             if not isinstance(column, pa.Array):
                 raise TypeError(f"{name}: expected pa.Array, got {type(column)}")
-            if len(column) != rows:
-                raise ValueError(f"{name}: expected {rows} rows, got {len(column)}")
-            if self.output_types is not None and column.type != self.output_types[name]:
-                raise TypeError(
-                    f"{name}: expected {self.output_types[name]}, got {column.type}"
-                )
+        lengths = {len(column) for column in data.values()}
+        if len(lengths) != 1:
+            raise ValueError(f"Inconsistent preprocessor column lengths: {lengths}")
+        if lengths == {0}:
+            return None
+        types = {name: data[name].type for name in self._required}
         if self.output_types is None:
-            self.output_types = {name: col.type for name, col in added.items()}
-
-    def apply(self, batch: Dict[str, pa.Array]) -> Dict[str, pa.Array]:
-        """Expose only requested inputs and reuse all original Arrow arrays."""
-        inputs = batch
-        if tuple(batch) != self._visible:
-            inputs = {name: batch[name] for name in self._visible}
-        added = self._get_plugin().transform(MappingProxyType(inputs))
-        self._validate(added, len(batch[self._visible[0]]))
-        return {**batch, **added}
+            self.output_types = types
+        elif types != self.output_types:
+            raise TypeError(f"Expected column types {self.output_types}, got {types}")
+        return data

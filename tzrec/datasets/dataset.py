@@ -174,8 +174,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         else:
             self._selected_input_names |= set(data_config.label_fields)
             self._selected_input_names |= set(data_config.sample_weight_fields)
-        if data_config.HasField("sample_cost_field"):
-            self._selected_input_names.add(data_config.sample_cost_field)
         self._sampler_item_id_field: Optional[str] = None
         self._sampler_user_id_field: Optional[str] = None
         if self._data_config.HasField("sampler") and self._mode != Mode.PREDICT:
@@ -192,9 +190,17 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 self._selected_input_names.add(sampler_config.user_id_field)
                 self._sampler_user_id_field = sampler_config.user_id_field
         self._runner: Optional[PreprocessorRunner] = None
+        self._in_empty_run = False
         if data_config.HasField("sample_preprocessor"):
             self._plan_preprocessor()
-        if self._reserved_columns[:1] == ["ALL_COLUMNS"]:
+        elif data_config.HasField("sample_cost_field"):
+            self._selected_input_names.add(data_config.sample_cost_field)
+        # if set selected_input_names to None,
+        # all columns will be reserved.
+        if (
+            len(self._reserved_columns) > 0
+            and self._reserved_columns[0] == "ALL_COLUMNS"
+        ):
             self._selected_input_names = None
 
         # Sequence state when item_id_field is a grouped sequence sub-feature.
@@ -242,20 +248,23 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._sample_shuffle: Optional[SampleShuffleHandle] = None
 
     def _plan_preprocessor(self) -> None:
-        """Resolve physical columns without letting plugin visibility drive I/O."""
+        """Separate required batch columns from physical reader columns."""
         config = self._data_config.sample_preprocessor
-        for key in ("input_columns", "output_columns"):
-            names = getattr(config, key)
-            if len(set(names)) != len(names) or any(not name.strip() for name in names):
-                raise ValueError(f"Duplicate or blank {key}: {list(names)}")
-        outputs = set(config.output_columns)
+        names = config.output_columns
+        outputs = set(names)
+        if len(outputs) != len(names) or any(not name.strip() for name in names):
+            raise ValueError(f"Duplicate or blank output_columns: {list(names)}")
         sources = {f.input_name for f in get_input_fields_proto(self._data_config)}
+        if self._data_config.HasField("sample_cost_field"):
+            sources.add(self._data_config.sample_cost_field)
         self._effective_names = self._selected_input_names - {"ALL_COLUMNS"}
         self._source_names = (self._effective_names - outputs) | sources
-        if not self._source_names and self._reserved_columns[:1] != ["ALL_COLUMNS"]:
+        if not self._source_names and (
+            not self._reserved_columns or self._reserved_columns[0] != "ALL_COLUMNS"
+        ):
             raise ValueError(
                 "No source columns selected. Declare plugin-only sources in "
-                f"data_config.input_fields. Inputs: {list(config.input_columns)}"
+                "data_config.input_fields."
             )
         self._selected_input_names = self._source_names
 
@@ -271,22 +280,19 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         if not self._data_config.HasField("sample_preprocessor"):
             return
         config = self._data_config.sample_preprocessor
-        names = reader.schema.names
-        managed = set(names)
-        conflicts = set(config.output_columns) & (
-            managed | {self._data_config.sample_cost_field}
-        )
+        names = set(reader.schema.names)
+        conflicts = set(config.output_columns) & names
         if conflicts:
             raise ValueError(f"Conflicting output_columns: {sorted(conflicts)}")
-        if self._selected_input_names is not None:
-            managed &= self._selected_input_names
-        missing = (self._source_names | set(config.input_columns)) - managed
-        if missing or not managed:
+        missing = self._source_names - names
+        if missing or not names:
             raise ValueError(
                 f"{self._mode.name}: missing TZRec input columns {sorted(missing)}"
             )
-        visible = list(config.input_columns) or [n for n in names if n in managed]
-        self._runner = PreprocessorRunner(config, self._mode, visible)
+        required = self._effective_names
+        if self._selected_input_names is None:
+            required = self._effective_names | names
+        self._runner = PreprocessorRunner(config, self._mode, required)
 
     def launch_sampler_cluster(
         self,
@@ -396,34 +402,40 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             worker_info = get_worker_info()
             consumer_id = 0 if worker_info is None else worker_info.id
             for input_data in self._sample_shuffle.batches(consumer_id):
-                yield self._build_batch(input_data)
+                batch = self._build_batch(input_data)
+                if batch is not None:
+                    yield batch
             return
         worker_id, num_workers, world_size = self.get_worker_info()
         for input_data in self._reader.to_batches(worker_id, num_workers, world_size):
-            yield self._build_batch(input_data)
+            batch = self._build_batch(input_data)
+            if batch is not None:
+                yield batch
         # pass complete: clear the resume state so later epochs do full passes
         self._reader.load_state_dict(None)
 
     def _reserve_columns(
         self, source: Dict[str, pa.Array], data: Dict[str, pa.Array]
     ) -> Dict[str, pa.Array]:
-        """Select raw, effective or explicitly requested prediction columns."""
-        if self._reserved_columns[:1] == ["ALL_COLUMNS"]:
-            return source
-        if self._reserved_columns[:1] == ["ALL_EFFECTIVE_COLUMNS"]:
+        """Select reserved columns in the transformed batch's row order."""
+        if not self._reserved_columns:
+            return {}
+        if self._reserved_columns[0] == "ALL_COLUMNS":
+            return {k: data[k] for k in source} if self._runner else source
+        if self._reserved_columns[0] == "ALL_EFFECTIVE_COLUMNS":
             if self._runner is None:
                 return data
             return {k: v for k, v in data.items() if k in self._effective_names}
         return {k: data[k] for k in self._reserved_columns}
 
-    def _build_batch(self, input_data: Dict[str, pa.Array]) -> Batch:
+    def _build_batch(self, input_data: Dict[str, pa.Array]) -> Optional[Batch]:
         """Process input data and build batch.
 
         Args:
             input_data (dict): raw input data.
 
         Returns:
-            an instance of Batch.
+            The parsed batch, or None if preprocessing filtered out every row.
         """
         # Extract checkpoint info if present
         checkpoint_info = None
@@ -456,13 +468,26 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         if self._runner is not None:
             first_batch = self._runner.output_types is None
             try:
-                input_data = self._runner.apply(input_data)
+                processed = self._runner.apply(input_data)
             except Exception as exc:
                 raise RuntimeError(
                     f"Preprocessor {self._runner.class_path} failed in "
                     f"{self._mode.name}, rank={self._rank}, "
                     f"worker={self.get_worker_info()[0]}: {exc}"
                 ) from exc
+            if processed is None:
+                if not self._in_empty_run:
+                    logger.warning(
+                        "Preprocessor %s returned 0 rows in %s, rank=%s, worker=%s",
+                        self._runner.class_path,
+                        self._mode.name,
+                        self._rank,
+                        self.get_worker_info()[0],
+                    )
+                    self._in_empty_run = True
+                return None
+            self._in_empty_run = False
+            input_data = processed
             if first_batch and self._sampler is not None:
                 self._sampler.bind_attr_types(
                     self._runner.output_types, bool(self._sampler_seq_delim)

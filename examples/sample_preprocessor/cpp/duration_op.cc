@@ -21,8 +21,16 @@ arrow::Status Transform(const Columns& input, int64_t watch_threshold,
   const arrow::Datum zero(int64_t{0});
   const arrow::Datum threshold(watch_threshold);
 
-  ARROW_ASSIGN_OR_RAISE(auto duration_filled,
+  ARROW_ASSIGN_OR_RAISE(auto filled,
                         compute::CallFunction("coalesce", {duration, zero}));
+  ARROW_ASSIGN_OR_RAISE(auto keep,
+                        compute::CallFunction("greater_equal", {filled, zero}));
+  for (const auto& [name, values] : input) {
+    ARROW_ASSIGN_OR_RAISE(auto filtered, compute::Filter(values, keep));
+    output[name] = filtered.make_array();
+  }
+
+  ARROW_ASSIGN_OR_RAISE(auto duration_filled, compute::Filter(filled, keep));
   ARROW_ASSIGN_OR_RAISE(
       auto exceeds_threshold,
       compute::CallFunction("greater", {duration_filled, threshold}));
