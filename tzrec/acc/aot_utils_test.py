@@ -21,7 +21,11 @@ import torch
 from parameterized import parameterized
 from torch import fx, nn
 from torch.utils._pytree import tree_flatten, treespec_dumps, treespec_loads
-from torchrec import JaggedTensor, KeyedTensor
+from torchrec import JaggedTensor, KeyedJaggedTensor, KeyedTensor
+from torchrec.modules.embedding_configs import DataType, EmbeddingConfig
+from torchrec.quant.embedding_modules import (
+    EmbeddingCollection as QuantEmbeddingCollection,
+)
 
 from tzrec.acc import aot_utils
 from tzrec.acc.aot_utils import (
@@ -276,6 +280,40 @@ class AotUtilsTest(unittest.TestCase):
     def setUp(self):
         self.test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, self.test_dir, ignore_errors=True)
+
+    def test_unified_aot_quant_ec_split_sizes(self):
+        ec = QuantEmbeddingCollection(
+            tables=[
+                EmbeddingConfig(
+                    name="shared",
+                    num_embeddings=16,
+                    embedding_dim=8,
+                    feature_names=["b", "a"],
+                    data_type=DataType.INT8,
+                )
+            ],
+            device=torch.device("cpu"),
+            need_indices=True,
+            register_tbes=True,
+            cache_features_order=True,
+        )
+        kjt = KeyedJaggedTensor.from_lengths_sync(
+            keys=["a", "b"],
+            values=torch.tensor([1, 2, 3]),
+            lengths=torch.tensor([1, 1, 0, 1]),
+        )
+        expected = ec(kjt)
+        gm = aot_utils.symbolic_trace(ec)
+        aot_utils._reuse_quant_ec_split_sizes(gm)
+        gm.graph.lint()
+        splits = gm.graph.find_nodes(op="call_function", target=torch.split)
+        self.assertTrue(splits)
+        for split in splits:
+            self.assertEqual(split.args[1].target, "length_per_key")
+        actual = gm(kjt)
+        for key in kjt.keys():
+            torch.testing.assert_close(actual[key].values(), expected[key].values())
+            torch.testing.assert_close(actual[key].weights(), expected[key].weights())
 
     @parameterized.expand(
         [

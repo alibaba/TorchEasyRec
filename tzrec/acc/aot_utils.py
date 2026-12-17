@@ -637,6 +637,41 @@ def _build_dynamic_shapes(
     return dynamic_shapes
 
 
+def _reuse_quant_ec_split_sizes(gm: torch.fx.GraphModule) -> None:
+    """Keep quantized EC splits tied to the ID counts of the permuted KJT."""
+    from torchrec.modules.utils import _fx_to_list
+    from torchrec.quant.embedding_modules import (
+        _get_feature_length,
+        _get_unflattened_lengths,
+    )
+
+    # Recomputing counts from tensor data gives Inductor independent size
+    # hints for views into one buffer during Triton autotuning.
+    graph = gm.graph
+    changed = False
+    for sizes in graph.find_nodes(op="call_function", target=_fx_to_list):
+        if not all(user.target is torch.split for user in sizes.users):
+            continue
+        total = sizes.all_input_nodes[0]
+        if total.target != torch.sum or total.kwargs.get("dim") != 1:
+            continue
+        lengths = total.all_input_nodes[0]
+        if lengths.target != _get_unflattened_lengths:
+            continue
+        flat = lengths.all_input_nodes[0]
+        if flat.target != _get_feature_length:
+            continue
+        with graph.inserting_before(sizes):
+            counts = graph.call_method("length_per_key", (flat.args[0],))
+        sizes.replace_all_uses_with(counts)
+        graph.erase_node(sizes)
+        if not total.users:
+            graph.erase_node(total)
+        changed = True
+    if changed:
+        gm.recompile()
+
+
 def export_unified_model_aot(
     model: nn.Module,
     data: Dict[str, torch.Tensor],
@@ -667,6 +702,7 @@ def export_unified_model_aot(
 
     logger.info("tracing full model for unified AOTI export...")
     full_gm = symbolic_trace(trace_root)
+    _reuse_quant_ec_split_sizes(full_gm)
 
     with open(os.path.join(save_dir, "gm.code"), "w") as f:
         f.write(full_gm.code)
