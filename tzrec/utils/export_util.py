@@ -717,7 +717,7 @@ def _write_export_metadata(
     if passthrough:
         # Processor uses one sparse input dtype, even with custom export settings.
         acc_config["SPARSE_INT64"] = "1"
-        acc_config["passthrough_features"] = passthrough
+        acc_config["direct_input_features"] = passthrough
     with open(os.path.join(save_dir, "model_acc.json"), "w") as output:
         json.dump(acc_config, output, indent=4)
     has_fg_asset = False

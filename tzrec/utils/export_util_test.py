@@ -872,8 +872,9 @@ class ExportUtilTest(unittest.TestCase):
         with open(os.path.join(save_dir, "model_acc.json")) as src:
             metadata = json.load(src)
             self.assertEqual(metadata["SPARSE_INT64"], "1")
+            self.assertNotIn("passthrough_features", metadata)
             self.assertEqual(
-                metadata["passthrough_features"],
+                metadata["direct_input_features"],
                 [
                     name + "__" + feat
                     for name in ("detail", "summary", "cand")
@@ -942,12 +943,16 @@ class ExportUtilTest(unittest.TestCase):
                 tiled["tags"], scripted(raw, cpu)["tags"].repeat(2, 1)
             )
         dense, full, _ = build_dense_graph_module(module, raw, cpu)
-        export_util._run_dense_graph_sanity_check(module, full, dense, raw, cpu)
+        _, seq_jts = export_util._run_dense_graph_sanity_check(
+            module, full, dense, raw, cpu
+        )
         serving = dict(raw)
         if lookup:
             del serving["c__tags.values"]
             serving["c__tags"] = torch.ones(4, 4)
-            serving["c__tags__lengths"] = raw["c__tags.lengths"]
+            # EC rows count IDs per example, while .lengths counts sequence steps.
+            self.assertEqual(seq_jts["c__tags"].lengths().tolist(), [1, 3])
+            serving["c__tags__lengths"] = seq_jts["c__tags"].lengths().int()
         result = dense(serving, cpu)
         torch.testing.assert_close(result["sid"], expected)
         if lookup:
@@ -1008,7 +1013,7 @@ class ExportUtilTest(unittest.TestCase):
             metadata = json.load(input_file)
             self.assertEqual(metadata["CUSTOM_EXPORT"], "enabled")
             self.assertEqual(metadata["SPARSE_INT64"], "0")
-            self.assertNotIn("passthrough_features", metadata)
+            self.assertNotIn("direct_input_features", metadata)
         self.assertEqual(create_fg.call_count, 0 if supplied_fg else 1)
 
     @parameterized.expand(
