@@ -638,17 +638,33 @@ def _build_dynamic_shapes(
 
 
 def _reuse_quant_ec_split_sizes(gm: torch.fx.GraphModule) -> None:
-    """Keep quantized EC splits tied to the ID counts of the permuted KJT."""
+    """Reuse KJT per-feature ID counts for quantized EC splits in unified AOT.
+
+    TorchRec's ``construct_jagged_tensors_inference`` recomputes split sizes
+    with ``lengths.sum(dim=1).tolist()``. During export, these data-dependent
+    sizes become unbacked SymInts. Inductor can assign them independent hints
+    whose sum exceeds the number of rows in the embedding buffer.
+
+    When grouped pooling concatenates views of that buffer, Inductor can fuse
+    the split and concatenation into a Triton kernel. Inconsistent size hints
+    can then cause out-of-bounds reads during autotuning.
+
+    DataParser derives ``length_per_key`` from input tensor shapes. Reusing
+    these counts from the permuted and split KJT preserves the EC lookup
+    order and ties the split sizes to the input shapes.
+
+    Args:
+        gm: Unified AOT FX graph to rewrite in place.
+    """
     from torchrec.modules.utils import _fx_to_list
     from torchrec.quant.embedding_modules import (
         _get_feature_length,
         _get_unflattened_lengths,
     )
 
-    # Recomputing counts from tensor data gives Inductor independent size
-    # hints for views into one buffer during Triton autotuning.
     graph = gm.graph
     changed = False
+    # Only rewrite TorchRec's per-feature length reduction used by torch.split.
     for sizes in graph.find_nodes(op="call_function", target=_fx_to_list):
         if not all(user.target is torch.split for user in sizes.users):
             continue
