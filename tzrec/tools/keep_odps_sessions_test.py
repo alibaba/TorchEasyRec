@@ -39,7 +39,7 @@ class SharedOdpsSessionTest(unittest.TestCase):
             SimpleNamespace(name="dt", type="string"),
             SimpleNamespace(name="region", type="string"),
         ]
-        self.partition_columns = []
+        self.partition_columns = self.client.table.schema.partitions
         self.client.create_read_session.side_effect = lambda req: SimpleNamespace(
             session_id=req.required_partitions[0]
         )
@@ -95,7 +95,7 @@ class SharedOdpsSessionTest(unittest.TestCase):
                 "endpoint": "endpoint",
                 "quota": "pay-as-you-go",
                 "order_by_partition": True,
-                "columns": [["id", "int64"]],
+                "columns": [["id", "int64"], ["dt", "string"], ["region", "string"]],
             },
         )
         self.assertEqual(
@@ -136,13 +136,12 @@ class SharedOdpsSessionTest(unittest.TestCase):
             self.assertEqual(req.required_partition_columns, ["dt"])
 
         keeper._publish(self.manifest, owner)
-        attached = self.reader(
-            selected_cols=["ALL_COLUMNS", "dt"], session_manifest=str(self.manifest)
-        )
+        manifest = str(self.manifest)
+        attached = self.reader(selected_cols=selected, session_manifest=manifest)
         self.assertEqual(attached.schema, owner.schema)
         self.partition_columns = []
         with self.assertRaisesRegex(ValueError, "column mismatch"):
-            self.reader(selected_cols=selected, session_manifest=str(self.manifest))
+            self.reader(selected_cols=selected, session_manifest=manifest)
         with self.assertRaisesRegex(ValueError, "column mismatch"):
             owner.load_state_dict({f"{self.path}#1#dt=full:0": 0})
 

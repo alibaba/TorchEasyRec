@@ -293,7 +293,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             )
         required = self._effective_names
         if self._selected_input_names is None:
-            required = self._effective_names | names
+            required = self._effective_names | names.difference(reader._partition_cols)
         reader._preprocessor = PreprocessorRunner(
             config, self._mode, required, self._rank
         )
@@ -424,9 +424,12 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         if not self._reserved_columns:
             return {}
         if self._reserved_columns[0] == "ALL_COLUMNS":
-            if self._reader._preprocessor is None:
+            partitions = self._reader._partition_cols
+            if self._reader._preprocessor is None and not partitions:
                 return data
-            return {k: data[k] for k in self._reader.schema.names}
+            return {
+                k: data[k] for k in self._reader.schema.names if k not in partitions
+            }
         if self._reserved_columns[0] == "ALL_EFFECTIVE_COLUMNS":
             if self._reader._preprocessor is None:
                 return data
@@ -677,6 +680,7 @@ class BaseReader(metaclass=_reader_meta_cls):
         self._input_path = input_path
         self._batch_size = batch_size
         self._selected_cols = selected_cols
+        self._partition_cols: List[str] = []
         self._drop_remainder = drop_remainder
         self._min_batch_size = batch_size if drop_remainder else min_batch_size
         self._equalize_rank_steps = equalize_rank_steps

@@ -997,6 +997,60 @@ class OdpsDatasetConfigTest(unittest.TestCase):
 
     @parameterized.expand(
         [
+            ("all", ["ALL_COLUMNS"], False, ["dt", "region"], {"id": [1, 2]}),
+            ("plugin", ["ALL_COLUMNS"], True, ["dt", "region"], {"id": [1, 2]}),
+            ("explicit", ["dt"], False, ["dt"], {"dt": ["20240319", "20240320"]}),
+        ],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_predict_partition_columns(
+        self, _name, reserved, use_plugin, partitions, expected
+    ):
+        config = data_pb2.DataConfig(dataset_type=data_pb2.OdpsDataset, batch_size=2)
+        if use_plugin:
+            config.input_fields.add(input_name="dt", input_type=data_pb2.STRING)
+            config.sample_preprocessor.class_path = f"{__name__}._PartitionLabel"
+            config.sample_preprocessor.output_columns.append("label")
+        feature = feature_pb2.FeatureConfig()
+        feature.raw_feature.feature_name = "id"
+        client = mock.Mock()
+        client.table.schema.simple_columns = [SimpleNamespace(name="id", type="bigint")]
+        client.table.schema.partitions = [
+            SimpleNamespace(name="dt", type="string"),
+            SimpleNamespace(name="region", type="string"),
+        ]
+        client.create_read_session.return_value = SimpleNamespace(session_id="s1")
+        client.get_read_session.return_value = SimpleNamespace(
+            session_status=SessionStatus.NORMAL, record_count=2
+        )
+        raw = pa.record_batch(
+            {"id": [1, 2], "dt": ["20240319", "20240320"], "region": ["a", "b"]}
+        ).select(["id", *partitions])
+        with (
+            mock.patch.object(
+                odps_dataset, "_create_odps_account", return_value=(None, "endpoint")
+            ),
+            mock.patch.object(
+                odps_dataset, "_create_storage_client", return_value=(None, client)
+            ),
+            mock.patch.object(odps_dataset, "_reader_iter", return_value=[raw]),
+        ):
+            dataset = OdpsDataset(
+                config,
+                create_features([feature]),
+                "odps://p/tables/t",
+                mode=Mode.PREDICT,
+                reserved_columns=reserved,
+                auto_keep_alive=False,
+                session_manifest="",
+            )
+            request = client.create_read_session.call_args.args[0]
+            self.assertEqual(request.required_data_columns, ["id"])
+            self.assertEqual(request.required_partition_columns, partitions)
+            self.assertEqual(next(iter(dataset)).reserves.get().to_pydict(), expected)
+
+    @parameterized.expand(
+        [
             param("train", mode=Mode.TRAIN, expected_shuffle=True),
             param("eval", mode=Mode.EVAL, expected_shuffle=False),
         ]

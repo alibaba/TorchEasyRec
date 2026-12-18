@@ -540,20 +540,11 @@ class OdpsDataset(BaseDataset):
             session_manifest = os.environ.get(
                 f"TZREC_ODPS_{self._mode.name}_SESSION_MANIFEST"
             )
-        selected = self._selected_input_names
-        if selected is None:
-            # ALL_COLUMNS keeps all data columns and any required partition keys.
-            sources = (
-                self._source_names
-                if data_config.HasField("sample_preprocessor")
-                else self._data_parser.feature_input_names
-            )
-            selected = {"ALL_COLUMNS", *sources}
         # pyre-ignore [29]
         self._reader = OdpsReader(
             input_path,
             self._batch_size,
-            list(selected) if selected else None,
+            list(self._selected_input_names) if self._selected_input_names else None,
             self._drop_remainder,
             shuffle=self._data_config.shuffle and self._mode == Mode.TRAIN,
             shuffle_buffer_size=self._data_config.shuffle_buffer_size,
@@ -638,8 +629,8 @@ class OdpsReader(BaseReader):
     Args:
         input_path (str): data input path.
         batch_size (int): batch size.
-        selected_cols (list): data and partition columns to read. Defaults to
-            all data columns without partition columns.
+        selected_cols (list): columns to read. Defaults to all data and partition
+            columns.
         drop_remainder (bool): drop last batch, same as min_batch_size=batch_size.
         shuffle (bool): shuffle data or not.
         shuffle_buffer_size (int): buffer size for shuffle.
@@ -704,11 +695,12 @@ class OdpsReader(BaseReader):
 
         schema = self._input_to_cli[self._input_path.split(",")[0]].table.schema
         selected = set(self._selected_cols or [])
-        all_data = not selected or "ALL_COLUMNS" in selected
         data_columns = [
-            c for c in schema.simple_columns if all_data or c.name in selected
+            c for c in schema.simple_columns if not selected or c.name in selected
         ]
-        partition_columns = [c for c in schema.partitions or [] if c.name in selected]
+        partition_columns = [
+            c for c in schema.partitions or [] if not selected or c.name in selected
+        ]
         self._data_cols = [c.name for c in data_columns]
         self._partition_cols = [c.name for c in partition_columns]
         fields = []
