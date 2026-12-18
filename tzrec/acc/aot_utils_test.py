@@ -21,7 +21,11 @@ import torch
 from parameterized import parameterized
 from torch import fx, nn
 from torch.utils._pytree import tree_flatten, treespec_dumps, treespec_loads
-from torchrec import JaggedTensor, KeyedTensor
+from torchrec import JaggedTensor, KeyedJaggedTensor, KeyedTensor
+from torchrec.modules.embedding_configs import DataType, EmbeddingConfig
+from torchrec.quant.embedding_modules import (
+    EmbeddingCollection as QuantEmbeddingCollection,
+)
 
 from tzrec.acc import aot_utils
 from tzrec.acc.aot_utils import (
@@ -154,10 +158,162 @@ def _create_din_input_tile_features_and_groups(
     return features, feature_groups
 
 
+class WeightedSequenceShapesTest(unittest.TestCase):
+    def setUp(self):
+        self.features = []
+        for seq in ("history", "candidates"):
+            fields = [
+                feature_pb2.SeqFeatureConfig(
+                    id_feature=feature_pb2.IdFeature(
+                        feature_name=name,
+                        embedding_dim=4,
+                        num_buckets=32,
+                        value_dim=dim,
+                        weighted=True,
+                        use_weight=True,
+                    )
+                )
+                for name, dim in (("id", 1), ("tags", 0), ("topics", 0))
+            ]
+            fields.append(
+                feature_pb2.SeqFeatureConfig(
+                    raw_feature=feature_pb2.RawFeature(feature_name="vec", value_dim=3)
+                )
+            )
+            config = feature_pb2.FeatureConfig(
+                sequence_feature=feature_pb2.SequenceFeature(
+                    sequence_name=seq, sequence_length=8, features=fields
+                )
+            )
+            self.features.extend(create_features([config]))
+        self.feature_groups = [
+            model_pb2.FeatureGroupConfig(
+                group_name="steps",
+                group_type=model_pb2.JAGGED_SEQUENCE,
+                feature_names=[f.name for f in self.features],
+            )
+        ]
+
+    def _build_sample_data(self):
+        data = {}
+        for seq in ("history", "candidates"):
+            for name in ("id", "tags", "topics", "vec"):
+                prefix = f"{seq}__{name}"
+                data[prefix + ".lengths"] = torch.tensor([2, 1])
+                if name == "vec":
+                    data[prefix + ".values"] = torch.randn(3, 3)
+                    continue
+                if name != "id":
+                    data[prefix + ".key_lengths"] = torch.tensor([2, 0, 1])
+                data[prefix + ".values"] = torch.arange(3)
+                data[prefix + ".weights"] = torch.ones(3)
+        return data
+
+    def _assert_dynamic_shapes(self, shapes):
+        batch_dim = shapes["history__id.lengths"][0]
+        dims = [batch_dim]
+        for seq in ("history", "candidates"):
+            total_sequence_length_dim = shapes[f"{seq}__vec.values"][0]
+            dims.append(total_sequence_length_dim)
+            self.assertIs(shapes[f"{seq}__id.values"][0], total_sequence_length_dim)
+            self.assertIs(shapes[f"{seq}__id.weights"][0], total_sequence_length_dim)
+            for name in ("tags", "topics"):
+                prefix = f"{seq}__{name}"
+                self.assertIs(shapes[prefix + ".lengths"][0], batch_dim)
+                self.assertIs(
+                    shapes[prefix + ".key_lengths"][0], total_sequence_length_dim
+                )
+                values_dim = shapes[prefix + ".values"][0]
+                self.assertIs(shapes[prefix + ".weights"][0], values_dim)
+                self.assertEqual(values_dim.min, 0)
+                dims.append(values_dim)
+        self.assertEqual(len({dim.__name__ for dim in dims}), len(dims))
+
+    @parameterized.expand(
+        [("forward", False), ("reverse", True)], name_func=parameterized_name_func
+    )
+    def test_build_dynamic_shapes_weighted_sequence(self, _name, reverse):
+        data = dict(sorted(self._build_sample_data().items(), reverse=reverse))
+        with mock.patch.dict(os.environ, INPUT_TILE="0"):
+            shapes = _build_dynamic_shapes(data, self.features, self.feature_groups)
+        self._assert_dynamic_shapes(shapes)
+
+    @parameterized.expand(
+        [("forward", False), ("reverse", True)], name_func=parameterized_name_func
+    )
+    def test_build_distributed_dense_dynamic_shapes_weighted_sequence(
+        self, _name, reverse
+    ):
+        data = self._build_sample_data()
+        entries = []
+        for seq in ("history", "candidates"):
+            for name in ("id", "tags@shared"):
+                key = f"{seq}__{name}"
+                data[key] = torch.randn(3, 4)
+                data[key + "__lengths"] = torch.tensor([2, 1])
+                entries.extend([key + "__ec", key + "__lengths"])
+        data = dict(sorted(data.items(), reverse=reverse))
+        shapes = _build_distributed_dense_dynamic_shapes(
+            data,
+            {"sequence__ec": entries},
+            self.features,
+            self.feature_groups,
+            input_tile=False,
+        )
+        self._assert_dynamic_shapes(shapes)
+        for seq in ("history", "candidates"):
+            total_sequence_length_dim = shapes[f"{seq}__vec.values"][0]
+            self.assertIs(shapes[f"{seq}__id"][0], total_sequence_length_dim)
+            self.assertIs(
+                shapes[f"{seq}__tags@shared"][0], shapes[f"{seq}__tags.weights"][0]
+            )
+            self.assertIsNot(
+                shapes[f"{seq}__tags@shared"][0], total_sequence_length_dim
+            )
+            self.assertIs(
+                shapes[f"{seq}__tags@shared__lengths"][0],
+                shapes[f"{seq}__id.lengths"][0],
+            )
+
+
 class AotUtilsTest(unittest.TestCase):
     def setUp(self):
         self.test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, self.test_dir, ignore_errors=True)
+
+    def test_unified_aot_quant_ec_split_sizes(self):
+        ec = QuantEmbeddingCollection(
+            tables=[
+                EmbeddingConfig(
+                    name="shared",
+                    num_embeddings=16,
+                    embedding_dim=8,
+                    feature_names=["b", "a"],
+                    data_type=DataType.INT8,
+                )
+            ],
+            device=torch.device("cpu"),
+            need_indices=True,
+            register_tbes=True,
+            cache_features_order=True,
+        )
+        kjt = KeyedJaggedTensor.from_lengths_sync(
+            keys=["a", "b"],
+            values=torch.tensor([1, 2, 3]),
+            lengths=torch.tensor([1, 1, 0, 1]),
+        )
+        expected = ec(kjt)
+        gm = aot_utils.symbolic_trace(ec)
+        aot_utils._reuse_quant_ec_split_sizes(gm)
+        gm.graph.lint()
+        splits = gm.graph.find_nodes(op="call_function", target=torch.split)
+        self.assertTrue(splits)
+        for split in splits:
+            self.assertEqual(split.args[1].target, "length_per_key")
+        actual = gm(kjt)
+        for key in kjt.keys():
+            torch.testing.assert_close(actual[key].values(), expected[key].values())
+            torch.testing.assert_close(actual[key].weights(), expected[key].weights())
 
     @parameterized.expand(
         [
@@ -1530,6 +1686,13 @@ class DistributedDenseAotUtilsTest(unittest.TestCase):
             self.assertEqual(padded["u_seq__mv"].shape[0], 2)
             self.assertEqual(padded["u_seq__mv.values"].shape[0], 2)
             self.assertEqual(padded["u_seq__mv__lengths"].tolist(), [0, 2])
+
+            weighted_sample = dict(raw_sample)
+            weighted_sample["u_seq__mv.weights"] = torch.empty(0, device=device)
+            weighted_padded = _pad_distributed_dense_sample_inputs(
+                weighted_sample, seq_jts, features, feature_groups
+            )
+            self.assertEqual(weighted_padded["u_seq__mv.weights"].tolist(), [1.0, 1.0])
 
             shapes = _build_distributed_dense_dynamic_shapes(
                 sample_data=sample_data,

@@ -90,6 +90,7 @@ def _parse_fg_encoded_sparse_feature_impl(
     default_value: Optional[List[int]] = None,
     is_weighted: bool = False,
     use_weight: bool = False,
+    is_sequence: bool = False,
 ) -> SparseData:
     """Parse fg encoded sparse feature.
 
@@ -100,6 +101,8 @@ def _parse_fg_encoded_sparse_feature_impl(
         default_value (list): default value.
         is_weighted (bool): input feature is weighted or not.
         use_weight (bool): output weight of the weighted feature or not.
+        is_sequence (bool): validate ID-weight pairs and fill each default
+            sequence ID with unit weight.
 
     Returns:
         an instance of SparseData.
@@ -127,6 +130,10 @@ def _parse_fg_encoded_sparse_feature_impl(
             if is_weighted:
                 assert pa.types.is_string(feat.values.type)
                 fw = pa.compute.split_pattern(feat.values, ":")
+                if is_sequence and np.any(
+                    pa.compute.list_value_length(fw).to_numpy() != 2
+                ):
+                    raise ValueError(f"{name} expects one ID:weight pair per value.")
                 weight = pa.ListArray.from_arrays(
                     feat.offsets, fw.values[1::2], mask=feat.is_null()
                 )
@@ -153,7 +160,9 @@ def _parse_fg_encoded_sparse_feature_impl(
         if default_value is not None:
             feat = feat.fill_null(default_value)
             if weight:
-                weight = weight.fill_null([1.0])
+                weight = weight.fill_null(
+                    [1.0] * (len(default_value) if is_sequence else 1)
+                )
 
         feat_values = feat.values.to_numpy()
         feat_offsets = feat.offsets.to_numpy()
@@ -232,6 +241,9 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
     sequence_delim: str = ";",
     multival_sep: str = chr(3),
     default_value: Optional[List[int]] = None,
+    is_weighted: bool = False,
+    use_weight: bool = False,
+    value_dim: int = 0,
 ) -> SequenceSparseData:
     """Parse fg encoded sequence sparse feature.
 
@@ -240,11 +252,51 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
         feat (pa.Array): input feature data.
         sequence_delim (str): sequence delimiter.
         multival_sep (str): string separator for multi-val data.
-        default_value (int): default value.
+        default_value (list): default IDs.
+        is_weighted (bool): parse a map or ID-weight pairs for each sequence element.
+        use_weight (bool): keep weights for pooling.
+        value_dim (int): a value of one requires exactly one ID per step.
 
     Returns:
         an instance of SequenceSparseFeature.
     """
+    if is_weighted:
+        if pa.types.is_string(feat.type):
+            feat = pa.compute.split_pattern(
+                pa.compute.if_else(pa.compute.equal(feat, ""), None, feat),
+                sequence_delim,
+            )
+        if not pa.types.is_list(feat.type):
+            raise ValueError(f"{name} expects a list of weighted bags.")
+        if default_value is not None:
+            is_empty = pa.compute.equal(pa.compute.list_value_length(feat), 0)
+            feat = pa.compute.if_else(is_empty, None, feat).fill_null([None])
+        list_feat = pa.compute.list_flatten(feat)
+        if default_value and pa.types.is_map(list_feat.type):
+            offsets = list_feat.offsets
+            empty = pa.compute.equal(offsets[1:], offsets[:-1])
+            list_feat = pa.compute.if_else(empty, None, list_feat)
+        parsed_feat = _parse_fg_encoded_sparse_feature_impl(
+            name,
+            list_feat,
+            multival_sep=multival_sep,
+            default_value=default_value,
+            is_weighted=True,
+            use_weight=use_weight,
+            is_sequence=True,
+        )
+        if value_dim == 1 and np.any(parsed_feat.lengths != 1):
+            raise ValueError(
+                f"{name} expects one ID per step. "
+                "Set value_dim: 0 for multi-value or empty bags."
+            )
+        return SequenceSparseData(
+            name,
+            parsed_feat.values,
+            parsed_feat.lengths,
+            pa.compute.list_value_length(feat).fill_null(0).to_numpy(),
+            parsed_feat.weights,
+        )
     if pa.types.is_string(feat.type):
         # dtype = string
         is_empty = pa.compute.equal(feat, pa.scalar(""))
@@ -1010,11 +1062,21 @@ class BaseFeature(object, metaclass=_meta_cls):
             # input feature is already lookuped
             feat = input_data[self.name]
             if self.is_sequence:
+                # Arrow .values includes the backing rows outside a list slice.
+                if pa.types.is_list(feat.type) and (
+                    feat.offset
+                    or feat.values.offset
+                    or feat.offsets[-1].as_py() != len(feat.values)
+                ):
+                    feat = pa.concat_arrays([feat])
                 if self.is_sparse:
                     parsed_feat = _parse_fg_encoded_sequence_sparse_feature_impl(
                         self.name,
                         feat,
                         sequence_delim=self.sequence_delim,
+                        is_weighted=self._is_weighted,
+                        use_weight=self._use_weight,
+                        value_dim=self.value_dim,
                         **self._fg_encoded_kwargs,
                     )
                 else:
@@ -1049,6 +1111,7 @@ class BaseFeature(object, metaclass=_meta_cls):
                         values=feat_data.np_values,
                         key_lengths=feat_data.np_key_lengths,
                         seq_lengths=feat_data.np_lengths,
+                        weights=feat_data.np_weights if self._use_weight else None,
                     )
                 else:
                     parsed_feat = SequenceDenseData(
@@ -1146,6 +1209,14 @@ class BaseFeature(object, metaclass=_meta_cls):
             assert status.ok(), status.message()
             default_value = output[self.name][0]
             self._fg_op.reset_executor()
+            # A weighted sequence default is one step containing an ID-weight map.
+            if (
+                self.is_sequence
+                and isinstance(default_value, list)
+                and default_value
+                and isinstance(default_value[0], dict)
+            ):
+                return list(default_value[0])
             return default_value
 
     @property
@@ -1522,7 +1593,9 @@ def create_features(
             pass
 
     weighted_data_groups = {
-        x.data_group for x in features if x.use_weight and not x.stub_type
+        x.data_group
+        for x in features
+        if x.use_weight and not x.is_sequence and not x.stub_type
     }
     for feature in features:
         feature._in_weighted_group = feature.data_group in weighted_data_groups

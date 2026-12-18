@@ -4279,6 +4279,18 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
                 info_log.assert_not_called()
                 warn_log.assert_not_called()
 
+    def test_dlrm_hstu_disables_input_tile_for_distributed_embedding(self):
+        config = copy.deepcopy(self.pipeline_config)
+        config.model_config.dlrm_hstu.SetInParent()
+        with mock.patch.dict(
+            os.environ,
+            {"INPUT_TILE": "3", "USE_RTP": "0", "USE_DISTRIBUTED_EMBEDDING": "0"},
+        ):
+            self.assertEqual(
+                export_util.ensure_input_tile_for_distributed_embedding(config),
+                (True, "0"),
+            )
+
     def test_dynamicemb_auto_enables_distributed_embedding_in_export_model(self):
         dyn_model = self._build_model()
         seen_scope = {}

@@ -613,6 +613,11 @@ class DistributedEmbeddingLookup:
                     continue
                 used_feats.append(feat)
         self._used_feats = list(dict.fromkeys(used_feats))
+        self._dense_weight_names = {
+            _input_name(f)
+            for f in self._used_feats
+            if self._feat_meta[f].get("dense_weight_pooling")
+        }
 
         storage_types = {
             "float32": nve.DataType_t.Float32,
@@ -994,6 +999,7 @@ class DistributedEmbeddingLookup:
         tensors = plan.tensors[device]
         layers = self._layers[device]
         stride = 0
+        out: Dict[str, torch.Tensor] = {}
         lengths, permuted = [], []
         for kjt, rows, permute in zip(
             batch.sparse_features.values(), plan.permute_rows, tensors.permutes
@@ -1008,20 +1014,24 @@ class DistributedEmbeddingLookup:
                 continue
             length_per_key = kjt.length_per_key()
             sizes = [length_per_key[j] for j in rows]
+            if weights is not None:
+                weights = weights.to(device, torch.float32, non_blocking=True)
+                # Reuse the single packed H2D copy for all EC weights.
+                if self._dense_weight_names:
+                    for key, part in zip(keys, weights.split(length_per_key)):
+                        if key in self._dense_weight_names:
+                            out[key + ".weights"] = part
             permuted.append(
                 torch.ops.fbgemm.permute_2D_sparse_data(
                     permute,
                     kjt_lengths,
                     kjt.values().to(device, torch.int64, non_blocking=True),
-                    None
-                    if weights is None
-                    else weights.to(device, torch.float32, non_blocking=True),
+                    weights,
                     sum(sizes),
                 )
                 + ([0, *itertools.accumulate(sizes)],)
             )
 
-        out: Dict[str, torch.Tensor] = {}
         blocks = []
         for bucket, tags, use_weight in zip(
             plan.buckets, tensors.tags, tensors.use_weight
@@ -1272,8 +1282,8 @@ class _DistributedDenseAOTIWrapper(nn.Module):
         return pytree.tree_unflatten(flat_outputs, self._out_spec)
 
 
-# Prompt leaves forward .values/.lengths from raw sparse KJTs; .key_lengths arrives
-# via sequence_mulval_lengths and .weights is never read (differs from aot_utils.py).
+# Only prompt leaves need raw sparse KJTs. EC weights come from the lookup
+# and per-step lengths come from sequence_mulval_lengths.
 _RAW_SPARSE_SUFFIXES = (".values", ".lengths")
 
 

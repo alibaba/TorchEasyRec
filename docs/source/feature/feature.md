@@ -132,7 +132,9 @@ feature_configs {
   - 与**expression**按位置一一对应，两列均支持array类型或按**separator**分隔的字符串；同一行id与权重个数须相同（id为空的行忽略权重），array中不能有null元素
   - 重复的id会累加权重
 
-- **use_weight**: 默认值是false，仅在**weighted**=true时生效。默认情况下，权重仅用于从`k:v`格式的输入中解析出id，解析后即被丢弃，不参与模型计算，也不会传输给模型。设置为true时，权重会参与embedding pooling。注意：开启后，同一**数据组**（data group）内的查表特征都会带上权重（其余特征填充为1），会有一定的内存和计算开销
+- **use_weight**: 默认值为 false。使用 `weighted: true` 或 `weight_expression` 时，设置 `use_weight: true` 让权重参与池化。关闭时仍解析 ID，权重不传入模型。
+
+- **pooling**: 设置 `use_weight: true` 时，`sum` 计算加权和，`mean` 将加权和除以权重之和。权重之和为 0 时，除数取 1。序列特征在每个时间步分别池化。
 
 - **value_dim**：普通 ID 特征默认值为 0，序列 ID 特征默认值为 1。取 0 时支持变长多值 ID。
 
@@ -957,6 +959,36 @@ feature_configs {
   - 支持array\<string>或array\<bigint>类型为`[item_id1,item_id2,item_id3]`（建议，性能更好）；
   - 支持多值序列array\<array\<string>>或array\<array\<bigint>>类型，多值序列需设置value_dim=0，通常情况下训练推理性能比单值序列差一些。
   - 支持array\<float>为`[price1,price2,price3]`或者array\<array\<float>>类型为`[[emb11,emb12],[emb21,emb22]]`（建议，性能更好）。
+
+**带权多值 ID 序列**
+
+当每个候选物品有多个带权标签时，可在分组序列的 `id_feature` 中设置 `value_dim: 0` 和 `use_weight: true`，其余配置同上文的 IdFeature。
+
+```protobuf
+feature_configs {
+  sequence_feature {
+    sequence_name: "candidates"
+    sequence_length: 100
+    sequence_pk: "context:item_ids"
+    sequence_delim: ";"
+    features {
+      id_feature {
+        feature_name: "tags"
+        expression: "context:tag_ids"
+        weight_expression: "context:tag_weights"
+        use_weight: true
+        value_dim: 0
+        embedding_dim: 8
+        hash_bucket_size: 10000
+        pooling: "mean"
+      }
+    }
+  }
+}
+```
+
+- 以上述配置为例，样本列 `candidates__tag_ids` 为 `[[4, 8], [], [9]]`，对应的 `candidates__tag_weights` 为 `[[1.0, 3.0], [], [2.0]]`。两列按物品和标签一一对应。特征名为 `candidates__tags`，第一个物品的两个标签按 0.25 和 0.75 加权平均。
+- 如果每个物品的标签已存为 Map，可使用 `ARRAY<MAP<BIGINT,FLOAT>>` 单列输入。设置 `weighted: true`，去掉 `weight_expression`，将 `expression` 指向该列。
 
 <a id="hard-search-sequences"></a>
 

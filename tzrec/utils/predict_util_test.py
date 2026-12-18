@@ -725,6 +725,49 @@ def _lookup_batch(bags, weights, kjts=None):
 @mark_ci_scope("gpu")
 @unittest.skipIf(*nv_gpu_unavailable)
 class DistributedEmbeddingLookupTest(unittest.TestCase):
+    def test_ec_lookup_returns_weights_without_raw_ids(self):
+        table = _Table("model.ec.shared", 20, 8, False, dynamic=False)
+        meta = {"embedding_name": table.name, "pooling": "NONE", "use_weight": False}
+        features = {
+            "tags@shared__ec": dict(meta, dense_weight_pooling="MEAN"),
+            "query__ec": dict(meta, dense_weight_pooling="SUM"),
+            "ids__ec": meta,
+        }
+        dense = {
+            "sequence__ec": [
+                key
+                for feat in features
+                for key in (feat, feat.removesuffix("__ec") + "__lengths")
+            ]
+        }
+        _write_export(self.export_dir, [table], features, dense)
+        device = torch.device("cuda:0")
+        lookup = DistributedEmbeddingLookup(self.export_dir, [device])
+        for empty in (False, True):
+            rows = ([], []) if empty else ([1, 2], [3])
+            weights = ([], []) if empty else ([0.25, 0.75], [1.0])
+            batch = _lookup_batch(
+                {"tags": rows, "query": rows, "ids": rows},
+                {"tags": weights, "query": weights},
+                [["ids"], ["tags", "query"]],
+            )
+            out = lookup(batch, device)
+            for key in ("tags@shared", "query", "ids"):
+                self.assertEqual(
+                    out[key + "__lengths"].tolist(), [len(r) for r in rows]
+                )
+                self.assertEqual(out[key].size(0), sum(map(len, rows)))
+                if not empty:
+                    np.testing.assert_allclose(
+                        out[key].cpu().numpy(),
+                        np.stack([table.lookup(i) for i in (1, 2, 3)]),
+                        atol=1e-5,
+                    )
+            for name in ("tags", "query"):
+                self.assertEqual(out[name + ".weights"].tolist(), sum(weights, []))
+            self.assertNotIn("ids.weights", out)
+            self.assertFalse(any(k.endswith(".values") for k in out))
+
     def setUp(self) -> None:
         self.export_dir = make_test_dir()
 
