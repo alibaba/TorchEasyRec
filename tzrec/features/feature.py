@@ -90,7 +90,7 @@ def _parse_fg_encoded_sparse_feature_impl(
     default_value: Optional[List[int]] = None,
     is_weighted: bool = False,
     use_weight: bool = False,
-    default_weights: Optional[List[float]] = None,
+    is_sequence: bool = False,
 ) -> SparseData:
     """Parse fg encoded sparse feature.
 
@@ -101,7 +101,8 @@ def _parse_fg_encoded_sparse_feature_impl(
         default_value (list): default value.
         is_weighted (bool): input feature is weighted or not.
         use_weight (bool): output weight of the weighted feature or not.
-        default_weights (list): weights for default IDs in a sequence.
+        is_sequence (bool): validate encoded ID-weight pairs and zero the weights
+            of default IDs for sequence features.
 
     Returns:
         an instance of SparseData.
@@ -129,6 +130,10 @@ def _parse_fg_encoded_sparse_feature_impl(
             if is_weighted:
                 assert pa.types.is_string(feat.values.type)
                 fw = pa.compute.split_pattern(feat.values, ":")
+                if is_sequence and np.any(
+                    pa.compute.list_value_length(fw).to_numpy() != 2
+                ):
+                    raise ValueError(f"{name} expects one ID:weight pair per value.")
                 weight = pa.ListArray.from_arrays(
                     feat.offsets, fw.values[1::2], mask=feat.is_null()
                 )
@@ -155,7 +160,9 @@ def _parse_fg_encoded_sparse_feature_impl(
         if default_value is not None:
             feat = feat.fill_null(default_value)
             if weight:
-                weight = weight.fill_null(default_weights or [1.0])
+                weight = weight.fill_null(
+                    [0.0] * len(default_value) if is_sequence else [1.0]
+                )
 
         feat_values = feat.values.to_numpy()
         feat_offsets = feat.offsets.to_numpy()
@@ -276,7 +283,7 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
             default_value=default_value,
             is_weighted=True,
             use_weight=use_weight,
-            default_weights=[0.0] * len(default_value) if default_value else None,
+            is_sequence=True,
         )
         if value_dim == 1 and np.any(parsed_feat.lengths != 1):
             raise ValueError(

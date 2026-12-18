@@ -51,30 +51,27 @@ def _build_ebc_kjt(
         ]
         values.append(unweighted_values)
         lengths.append(unweighted_lengths)
-        if num_weighted_features or mean_pooling_indices:
-            if mean_pooling_indices:
-                # A weighted EBC uses SUM, so scale MEAN bags before expanding to IDs.
-                bag_weights = torch.ones_like(
-                    unweighted_lengths, dtype=torch.float32
-                ).view(num_unweighted_features, -1)
-                for feature_idx in mean_pooling_indices:
-                    bag_weights[feature_idx] = (
-                        unweighted_lengths.view(num_unweighted_features, -1)[
-                            feature_idx
-                        ]
-                        .float()
-                        .clamp_min(1)
-                        .reciprocal()
-                    )
-                weights.append(
-                    torch.repeat_interleave(
-                        bag_weights.flatten(),
-                        unweighted_lengths.long(),
-                        output_size=unweighted_values.numel(),
-                    )
+        if mean_pooling_indices:
+            # A weighted EBC uses SUM, so scale MEAN bags before expanding to IDs.
+            bag_weights = torch.ones_like(unweighted_lengths, dtype=torch.float32).view(
+                num_unweighted_features, -1
+            )
+            for feature_idx in mean_pooling_indices:
+                bag_weights[feature_idx] = (
+                    unweighted_lengths.view(num_unweighted_features, -1)[feature_idx]
+                    .float()
+                    .clamp_min(1)
+                    .reciprocal()
                 )
-            else:
-                weights.append(torch.ones_like(unweighted_values, dtype=torch.float32))
+            weights.append(
+                torch.repeat_interleave(
+                    bag_weights.flatten(),
+                    unweighted_lengths.long(),
+                    output_size=unweighted_values.numel(),
+                )
+            )
+        else:
+            weights.append(torch.ones_like(unweighted_values, dtype=torch.float32))
     if weighted_kjt is not None and num_weighted_features:
         weighted_length_per_key = weighted_kjt.length_per_key()[:num_weighted_features]
         num_weighted_values = sum(weighted_length_per_key)

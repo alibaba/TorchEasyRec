@@ -322,17 +322,6 @@ class DataParser:
         else:
             self._parse_feature_normal(input_data, output_data)
 
-        for dg in self._weighted_sequence_groups:
-            for name in self.has_weight_keys[dg] & self._sequence_keys:
-                if (
-                    output_data[f"{name}.weights"].numel()
-                    != output_data[f"{name}.values"].numel()
-                ):
-                    raise ValueError(
-                        f"{name} needs one weight per ID. "
-                        "Check that pyfg supports weighted sequence features."
-                    )
-
         for label_name in self._labels:
             label = input_data[label_name]
             if pa.types.is_floating(label.type):

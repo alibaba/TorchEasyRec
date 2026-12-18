@@ -809,6 +809,31 @@ class SequenceIdFeatureTest(unittest.TestCase):
         np.testing.assert_array_equal(parsed.values, [7, 7, 7, 7, 3])
         np.testing.assert_array_equal(parsed.weights, [2.0, 0.0, 0.0, 0.0, 0.5])
 
+    @parameterized.expand(
+        [
+            param("missing_weight", column=pa.array(["1:2;3"])),
+            param("extra_field", column=pa.array(["1:2:3"])),
+            param("extra_pair", column=pa.array([["1:2:3:4"]])),
+            param("balanced_counts", column=pa.array(["1:2:3\x034"])),
+        ],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_fg_encoded_weighted_sequence_invalid_pair(self, name, column):
+        config = feature_pb2.FeatureConfig(
+            sequence_id_feature=feature_pb2.IdFeature(
+                feature_name="tags",
+                embedding_dim=4,
+                weighted=True,
+                use_weight=True,
+                value_dim=0,
+                sequence_length=3,
+                sequence_delim=";",
+            )
+        )
+        feature = id_feature_lib.IdFeature(config, is_sequence=True)
+        with self.assertRaisesRegex(ValueError, "tags.*ID:weight"):
+            feature.parse({"tags": column})
+
     def test_fg_encoded_weighted_sequence_value_dim_one(self):
         config = feature_pb2.FeatureConfig(
             id_feature=feature_pb2.IdFeature(
