@@ -18,19 +18,24 @@ import shutil
 import sys
 import unittest
 from contextlib import contextmanager
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Iterator, Optional
 from unittest import mock
 
 import pyarrow as pa
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from parameterized import param, parameterized
+from torchrec import KeyedJaggedTensor
 
 from tzrec.acc import utils as acc_utils
-from tzrec.datasets.utils import Batch, RecordBatchTensor
+from tzrec.datasets.utils import BASE_DATA_GROUP, Batch, RecordBatchTensor
 from tzrec.main import (
     _create_model,
     _create_train_profiler,
+    _evaluate,
     _train_and_evaluate,
     evaluate,
     export,
@@ -39,12 +44,14 @@ from tzrec.main import (
     train_and_evaluate,
 )
 from tzrec.models.model import BaseModel
+from tzrec.models.rank_model import RankModel
 from tzrec.optim.ema import DenseEMA
 from tzrec.optim.lr_scheduler import ExponentialDecayLR, LinearDecayLR
 from tzrec.protos.data_pb2 import DataConfig, DatasetType
 from tzrec.protos.eval_pb2 import EvalConfig
 from tzrec.protos.export_pb2 import ExportConfig
 from tzrec.protos.feature_pb2 import FeatureConfig, IdFeature
+from tzrec.protos.metric_pb2 import XAUC, GroupedAUC, GroupedXAUC, MetricConfig
 from tzrec.protos.model_pb2 import ModelConfig
 from tzrec.protos.module_pb2 import MLP
 from tzrec.protos.optimizer_pb2 import DenseOptimizer, EMAConfig
@@ -54,11 +61,16 @@ from tzrec.protos.train_pb2 import (
     ProfilerConfig,
     TrainConfig,
 )
-from tzrec.utils import checkpoint_util, predict_util
+from tzrec.utils import checkpoint_util, dist_util, predict_util
 from tzrec.utils.online_learning.delta_embedding_dump import DumpDecision
 from tzrec.utils.online_learning.handover import OnlineLearningHandover
 from tzrec.utils.runtime import ShardedModelRuntime
-from tzrec.utils.test_util import make_test_dir, parameterized_name_func
+from tzrec.utils.test_util import (
+    ci_resources,
+    make_test_dir,
+    mark_ci_scope,
+    parameterized_name_func,
+)
 
 
 def _train_config(**overrides) -> TrainConfig:
@@ -87,12 +99,125 @@ class _FakeSummaryWriter:
         self.close()
 
 
+class _EvalModel(torch.nn.Module):
+    def __init__(self, device, in_batch):
+        super().__init__()
+        self.device = device
+        self.module = torch.nn.Identity()
+        config = ModelConfig(
+            metrics=[
+                MetricConfig(grouped_auc=GroupedAUC(grouping_key="id")),
+                MetricConfig(grouped_xauc=GroupedXAUC(grouping_key="id")),
+                MetricConfig(xauc=XAUC(sample_ratio=1.0, in_batch=in_batch)),
+            ]
+        )
+        self.module.model = RankModel(config, [], ["label"])
+        self.module.model.init_metric()
+        self.to(device)
+        self.forwards = []
+        self.register_forward_hook(
+            lambda module, args, output: self.forwards.append(args[0].dummy)
+        )
+
+    def forward(self, batch):
+        pred = batch.labels["label"].float()
+        return None, (batch.labels, {"probs": pred, "y": pred}, batch)
+
+
+def _eval_worker(rank, backend, store):
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE="2")
+    device = torch.device("cpu")
+    if backend == "nccl":
+        torch.cuda.set_device(rank)
+        device = torch.device("cuda", rank)
+    dist.init_process_group(
+        backend,
+        init_method=f"file://{store}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    case = unittest.TestCase()
+    try:
+        for sparse in (False, True):
+            for sizes, limit in [
+                ((1, 1), 0),
+                ((1, 4), 0),
+                ((3, 0), 0),
+                ((0, 0), 0),
+                ((4, 1), 2),
+            ]:
+                model = _EvalModel(device, in_batch=sparse)
+                loader = mock.Mock()
+                loader.get_iterator.return_value = (
+                    Batch(
+                        labels={"label": torch.tensor([0, 1]), "x": torch.tensor([i])},
+                        sparse_features={
+                            BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                                keys=["id"],
+                                values=torch.tensor([2 * i + rank] * 2),
+                                lengths=torch.tensor([1, 1]),
+                            )
+                        },
+                    )
+                    for i in range(sizes[rank])
+                )
+                metrics = model.module.model
+                with (
+                    mock.patch(
+                        "tzrec.utils.dist_util.ShardedModule",
+                        torch.nn.Identity if sparse else torch.nn.Embedding,
+                    ),
+                    mock.patch.object(
+                        metrics, "update_metric", wraps=metrics.update_metric
+                    ) as update,
+                ):
+                    result = _evaluate(model, loader, EvalConfig(num_steps=limit))
+                steps = limit or max(sizes)
+                case.assertEqual(
+                    model.forwards, [i >= sizes[rank] for i in range(steps)]
+                )
+                case.assertEqual(
+                    [c.args[2]["x"].item() for c in update.call_args_list],
+                    list(range(min(sizes[rank], steps))),
+                )
+                if steps:
+                    case.assertEqual(float(result["grouped_auc"]), 1.0)
+                    case.assertEqual(float(result["grouped_xauc"]), 1.0)
+                    case.assertTrue(0 <= float(result["xauc"]) <= 1)
+                else:
+                    case.assertEqual(result, {})
+    finally:
+        dist.destroy_process_group()
+
+
 class MainTest(unittest.TestCase):
     """Tests for tzrec.main orchestration."""
 
     def setUp(self):
         self.test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, self.test_dir)
+
+    @parameterized.expand([("gloo",), ("nccl",)], name_func=parameterized_name_func)
+    @ci_resources(slots=2)
+    @mark_ci_scope("gpu")
+    def test_uneven_eval(self, backend):
+        if backend == "nccl" and torch.cuda.device_count() < 2:
+            self.skipTest("requires two CUDA devices")
+        store = os.path.abspath(os.path.join(self.test_dir, "eval_store"))
+        mp.spawn(_eval_worker, args=(backend, store), nprocs=2)
+
+    def test_training_does_not_pad_batches(self):
+        model = _EvalModel(torch.device("cpu"), in_batch=False)
+        optimizer = mock.Mock()
+        dense = dist_util.create_train_pipeline(model, optimizer)
+        self.assertIs(type(dense), dist_util.TrainPipelineBase)
+        with mock.patch("tzrec.utils.dist_util.ShardedModule", torch.nn.Identity):
+            sparse = dist_util.create_train_pipeline(
+                model, optimizer, check_all_workers_data_status=True
+            )
+        self.assertIs(type(sparse), dist_util.TrainPipelineSparseDist)
+        self.assertTrue(sparse._check_all_workers_data_status)
 
     @parameterized.expand([(False,), (True,)], name_func=parameterized_name_func)
     def test_train_cli_ignore_restore_lr_scheduler(self, ignore):
@@ -1327,6 +1452,15 @@ class PredictionLifecycleTest(unittest.TestCase):
                 self.assertEqual(context.exception.failure.stage, stage)
                 self.assertEqual(context.exception.failure.message, f"{stage} boom")
                 writer.close.assert_not_called()
+
+    def test_predict_checkpoint_skips_initial_dummy(self) -> None:
+        writer = mock.Mock()
+        pipeline = mock.Mock()
+        pipeline.progress.return_value = ({}, Batch(dummy=True))
+        with mock.patch("tzrec.main.predict_util.commit_prediction_output") as commit:
+            self._run_predict_checkpoint(pipeline, writer)
+        writer.write.assert_not_called()
+        self.assertEqual(commit.call_args.args[2], 0)
 
     def test_predict_checkpoint_commits_only_after_writer_success(self) -> None:
         for writer_fails in (False, True):

@@ -167,6 +167,11 @@ class BaseModel(BaseModule, metaclass=_meta_cls):
         """
         raise NotImplementedError
 
+    def update_dummy_metric(
+        self, predictions: Dict[str, torch.Tensor], batch: Batch
+    ) -> None:
+        """Join any per-step metric collectives without contributing samples."""
+
     def compute_metric(self) -> Dict[str, torch.Tensor]:
         """Compute metric.
 
