@@ -101,8 +101,8 @@ def _parse_fg_encoded_sparse_feature_impl(
         default_value (list): default value.
         is_weighted (bool): input feature is weighted or not.
         use_weight (bool): output weight of the weighted feature or not.
-        is_sequence (bool): validate encoded ID-weight pairs and zero the weights
-            of default IDs for sequence features.
+        is_sequence (bool): validate ID-weight pairs and fill each default
+            sequence ID with unit weight.
 
     Returns:
         an instance of SparseData.
@@ -161,7 +161,7 @@ def _parse_fg_encoded_sparse_feature_impl(
             feat = feat.fill_null(default_value)
             if weight:
                 weight = weight.fill_null(
-                    [0.0] * len(default_value) if is_sequence else [1.0]
+                    [1.0] * (len(default_value) if is_sequence else 1)
                 )
 
         feat_values = feat.values.to_numpy()
@@ -272,7 +272,7 @@ def _parse_fg_encoded_sequence_sparse_feature_impl(
             is_empty = pa.compute.equal(pa.compute.list_value_length(feat), 0)
             feat = pa.compute.if_else(is_empty, None, feat).fill_null([None])
         list_feat = pa.compute.list_flatten(feat)
-        if value_dim == 1 and default_value and pa.types.is_map(list_feat.type):
+        if default_value and pa.types.is_map(list_feat.type):
             offsets = list_feat.offsets
             empty = pa.compute.equal(offsets[1:], offsets[:-1])
             list_feat = pa.compute.if_else(empty, None, list_feat)
@@ -1209,6 +1209,14 @@ class BaseFeature(object, metaclass=_meta_cls):
             assert status.ok(), status.message()
             default_value = output[self.name][0]
             self._fg_op.reset_executor()
+            # A weighted sequence default is one step containing an ID-weight map.
+            if (
+                self.is_sequence
+                and isinstance(default_value, list)
+                and default_value
+                and isinstance(default_value[0], dict)
+            ):
+                return list(default_value[0])
             return default_value
 
     @property

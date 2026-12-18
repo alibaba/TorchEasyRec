@@ -745,14 +745,9 @@ class SequenceIdFeatureTest(unittest.TestCase):
                 )
             }
         parsed_feat = feature.parse(inputs)
-        if "weight_expression" in kwargs:
-            np.testing.assert_array_equal(parsed_feat.values, [4, 0, 2, 0])
-            np.testing.assert_array_equal(parsed_feat.weights, [1.0, 0.0, -1.0, 0.0])
-            np.testing.assert_array_equal(parsed_feat.key_lengths, [1, 1, 1, 1])
-        else:
-            np.testing.assert_array_equal(parsed_feat.values, [4, 2, 0])
-            np.testing.assert_array_equal(parsed_feat.weights, [1.0, -1.0, 0.0])
-            np.testing.assert_array_equal(parsed_feat.key_lengths, [1, 0, 1, 1])
+        np.testing.assert_array_equal(parsed_feat.values, [4, 0, 2, 0])
+        np.testing.assert_array_equal(parsed_feat.weights, [1.0, 1.0, -1.0, 1.0])
+        np.testing.assert_array_equal(parsed_feat.key_lengths, [1, 1, 1, 1])
         np.testing.assert_array_equal(parsed_feat.seq_lengths, [3, 1])
 
     def test_fg_encoded_weighted_sequence_default_weight(self):
@@ -784,7 +779,56 @@ class SequenceIdFeatureTest(unittest.TestCase):
             np.testing.assert_array_equal(parsed_feat.seq_lengths, [1, 2, 1])
             np.testing.assert_array_equal(parsed_feat.key_lengths, [1, 1, 1, 1])
             np.testing.assert_array_equal(parsed_feat.values, [7, 7, 3, 7])
-            np.testing.assert_array_equal(parsed_feat.weights, [0.0, 2.0, 0.5, 0.0])
+            np.testing.assert_array_equal(parsed_feat.weights, [1.0, 2.0, 0.5, 1.0])
+
+    def test_fg_encoded_weighted_sequence_multiple_default_ids(self):
+        config = feature_pb2.FeatureConfig(
+            sequence_id_feature=feature_pb2.IdFeature(
+                feature_name="tags",
+                embedding_dim=4,
+                weighted=True,
+                use_weight=True,
+                value_dim=0,
+                sequence_length=3,
+                sequence_delim=";",
+                fg_encoded_default_value="7\x039",
+            )
+        )
+        feature = id_feature_lib.IdFeature(config, is_sequence=True)
+        parsed = feature.parse({"tags": pa.array(["7:0;;9:2", None])})
+        np.testing.assert_array_equal(parsed.seq_lengths, [3, 1])
+        np.testing.assert_array_equal(parsed.key_lengths, [1, 2, 1, 2])
+        np.testing.assert_array_equal(parsed.values, [7, 7, 9, 9, 7, 9])
+        np.testing.assert_array_equal(parsed.weights, [0, 1, 1, 2, 1, 1])
+
+    def test_masked_weighted_sequence_default(self):
+        config = feature_pb2.FeatureConfig(
+            sequence_id_feature=feature_pb2.IdFeature(
+                feature_name="tags",
+                expression="context:tags",
+                embedding_dim=4,
+                num_buckets=100,
+                weighted=True,
+                use_weight=True,
+                use_mask=True,
+                default_value="7",
+                value_dim=0,
+                sequence_length=3,
+                sequence_delim=";",
+            )
+        )
+        feature = id_feature_lib.IdFeature(config, is_sequence=True)
+        column = pa.array(
+            [[{4: 2.0}], [{7: 0.0}, {}, {7: -2.0}]],
+            type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+        )
+        parsed = feature.parse(
+            {"tags": column, C_SAMPLE_MASK: pa.array([True, False])}, is_training=True
+        )
+        np.testing.assert_array_equal(parsed.seq_lengths, [1, 3])
+        np.testing.assert_array_equal(parsed.key_lengths, [1, 1, 1, 1])
+        np.testing.assert_array_equal(parsed.values, [7, 7, 7, 7])
+        np.testing.assert_array_equal(parsed.weights, [1.0, 0.0, 1.0, -2.0])
 
     def test_simple_weighted_sequence_id_default(self):
         config = feature_pb2.FeatureConfig(
@@ -807,7 +851,7 @@ class SequenceIdFeatureTest(unittest.TestCase):
         np.testing.assert_array_equal(parsed.seq_lengths, [3, 1, 1])
         np.testing.assert_array_equal(parsed.key_lengths, [1, 1, 1, 1, 1])
         np.testing.assert_array_equal(parsed.values, [7, 7, 7, 7, 3])
-        np.testing.assert_array_equal(parsed.weights, [2.0, 0.0, 0.0, 0.0, 0.5])
+        np.testing.assert_array_equal(parsed.weights, [2.0, 1.0, 1.0, 1.0, 0.5])
 
     @parameterized.expand(
         [

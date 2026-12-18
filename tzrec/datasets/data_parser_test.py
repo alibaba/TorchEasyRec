@@ -82,7 +82,7 @@ class DataParserTest(unittest.TestCase):
         if mode in (FgMode.FG_NONE, FgMode.FG_BUCKETIZE):
             lengths, key_lengths, seq_lengths = [3, 0, 0], [2, 0, 1, 0], [3, 0, 1]
         else:
-            lengths, key_lengths, seq_lengths = [3, 1, 0], [2, 0, 1, 1, 0], [3, 1, 1]
+            lengths, key_lengths, seq_lengths = [4, 1, 1], [2, 1, 1, 1, 1], [3, 1, 1]
         num_defaults = sum(lengths) - 3
         index = weighted_kjt.values().argsort()
         self.assertEqual(
@@ -90,7 +90,7 @@ class DataParserTest(unittest.TestCase):
         )
         torch.testing.assert_close(
             weighted_kjt.weights()[index],
-            torch.tensor([0.0] * num_defaults + [0.25, 0.75, 1.0]),
+            torch.tensor([1.0] * num_defaults + [0.25, 0.75, 1.0]),
         )
         self.assertEqual(weighted_kjt.lengths().tolist(), lengths)
         self.assertEqual(seq_mulval_length_kjt.values().tolist(), key_lengths)
@@ -194,17 +194,15 @@ class DataParserTest(unittest.TestCase):
                         .tolist(),
                         [1, 3, 1, 1],
                     )
-                for key in ("s__plain", "s__paired"):
                     self.assertEqual(data[key + ".key_lengths"].tolist(), [1] * 6)
                     self.assertEqual(
                         data[key + ".values"].tolist(),
                         [default_id, 8, default_id, 9, default_id, 7],
                     )
-                self.assertEqual(
-                    data["s__tags.key_lengths"].tolist(), [1, 1, 0, 1, 0, 1]
-                )
-                self.assertEqual(data["s__tags.values"].tolist(), [default_id, 8, 9, 7])
-                self.assertEqual(data["s__tags.weights"].tolist(), [0, 3, 0.5, 2])
+                for key in ("s__paired", "s__tags"):
+                    self.assertEqual(
+                        data[key + ".weights"].tolist(), [1, 3, 1, 0.5, 1, 2]
+                    )
                 torch.testing.assert_close(
                     data["s__single.lengths"], data["s__plain.lengths"]
                 )
@@ -213,9 +211,6 @@ class DataParserTest(unittest.TestCase):
                 )
                 self.assertNotIn("s__single.key_lengths", data)
                 self.assertNotIn("s__plain.weights", data)
-                self.assertEqual(
-                    data["s__paired.weights"].tolist(), [0, 3, 0, 0.5, 0, 2]
-                )
 
     def tearDown(self):
         os.environ.pop("INPUT_TILE", None)

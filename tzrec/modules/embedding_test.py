@@ -29,7 +29,7 @@ from torchrec.modules.embedding_configs import EmbeddingBagConfig, PoolingType
 
 from tzrec.datasets.data_parser import DataParser
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
-from tzrec.features.feature import create_features
+from tzrec.features.feature import FgMode, create_features
 from tzrec.models.model import ScriptWrapper
 from tzrec.models.multi_tower import MultiTower
 from tzrec.modules.embedding import (
@@ -311,6 +311,52 @@ class SequencePoolingTest(unittest.TestCase):
         self.assertEqual(list(batch.sparse_features), ["__BASE__"])
         torch.testing.assert_close(
             model(batch)["hist.query"], torch.tensor([[0.0], [expected]]).expand(2, 4)
+        )
+
+    @parameterized.expand([("sum",), ("mean",)], name_func=parameterized_name_func)
+    def test_unit_weight_sequence_matches_unweighted(self, pooling):
+        seq = feature_pb2.SequenceFeature(sequence_name="s", sequence_length=3)
+        for name, weighted in (("plain", False), ("tags", True)):
+            seq.features.add().id_feature.CopyFrom(
+                feature_pb2.IdFeature(
+                    feature_name=name,
+                    expression="context:" + name,
+                    default_value="0",
+                    embedding_name="shared",
+                    embedding_dim=4,
+                    num_buckets=16,
+                    value_dim=0,
+                    pooling=pooling,
+                    weighted=weighted,
+                    use_weight=weighted,
+                )
+            )
+        features = create_features(
+            [feature_pb2.FeatureConfig(sequence_feature=seq)], fg_mode=FgMode.FG_DAG
+        )
+        group = model_pb2.FeatureGroupConfig(
+            group_name="hist",
+            feature_names=["s__plain", "s__tags"],
+            group_type=model_pb2.JAGGED_SEQUENCE,
+        )
+        model = EmbeddingGroup(features, [group], device=torch.device("cpu"))
+        parser = DataParser(features)
+        data = parser.parse(
+            {
+                "s__plain": pa.array([[[4, 8], [], [4]], []]),
+                "s__tags": pa.array(
+                    [[{4: 1.0, 8: 1.0}, {}, {4: 1.0}], []],
+                    type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+                ),
+            }
+        )
+        plain, tags = model(parser.to_batch(data))["hist.sequence"].chunk(2, dim=-1)
+        torch.testing.assert_close(tags, plain)
+        table = next(model.parameters())
+        torch.testing.assert_close(tags[1], table[0])
+        torch.testing.assert_close(
+            torch.autograd.grad(tags.sum(), table, retain_graph=True)[0],
+            torch.autograd.grad(plain.sum(), table)[0],
         )
 
     def test_weighted_sequence_and_query(self):
