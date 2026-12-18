@@ -31,6 +31,7 @@ from tzrec.constant import Mode
 from tzrec.datasets import odps_dataset
 from tzrec.datasets.dataset import create_dataloader
 from tzrec.datasets.odps_dataset import OdpsDataset, OdpsWriter, _create_odps_account
+from tzrec.datasets.preprocessor.sample_preprocessor import BaseSamplePreprocessor
 from tzrec.datasets.utils import CKPT_ROW_IDX, CKPT_SOURCE_ID, calc_remaining_intervals
 from tzrec.features.feature import FgMode, create_features
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
@@ -58,6 +59,11 @@ def _odps_test_configured(*, with_schema: bool = False) -> bool:
             or os.environ.get("ALIBABA_CLOUD_CREDENTIALS_URI")
         )
     )
+
+
+class _PartitionLabel(BaseSamplePreprocessor):
+    def transform(self, columns):
+        return {"id": columns["id"], "label": columns["dt"].cast(pa.int64())}
 
 
 @ci_resources(split="case", timeout=600)
@@ -226,6 +232,41 @@ class OdpsDatasetTest(unittest.TestCase):
                 ],
             )
             self.assertEqual(len(data_dict["id_a.lengths"]), 8196)
+
+    @unittest.skipUnless(_odps_test_configured(), "odps config not found")
+    def test_partition_column_for_preprocessor(self):
+        account, endpoint = _create_odps_account()
+        self.o = ODPS(account=account, project=self.test_project, endpoint=endpoint)
+        name = f"test_odps_dataset_{self.test_suffix}"
+        table = self.o.create_table(name, ("id bigint", "dt string"))
+        for item, dt in [(1, "20240319"), (2, "20240320")]:
+            with table.open_writer(partition=f"dt={dt}", create_partition=True) as w:
+                w.write([[item]])
+
+        config = data_pb2.DataConfig(
+            dataset_type=data_pb2.OdpsDataset,
+            batch_size=2,
+            label_fields=["label"],
+            odps_data_quota_name=self.test_quota,
+            is_orderby_partition=False,
+        )
+        config.input_fields.add(input_name="dt", input_type=data_pb2.STRING)
+        config.sample_preprocessor.class_path = f"{__name__}._PartitionLabel"
+        config.sample_preprocessor.output_columns.append("label")
+        feature = feature_pb2.FeatureConfig()
+        feature.raw_feature.feature_name = "id"
+        dataset = OdpsDataset(
+            config,
+            create_features([feature]),
+            f"odps://{self.test_project}/tables/{name}/dt=20240319&dt=20240320",
+            auto_keep_alive=False,
+        )
+        self.assertEqual([f.name for f in dataset.input_fields], ["id", "dt"])
+        batch = next(dataset._reader.to_batches())
+        self.assertCountEqual(
+            zip(batch["id"].to_pylist(), batch["label"].to_pylist()),
+            [(1, 20240319), (2, 20240320)],
+        )
 
     @unittest.skipUnless(_odps_test_configured(), "odps config not found")
     def test_odps_dataset_sample_shuffle_epochs(self):
@@ -945,12 +986,68 @@ class _StubScanClient:
         self.status = status
 
     def get_read_session(self, sess_req):
-        return SimpleNamespace(session_status=self.status, record_count=100)
+        return SimpleNamespace(
+            session_status=self.status, record_count=100, data_schema=None
+        )
 
 
 @ci_resources(split="case", timeout=600)
 class OdpsDatasetConfigTest(unittest.TestCase):
     """data_config fields reach the reader, without odps access."""
+
+    @parameterized.expand(
+        [
+            ("all", ["ALL_COLUMNS"], False, ["dt", "region"], {"id": [1, 2]}),
+            ("plugin", ["ALL_COLUMNS"], True, ["dt", "region"], {"id": [1, 2]}),
+            ("explicit", ["dt"], False, ["dt"], {"dt": ["20240319", "20240320"]}),
+        ],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_predict_partition_columns(
+        self, _name, reserved, use_plugin, partitions, expected
+    ):
+        config = data_pb2.DataConfig(dataset_type=data_pb2.OdpsDataset, batch_size=2)
+        if use_plugin:
+            config.input_fields.add(input_name="dt", input_type=data_pb2.STRING)
+            config.sample_preprocessor.class_path = f"{__name__}._PartitionLabel"
+            config.sample_preprocessor.output_columns.append("label")
+        feature = feature_pb2.FeatureConfig()
+        feature.raw_feature.feature_name = "id"
+        client = mock.Mock()
+        client.table.schema.simple_columns = [SimpleNamespace(name="id", type="bigint")]
+        client.table.schema.partitions = [
+            SimpleNamespace(name="dt", type="string"),
+            SimpleNamespace(name="region", type="string"),
+        ]
+        client.create_read_session.return_value = SimpleNamespace(session_id="s1")
+        client.get_read_session.return_value = SimpleNamespace(
+            session_status=SessionStatus.NORMAL, record_count=2
+        )
+        raw = pa.record_batch(
+            {"id": [1, 2], "dt": ["20240319", "20240320"], "region": ["a", "b"]}
+        ).select(["id", *partitions])
+        with (
+            mock.patch.object(
+                odps_dataset, "_create_odps_account", return_value=(None, "endpoint")
+            ),
+            mock.patch.object(
+                odps_dataset, "_create_storage_client", return_value=(None, client)
+            ),
+            mock.patch.object(odps_dataset, "_reader_iter", return_value=[raw]),
+        ):
+            dataset = OdpsDataset(
+                config,
+                create_features([feature]),
+                "odps://p/tables/t",
+                mode=Mode.PREDICT,
+                reserved_columns=reserved,
+                auto_keep_alive=False,
+                session_manifest="",
+            )
+            request = client.create_read_session.call_args.args[0]
+            self.assertEqual(request.required_data_columns, ["id"])
+            self.assertEqual(request.required_partition_columns, partitions)
+            self.assertEqual(next(iter(dataset)).reserves.get().to_pydict(), expected)
 
     @parameterized.expand(
         [
@@ -1037,7 +1134,6 @@ class OdpsSamplePlanTest(unittest.TestCase):
         reader._min_batch_size = 0
         reader._preprocessor = None
         reader._checkpoint_state = None
-        reader._ordered_cols = ["id", "label"]
         reader._schema = pa.schema(
             [pa.field("id", pa.int64()), pa.field("label", pa.int64())]
         )
