@@ -99,8 +99,9 @@ message FeatureStoreConfig {
     // Wire format for embedding upload. "ARROW" (default) streams a columnar Arrow
     // IPC batch through write_features_arrow(), avoiding the JSON path's per-row
     // dict construction and embedding deep-copy; "JSON" keeps the legacy
-    // write_features() per-row payload. Delta uploads use MERGE; full checkpoint
-    // exports use OVERWRITE within an explicit unpublished version.
+    // write_features() per-row payload. Both delta and full checkpoint uploads use
+    // MERGE; full exports additionally set initial_load=true on the Arrow path
+    // with one shared timestamp within an explicit unpublished version.
     optional string upload_format = 18 [default = "ARROW"];
     // Local/dev testing outside the VPC: the FeatureStore SDK prefers the
     // FeatureDB public endpoint for the data plane, which stays reachable
