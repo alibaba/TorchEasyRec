@@ -495,6 +495,9 @@ class RankModel(BaseModel):
         oneof_metric_cfg = getattr(metric_cfg, metric_type)
         metric_name = metric_type + suffix
 
+        if batch.dummy and metric_type not in ("grouped_auc", "grouped_xauc", "xauc"):
+            return
+
         if metric_type == "auc":
             pred = (
                 predictions["probs" + suffix]
@@ -514,25 +517,24 @@ class RankModel(BaseModel):
         elif metric_type == "accuracy":
             pred = predictions["probs" + suffix]
             self._metric_modules[metric_name].update(pred, label)
-        elif metric_type == "grouped_auc":
-            pred = (
-                predictions["probs" + suffix]
-                if num_class == 1
-                else predictions["probs1" + suffix]
-            )
+        elif metric_type in ("grouped_auc", "grouped_xauc"):
+            key = "probs" if num_class == 1 else "probs1"
+            if metric_type == "grouped_xauc":
+                key = "y"
+            pred = predictions[key + suffix]
             grouping_key = _group_ids(
                 predictions, batch, oneof_metric_cfg.grouping_key, label.size(0)
             )
+            # Grouped metrics require matching steps across ranks.
+            if batch.dummy:
+                pred, label, grouping_key = pred[:0], label[:0], grouping_key[:0]
             self._metric_modules[metric_name].update(pred, label, grouping_key)
         elif metric_type == "xauc":
             pred = predictions["y" + suffix]
+            # TorchMetrics needs a tensor to gather even on an entirely idle rank.
+            if batch.dummy:
+                pred, label = pred[:0], label[:0]
             self._metric_modules[metric_name].update(pred, label)
-        elif metric_type == "grouped_xauc":
-            pred = predictions["y" + suffix]
-            grouping_key = _group_ids(
-                predictions, batch, oneof_metric_cfg.grouping_key, label.size(0)
-            )
-            self._metric_modules[metric_name].update(pred, label, grouping_key)
         elif metric_type == "normalized_entropy":
             pred = predictions["probs" + suffix]
             self._metric_modules[metric_name].update(pred, label)
@@ -573,6 +575,21 @@ class RankModel(BaseModel):
             raise ValueError(f"{metric_type} is not supported for this model")
 
     def update_metric(
+        self,
+        predictions: Dict[str, torch.Tensor],
+        batch: Batch,
+        losses: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> None:
+        """Update ranking metrics and losses for a real batch."""
+        self._update_rank_metrics(predictions, batch, losses)
+
+    def update_dummy_metric(
+        self, predictions: Dict[str, torch.Tensor], batch: Batch
+    ) -> None:
+        """Join distributed metrics without updating losses or custom metrics."""
+        self._update_rank_metrics(predictions, batch)
+
+    def _update_rank_metrics(
         self,
         predictions: Dict[str, torch.Tensor],
         batch: Batch,

@@ -232,21 +232,13 @@ def _evaluate(
     global_step: Optional[int] = None,
     eval_summary_writer: Optional[SummaryWriter] = None,
     global_epoch: Optional[int] = None,
-    check_all_workers_data_status: bool = False,
     rocksdb: Optional[Any] = None,
 ) -> Dict[str, torch.Tensor]:
     """Evaluate the model."""
     is_rank_zero = int(os.environ.get("RANK", 0)) == 0
     is_local_rank_zero = int(os.environ.get("LOCAL_RANK", 0)) == 0
     model.eval()
-    eval_reader = eval_dataloader.dataset._reader
-    pipeline = create_train_pipeline(
-        model,
-        check_all_workers_data_status=(
-            check_all_workers_data_status or is_finite_kafka_replay(eval_reader)
-        ),
-        rocksdb=rocksdb,
-    )
+    pipeline = create_train_pipeline(model, rocksdb=rocksdb)
 
     use_step = eval_config.num_steps and eval_config.num_steps > 0
     iterator = eval_dataloader.get_iterator()  # pyre-ignore[16]
@@ -268,13 +260,19 @@ def _evaluate(
         for i_step in step_iter:
             try:
                 losses, predictions, batch = pipeline.progress(iterator)
-                _model.update_metric(predictions, batch, losses)
+                if batch.dummy:
+                    _model.update_dummy_metric(predictions, batch)
+                else:
+                    _model.update_metric(predictions, batch, losses)
                 if (
                     plogger is not None
                     and i_step % eval_config.log_step_count_steps == 0
                 ):
                     plogger.log(i_step)
             except StopIteration:
+                if i_step == 0:
+                    logger.warning("No evaluation batches on any rank.")
+                    return {}
                 break
         if plogger is not None:
             plogger.log(i_step)
@@ -580,7 +578,6 @@ def _train_and_evaluate(
                     global_step=step,
                     eval_summary_writer=eval_summary_writer,
                     global_epoch=epoch,
-                    check_all_workers_data_status=check_all_workers_data_status,
                     rocksdb=runtime.rocksdb,
                 )
             model.train()
@@ -1240,8 +1237,6 @@ def evaluate(
         else:
             raise ValueError("Eval checkpoint path should be specified.")
 
-        # when slice batch by sample cost, data on all workers may not be balanced
-        check_all_workers_data_status = data_config.HasField("batch_cost_size")
         with (
             SummaryWriter(os.path.join(pipeline_config.model_dir, "eval"))
             if is_rank_zero
@@ -1256,7 +1251,6 @@ def evaluate(
                 ),
                 global_step=global_step,
                 eval_summary_writer=summary_writer,
-                check_all_workers_data_status=check_all_workers_data_status,
                 rocksdb=runtime.rocksdb,
             )
         if is_local_rank_zero:
@@ -2084,6 +2078,8 @@ def predict_checkpoint(
                         predictions, batch = pipeline.progress(iterator)
                         if device.type == "cuda":
                             torch.cuda.synchronize()
+                        if batch.dummy:
+                            continue
                         if i_step == 0:
                             output_cols = sorted(predictions.keys())
                             input_batches += 1
@@ -2096,7 +2092,7 @@ def predict_checkpoint(
                             )
                             t.start()
                             write_t = t
-                        elif not batch.dummy:
+                        else:
                             predict_util.queue_put_interruptibly(
                                 pred_queue,
                                 (predictions, batch.reserves),

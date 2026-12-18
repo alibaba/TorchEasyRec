@@ -244,7 +244,7 @@ class RocketLaunching(RankModel):
             losses.update(self._distillation_loss(predictions, loss_weight))
         return losses
 
-    def update_metric(
+    def _update_rank_metrics(
         self,
         predictions: Dict[str, torch.Tensor],
         batch: Batch,

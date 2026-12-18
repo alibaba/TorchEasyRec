@@ -130,39 +130,9 @@ class GroupedXAUC(Metric):
                 group_weight.append(int(preds.shape[0]))
 
         group_weight = torch.Tensor(group_weight)
-        weigted_sum_gxauc = torch.sum(torch.Tensor(xaucs) * group_weight)
-
-        # gather metric data across processes
+        weighted_sum = torch.sum(torch.Tensor(xaucs) * group_weight)
+        totals = torch.stack([weighted_sum, group_weight.sum()]).to(preds.device)
+        # The number of groups can differ across ranks, including zero.
         if dist.is_initialized() and dist.get_world_size() > 1:
-            # group_cnt = len(xaucs)
-            gather_metric_list = [
-                torch.empty_like(weigted_sum_gxauc.cuda())
-                if dist.get_backend() == "nccl"
-                else torch.empty_like(weigted_sum_gxauc)
-                for _ in range(dist.get_world_size())
-            ]
-            gather_weight_list = [
-                torch.empty_like(group_weight.cuda())
-                if dist.get_backend() == "nccl"
-                else torch.empty_like(group_weight)
-                for _ in range(dist.get_world_size())
-            ]
-
-            dist.all_gather(
-                gather_metric_list,
-                weigted_sum_gxauc.cuda()
-                if dist.get_backend() == "nccl"
-                else weigted_sum_gxauc,
-            )
-            dist.all_gather(
-                gather_weight_list,
-                group_weight.cuda() if dist.get_backend() == "nccl" else group_weight,
-            )
-
-            total_sum_gauc = torch.sum(torch.stack(gather_metric_list))
-            total_weight = torch.sum(torch.stack(gather_weight_list))
-
-            mean_gxauc = total_sum_gauc / total_weight
-        else:
-            mean_gxauc = weigted_sum_gxauc / torch.sum(group_weight)
-        return mean_gxauc
+            dist.all_reduce(totals)
+        return totals[0] / totals[1]

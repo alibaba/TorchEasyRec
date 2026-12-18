@@ -133,7 +133,11 @@ class XAUC(Metric):
             targets (Tensor): a integer 1d-tensor of target.
         """
         if self.in_batch:
-            batch_xauc = in_batch_xauc(preds, targets)
+            batch_xauc = (
+                in_batch_xauc(preds, targets).reshape(1)
+                if preds.numel()
+                else preds.new_empty(0, dtype=torch.float32)
+            )
             self.batch_xauc.append(batch_xauc)
         else:
             self.eval_preds.append(preds)
@@ -145,8 +149,10 @@ class XAUC(Metric):
         """Compute the metric."""
         logger.info("xauc computing...")
         if self.in_batch:
-            # pyre-ignore [6]
-            return torch.mean(torch.stack(self.batch_xauc))
+            scores = self.batch_xauc
+            if isinstance(scores, list):
+                scores = torch.cat(scores)
+            return scores.mean()
         else:
             preds = (
                 torch.concat(self.eval_preds)  # pyre-ignore [6]

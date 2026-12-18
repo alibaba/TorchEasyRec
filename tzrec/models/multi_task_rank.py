@@ -168,7 +168,7 @@ class MultiTaskRank(RankModel):
             for loss_cfg in task_tower_cfg.losses:
                 self._init_loss_metric_impl(loss_cfg, suffix=f"_{tower_name}")
 
-    def update_metric(
+    def _update_rank_metrics(
         self,
         predictions: Dict[str, torch.Tensor],
         batch: Batch,
