@@ -941,7 +941,7 @@ class DistributedEmbeddingLookup:
                     for f in feats
                 ]
             )
-            use_weight = [self._feat_meta[f]["use_weight"] for f in feats]
+            use_weight = [self._feat_meta[f].get("use_weight", False) for f in feats]
             bucket_weights.append(use_weight)
             buckets.append(
                 _Bucket(group_idx, pooling, feats, segments, all(use_weight))
