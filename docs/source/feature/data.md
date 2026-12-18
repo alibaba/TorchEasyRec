@@ -33,6 +33,12 @@ data_config {
   - `odps://{project}/tables/{table_name}/{partition}`，多表按逗号分隔
   - 如果单表需要设置多个分区，可以用`&`简写，来分隔多个分区，`odps://{project}/tables/{table_name}/{partition1}&{partition2}`
 
+- 读取分区列
+
+  - `input_path` 指定要读取的分区。需要在样本中使用分区值时，可在特征表达式中直接引用分区列。
+  - 如果只有 [样本预处理插件](#sample_preprocessor) 需要分区列，在 `data_config` 中添加 `input_fields { input_name: "dayno" input_type: STRING }` 即可。读取多个分区时，插件通过 `columns["dayno"]` 获取每行所属的分区日期。
+  - 预测时使用 `ALL_COLUMNS` 会保留全部普通列和特征或插件需要的分区列。复用 ODPS 会话时，如果新增或移除了分区列，请重新生成会话清单。
+
 - 运行训练/评估/导出/预测等命令时
 
   - **本地环境**：

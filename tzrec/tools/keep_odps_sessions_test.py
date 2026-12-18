@@ -35,6 +35,11 @@ class SharedOdpsSessionTest(unittest.TestCase):
         self.client.table.schema.simple_columns = [
             SimpleNamespace(name="id", type="bigint")
         ]
+        self.client.table.schema.partitions = [
+            SimpleNamespace(name="dt", type="string"),
+            SimpleNamespace(name="region", type="string"),
+        ]
+        self.partition_columns = []
         self.client.create_read_session.side_effect = lambda req: SimpleNamespace(
             session_id=req.required_partitions[0]
         )
@@ -53,7 +58,10 @@ class SharedOdpsSessionTest(unittest.TestCase):
             record_count={"dt=empty": 0, "dt=full": 2, "dt=extra": 3}[req.session_id],
             session_status=SessionStatus.NORMAL,
             expiration_time=int((time.time() + 24 * 3600) * 1000),
-            data_schema=SimpleNamespace(data_columns=[SimpleNamespace(name="id")]),
+            data_schema=SimpleNamespace(
+                data_columns=[SimpleNamespace(name="id")],
+                partition_columns=self.partition_columns,
+            ),
         )
 
     def reader(self, input_path=None, is_orderby_partition=True, **kwargs):
@@ -113,6 +121,30 @@ class SharedOdpsSessionTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Checkpoint conflicts"):
             readers[0].load_state_dict({f"{self.path}#1#other:0": 0, key: 0})
         self.client.create_read_session.assert_not_called()
+
+    def test_partition_column_projection(self):
+        self.partition_columns = [SimpleNamespace(name="dt")]
+        selected = ["dt", "id"]
+        owner = self.reader(selected_cols=selected)
+        self.assertEqual(owner.schema.names, ["id", "dt"])
+        requests = [c.args[0] for c in self.client.create_read_session.call_args_list]
+        self.assertEqual(
+            [r.required_partitions for r in requests], [["dt=empty"], ["dt=full"]]
+        )
+        for req in requests:
+            self.assertEqual(req.required_data_columns, ["id"])
+            self.assertEqual(req.required_partition_columns, ["dt"])
+
+        keeper._publish(self.manifest, owner)
+        attached = self.reader(
+            selected_cols=["ALL_COLUMNS", "dt"], session_manifest=str(self.manifest)
+        )
+        self.assertEqual(attached.schema, owner.schema)
+        self.partition_columns = []
+        with self.assertRaisesRegex(ValueError, "column mismatch"):
+            self.reader(selected_cols=selected, session_manifest=str(self.manifest))
+        with self.assertRaisesRegex(ValueError, "column mismatch"):
+            owner.load_state_dict({f"{self.path}#1#dt=full:0": 0})
 
     def test_manifest_subset(self):
         table = "odps://project/tables/table"
