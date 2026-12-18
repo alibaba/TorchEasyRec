@@ -989,10 +989,6 @@ feature_configs {
 
 - 以上述配置为例，样本列 `candidates__tag_ids` 为 `[[4, 8], [], [9]]`，对应的 `candidates__tag_weights` 为 `[[1.0, 3.0], [], [2.0]]`。两列按物品和标签一一对应。特征名为 `candidates__tags`，第一个物品的两个标签按 0.25 和 0.75 加权平均。
 - 如果每个物品的标签已存为 Map，可使用 `ARRAY<MAP<BIGINT,FLOAT>>` 单列输入。设置 `weighted: true`，去掉 `weight_expression`，将 `expression` 指向该列。
-- 在 `FG_DAG` 和 `FG_NORMAL` 下，未设置 `default_value` 或设为空串时，分桶前的默认值为 `"0"`。整条空序列补一步。上例中第二个物品补入默认 ID，权重为 0。输入的 ID 即使与默认值相同，也保留原有权重。使用多值 Map 输入时，空 Map 保留该步且不补 ID。两种情况的池化结果均为零向量。
-- `FG_BUCKETIZE` 读取离线 FG 生成的未分桶列，保留原有的时间步数。`FG_NONE` 读取已分桶的 ID 和权重组成的 Map 序列。各模式的输入格式详见[数据格式](./data.md)中的 `fg_mode`。
-
-使用带权序列时，请将 pyfg 升级到 1.1.2 或以上版本，同步升级 TorchEasyRec Processor 并重新导出模型。
 
 <a id="hard-search-sequences"></a>
 
