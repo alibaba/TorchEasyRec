@@ -9,12 +9,51 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import shutil
 import unittest
+from datetime import timedelta
 
 import numpy as np
 import torch
+from torch import distributed as dist
+from torch.multiprocessing import spawn
 
-from tzrec.metrics.xauc import XAUC
+from tzrec.metrics.xauc import XAUC, sampling_xauc
+from tzrec.utils.test_util import make_test_dir
+
+
+def _distributed_in_batch_worker(rank, test_dir):
+    dist.init_process_group(
+        "gloo",
+        init_method="file://" + os.path.abspath(os.path.join(test_dir, "rendezvous")),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        metric = XAUC(in_batch=True)
+        # Rank 0 has 2 valid batches (1.0, 0.0) plus a singleton tail batch;
+        # rank 1 has 1 valid batch (1.0). Global mean across 3 batches = 2/3.
+        if rank == 0:
+            metric.update(torch.tensor([0.1, 0.9]), torch.tensor([1.0, 2.0]))
+            metric.update(torch.tensor([0.9, 0.1]), torch.tensor([1.0, 2.0]))
+            metric.update(torch.tensor([0.5]), torch.tensor([1.0]))
+        else:
+            metric.update(torch.tensor([0.2, 0.8]), torch.tensor([1.0, 2.0]))
+        torch.testing.assert_close(metric.compute(), torch.tensor(2 / 3))
+
+        # Empty rank still participates cleanly without deadlock.
+        metric.reset()
+        if rank == 0:
+            metric.update(torch.tensor([0.1, 0.9]), torch.tensor([1.0, 2.0]))
+        torch.testing.assert_close(metric.compute(), torch.tensor(1.0))
+
+        # Reset with no valid batches returns NaN on all ranks.
+        metric.reset()
+        assert torch.isnan(metric.compute())
+    finally:
+        dist.destroy_process_group()
 
 
 class XAUCTest(unittest.TestCase):
@@ -39,6 +78,45 @@ class XAUCTest(unittest.TestCase):
         mean_value = np.mean(res)
 
         torch.testing.assert_close(mean_value, 0.6786, rtol=1e-2, atol=1e-2)
+
+    def test_in_batch_xauc_ignores_singleton_and_empty(self):
+        metric = XAUC(in_batch=True)
+        self.assertTrue(torch.isnan(metric.compute()))
+
+        metric.update(torch.tensor([0.5]), torch.tensor([1.0]))
+        self.assertTrue(torch.isnan(metric.compute()))
+
+        metric.update(torch.tensor([0.1, 0.9]), torch.tensor([1.0, 2.0]))
+        metric.update(torch.tensor([0.9, 0.1]), torch.tensor([1.0, 2.0]))
+        metric.update(torch.tensor([0.3]), torch.tensor([5.0]))
+        torch.testing.assert_close(metric.compute(), torch.tensor(0.5))
+
+        metric.reset()
+        self.assertTrue(torch.isnan(metric.compute()))
+
+    def test_in_batch_xauc_distributed(self):
+        test_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, test_dir)
+        spawn(_distributed_in_batch_worker, args=(test_dir,), nprocs=2, join=True)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_in_batch_xauc_cuda(self):
+        metric = XAUC(in_batch=True).cuda()
+        metric.update(
+            torch.tensor([0.1, 0.9], device="cuda"),
+            torch.tensor([1.0, 2.0], device="cuda"),
+        )
+        torch.testing.assert_close(metric.compute(), torch.tensor(1.0, device="cuda"))
+
+
+class SamplingXAUCTest(unittest.TestCase):
+    def test_ordering(self):
+        target = torch.tensor([1.0, 2.0])
+        correct = sampling_xauc(torch.tensor([0.1, 0.2]), target, 2, 100)
+        incorrect = sampling_xauc(torch.tensor([0.2, 0.1]), target, 2, 100)
+
+        torch.testing.assert_close(correct, torch.tensor(1.0))
+        torch.testing.assert_close(incorrect, torch.tensor(0.0))
 
 
 if __name__ == "__main__":
