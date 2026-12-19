@@ -56,11 +56,13 @@ model_config {
 ```
 
 - train_metrics
-  - metric: 训练时评估指标类型，支持的训练时评估指标包括AUC,RecallAtK,MeanAbsoluteError,MeanSquaredError,Accuracy,XAUC
+  - metric: 训练时评估指标类型，支持的训练时评估指标包括AUC,RecallAtK,MeanAbsoluteError,MeanSquaredError,Accuracy,XAUC,WeightedGAUC
   - decay_rate: 默认为0.9，历史指标的衰减率。
   - decay_step: 默认为100，历史指标每训练多少step会进行一次衰减，配置需要可以被train_config.log_step_count_steps整除。
 
 训练时指标会保存在checkpoint中，使用--continue_train续跑时会一并恢复。从fine_tune_checkpoint恢复时则会重置，避免继承上一个模型的指标，重置后在第一个decay_step之前打印为0。
+
+`weighted_gauc` 使用独立的 epoch 累计状态，不使用上述衰减机制，也不把累计样本写入 checkpoint。训练时在每个 epoch 结束汇总，评测时在本次 eval 结束汇总。配置和统计口径见[加权 GAUC](../usage/weighted_gauc.md)。
 
 ______________________________________________________________________
 
