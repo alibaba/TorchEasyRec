@@ -83,6 +83,8 @@ feature_configs {
         expression: "item:tag_ids"
         weight_expression: "item:tag_weights"
         use_weight: true
+        default_value: "0"
+        default_weight: 1.0
         hash_bucket_size: 100000
         embedding_dim: 16
     }
@@ -133,6 +135,8 @@ feature_configs {
   - 重复的id会累加权重
 
 - **use_weight**: 默认值为 false。使用 `weighted: true` 或 `weight_expression` 时，设置 `use_weight: true` 让权重参与池化。关闭时仍解析 ID，权重不传入模型。
+
+- **default_weight**: 带权 ID 特征填充默认 ID 时使用的权重，默认值为 `0.0`，此时默认 ID 的 Embedding 为零向量。推荐设置为 `1.0`，使默认 ID 的 Embedding 生效，与非加权特征的默认值语义保持一致。
 
 - **pooling**: 设置 `use_weight: true` 时，`sum` 计算加权和，`mean` 将加权和除以权重之和。权重之和为 0 时，除数取 1。序列特征在每个时间步分别池化。
 
@@ -977,6 +981,8 @@ feature_configs {
         expression: "context:tag_ids"
         weight_expression: "context:tag_weights"
         use_weight: true
+        default_value: "0"
+        default_weight: 1.0
         value_dim: 0
         embedding_dim: 8
         hash_bucket_size: 10000

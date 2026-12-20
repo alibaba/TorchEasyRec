@@ -82,7 +82,7 @@ class DataParserTest(unittest.TestCase):
         if mode in (FgMode.FG_NONE, FgMode.FG_BUCKETIZE):
             lengths, key_lengths, seq_lengths = [3, 0, 0], [2, 0, 1, 0], [3, 0, 1]
         else:
-            lengths, key_lengths, seq_lengths = [4, 1, 1], [2, 1, 1, 1, 1], [3, 1, 1]
+            lengths, key_lengths, seq_lengths = [3, 1, 0], [2, 0, 1, 1, 0], [3, 1, 1]
         num_defaults = sum(lengths) - 3
         index = weighted_kjt.values().argsort()
         self.assertEqual(
@@ -90,7 +90,7 @@ class DataParserTest(unittest.TestCase):
         )
         torch.testing.assert_close(
             weighted_kjt.weights()[index],
-            torch.tensor([1.0] * num_defaults + [0.25, 0.75, 1.0]),
+            torch.tensor([0.0] * num_defaults + [0.25, 0.75, 1.0]),
         )
         self.assertEqual(weighted_kjt.lengths().tolist(), lengths)
         self.assertEqual(seq_mulval_length_kjt.values().tolist(), key_lengths)
@@ -130,10 +130,15 @@ class DataParserTest(unittest.TestCase):
         )
 
     @parameterized.expand(
-        [param("implicit", default=""), param("explicit", default="7")],
+        [
+            param("implicit", default="", weight=None),
+            param("explicit", default="7", weight=None),
+            param("unit", default="7", weight=1.0),
+            param("fractional", default="7", weight=0.5),
+        ],
         name_func=parameterized_name_func,
     )
-    def test_mixed_sequence_default_alignment(self, name, default):
+    def test_mixed_sequence_default_alignment(self, name, default, weight):
         seq = feature_pb2.SequenceFeature(
             sequence_name="s", sequence_length=3, sequence_delim=";"
         )
@@ -143,6 +148,8 @@ class DataParserTest(unittest.TestCase):
             ("paired", {"weight_expression": "context:w", "use_weight": True}),
             ("tags", {"weighted": True, "use_weight": True}),
         ]:
+            if kwargs.get("use_weight") and weight is not None:
+                kwargs["default_weight"] = weight
             seq.features.add().id_feature.CopyFrom(
                 feature_pb2.IdFeature(
                     feature_name=key,
@@ -179,6 +186,7 @@ class DataParserTest(unittest.TestCase):
         for key in ("s__plain", "s__single"):
             encoded[key] = pa.array(encoded[key])
         default_id = int(default or "0")
+        fill_weight = weight if weight is not None else 0.0
         for mode in (FgMode.FG_DAG, FgMode.FG_NORMAL, FgMode.FG_BUCKETIZE):
             with self.subTest(mode=mode):
                 parser = DataParser(create_features(configs, fg_mode=mode))
@@ -194,15 +202,19 @@ class DataParserTest(unittest.TestCase):
                         .tolist(),
                         [1, 3, 1, 1],
                     )
+                for key in ("s__plain", "s__paired"):
                     self.assertEqual(data[key + ".key_lengths"].tolist(), [1] * 6)
                     self.assertEqual(
                         data[key + ".values"].tolist(),
                         [default_id, 8, default_id, 9, default_id, 7],
                     )
-                for key in ("s__paired", "s__tags"):
-                    self.assertEqual(
-                        data[key + ".weights"].tolist(), [1, 3, 1, 0.5, 1, 2]
-                    )
+                self.assertEqual(
+                    data["s__tags.key_lengths"].tolist(), [1, 1, 0, 1, 0, 1]
+                )
+                self.assertEqual(data["s__tags.values"].tolist(), [default_id, 8, 9, 7])
+                self.assertEqual(
+                    data["s__tags.weights"].tolist(), [fill_weight, 3, 0.5, 2]
+                )
                 torch.testing.assert_close(
                     data["s__single.lengths"], data["s__plain.lengths"]
                 )
@@ -211,6 +223,10 @@ class DataParserTest(unittest.TestCase):
                 )
                 self.assertNotIn("s__single.key_lengths", data)
                 self.assertNotIn("s__plain.weights", data)
+                self.assertEqual(
+                    data["s__paired.weights"].tolist(),
+                    [fill_weight, 3, fill_weight, 0.5, fill_weight, 2],
+                )
 
     def tearDown(self):
         os.environ.pop("INPUT_TILE", None)
@@ -616,14 +632,14 @@ class DataParserTest(unittest.TestCase):
         expected_cat_a_weights = torch.tensor([2.0, 1.0, 3.5], dtype=torch.float32)
         expected_cat_a1_values = torch.tensor([1, 0, 3], dtype=torch.int64)
         expected_cat_a1_lengths = torch.tensor([1, 1, 1], dtype=torch.int32)
-        expected_cat_a1_weights = torch.tensor([2.0, 1.0, 3.5], dtype=torch.float32)
+        expected_cat_a1_weights = torch.tensor([2.0, 0.0, 3.5], dtype=torch.float32)
         expected_tag_b_values = torch.tensor([4, 5, 6], dtype=torch.int64)
         expected_tag_b_lengths = torch.tensor([2, 0, 1], dtype=torch.int32)
         expected_tag_b_weights = torch.tensor([2.3, 2.4, 2.5], dtype=torch.float32)
         expected_tag_b1_values = torch.tensor([4, 5, 0, 6], dtype=torch.int64)
         expected_tag_b1_lengths = torch.tensor([2, 1, 1], dtype=torch.int32)
         expected_tag_b1_weights = torch.tensor(
-            [2.3, 2.4, 1.0, 2.5], dtype=torch.float32
+            [2.3, 2.4, 0.0, 2.5], dtype=torch.float32
         )
         expected_int_a_values = torch.tensor([[7], [8], [9]], dtype=torch.float32)
         expected_int_b_values = torch.tensor(
@@ -685,14 +701,14 @@ class DataParserTest(unittest.TestCase):
                     1.0,
                     3.5,
                     2.0,
-                    1.0,
+                    0.0,
                     3.5,
                     2.3,
                     2.4,
                     2.5,
                     2.3,
                     2.4,
-                    1.0,
+                    0.0,
                     2.5,
                     1,
                     1,

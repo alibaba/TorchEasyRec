@@ -38,6 +38,8 @@ class IdFeature(BaseFeature):
                 "weight_expression"
             )
             self._use_weight = self._is_weighted and self.config.use_weight
+            if self._use_weight and self.config.HasField("default_weight"):
+                self._fg_encoded_kwargs["default_weight"] = self.config.default_weight
 
             if (
                 self._is_weighted
@@ -161,6 +163,8 @@ class IdFeature(BaseFeature):
         if self.config.HasField("weight_expression"):
             # fg implies weighted when weight_expression is set
             fg_cfg["weight_expression"] = self.config.weight_expression
+        if self.config.HasField("default_weight"):
+            fg_cfg["default_weight"] = self.config.default_weight
         fg_cfg["value_dim"] = self.value_dim
         if self.config.HasField("fg_value_type"):
             fg_cfg["value_type"] = self.config.fg_value_type

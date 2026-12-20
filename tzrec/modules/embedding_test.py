@@ -328,6 +328,7 @@ class SequencePoolingTest(unittest.TestCase):
                     value_dim=0,
                     pooling=pooling,
                     weighted=weighted,
+                    default_weight=1.0,
                     use_weight=weighted,
                 )
             )
@@ -344,10 +345,7 @@ class SequencePoolingTest(unittest.TestCase):
         data = parser.parse(
             {
                 "s__plain": pa.array([[[4, 8], [], [4]], []]),
-                "s__tags": pa.array(
-                    [[{4: 1.0, 8: 1.0}, {}, {4: 1.0}], []],
-                    type=pa.list_(pa.map_(pa.int64(), pa.float32())),
-                ),
+                "s__tags": pa.array([["4:1\x1d8:1", "", "4:1"], []]),
             }
         )
         plain, tags = model(parser.to_batch(data))["hist.sequence"].chunk(2, dim=-1)
