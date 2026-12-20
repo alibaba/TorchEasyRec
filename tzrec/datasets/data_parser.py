@@ -173,6 +173,7 @@ class DataParser:
         self.dense_keys = defaultdict(list)
         self.dense_length_per_key = defaultdict(list)
         self.sparse_keys = defaultdict(list)
+        self._passthrough_groups: Dict[str, str] = {}
         self.sequence_mulval_sparse_keys = defaultdict(list)
         self.sequence_dense_keys = []
         self.has_weight_keys = defaultdict(list)
@@ -183,17 +184,18 @@ class DataParser:
         for feature in self._features:
             if feature.stub_type:
                 continue
-            if feature.is_sequence:
-                if feature.is_sparse:
-                    self.sparse_keys[feature.data_group].append(feature.name)
-                    if feature.value_dim != 1:
-                        self.sequence_mulval_sparse_keys[feature.data_group].append(
-                            feature.name
-                        )
-                else:
-                    self.sequence_dense_keys.append(feature.name)
-            elif feature.is_sparse:
-                self.sparse_keys[feature.data_group].append(feature.name)
+            if feature.is_sparse:
+                dg = feature.data_group
+                if feature.is_passthrough:
+                    dg += "_passthrough"
+                    self._passthrough_groups[dg] = feature.data_group
+                self.sparse_keys[dg].append(feature.name)
+                if feature.is_sequence and feature.value_dim != 1:
+                    self.sequence_mulval_sparse_keys[dg].append(feature.name)
+                if feature.is_passthrough:
+                    continue
+            elif feature.is_sequence:
+                self.sequence_dense_keys.append(feature.name)
             else:
                 self.dense_keys[feature.data_group].append(feature.name)
                 self.dense_length_per_key[feature.data_group].append(feature.value_dim)
@@ -602,6 +604,15 @@ class DataParser:
                 input_data
             )
 
+        # Keep the second-order lengths separate from lookup inputs for FX pruning.
+        passthrough_features = {}
+        for group, dg in self._passthrough_groups.items():
+            for suffix in ("", "_user"):
+                if group + suffix in sparse_features:
+                    passthrough_features[dg + suffix] = sparse_features.pop(
+                        group + suffix
+                    )
+
         sequence_dense_features = {}
         for key in self.sequence_dense_keys:
             sequence_dense_feature = JaggedTensor(
@@ -654,6 +665,7 @@ class DataParser:
         batch = Batch(
             dense_features=dense_features,
             sparse_features=sparse_features,
+            passthrough_features=passthrough_features,
             sequence_mulval_lengths=sequence_mulval_lengths,
             sequence_dense_features=sequence_dense_features,
             labels=labels,

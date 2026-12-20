@@ -277,6 +277,7 @@ def batch_to_dict(
     additional_infos: Dict[str, torch.Tensor],
     batch_size: Optional[torch.Tensor] = None,
     sparse_dtype: Optional[torch.dtype] = None,
+    passthrough_features: Optional[Dict[str, KeyedJaggedTensor]] = None,
 ) -> Dict[str, torch.Tensor]:
     """Split batch features into per-feature model inputs, one split per tensor.
 
@@ -292,6 +293,7 @@ def batch_to_dict(
         additional_infos: Batch.additional_infos.
         batch_size: the ``batch_size`` input of tiled models, None for none.
         sparse_dtype: dtype of sparse values and lengths, None keeps them.
+        passthrough_features: Unembedded IDs, always kept in int64.
 
     Returns:
         Batch.to_dict's entries other than labels and sample weights.
@@ -319,6 +321,17 @@ def batch_to_dict(
             tensor_dict[k + ".lengths"] = split_lengths[i]
             if weights is not None:
                 tensor_dict[k + ".weights"] = split_weights[i]
+    if passthrough_features is not None:
+        for x in passthrough_features.values():
+            keys = x.keys()
+            split_values = x.values().split(x.length_per_key())
+            lengths = x.lengths()
+            if sparse_dtype is not None:
+                lengths = lengths.long()
+            split_lengths = _split_lengths(lengths, len(keys))
+            for i, k in enumerate(keys):
+                tensor_dict[k + ".values"] = split_values[i]
+                tensor_dict[k + ".lengths"] = split_lengths[i]
     for x in sequence_mulval_lengths.values():
         keys = x.keys()
         values, lengths = x.values(), x.lengths()
@@ -454,6 +467,8 @@ class Batch(Pipelineable):
     checkpoint_info: Optional[Dict[str, int]] = field(default=None)
     # max event-time (Unix-epoch seconds) in this batch, -1.0 when unavailable
     data_timestamp: float = field(default=-1.0)
+    # Per-sample ID counts here, per-step counts in sequence_mulval_lengths.
+    passthrough_features: Dict[str, KeyedJaggedTensor] = field(default_factory=dict)
 
     def to(self, device: torch.device, non_blocking: bool = False) -> "Batch":
         """Copy to specified device."""
@@ -465,6 +480,10 @@ class Batch(Pipelineable):
             sparse_features={
                 k: v.to(device=device, non_blocking=non_blocking)
                 for k, v in self.sparse_features.items()
+            },
+            passthrough_features={
+                k: v.to(device=device, non_blocking=non_blocking)
+                for k, v in self.passthrough_features.items()
             },
             sequence_mulval_lengths={
                 k: v.to(device=device, non_blocking=non_blocking)
@@ -504,6 +523,8 @@ class Batch(Pipelineable):
             v.record_stream(stream)
         for v in self.sparse_features.values():
             # pyre-ignore [6]
+            v.record_stream(stream)
+        for v in self.passthrough_features.values():
             v.record_stream(stream)
         for v in self.sequence_mulval_lengths.values():
             # pyre-ignore [6]
@@ -559,6 +580,9 @@ class Batch(Pipelineable):
             sparse_features={
                 k: v.pin_memory() for k, v in self.sparse_features.items()
             },
+            passthrough_features={
+                k: v.pin_memory() for k, v in self.passthrough_features.items()
+            },
             sequence_mulval_lengths={
                 k: v.pin_memory() for k, v in self.sequence_mulval_lengths.items()
             },
@@ -590,6 +614,7 @@ class Batch(Pipelineable):
             if self.tile_size > 0
             else None,
             sparse_dtype,
+            self.passthrough_features,
         )
         for k, v in self.labels.items():
             tensor_dict[f"{k}"] = v
@@ -882,6 +907,7 @@ def plan_rank_worker_intervals(
     batch_size: int,
     equalize_rank_steps: bool = False,
     min_batch_size: int = 0,
+    defer_tail_trim: bool = False,
 ) -> List[List[Tuple[int, int]]]:
     """Plan the row intervals one dataloader worker reads from every source.
 
@@ -905,7 +931,8 @@ def plan_rank_worker_intervals(
        one contiguous chunk per source, and only the holder ever buffers a
        partial batch, so a rank ends a pass with at most one.
 
-    Dropped rows are never read.
+    With preprocessing, only align an extra row that would add a step for
+    row-preserving transforms. Readers trim tails after transformation.
 
     Args:
         source_rows (list): row count of every source, in read order.
@@ -916,6 +943,7 @@ def plan_rank_worker_intervals(
         batch_size (int): batch size.
         equalize_rank_steps (bool): make every rank yield the same number of batches.
         min_batch_size (int): drop a final batch with fewer rows, 0 disables.
+        defer_tail_trim: leave tail trimming to the reader after preprocessing.
 
     Returns:
         for every source, a list holding the (start, end) interval this worker
@@ -941,7 +969,10 @@ def plan_rank_worker_intervals(
     base = prefix // world_size
 
     cut = 0
-    if equalize_rank_steps:
+    if defer_tail_trim:
+        if equalize_rank_steps and base % batch_size + 1 == max(1, min_batch_size):
+            cut = total - base
+    elif equalize_rank_steps:
         if base % batch_size == 0:
             cut = total - base
         elif base % batch_size < min_batch_size:
@@ -1017,6 +1048,7 @@ def calc_slice_intervals(
     min_batch_size: int = 0,
     checkpoint_state: Optional[Dict[str, int]] = None,
     world_size: Optional[int] = None,
+    defer_tail_trim: bool = False,
 ) -> List[List[Tuple[int, int]]]:
     """Assign the row intervals of every source to one of ``num_workers`` slices.
 
@@ -1036,6 +1068,7 @@ def calc_slice_intervals(
         min_batch_size (int): drop a final batch with fewer rows, 0 disables.
         checkpoint_state (dict): dict mapping source_id to max consumed row index.
         world_size (int, optional): number of ranks the slices are grouped into.
+        defer_tail_trim: leave tail trimming to the reader after preprocessing.
 
     Returns:
         for every source, in the order of ``sources``, the (start, end) intervals
@@ -1069,6 +1102,7 @@ def calc_slice_intervals(
         batch_size,
         equalize_rank_steps,
         min_batch_size,
+        defer_tail_trim,
     )
     result = [
         [

@@ -38,6 +38,7 @@ import numpy as np
 import pyarrow as pa
 
 from tzrec.constant import Mode
+from tzrec.datasets.preprocessor.sample_preprocessor import PreprocessorRunner
 from tzrec.datasets.utils import CKPT_ROW_IDX, CKPT_SOURCE_ID, DATA_TIMESTAMP
 from tzrec.protos import data_pb2
 from tzrec.utils.logging_util import logger
@@ -137,7 +138,8 @@ class ReadPlan:
 
     Args:
         tasks: read tasks, each assigned to one reader slot.
-        schema: exact schema of the raw batches the tasks yield.
+        schema: raw schema, or None when the task already returns preprocessed
+            batches with a schema determined by the plugin.
         is_finite: whether every task ends after a bounded amount of data.
         planned_rows: exact row count this plan allocates, already rank-aligned
             and tail-trimmed by the reader, or None when the source cannot
@@ -146,7 +148,7 @@ class ReadPlan:
     """
 
     tasks: List[ReadTask]
-    schema: pa.Schema
+    schema: Optional[pa.Schema]
     is_finite: bool
     planned_rows: Optional[int]
     num_readers: int
@@ -455,6 +457,7 @@ def _reader_process_main(
     cancel_event: Any,
     reader_stop: Any,
     coordinator_pid: int,
+    preprocessor: Optional[PreprocessorRunner] = None,
 ) -> None:
     """Run one reader slot for the whole lifetime of the service.
 
@@ -493,6 +496,8 @@ def _reader_process_main(
                     break
                 except queue.Empty:
                     continue
+            raw_rows = 0
+            send_schema = preprocessor is not None
             for task in tasks:
                 if _stopped():
                     return
@@ -501,10 +506,20 @@ def _reader_process_main(
                         return
                     if batch.num_rows == 0:
                         continue
-                    batch = _conform_batch(batch, schema)
-                    if not _put((_DATA, reader_id, batch.serialize().to_pybytes())):
+                    if schema is not None:
+                        batch = _conform_batch(batch, schema)
+                        if preprocessor is not None:
+                            raw_rows += batch.num_rows
+                            batch = preprocessor.apply_chunk(batch, reader_id)
+                            if batch is None:
+                                continue
+                    payload = batch.serialize().to_pybytes()
+                    if send_schema:
+                        payload = (batch.schema, payload)
+                        send_schema = False
+                    if not _put((_DATA, reader_id, payload)):
                         return
-            if not _put((_EOF, reader_id)):
+            if not _put((_EOF, reader_id, raw_rows)):
                 return
     except BaseException:
         logger.error(
@@ -542,6 +557,7 @@ class Coordinator:
         min_batch_size: tail batches smaller than this are dropped.
         num_consumers: number of dataloader consumers on this rank.
         rank: global rank of the trainer.
+        preprocessor: optional transform run by each reader before pooling.
         trainer_pid: trainer process pid; the coordinator exits when its
             parent changes (trainer died without stopping it).
     """
@@ -561,7 +577,9 @@ class Coordinator:
         num_consumers: int,
         rank: int,
         trainer_pid: int,
+        preprocessor: Optional[PreprocessorRunner] = None,
     ) -> None:
+        self._preprocessor = preprocessor
         self._first_plan = first_plan
         self._full_plan = full_plan
         self._request_q = request_q
@@ -608,6 +626,7 @@ class Coordinator:
                     self._cancel_event,
                     self._reader_stop,
                     pid,
+                    self._preprocessor,
                 ),
                 daemon=True,
                 name=f"tzrec-sample-reader-{i}",
@@ -622,7 +641,10 @@ class Coordinator:
         triggering GET is registered only afterwards.
         """
         self._plan = plan
-        self._remaining = plan.planned_rows
+        # The read plan counts source rows. Transformed output drains at EOF.
+        self._remaining = plan.planned_rows if self._preprocessor is None else None
+        self._output_schema = plan.schema if self._preprocessor is None else None
+        self._needs_schema = [self._preprocessor is not None] * self._num_consumers
         self._rows_read = 0
         self._eof_readers = set()
         self._verified = False
@@ -702,18 +724,28 @@ class Coordinator:
             return 0
         kind = msg[0]
         if kind == _DATA:
-            rb = pa.ipc.read_record_batch(msg[2], self._plan.schema)
-            self._rows_read += rb.num_rows
-            expected = self._plan.planned_rows
-            if expected is not None and self._rows_read > expected:
-                self._fail(
-                    f"read more than the planned {expected} rows; "
-                    "the input changed during the run"
-                )
-                return 0
+            payload = msg[2]
+            if isinstance(payload, tuple):
+                schema, payload = payload
+                if self._output_schema is not None and self._output_schema != schema:
+                    self._fail(f"Inconsistent preprocessor schema from reader {msg[1]}")
+                    return 0
+                self._output_schema = schema
+            rb = pa.ipc.read_record_batch(payload, self._output_schema)
+            if self._preprocessor is None:
+                self._rows_read += rb.num_rows
+                expected = self._plan.planned_rows
+                if expected is not None and self._rows_read > expected:
+                    self._fail(
+                        f"read more than the planned {expected} rows; "
+                        "the input changed during the run"
+                    )
+                    return 0
             self._pool.add(rb)
             return rb.num_rows
         elif kind == _EOF:
+            if self._preprocessor is not None:
+                self._rows_read += msg[2]
             self._eof_readers.add(msg[1])
             self._check_eof()
         elif kind == _ERROR:
@@ -785,9 +817,11 @@ class Coordinator:
                 break
             if self._remaining is not None:
                 self._remaining -= batch.num_rows
-            self._response_queues[consumer_id].put_nowait(
-                (_BATCH, batch.serialize().to_pybytes())
-            )
+            payload = batch.serialize().to_pybytes()
+            if self._needs_schema[consumer_id]:
+                payload = (batch.schema, payload)
+                self._needs_schema[consumer_id] = False
+            self._response_queues[consumer_id].put_nowait((_BATCH, payload))
             self._request_order.popleft()
             if self._pool.mode == "SAMPLE_WINDOW":
                 self._refill_pool(batch.num_rows)
@@ -950,6 +984,7 @@ class SampleShuffleHandle:
         else:
             self._full_plan = self._first_plan
         self._schema = self._first_plan.schema
+        self._preprocessor = reader._preprocessor
 
         self._ctx = mp.get_context("spawn")
         self._request_q = self._ctx.Queue(
@@ -975,7 +1010,7 @@ class SampleShuffleHandle:
         return True
 
     def batches(self, consumer_id: int) -> Iterator[Dict[str, pa.Array]]:
-        """Yield this consumer's raw shuffled batches of the current pass.
+        """Yield this consumer's shuffled batches of the current pass.
 
         Sends one GET at a time on the shared request queue and reads this
         consumer's own response queue; a finite pass ends on END.
@@ -1004,6 +1039,8 @@ class SampleShuffleHandle:
                             return
                         continue
                     if kind == _BATCH:
+                        if isinstance(payload, tuple):
+                            self._schema, payload = payload
                         rb = pa.ipc.read_record_batch(payload, self._schema)
                         yield {
                             name: rb.column(i) for i, name in enumerate(rb.schema.names)
@@ -1047,6 +1084,7 @@ class SampleShuffleHandle:
                 num_consumers=self._num_consumers,
                 rank=self._rank,
                 trainer_pid=os.getpid(),
+                preprocessor=self._preprocessor,
             ),
             # The coordinator must be non-daemonic to fork reader processes.
             daemon=False,

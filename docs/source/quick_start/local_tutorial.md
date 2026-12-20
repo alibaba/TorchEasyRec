@@ -14,7 +14,8 @@ pip index versions tzrec -f http://tzrec.oss-accelerate.aliyuncs.com/release/nig
 
 TorchEasyRec 1.6 的 CPU、cu126 和 cu132 安装包支持 Python 3.11 和 3.12，官方镜像统一使用 Python 3.12。
 GPU 默认使用 cu132。CPU 和 GPU 使用 PyTorch 2.15.0，GPU 使用 Triton 3.9.0。
-PPU 使用 Python 3.12、PyTorch 2.13.0、CUDA 13.0 和 Triton 3.7.0。
+PPU 镜像基于 FlyTiger v2.2.2，使用 Python 3.12、PyTorch 2.13.0、CUDA 13.0 和 Triton 3.7.0。
+FlashAttention 3 和 Transformer Engine 从 FlyTiger 软件源安装。cu132 的 Transformer Engine 提供 Python 3.11 和 3.12 两种 wheel。
 各平台使用带 FTRL 支持的 FBGEMM 和 TorchRec 1.10.0。
 
 以下示例安装 cu132。使用 CUDA 12.6 时，跳过单独安装 torch 的命令，将安装选项改为 `tzrec[cu126]`，由依赖配置安装项目编译的 PyTorch。

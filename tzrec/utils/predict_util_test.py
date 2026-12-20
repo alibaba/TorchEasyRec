@@ -758,7 +758,8 @@ class DistributedEmbeddingLookupTest(unittest.TestCase):
             }
 
         features = {
-            "a__ebc": meta(dyn, "SUM"),
+            # Legacy exports omit use_weight even when the input carries weights.
+            "a__ebc": {"embedding_name": dyn.name, "pooling": "SUM"},
             "b__ebc": meta(zch, "MEAN", use_weight=True),
             "c__ebc": meta(static, "SUM", use_weight=True),
             "d__ebc": meta(dyn2, "MEAN"),
@@ -1683,16 +1684,23 @@ class GenRecExportModelTest(unittest.TestCase):
 
     def test_reads_the_exports_pipeline_config(self) -> None:
         self.common.beam_widths[-1] = 1
+        self.common.lm_backend = self.common.MEGATRON_CORE
+        self.common.attn_kernel = "flash_attention_3"
         config_util.save_message(
             self.pipeline_config, os.path.join(self.export_dir, "pipeline.config")
         )
         streams = self._streams(False)
-        with mock.patch.object(
-            predict_util, "_load_batch_model", return_value=lambda *_: streams
+        with (
+            mock.patch.object(
+                predict_util, "_load_batch_model", return_value=lambda *_: streams
+            ),
+            mock.patch("tzrec.modules.genrec.backbone.find_spec", return_value=None),
         ):
-            model = load_predict_model(self.export_dir, [torch.device("cpu")])
+            device = torch.device("cpu")
+            model = load_predict_model(self.export_dir, [device])
+        self.assertEqual(model._lm[device].config._attn_implementation, "sdpa")
         with torch.no_grad():
-            out = model(Batch(), None, torch.device("cpu"))
+            out = model(Batch(), None, device)
         self.assertEqual(out["generated_sids"].shape, (2, 1, 3))
 
     def test_needs_the_sid_space(self) -> None:
@@ -1761,11 +1769,31 @@ def _predict_batch() -> Batch:
                 weights=torch.rand(n),
             )
         },
+        passthrough_features={
+            "deep": KeyedJaggedTensor(
+                keys=["session"],
+                values=torch.arange(5) + 2**53 + 1,
+                lengths=torch.ones(5, dtype=torch.int32),
+            )
+        },
         additional_infos={"info": torch.rand(5)},
     )
 
 
 class WrapBatchPredictModelTest(unittest.TestCase):
+    def test_passthrough_dense_inputs(self):
+        batch = _predict_batch()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        inputs = predict_util._prepare_dense_inputs(
+            {}, {}, {}, {}, {}, batch.passthrough_features, {}, None, device
+        )
+        torch.testing.assert_close(
+            inputs["session.values"], torch.arange(5, device=device) + 2**53 + 1
+        )
+        torch.testing.assert_close(
+            inputs["session.lengths"], torch.ones(5, dtype=torch.int64, device=device)
+        )
+
     def test_scripted_model(self):
         batch, device = _predict_batch(), torch.device("cpu")
         model = _reload(_Model())

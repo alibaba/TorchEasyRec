@@ -14,6 +14,14 @@ from torch import nn
 from torchrec.modules.mc_modules import MCHManagedCollisionModule
 
 
+def strip_dmp_prefix(name: str) -> str:
+    """Strip TorchRec DMP / DDP wrapper prefixes from a module name."""
+    for prefix in ("_dmp_wrapped_module.module.", "_dmp_wrapped_module.", "module."):
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+    return name
+
+
 def fix_mch_state(model: nn.Module) -> None:
     """Fix output_segments_tensor of mc modules may be a meta tensor."""
     for _, m in model.named_modules():

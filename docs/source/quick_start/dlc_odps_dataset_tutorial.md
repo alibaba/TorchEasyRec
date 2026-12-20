@@ -42,7 +42,7 @@ bash upload_data.sh ${ODPS_PROJECT_NAME}
 
 **角色信息** 选择**PAI默认角色**
 
-**执行命令** 如下
+以下命令使用阿里云 VPC 内网 PyPI 源下载依赖。如果任务只能访问公网，请将 `-i` 和 `--trusted-host` 中的域名都改为 `mirrors.aliyun.com`。
 
 ### 训练命令
 
@@ -52,7 +52,10 @@ bash upload_data.sh ${ODPS_PROJECT_NAME}
 cd /mnt/data
 wget https://tzrec.oss-accelerate.aliyuncs.com/config/quick_start/multi_tower_din_taobao_dlc_mc.config
 # 安装tzrec并启动训练
-pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+pip install "tzrec[cu132]==${TZREC_NIGHTLY_VERSION}" \
+    -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
+    --trusted-host mirrors.cloud.aliyuncs.com \
+    -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 ODPS_ENDPOINT=http://service.{region}-vpc.maxcompute.aliyun-inc.com/api \
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 --nnodes=$WORLD_SIZE --nproc-per-node=$NPROC_PER_NODE --node_rank=$RANK \
@@ -135,7 +138,10 @@ python -u -m tzrec.tools.keep_odps_sessions \
 完成模型训练后，进行模型评估：
 
 ```bash
-pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+pip install "tzrec[cu132]==${TZREC_NIGHTLY_VERSION}" \
+    -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
+    --trusted-host mirrors.cloud.aliyuncs.com \
+    -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 ODPS_ENDPOINT=http://service.{region}-vpc.maxcompute.aliyun-inc.com/api \
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 --nnodes=$WORLD_SIZE --nproc-per-node=$NPROC_PER_NODE --node_rank=$RANK \
@@ -153,7 +159,10 @@ torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 导出训练好的模型：
 
 ```bash
-pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+pip install "tzrec[cu132]==${TZREC_NIGHTLY_VERSION}" \
+    -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
+    --trusted-host mirrors.cloud.aliyuncs.com \
+    -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 ODPS_ENDPOINT=http://service.{region}-vpc.maxcompute.aliyun-inc.com/api \
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 --nnodes=$WORLD_SIZE --nproc-per-node=$NPROC_PER_NODE --node_rank=$RANK \
@@ -171,7 +180,10 @@ torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 使用导出的模型进行预测：
 
 ```bash
-pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+pip install "tzrec[cu132]==${TZREC_NIGHTLY_VERSION}" \
+    -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
+    --trusted-host mirrors.cloud.aliyuncs.com \
+    -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 ODPS_ENDPOINT=http://service.{region}-vpc.maxcompute.aliyun-inc.com/api \
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 --nnodes=$WORLD_SIZE --nproc-per-node=$NPROC_PER_NODE --node_rank=$RANK \

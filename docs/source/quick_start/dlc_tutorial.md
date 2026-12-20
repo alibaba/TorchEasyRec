@@ -39,7 +39,7 @@ pip index versions tzrec -f https://tzrec.oss-accelerate.aliyuncs.com/release/ni
 
 **资源配置** 选择框架为PyTorch，任务资源我们以选择`ecs.gn7i-c32g1.32xlarge`（单机4卡A10）为例（建议优先选择单机多卡机型，需要多机多卡训练时建议选择带RDMA的机型），**驱动设置选择580+**
 
-**执行命令** 如下
+以下命令使用阿里云 VPC 内网 PyPI 源下载依赖。如果任务只能访问公网，请将 `-i` 和 `--trusted-host` 中的域名都改为 `mirrors.aliyun.com`。
 
 #### 训练
 
@@ -53,7 +53,10 @@ tar xf taobao_data_train.tar.gz
 tar xf taobao_data_eval.tar.gz
 cd -
 # 安装tzrec并启动训练
-pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+pip install "tzrec[cu132]==${TZREC_NIGHTLY_VERSION}" \
+    -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
+    --trusted-host mirrors.cloud.aliyuncs.com \
+    -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
     --nnodes=$WORLD_SIZE --nproc-per-node=$NPROC_PER_NODE --node_rank=$RANK \
     -m tzrec.train_eval \
@@ -71,7 +74,10 @@ torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 #### 评估
 
 ```bash
-pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+pip install "tzrec[cu132]==${TZREC_NIGHTLY_VERSION}" \
+    -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
+    --trusted-host mirrors.cloud.aliyuncs.com \
+    -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
     --nnodes=$WORLD_SIZE --nproc-per-node=$NPROC_PER_NODE --node_rank=$RANK \
     -m tzrec.eval \
@@ -86,7 +92,10 @@ torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 #### 导出
 
 ```bash
-pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+pip install "tzrec[cu132]==${TZREC_NIGHTLY_VERSION}" \
+    -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
+    --trusted-host mirrors.cloud.aliyuncs.com \
+    -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
     --nnodes=$WORLD_SIZE --nproc-per-node=$NPROC_PER_NODE --node_rank=$RANK \
     -m tzrec.export \
@@ -101,7 +110,10 @@ torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 #### 预测
 
 ```bash
-pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+pip install "tzrec[cu132]==${TZREC_NIGHTLY_VERSION}" \
+    -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
+    --trusted-host mirrors.cloud.aliyuncs.com \
+    -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
     --nnodes=$WORLD_SIZE --nproc-per-node=$NPROC_PER_NODE --node_rank=$RANK \
     -m tzrec.predict \
@@ -122,7 +134,10 @@ torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 设置`ODPS_ENDPOINT`的环境变量，并新建任务时，「角色信息」选择**PAI默认角色**，可以直读MaxCompute表。配置文件的data_config.dataset_type需设置为OdpsDataset。注意训练数据和评估数据必须同时来自MaxCompute表。
 
 ```bash
-pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+pip install "tzrec[cu132]==${TZREC_NIGHTLY_VERSION}" \
+    -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
+    --trusted-host mirrors.cloud.aliyuncs.com \
+    -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 ODPS_ENDPOINT=http://service.{region}-vpc.maxcompute.aliyun-inc.com/api \
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 --nnodes=$WORLD_SIZE --nproc-per-node=$NPROC_PER_NODE --node_rank=$RANK \
@@ -139,7 +154,10 @@ torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 ```bash
 dlc submit pytorchjob \
     --name=${JOB_NAME} \
-    --command='pip install tzrec[cu132]==${TZREC_NIGHTLY_VERSION} -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
+    --command='pip install "tzrec[cu132]==${TZREC_NIGHTLY_VERSION}" \
+    -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
+    --trusted-host mirrors.cloud.aliyuncs.com \
+    -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT --nnodes=$WORLD_SIZE --nproc-per-node=$NPROC_PER_NODE --node_rank=$RANK -m tzrec.train_eval --pipeline_config_path /mnt/data/multi_tower_din_taobao_dlc.config --train_input_path /mnt/data/data/taobao_data_train/\*.parquet --eval_input_path /mnt/data/taobao_data_eval/\*.parquet --model_dir /mnt/data/multi_tower_din_taobao_dlc' \
     --data_sources=${DATA_SOURCE} \
     --workspace_id=${WORKSPACE_ID} \

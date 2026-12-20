@@ -172,6 +172,8 @@ class TokenizeFeatureTest(unittest.TestCase):
         )
         token_feat = tokenize_feature_lib.TokenizeFeature(token_feat_cfg)
         self.assertFalse(token_feat.config.HasField("embedding_dim"))
+        self.assertTrue(token_feat.is_passthrough)
+        self.assertIsNone(token_feat.emb_config)
         parsed_feat = token_feat.parse({"token_feat": pa.array([[1, 2], [3]])})
         np.testing.assert_equal(parsed_feat.values, np.array([1, 2, 3]))
         np.testing.assert_equal(parsed_feat.seq_lengths, np.array([2, 1]))

@@ -81,12 +81,15 @@ def _check_readers(test_dir, pg):
     odps_path = "odps://project/tables/table"
     odps_client = mock.Mock()
     odps_client.table.schema.simple_columns = [SimpleNamespace(name="x", type="bigint")]
+    odps_client.table.schema.partitions = []
     odps_client.get_read_session.return_value = SimpleNamespace(
         session_id="session",
         session_status=SessionStatus.NORMAL,
         record_count=4,
         expiration_time=123,
-        data_schema=SimpleNamespace(data_columns=[SimpleNamespace(name="x")]),
+        data_schema=SimpleNamespace(
+            data_columns=[SimpleNamespace(name="x")], partition_columns=[]
+        ),
     )
 
     def init_client(reader):

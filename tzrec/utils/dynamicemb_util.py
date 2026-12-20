@@ -13,7 +13,9 @@ import copy
 import dataclasses
 import math
 import os
-from typing import Any, Dict, List, NamedTuple, Optional, Type, cast
+from contextlib import ExitStack, contextmanager
+from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Type, cast
+from unittest.mock import patch
 
 import torch
 from torchrec import optim as trec_optim
@@ -130,10 +132,12 @@ class DynamicEmbTableStorage(NamedTuple):
         Built-in tiers keep their key maps on HBM, including the host tier.
         A RocksDB backing keeps its key map in the database instead. Each slot
         stores a key, digest and score words; each bucket also has a size
-        counter. Single-tier storage tracks value rows, and the GPU-only path
-        and caches also track slot references. A built-in cache keeps only
-        timestamps, while its backing table owns the scores. A NO_EVICTION map
-        has twice as many slots as value rows.
+        counter. Single-tier storage tracks value rows only when a table can
+        grow (``NO_EVICTION`` or a set ``init_capacity`` below
+        ``max_capacity``); fixed-capacity evicting tables index values directly
+        by hash slot. The GPU-only path and caches also track slot references.
+        A built-in cache keeps only timestamps, while its backing table owns the
+        scores. A NO_EVICTION map has twice as many slots as value rows.
 
         RocksDB charges backing metadata to DDR and live records, eviction
         indexes and cache-writeback versions to SSD. Temporary growth before
@@ -179,11 +183,14 @@ class DynamicEmbTableStorage(NamedTuple):
             if ratio == 1
             else min(int(ratio * shard_rows * row_bytes), full_bytes - 1)
         )
+        value_rows = no_eviction or (
+            options.init_capacity is not None and options.init_capacity != shard_rows
+        )
         full_index = _keymap_bytes(
             shard_rows * (2 if no_eviction else 1),
             width,
             score_words,
-            value_rows=True,
+            value_rows=value_rows,
             ref_counter=ratio == 1,
         )
 
@@ -699,6 +706,37 @@ def _log_dynamicemb_table_plan(
     )
 
 
+def get_dynamicemb_modules(model: torch.nn.Module) -> List[torch.nn.Module]:
+    """Return all DynamicEmb modules in the model.
+
+    Returns an empty list if DynamicEmb is unavailable or the model has no
+    DynamicEmb modules.
+    """
+    if not has_dynamicemb:
+        return []
+
+    from dynamicemb.dump_load import get_dynamic_emb_module
+
+    return get_dynamic_emb_module(model)
+
+
+@contextmanager
+def skip_dynamicemb_flush(modules: Iterable[torch.nn.Module]) -> Iterator[None]:
+    """Temporarily skip cache writeback on the selected DynamicEmb instances.
+
+    Calls to ``flush()`` on these instances are no-ops in every thread until
+    the scope exits. The caller must prevent concurrent operations that need
+    writeback, including dumps and checkpoint saves that call ``flush()`` indirectly.
+
+    Args:
+        modules: DynamicEmb instances whose cache writeback can be skipped.
+    """
+    with ExitStack() as stack:
+        for module in modules:
+            stack.enter_context(patch.object(module, "flush", new=lambda: None))
+        yield
+
+
 @torch.no_grad()
 def lookup_embeddings_for_publish(
     module: torch.nn.Module, keys: torch.Tensor, table_id: int
@@ -870,6 +908,17 @@ try:
             params.pop("ftrl_fused_params", None)
             params["initial_accumulator_value"] = self.initial_accumulator_value
             params.update(self.ftrl_fused_params)
+            opts = self.dynamicemb_options
+            # DynamicEmbStorage enables row indirection group-wide when any member
+            # can grow; isolate growable evicting tables so fixed peers keep
+            # direct slot indexing. TorchRec strips _batch_key after grouping.
+            if (
+                opts is not None
+                and not has_no_eviction(opts.score_strategy)
+                and opts.init_capacity is not None
+                and opts.init_capacity != opts.max_capacity
+            ):
+                params["_batch_key"] = "growable"
             return params
 
     def _dynamicemb_ftrl_fused_params(

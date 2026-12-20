@@ -39,7 +39,18 @@ import os
 import shutil
 import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    cast,
+)
 
 from torch import nn
 
@@ -100,14 +111,13 @@ def backend_config(
         "direct_read_alignment_bytes": "direct_read_alignment_bytes",
         "num_db_shards_per_rank": "num_db_shards",
         "io_threads_per_rank": "io_threads",
+        "max_background_jobs_per_rank": "max_background_jobs",
         "background_io_base_rate_per_rank_mib_per_sec": (
             "background_io_base_rate_mib_per_sec"
         ),
         "background_io_max_rate_per_rank_mib_per_sec": (
             "background_io_max_rate_mib_per_sec"
         ),
-        "async_writeback": "async_writeback",
-        "score_cache_bytes_per_rank": "score_cache_bytes",
         "score_cache_bucket_capacity": "score_cache_bucket_capacity",
         "row_cache_admit_prob": "row_cache_admit_prob",
     }
@@ -118,6 +128,7 @@ def backend_config(
     }
     num_db_shards = overrides.get("num_db_shards", 1)
     overrides.setdefault("io_threads", max(4, cpus, num_db_shards))
+    overrides.setdefault("max_background_jobs", max(4 * num_db_shards, cpus // 4))
     block_cache_bytes = config.block_cache_data_bytes_per_rank + metadata_bytes_per_rank
     if block_cache_bytes > 0:
         # Floor at RocksDB's 0.5 default; cap at 0.9 to keep >=10% for data blocks.
@@ -129,7 +140,8 @@ def backend_config(
         write_buffer_bytes=config.write_buffer_bytes_per_rank,
         staging_buffer_bytes=STAGING_BUFFER_BYTES,
         import_budget_bytes=import_budget_bytes,
-        max_background_jobs=max(2 * num_db_shards, cpus // 4),
+        async_writeback=config.async_writeback,
+        score_cache_bytes=config.score_cache_bytes_per_rank,
         **overrides,
     )
 
@@ -268,6 +280,15 @@ def is_rocksdb_options(options: Optional["DynamicEmbTableOptions"]) -> bool:
     return isinstance(options.external_storage, RocksDBStorageFactory)
 
 
+class _PrefetchTarget(NamedTuple):
+    """Resolved mapping from one pipelined module's inputs to a RocksDB group."""
+
+    lookup_index: int
+    emb_index: int
+    group_features: Callable[[Any], List[Any]]
+    group: Any
+
+
 def rocksdb_modules(model: nn.Module) -> List[Any]:
     """Return the fused DynamicEmb modules of ``model`` stored in RocksDB."""
     from dynamicemb.dump_load import get_dynamic_emb_module
@@ -374,11 +395,92 @@ class RocksDBRuntime:
             storage.bind_cache(m.cache)
             self.groups.append(m)
 
+    def resolve_prefetch_targets(
+        self, modules: Any
+    ) -> Dict[str, List[_PrefetchTarget]]:
+        """Map pipelined module forward names to this runtime's RocksDB groups.
+
+        Inspects ``PipelinedForward`` modules whose ``_lookups`` (unwrapping any
+        ``DistributedDataParallel`` wrappers) expose ``_group_features``,
+        ``_emb_modules``, and ``grouped_configs``.
+        """
+        from torch.nn.parallel import DistributedDataParallel
+        from torchrec.distributed.train_pipeline.runtime_forwards import (
+            PipelinedForward,
+        )
+
+        targets: Dict[str, List[_PrefetchTarget]] = {}
+        group_ids = {id(group) for group in self.groups}
+        for module in modules:
+            forward = module.forward
+            if not isinstance(forward, PipelinedForward):
+                continue
+            for lookup_index, lookup in enumerate(getattr(module, "_lookups", ())):
+                while isinstance(lookup, DistributedDataParallel):
+                    lookup = lookup.module
+                group_features = getattr(lookup, "_group_features", None)
+                if group_features is None:
+                    continue
+                for emb_index, (op, config) in enumerate(
+                    zip(lookup._emb_modules, lookup.grouped_configs)
+                ):
+                    group = getattr(op, "emb_module", None)
+                    if id(group) in group_ids and not config.has_feature_processor:
+                        targets.setdefault(forward.name, []).append(
+                            _PrefetchTarget(
+                                lookup_index=lookup_index,
+                                emb_index=emb_index,
+                                group_features=group_features,
+                                group=group,
+                            )
+                        )
+        if self.groups and not targets:
+            logger.warning(
+                "RocksDB prefetch resolved 0 targets for %d attached group(s); "
+                "background prefetch will be inactive.",
+                len(self.groups),
+            )
+        elif self._rank == 0 and targets:
+            summary = ", ".join(
+                f"{name}={len(group_targets)}"
+                for name, group_targets in targets.items()
+            )
+            logger.info(
+                "RocksDB prefetch targets resolved (%d/%d groups): %s",
+                sum(len(v) for v in targets.values()),
+                len(self.groups),
+                summary,
+            )
+        return targets
+
+    def submit_prefetch(
+        self,
+        batch_key: object,
+        inputs: Any,
+        targets: List[_PrefetchTarget],
+    ) -> None:
+        """Submit upcoming sparse features for read-only background prefetch."""
+        grouped_by_lookup: Dict[int, List[Any]] = {}
+        for target in targets:
+            grouped = grouped_by_lookup.get(target.lookup_index)
+            if grouped is None:
+                grouped = target.group_features(inputs[target.lookup_index])
+                grouped_by_lookup[target.lookup_index] = grouped
+            features = grouped[target.emb_index]
+            target.group.tables.submit_prefetch(
+                batch_key,
+                features.values(),
+                features.offsets(),
+                target.group.feature_offsets,
+                with_opt=target.group.training,
+            )
+
     def evict(self) -> None:
         """Reclaim excess persisted rows from each RocksDB table.
 
-        Call only with no lookup in flight (a completed update, or the end of
-        a pass).
+        Call after the formal training lookup and update, before checkpoint or
+        publication work. The backend invalidates any overlapping prefetched
+        entries for evicted namespaces.
         """
         for m in self.groups:
             m.tables.maybe_evict_records()
