@@ -1,0 +1,48 @@
+name: PPU v2.2.2 release verification
+
+on:
+  push:
+    branches: [codex/bump-1.6.0-ppu-verify]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-ppu:
+    runs-on: [tzrec-ci-dsw, tzrec-ci-ppu]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test on PPU
+        env:
+          WHEEL_IMAGE: mybigpai-public-registry.cn-beijing.cr.aliyuncs.com/easyrec/tzrec-test@sha256:4b0dfdb5f766ad7b5d9f9a7997f6941ea056e74781c7eb19ed606e6ab900c397
+        run: |
+          set -eo pipefail
+          validation_dir=$(mktemp -d "${RUNNER_TEMP}/tzrec-ppu.XXXXXXXX")
+          container=
+          image="tzrec-ppu-v222-validation:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            if [[ -n "$container" ]]; then
+              docker rm "$container" >/dev/null || true
+            fi
+            docker image rm "$image" >/dev/null 2>&1 || true
+            rm -rf "$validation_dir"
+          }
+          trap cleanup EXIT
+          docker pull "$WHEEL_IMAGE"
+          container=$(docker create "$WHEEL_IMAGE" /unused)
+          docker cp "$container:/context/." "$validation_dir/"
+          docker build --network host -t "$image" \
+            --build-arg PPU_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple "$validation_dir"
+          docker run --rm --network host --shm-size=32g --ulimit memlock=-1 \
+            --device=/dev/alixpu_ppu0 --device=/dev/alixpu_ppu1 \
+            --device=/dev/alixpu --device=/dev/alixpu_ctl \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$validation_dir/verify-ppu-v222.sh:/verify.sh:ro" \
+            -w /workspace "$image" bash -eo pipefail -c '
+              bash scripts/gen_proto.sh
+              pip check
+              bash /verify.sh
+            '
