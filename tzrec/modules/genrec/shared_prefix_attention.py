@@ -16,6 +16,8 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
+from tzrec.ops import is_ppu_arch
+
 
 @dataclass
 class SharedPrefixLayout:
@@ -198,7 +200,10 @@ def shared_prefix_flash_attention(
         value = value.index_select(0, kv_indices)
 
     if attn_kernel == "flash_attention_3":
-        from flash_attn_3.flash_attn_interface import flash_attn_varlen_func
+        if is_ppu_arch():
+            from flash_attn_interface import flash_attn_varlen_func
+        else:
+            from flash_attn_3.flash_attn_interface import flash_attn_varlen_func
 
         options: Dict[str, Any] = {"num_splits": 1}
     else:

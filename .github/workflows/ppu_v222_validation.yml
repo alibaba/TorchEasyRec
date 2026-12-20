@@ -40,7 +40,7 @@ jobs:
             --device=/dev/alixpu_ppu0 --device=/dev/alixpu_ppu1 \
             --device=/dev/alixpu --device=/dev/alixpu_ctl \
             -v "$GITHUB_WORKSPACE:/workspace" \
-            -v "$validation_dir/verify-ppu-v222.sh:/verify.sh:ro" \
+            -v "$GITHUB_WORKSPACE/.github/scripts/verify_ppu_v222.sh:/verify.sh:ro" \
             -w /workspace "$image" bash -eo pipefail -c '
               bash scripts/gen_proto.sh
               pip check
