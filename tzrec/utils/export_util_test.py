@@ -1011,6 +1011,34 @@ class ExportUtilTest(unittest.TestCase):
             self.assertNotIn("passthrough_features", metadata)
         self.assertEqual(create_fg.call_count, 0 if supplied_fg else 1)
 
+    def test_export_metadata_weighted_sequence_features(self):
+        save_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, save_dir, ignore_errors=True)
+        config = _create_hard_search_export_config(hard_search=False)
+        item = config.feature_configs[0].id_feature
+        item.weighted = item.use_weight = True
+        seq = config.feature_configs[-1].sequence_feature
+        stub = seq.features.add().id_feature
+        stub.CopyFrom(item)
+        stub.feature_name = "stub"
+        stub.stub_type = True
+        tags = seq.features.add().id_feature
+        tags.CopyFrom(item)
+        tags.feature_name = "tags"
+
+        for enabled in (True, False):
+            tags.use_weight = enabled
+            features = create_features(list(config.feature_configs))
+            export_util._write_export_metadata(config, features, save_dir, None, None)
+            with open(os.path.join(save_dir, "model_acc.json")) as src:
+                metadata = json.load(src)
+            if enabled:
+                self.assertEqual(
+                    metadata["weighted_sequence_features"], ["click_seq__tags"]
+                )
+            else:
+                self.assertNotIn("weighted_sequence_features", metadata)
+
     @parameterized.expand(
         [(None,), ("item",), ("app",)],
         name_func=parameterized_name_func,

@@ -16,12 +16,15 @@ import subprocess
 import sys
 import unittest
 from collections import OrderedDict
+from datetime import timedelta
 from typing import Dict
 from unittest import mock
 from unittest.mock import patch
 
 import pyarrow as pa
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from parameterized import param, parameterized
 from torch import nn
 from torchrec import JaggedTensor, KeyedJaggedTensor, KeyedTensor
@@ -53,11 +56,12 @@ from tzrec.protos import (
     tower_pb2,
 )
 from tzrec.protos.models import rank_model_pb2
-from tzrec.utils import dynamicemb_util
+from tzrec.utils import dist_util, dynamicemb_util, misc_util
 from tzrec.utils.fx_util import fx_mark_seq_ec_jt, symbolic_trace
 from tzrec.utils.state_dict_util import init_parameters
 from tzrec.utils.test_util import (
     TestGraphType,
+    ci_resources,
     create_test_module,
     mark_ci_scope,
     parameterized_name_func,
@@ -586,9 +590,166 @@ class SequencePoolingTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(result).all())
 
 
+class _WeightedSequenceModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+        def feature(name, side, weighted=False, pooling="sum"):
+            return feature_pb2.IdFeature(
+                feature_name=name,
+                expression=f"{side}:{name}",
+                embedding_dim=4,
+                num_buckets=32,
+                value_dim=0,
+                weighted=weighted,
+                use_weight=weighted,
+                pooling=pooling,
+            )
+
+        seq = feature_pb2.SequenceFeature(sequence_name="s", sequence_length=3)
+        seq.features.add().id_feature.CopyFrom(feature("tags", "user", True, "mean"))
+        self.features = create_features(
+            [
+                feature_pb2.FeatureConfig(sequence_feature=seq),
+                feature_pb2.FeatureConfig(id_feature=feature("weight", "user", True)),
+                feature_pb2.FeatureConfig(
+                    id_feature=feature("plain", "user", pooling="mean")
+                ),
+                feature_pb2.FeatureConfig(id_feature=feature("item", "item")),
+            ]
+        )
+        self.embedding_group = EmbeddingGroup(
+            self.features,
+            [
+                _feature_group("deep", ["plain", "weight"]),
+                _feature_group("hist", ["item", "s__tags"], model_pb2.SEQUENCE),
+            ],
+            device=torch.device("cpu"),
+        )
+        self.head = nn.Linear(16, 1)
+
+    @staticmethod
+    def inputs(items, step=0):
+        return {
+            "plain": pa.array([[2, 4]]),
+            "weight": pa.array(["3:2\x034:3"]),
+            "item": pa.array(items),
+            "s__tags": pa.array(
+                [[{4: 1.0, 8: 3.0 + step}, {}]],
+                type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+            ),
+        }
+
+    def predict(self, batch):
+        return self.embedding_group(batch)
+
+    def forward(self, batch):
+        x = self.predict(batch)
+        pred = self.head(
+            torch.cat([x["deep"], x["hist.query"], x["hist.sequence"][:, 0]], dim=1)
+        )
+        return pred.square().mean().reshape(1), (batch.labels["step"], pred.detach())
+
+
 class EmbeddingGroupTest(unittest.TestCase):
     def tearDown(self):
         os.environ.pop("INPUT_TILE", None)
+
+    @patch.dict(os.environ, INPUT_TILE="3", INPUT_TILE_3_ONLINE="1")
+    def test_weighted_sequence_input_tile_emb(self):
+        model = _WeightedSequenceModel()
+        with torch.no_grad():
+            for table in model.embedding_group.parameters():
+                table.copy_(torch.arange(32).view(-1, 1).expand_as(table))
+        data = DataParser(model.features).parse(model.inputs([5, 6]))
+        wrapper = ScriptWrapper(model)
+        batch = wrapper.get_batch(data)
+        user_key = BASE_DATA_GROUP + "_user"
+        ebc = model.embedding_group._ebc_input(batch, user_key)
+        self.assertEqual(ebc.keys(), ["plain", "weight"])
+        torch.testing.assert_close(ebc.weights(), torch.tensor([0.5, 0.5, 2.0, 3.0]))
+        ec, weighted = model.embedding_group._ec_input(batch, user_key)
+        self.assertIsNone(ec.weights_or_none())
+        self.assertIs(
+            weighted, batch.sparse_features[BASE_DATA_GROUP + "_weighted_user"]
+        )
+
+        traced = symbolic_trace(wrapper)
+        for module in (wrapper, traced, torch.jit.script(traced)):
+            out = module(data)
+            torch.testing.assert_close(
+                out["deep"],
+                torch.tensor([[3.0, 18.0]]).repeat_interleave(4, dim=1).repeat(2, 1),
+            )
+            torch.testing.assert_close(
+                out["hist.query"], torch.tensor([[5.0], [6.0]]).expand(2, 4)
+            )
+            torch.testing.assert_close(
+                out["hist.sequence"],
+                torch.tensor([7.0, 0.0]).view(1, 2, 1).expand(2, 2, 4),
+            )
+            self.assertEqual(out["hist.sequence_length"].tolist(), [2, 2])
+
+    @mark_ci_scope("gpu")
+    @ci_resources(slots=2, split="case")
+    def test_weighted_sequence_pipeline_reattach(self):
+        if torch.cuda.device_count() < 2:
+            self.skipTest("requires two GPUs")
+        mp.spawn(
+            self._run_weighted_pipeline, args=(misc_util.get_free_port(),), nprocs=2
+        )
+
+    @staticmethod
+    def _run_weighted_pipeline(rank, port):
+        torch.cuda.set_device(rank)
+        device = torch.device("cuda", rank)
+        dist.init_process_group(
+            "nccl",
+            init_method=f"tcp://127.0.0.1:{port}",
+            rank=rank,
+            world_size=2,
+            timeout=timedelta(seconds=90),
+        )
+        try:
+            model = _WeightedSequenceModel()
+            parser = DataParser(model.features)
+
+            def batches(start, count):
+                for step in range(start, start + count):
+                    data = parser.parse(model.inputs([rank + 1], step))
+                    batch = parser.to_batch(data)
+                    batch.labels["step"] = torch.tensor([step])
+                    yield batch.pin_memory()
+
+            dmp = dist_util.DistributedModelParallel(model, device=device)
+            train = dist_util.create_train_pipeline(
+                dmp, torch.optim.SGD(dmp.parameters(), lr=0.001)
+            )
+            assert train._pipeline_postproc
+            loader = batches(0, 9)
+            for step in range(9):
+                index, pred = train.progress(loader)
+                assert index.item() == step and torch.isfinite(pred).all()
+                if step not in (1, 4):
+                    continue
+                assert len(train._pipelined_postprocs) == 2
+                train.detach()
+                dmp.eval()
+                with torch.no_grad():
+                    expected = [dmp(b.to(device))[1][1] for b in batches(10, 3)]
+                    evaluation = dist_util.create_train_pipeline(dmp, None)
+                    assert evaluation._pipeline_postproc
+                    eval_loader = batches(10, 3)
+                    for i, ref in enumerate(expected):
+                        index, pred = evaluation.progress(eval_loader)
+                        assert index.item() == 10 + i
+                        torch.testing.assert_close(pred, ref)
+                    evaluation.detach()
+                dmp.train()
+                train.attach()
+            train.detach()
+        finally:
+            dist.destroy_process_group()
 
     def test_passthrough_token_sequence(self):
         features = create_features(
