@@ -306,6 +306,17 @@ class BaseSampler(metaclass=_meta_cls):
         self._server_proc: Optional[mp.Process] = None
         self._server_watchdog_stop: Optional[threading.Event] = None
 
+    def bind_attr_types(self, types: Dict[str, pa.DataType], grouped: bool) -> None:
+        """Match sampled attributes to the Arrow types of positive examples."""
+        for i, name in enumerate(self._attr_names):
+            if name not in types:
+                continue
+            dtype = types[name]
+            # A grouped row contains multiple positives but each negative is scalar.
+            if grouped and (pa.types.is_list(dtype) or pa.types.is_large_list(dtype)):
+                dtype = dtype.value_type
+            self._attr_types[i] = dtype
+
     def init_cluster(
         self,
         num_client_per_rank: int = 1,

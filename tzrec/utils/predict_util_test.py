@@ -801,7 +801,8 @@ class DistributedEmbeddingLookupTest(unittest.TestCase):
             }
 
         features = {
-            "a__ebc": meta(dyn, "SUM"),
+            # Legacy exports omit use_weight even when the input carries weights.
+            "a__ebc": {"embedding_name": dyn.name, "pooling": "SUM"},
             "b__ebc": meta(zch, "MEAN", use_weight=True),
             "c__ebc": meta(static, "SUM", use_weight=True),
             "d__ebc": meta(dyn2, "MEAN"),

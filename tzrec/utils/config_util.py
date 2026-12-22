@@ -39,7 +39,7 @@ def load_pipeline_config(
     with open(pipeline_config_path) as f:
         content = f.read()
     is_json = pipeline_config_path.endswith(".json")
-    _preload_custom_model(content, is_json)
+    _preload_custom_modules(content, is_json)
 
     config = pipeline_pb2.EasyRecConfig()
     if is_json:
@@ -52,13 +52,8 @@ def load_pipeline_config(
     return config
 
 
-def _preload_custom_model(content: str, is_json: bool) -> None:
-    """Import the custom model module before the pipeline config is parsed.
-
-    A custom model config is embedded in a google.protobuf.Any, whose type must
-    be registered in the default descriptor pool before parsing. Read class_path
-    with a pre-parse that tolerates the not-yet-registered Any, and import the
-    module defining the model, which registers the descriptor on the way.
+def _preload_custom_modules(content: str, is_json: bool) -> None:
+    """Register custom model and preprocessor descriptors before parsing Any.
 
     Args:
         content (str): raw content of a pipeline config.
@@ -69,9 +64,12 @@ def _preload_custom_model(content: str, is_json: bool) -> None:
         json_format.Parse(content, preload, ignore_unknown_fields=True)
     else:
         text_format.Merge(content, preload, allow_unknown_field=True)
-    class_path = preload.model_config.custom_model.class_path
-    if class_path:
-        import_class(class_path)
+    for class_path in (
+        preload.model_config.custom_model.class_path,
+        preload.data_config.sample_preprocessor.class_path,
+    ):
+        if class_path:
+            import_class(class_path)
 
 
 def unpack_any(any_config: any_pb2.Any) -> Optional[Message]:
@@ -91,7 +89,7 @@ def unpack_any(any_config: any_pb2.Any) -> Optional[Message]:
     except KeyError as e:
         raise ValueError(
             f"config type [{type_name}] is not registered, please make sure the "
-            "module defining the model imports its generated *_pb2 module."
+            "custom module imports its generated *_pb2 module."
         ) from e
     config = config_cls()
     if not any_config.Unpack(config):
