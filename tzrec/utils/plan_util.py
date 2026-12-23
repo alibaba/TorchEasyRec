@@ -20,6 +20,7 @@ import torch
 from torch import distributed as dist
 from torch import nn
 from torchrec.distributed.comm import get_local_size
+from torchrec.distributed.embedding import EmbeddingCollectionSharder
 from torchrec.distributed.planner import EmbeddingShardingPlanner
 from torchrec.distributed.planner.enumerators import ParameterConstraints
 from torchrec.distributed.planner.planners import EmbeddingPlannerBase
@@ -264,10 +265,22 @@ def create_planner(
     return planner
 
 
-def get_default_sharders() -> List[ModuleSharder[nn.Module]]:
+def get_default_sharders(
+    use_ec_index_dedup: bool = False,
+) -> List[ModuleSharder[nn.Module]]:
     """Get embedding module default sharder."""
     if torch.cuda.is_available():
         sharders = _get_default_sharders()
+        if use_ec_index_dedup:
+            sharders = [
+                cast(
+                    ModuleSharder[nn.Module],
+                    EmbeddingCollectionSharder(use_index_dedup=True),
+                )
+                if type(sharder) is EmbeddingCollectionSharder
+                else sharder
+                for sharder in sharders
+            ]
         if has_dynamicemb:
             from dynamicemb.shard import (
                 DynamicEmbeddingBagCollectionSharder,
@@ -279,7 +292,12 @@ def get_default_sharders() -> List[ModuleSharder[nn.Module]]:
                     cast(
                         ModuleSharder[nn.Module], DynamicEmbeddingBagCollectionSharder()
                     ),
-                    cast(ModuleSharder[nn.Module], DynamicEmbeddingCollectionSharder()),
+                    cast(
+                        ModuleSharder[nn.Module],
+                        DynamicEmbeddingCollectionSharder(
+                            use_index_dedup=use_ec_index_dedup
+                        ),
+                    ),
                 ]
             )
         return sharders
