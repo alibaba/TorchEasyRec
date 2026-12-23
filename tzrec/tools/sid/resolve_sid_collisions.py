@@ -11,7 +11,7 @@
 
 r"""Offline best-effort SID collision resolution with TorchEasyRec-native I/O.
 
-The input is a Semantic-ID table from ``tzrec.predict``: an ``item_id`` column,
+The input is a Semantic-ID table from ``tzrec.predict``: an item ID column,
 a ``codes`` ``list<int>`` column and, for ``--strategy greedy`` or
 ``iterative``, a flat ``candidate_codes`` ``list<int>`` column holding
 ``topk * n_layers`` codes per item, split by the ``--codebook`` length. CSV
@@ -118,6 +118,7 @@ from tzrec.datasets.dataset import (
 from tzrec.utils.logging_util import ProgressLogger, logger
 from tzrec.utils.path_util import check_path_conflict, is_odps_path
 from tzrec.utils.sid.bundle import (
+    DEFAULT_ITEM_ID_FIELD,
     DELTA_ITEM_TO_SID_ARTIFACT,
     DELTA_SID_TO_ITEMS_ARTIFACT,
     ITEM_TO_SID_ARTIFACT,
@@ -225,6 +226,16 @@ class ResolveSidCollisionsConfig:
             raise ValueError(f"batch_size must be >= 1, got {self.batch_size}.")
         if not self.rate_only and not self.generation:
             raise ValueError("generation is required unless rate_only is set.")
+        if not self.rate_only and self.item_id_field in (
+            "origin_codebook",
+            "codebook",
+            "offset_codebook",
+            "index",
+        ):
+            raise ValueError(
+                f"item_id_field {self.item_id_field!r} conflicts with an "
+                "item_to_sid output column."
+            )
         if not self.output_path and (not self.rate_only or self.is_append):
             raise ValueError(
                 "output_path is required unless rate_only is set without "
@@ -294,6 +305,7 @@ class ResolveSidCollisionsConfig:
             item_to_sid_root=self.item_to_sid_root or self.output_path,
             generation=self.generation,
             from_generation=self.from_generation,
+            item_id_field=self.item_id_field,
         )
 
     @cached_property
@@ -450,7 +462,12 @@ class CollisionResolutionRunner:
                 "missing, because the readers cannot tell the two apart."
             )
 
-    def _make_reader(self, path: str, columns: List[str]) -> BaseReader:
+    def _make_reader(
+        self,
+        path: str,
+        columns: List[str],
+        column_types: Optional[Dict[str, pa.DataType]] = None,
+    ) -> BaseReader:
         """Open a repository reader projecting ``columns``.
 
         The readers silently drop a projected column the source lacks, so a
@@ -459,6 +476,7 @@ class CollisionResolutionRunner:
         Args:
             path: Path to read.
             columns: Columns to project.
+            column_types: Known CSV column types to use instead of inference.
 
         Returns:
             A reader over ``path``.
@@ -470,6 +488,7 @@ class CollisionResolutionRunner:
             input_path=path,
             batch_size=self._config.batch_size,
             selected_cols=columns,
+            column_types=column_types,
             reader_type=self._config.reader_type,
             quota_name=self._config.odps_data_quota_name,
         )
@@ -848,22 +867,29 @@ class CollisionResolutionRunner:
         The SID assignment is untouched; codes are re-encoded for this run's
         writer and ``offset_codebook`` is re-derived from ``codebook``.
         """
-        if not self._config.is_append:
+        prior = self._bundle.from_manifest
+        if prior is None:
             return 0
+        path = self._bundle.from_artifact_path(ITEM_TO_SID_ARTIFACT)
+        column_types = None
+        if path.endswith(".csv") and prior.item_id_type:
+            # CSV inference can turn a string ID like "001" into the integer 1.
+            column_types = {prior.item_id_field: pa.type_for_alias(prior.item_id_type)}
         reader = self._make_reader(
-            self._bundle.from_artifact_path(ITEM_TO_SID_ARTIFACT),
-            ["item_id", "origin_codebook", "codebook", "index"],
+            path,
+            [prior.item_id_field, "origin_codebook", "codebook", "index"],
+            column_types=column_types,
         )
         writer_type = self._resolved_writer_type
         written = 0
         for batch in self._iter_batches(
             reader, "Copying published item_to_sid", "codebook"
         ):
-            item_id_column = batch["item_id"]
+            item_id_column = batch[prior.item_id_field]
             self._check_prior_item_id_type(item_id_column)
             writer.write(
                 {
-                    "item_id": item_id_column,
+                    self._config.item_id_field: item_id_column,
                     "origin_codebook": self._align_codes_column(
                         batch["origin_codebook"], writer_type
                     ),
@@ -923,7 +949,7 @@ class CollisionResolutionRunner:
         resolved_codes[:, -1] = result.resolved_last_codes
         writer_type = self._resolved_writer_type
         columns = {
-            "item_id": self._item_id_array(item_ids),
+            self._config.item_id_field: self._item_id_array(item_ids),
             "origin_codebook": self._codes_column(origin_codes, writer_type),
             "codebook": self._codes_column(resolved_codes, writer_type),
             "offset_codebook": self._offset_codes_column(resolved_codes, writer_type),
@@ -1225,7 +1251,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=1_000_000,
         help="Minimum number of rows between progress logs.",
     )
-    parser.add_argument("--item_id_field", default="item_id")
+    parser.add_argument(
+        "--item_id_field",
+        default=DEFAULT_ITEM_ID_FIELD,
+        help="Item ID column in the input, item_to_sid and delta_item_to_sid.",
+    )
     parser.add_argument("--code_field", default="codes")
     parser.add_argument(
         "--codebook",

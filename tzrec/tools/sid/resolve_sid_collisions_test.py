@@ -43,11 +43,12 @@ def _parquet(
     codes,
     candidate_codes=None,
     item_id_type=None,
+    item_id_field="item_id",
 ):
     if item_id_type is None:
         item_id_type = pa.int64()
     cols = {
-        "item_id": pa.array(item_ids, type=item_id_type),
+        item_id_field: pa.array(item_ids, type=item_id_type),
         "codes": pa.array(codes, type=pa.list_(pa.int64())),
     }
     if candidate_codes is not None:
@@ -129,6 +130,7 @@ class ResolveSidCollisionsConfigTest(unittest.TestCase):
             ("output_path", {"output_path": None}, "output_path is required"),
             ("same_generation", {"from_generation": "v1"}, "writing over the"),
             ("item_to_sid_root", {"item_to_sid_root": "input"}, "path conflict"),
+            ("item_id_field", {"item_id_field": "index"}, "item_id_field"),
         ],
         name_func=parameterized_name_func,
     )
@@ -390,7 +392,16 @@ class ResolveSidCollisionsTest(unittest.TestCase):
         other_root = out if independent_item_root else item_root
         self.assertFalse(os.path.exists(os.path.join(other_root, "v1")))
 
-    def test_existing_odps_generation_is_preserved(self) -> None:
+    @parameterized.expand(
+        [
+            ("existing", ["v1"], FileExistsError, "generation already exists"),
+            ("wrong_id", [], ValueError, "no item ID column 'item_id'"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_existing_odps_table_is_preserved(
+        self, _name, partitions, error, message
+    ) -> None:
         out = os.path.join(self.test_dir, "out")
         runner = self._runner(
             self._prepare_single(1),
@@ -404,8 +415,9 @@ class ResolveSidCollisionsTest(unittest.TestCase):
             mock.patch.object(bundle, "ODPS") as odps,
         ):
             table = odps.return_value.get_table.return_value
-            table.iterate_partitions.return_value = iter([mock.Mock()])
-            with self.assertRaisesRegex(FileExistsError, "generation already exists"):
+            table.iterate_partitions.return_value = iter(partitions)
+            table.table_schema.names = ["itemid"]
+            with self.assertRaisesRegex(error, message):
                 runner.run()
             table.iterate_partitions.assert_called_once_with(
                 spec="ds=20261019,generation=v1"
@@ -627,10 +639,14 @@ class ResolveSidCollisionsTest(unittest.TestCase):
     def test_serving_set_stays_parquet_under_an_odps_writer_type(self) -> None:
         inp = os.path.join(self.test_dir, "in.parquet")
         out = os.path.join(self.test_dir, "out")
-        _parquet(inp, [1, 2], [[0, 0], [0, 1]])
+        _parquet(inp, [1, 2], [[0, 0], [0, 1]], item_id_field="itemid")
 
         runner = self._runner(
-            inp, out, item_to_sid_writer_type="OdpsWriter", max_items_per_codebook=1
+            inp,
+            out,
+            item_id_field="itemid",
+            item_to_sid_writer_type="OdpsWriter",
+            max_items_per_codebook=1,
         )
         make_file_writer = runner._make_writer
         item_writer = mock.Mock()
@@ -646,6 +662,7 @@ class ResolveSidCollisionsTest(unittest.TestCase):
         sid_columns = parquet.read_table(self._part(out, SID_TO_ITEMS))
         self.assertEqual(sid_columns["itemids"].to_pylist(), [[1], [2]])
         item_columns = item_writer.write.call_args.args[0]
+        self.assertEqual(item_columns["itemid"].to_pylist(), [1, 2])
         for column in ("codebook", "offset_codebook"):
             self.assertEqual(sid_columns[column].type, pa.list_(pa.int64()))
         self.assertEqual(sid_columns["itemids"].type, pa.list_(pa.int64()))
@@ -880,6 +897,54 @@ class ResolveSidCollisionsTest(unittest.TestCase):
         schema = parquet.read_schema(self._part(out, SID_TO_ITEMS, "v2"))
         self.assertEqual(schema.field("itemids").type, pa.list_(item_id_type))
         self._assert_item_to_sid_matches_sid_to_items(out, "v2")
+
+    @parameterized.expand(
+        [
+            ("legacy", "item_id", "itemid", "ParquetWriter"),
+            ("custom", "itemid", "itemid", "ParquetWriter"),
+            ("renamed", "itemid", "video_id", "CsvWriter"),
+            ("default", "itemid", "item_id", "ParquetWriter"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_append_uses_current_item_id_field(
+        self, _name, prior_field, current_field, prior_writer
+    ) -> None:
+        inp = os.path.join(self.test_dir, "in.parquet")
+        out = os.path.join(self.test_dir, "out")
+        _parquet(
+            inp,
+            ["001"],
+            [[1, 2]],
+            item_id_type=pa.string(),
+            item_id_field=prior_field,
+        )
+        self._run(
+            inp, out, item_id_field=prior_field, item_to_sid_writer_type=prior_writer
+        )
+
+        _parquet(
+            inp,
+            ["002"],
+            [[1, 2]],
+            item_id_type=pa.string(),
+            item_id_field=current_field,
+        )
+        self._append(inp, out, item_id_field=current_field)
+
+        merged = self._read(out, ITEM_TO_SID, "v2")
+        delta = self._read(out, DELTA_ITEM_TO_SID, "v2")
+        self.assertEqual(merged[current_field], ["001", "002"])
+        self.assertEqual(merged["codebook"], [[1, 2], [1, 2]])
+        self.assertEqual(merged["index"], [1, 2])
+        self.assertEqual(delta[current_field], ["002"])
+        self.assertEqual(delta["index"], [2])
+        self.assertEqual(self._manifest(out).item_id_field, prior_field)
+        self.assertEqual(self._manifest(out, "v2").item_id_field, current_field)
+        for artifact in (SID_TO_ITEMS, DELTA_SID_TO_ITEMS):
+            self.assertEqual(
+                self._read(out, artifact, "v2")["itemids"], [["001", "002"]]
+            )
 
     def test_append_chain_stays_consistent(self) -> None:
         out = self._seed_generation()

@@ -43,6 +43,8 @@ from tzrec.datasets.odps_dataset import _create_odps_account, _parse_table_path
 from tzrec.utils.logging_util import logger
 from tzrec.utils.path_util import is_odps_path
 
+DEFAULT_ITEM_ID_FIELD = "item_id"
+
 ITEM_TO_SID_ARTIFACT = "item_to_sid"
 DELTA_ITEM_TO_SID_ARTIFACT = "delta_item_to_sid"
 SID_TO_ITEMS_ARTIFACT = "sid_to_items"
@@ -89,10 +91,14 @@ class BundleManifest:
     artifacts: Dict[str, ArtifactEntry] = field(default_factory=dict)
     since_bundle_uuid: Optional[str] = None
     item_id_type: Optional[str] = None
+    item_id_field: str = DEFAULT_ITEM_ID_FIELD
 
     def to_json(self) -> str:
         """Serialize, dropping keys that carry no value."""
         payload: Dict[str, Any] = asdict(self)
+        # Keep default manifests readable by older tools.
+        if self.item_id_field == DEFAULT_ITEM_ID_FIELD:
+            del payload["item_id_field"]
         return json.dumps({k: v for k, v in payload.items() if v is not None}, indent=2)
 
     @classmethod
@@ -174,6 +180,7 @@ class Bundle:
         item_to_sid_root: Root of the item-to-SID set.
         generation: Generation this run writes.
         from_generation: Generation this run appends onto, if any.
+        item_id_field: Item ID column in this generation's item-to-SID mappings.
     """
 
     def __init__(
@@ -182,6 +189,7 @@ class Bundle:
         item_to_sid_root: Optional[str],
         generation: Optional[str],
         from_generation: Optional[str],
+        item_id_field: str = DEFAULT_ITEM_ID_FIELD,
     ) -> None:
         if output_path is not None and is_odps_path(output_path):
             raise ValueError(
@@ -192,6 +200,7 @@ class Bundle:
         self._item_to_sid_root = item_to_sid_root
         self._generation = generation
         self._from_generation = from_generation
+        self._item_id_field = item_id_field
         self.artifact_row_counts: Dict[str, int] = {}
         self._created_generation_paths: List[str] = []
         self.uuid = uuid.uuid4().hex
@@ -222,6 +231,15 @@ class Bundle:
                         table = client.get_table(table_name)
                         partitions = table.iterate_partitions(spec=partition_spec)
                         exists = next(partitions, None) is not None
+                        if (
+                            not exists
+                            and self._item_id_field not in table.table_schema.names
+                        ):
+                            raise ValueError(
+                                f"ODPS table {table_name!r} has no item ID column "
+                                f"{self._item_id_field!r}. Use --item_to_sid_root "
+                                "to write a new table when changing --item_id_field."
+                            )
                 else:
                     exists = os.path.lexists(path)
 
@@ -307,11 +325,15 @@ class Bundle:
                 f"generation {self._from_generation!r} records no {artifact} in its "
                 "manifest, so it cannot be appended onto."
             )
-        location = artifact_location(
-            self._artifact_root(artifact), self._from_generation, artifact
+        # Changing the ID column on ODPS requires a different output table.
+        if is_odps_path(entry.location):
+            return entry.location
+        root = self._artifact_root(artifact)
+        location = (
+            entry.location
+            if is_odps_path(root)
+            else artifact_location(root, self._from_generation, artifact)
         )
-        if is_odps_path(location):
-            return location
         return os.path.join(location, f"part-*.{entry.save_type}")
 
     def validate_compatibility(self, codebook: List[int], capacity: int) -> None:
@@ -395,6 +417,7 @@ class Bundle:
             capacity=capacity,
             max_observed_items_per_sid=max_observed_items_per_sid,
             item_id_type=item_id_type,
+            item_id_field=self._item_id_field,
             artifacts=artifacts,
         )
         path = self._manifest_path(self._generation)

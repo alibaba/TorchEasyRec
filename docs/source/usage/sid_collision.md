@@ -2,7 +2,9 @@
 
 `resolve_sid_collisions` 处理 SID 预测结果：保留每个 SID 容量内的物品，将超出容量的物品重新分配到同一 SID 前缀下的末层码。前缀是除最后一层外的 SID，不会在后处理时改变。所有输入物品都会保留；`greedy` 和 `iterative` 无法分配的物品保留原 SID，`uniform` 会继续均匀分配，最终仍超过容量的物品计为未解决。
 
-输入包含 `item_id` 和 `codes`；默认的 `greedy` 策略及 `iterative` 策略还需要 `candidate_codes`。该字段由 SID 模型在预测阶段输出，需要在模型配置中启用 `candidate_output_config.enabled`，相关配置参见 [SID 模型文档](../models/sid_model.rst)。Parquet 的 `codes` 是整数列表，`candidate_codes` 是按候选顺序展开的 `topk × SID 层数` 个整数。CSV 使用逗号分隔的字符串表示这些列表。
+输入需要包含物品 ID 列（默认 `item_id`）和 `codes`。如果在[离线预测](predict.md)时用 `--reserved_columns itemid` 保留了 `itemid`，全量和增量处理时都传入 `--item_id_field itemid`，即可用 `itemid` 关联输出的物品映射表。
+
+默认的 `greedy` 策略及 `iterative` 策略还需要 `candidate_codes`。该字段由 SID 模型在预测阶段输出，需要在模型配置中启用 `candidate_output_config.enabled`，相关配置参见 [SID 模型文档](../models/sid_model.rst)。Parquet 的 `codes` 是整数列表，`candidate_codes` 是按候选顺序展开的 `topk × SID 层数` 个整数。CSV 使用逗号分隔的字符串表示这些列表。
 
 ## 全量处理模式
 
@@ -42,6 +44,10 @@ PYTHONPATH=. torchrun --standalone --nproc_per_node=4 \
 
 每一代的 `item_to_sid` 和 `sid_to_items` 都包含完整语料。新增物品处理还写出 `delta_item_to_sid` 和 `delta_sid_to_items`，后者包含本次获得新物品的完整 SID 分组，方便下游进行幂等更新。新增物品 ID 如果已存在于上一代，会报错。
 
+追加时，工具按上一代 `manifest.json` 中的 `item_id_field` 读取历史映射，未记录列名的旧版结果按 `item_id` 读取。本代 `item_to_sid` 和 `delta_item_to_sid` 统一使用本次指定的列名，已有物品的 SID 和 `index` 保持不变。
+
+ODPS 同一张表的各分区共享表结构。如果旧表使用 `item_id`，新一代需要改用 `itemid`，请保持 `--output_path` 不变，传入 `--item_id_field itemid`，并用 `--item_to_sid_root` 指定新表。工具会从上一代清单记录的旧表读取历史映射。
+
 ## 选择策略
 
 省略 `--strategy` 时默认使用 `greedy`。
@@ -66,11 +72,11 @@ PYTHONPATH=. torchrun --standalone --nproc_per_node=4 \
 
 `item_to_sid` 默认使用输入格式，可通过 `--item_to_sid_writer_type` 指定格式，或通过 `--item_to_sid_root` 指定独立存储位置；`delta_item_to_sid` 使用相同格式和存储根目录。 `sid_to_items` 和 `delta_sid_to_items` 始终使用 Parquet，保留原生列表。
 
-当物品结果使用 Parquet 输出时，`item_to_sid` 和 `delta_item_to_sid` 每行对应一个物品，字段如下。输出字段名固定，不随输入的 `--item_id_field` 和 `--code_field` 改变。
+`item_to_sid` 和 `delta_item_to_sid` 每行对应一个物品。物品 ID 列名由 `--item_id_field` 指定，不能与下表中的其他字段重名。`--code_field` 只指定输入列名。下表以 Parquet 输出为例。
 
 | 字段              | Parquet 类型           | 含义                                                                                       |
 | ----------------- | ---------------------- | ------------------------------------------------------------------------------------------ |
-| `item_id`         | 与输入物品 ID 类型一致 | 物品 ID                                                                                    |
+| `item_id`         | 与输入物品 ID 类型一致 | 物品 ID，表中展示默认列名                                                                  |
 | `origin_codebook` | `list<int64>`          | 后处理前的原始 SID，未做层间偏移                                                           |
 | `codebook`        | `list<int64>`          | 后处理后的最终 SID，未做层间偏移                                                           |
 | `offset_codebook` | `list<int64>`          | 最终 SID 加上各层码本大小的累计偏移                                                        |
