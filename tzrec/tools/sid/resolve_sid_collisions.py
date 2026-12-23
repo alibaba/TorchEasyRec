@@ -118,7 +118,6 @@ from tzrec.datasets.dataset import (
 from tzrec.utils.logging_util import ProgressLogger, logger
 from tzrec.utils.path_util import check_path_conflict, is_odps_path
 from tzrec.utils.sid.bundle import (
-    DEFAULT_ITEM_ID_FIELD,
     DELTA_ITEM_TO_SID_ARTIFACT,
     DELTA_SID_TO_ITEMS_ARTIFACT,
     ITEM_TO_SID_ARTIFACT,
@@ -305,7 +304,6 @@ class ResolveSidCollisionsConfig:
             item_to_sid_root=self.item_to_sid_root or self.output_path,
             generation=self.generation,
             from_generation=self.from_generation,
-            item_id_field=self.item_id_field,
         )
 
     @cached_property
@@ -462,12 +460,7 @@ class CollisionResolutionRunner:
                 "missing, because the readers cannot tell the two apart."
             )
 
-    def _make_reader(
-        self,
-        path: str,
-        columns: List[str],
-        column_types: Optional[Dict[str, pa.DataType]] = None,
-    ) -> BaseReader:
+    def _make_reader(self, path: str, columns: List[str]) -> BaseReader:
         """Open a repository reader projecting ``columns``.
 
         The readers silently drop a projected column the source lacks, so a
@@ -476,7 +469,6 @@ class CollisionResolutionRunner:
         Args:
             path: Path to read.
             columns: Columns to project.
-            column_types: Known CSV column types to use instead of inference.
 
         Returns:
             A reader over ``path``.
@@ -488,7 +480,6 @@ class CollisionResolutionRunner:
             input_path=path,
             batch_size=self._config.batch_size,
             selected_cols=columns,
-            column_types=column_types,
             reader_type=self._config.reader_type,
             quota_name=self._config.odps_data_quota_name,
         )
@@ -867,29 +858,23 @@ class CollisionResolutionRunner:
         The SID assignment is untouched; codes are re-encoded for this run's
         writer and ``offset_codebook`` is re-derived from ``codebook``.
         """
-        prior = self._bundle.from_manifest
-        if prior is None:
+        if not self._config.is_append:
             return 0
-        path = self._bundle.from_artifact_path(ITEM_TO_SID_ARTIFACT)
-        column_types = None
-        if path.endswith(".csv") and prior.item_id_type:
-            # CSV inference can turn a string ID like "001" into the integer 1.
-            column_types = {prior.item_id_field: pa.type_for_alias(prior.item_id_type)}
+        item_id_field = self._config.item_id_field
         reader = self._make_reader(
-            path,
-            [prior.item_id_field, "origin_codebook", "codebook", "index"],
-            column_types=column_types,
+            self._bundle.from_artifact_path(ITEM_TO_SID_ARTIFACT),
+            [item_id_field, "origin_codebook", "codebook", "index"],
         )
         writer_type = self._resolved_writer_type
         written = 0
         for batch in self._iter_batches(
             reader, "Copying published item_to_sid", "codebook"
         ):
-            item_id_column = batch[prior.item_id_field]
+            item_id_column = batch[item_id_field]
             self._check_prior_item_id_type(item_id_column)
             writer.write(
                 {
-                    self._config.item_id_field: item_id_column,
+                    item_id_field: item_id_column,
                     "origin_codebook": self._align_codes_column(
                         batch["origin_codebook"], writer_type
                     ),
@@ -1253,7 +1238,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--item_id_field",
-        default=DEFAULT_ITEM_ID_FIELD,
+        default="item_id",
         help="Item ID column in the input, item_to_sid and delta_item_to_sid.",
     )
     parser.add_argument("--code_field", default="codes")

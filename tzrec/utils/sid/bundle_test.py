@@ -125,24 +125,6 @@ class BundleTest(unittest.TestCase):
             os.path.join(self.test_dir, "v1", "sid_to_items", "part-*.parquet"),
         )
 
-    def test_append_reads_the_previous_odps_table_after_renaming_the_id(self) -> None:
-        old = bundle.Bundle(self.test_dir, "odps://prj/tables/old", "v1", None)
-        old.artifact_row_counts[bundle.ITEM_TO_SID_ARTIFACT] = 1
-        old.write_manifest([8, 8], 5, 1, "int64", "OdpsWriter")
-        current = self._bundle(
-            output_path=self.test_dir,
-            item_to_sid_root="odps://prj/tables/new",
-            item_id_field="itemid",
-        )
-        self.assertEqual(
-            current.from_artifact_path(bundle.ITEM_TO_SID_ARTIFACT),
-            old.artifact_path(bundle.ITEM_TO_SID_ARTIFACT),
-        )
-        self.assertEqual(
-            current.artifact_path(bundle.ITEM_TO_SID_ARTIFACT),
-            "odps://prj/tables/new/generation=v2/artifact=item_to_sid",
-        )
-
     def test_an_odps_output_path_is_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "always files"):
             self._bundle(output_path="odps://prj/tables/g", from_generation=None)
@@ -231,7 +213,6 @@ class BundleTest(unittest.TestCase):
             mock.patch.object(bundle, "ODPS") as odps,
         ):
             table = odps.return_value.get_table.return_value
-            table.table_schema.names = ["item_id"]
             table.iterate_partitions.side_effect = [
                 iter([]),
                 iter([mock.Mock(partition_spec=partition_spec)]),
@@ -262,9 +243,6 @@ class BundleManifestTest(unittest.TestCase):
     def test_absent_optional_fields_are_omitted_not_null(self) -> None:
         payload = json.loads(_manifest().to_json())
         self.assertNotIn("since_bundle_uuid", payload)
-        self.assertNotIn("item_id_field", payload)
-        manifest = bundle.BundleManifest.from_json(json.dumps(payload))
-        self.assertEqual(manifest.item_id_field, "item_id")
         self.assertIn("location", payload["artifacts"][bundle.SID_TO_ITEMS_ARTIFACT])
 
     def test_rejects_a_manifest_missing_required_keys(self) -> None:

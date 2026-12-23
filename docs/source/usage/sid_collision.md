@@ -44,9 +44,7 @@ PYTHONPATH=. torchrun --standalone --nproc_per_node=4 \
 
 每一代的 `item_to_sid` 和 `sid_to_items` 都包含完整语料。新增物品处理还写出 `delta_item_to_sid` 和 `delta_sid_to_items`，后者包含本次获得新物品的完整 SID 分组，方便下游进行幂等更新。新增物品 ID 如果已存在于上一代，会报错。
 
-追加时，工具按上一代 `manifest.json` 中的 `item_id_field` 读取历史映射，未记录列名的旧版结果按 `item_id` 读取。本代 `item_to_sid` 和 `delta_item_to_sid` 统一使用本次指定的列名，已有物品的 SID 和 `index` 保持不变。
-
-ODPS 同一张表的各分区共享表结构。如果旧表使用 `item_id`，新一代需要改用 `itemid`，请保持 `--output_path` 不变，传入 `--item_id_field itemid`，并用 `--item_to_sid_root` 指定新表。工具会从上一代清单记录的旧表读取历史映射。
+追加时，`--item_id_field` 必须与上一代 `item_to_sid` 的物品 ID 列名一致。合并表 `item_to_sid` 和增量表 `delta_item_to_sid` 都使用该列名。
 
 ## 选择策略
 
