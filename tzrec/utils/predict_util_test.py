@@ -727,11 +727,16 @@ def _lookup_batch(bags, weights, kjts=None):
 class DistributedEmbeddingLookupTest(unittest.TestCase):
     def test_ec_lookup_returns_weights_without_raw_ids(self):
         table = _Table("model.ec.shared", 20, 8, False, dynamic=False)
+        other = _Table("model.ec.other", 20, 8, False, dynamic=False)
         meta = {"embedding_name": table.name, "pooling": "NONE", "use_weight": False}
         features = {
-            "tags@shared__ec": dict(meta, dense_weight_pooling="MEAN"),
-            "query__ec": dict(meta, dense_weight_pooling="SUM"),
-            "ids__ec": meta,
+            "tags@shared__ec": dict(meta, pooling="MEAN", use_weight=True),
+            "tags@other__ec": dict(
+                embedding_name=other.name, pooling="MEAN", use_weight=True
+            ),
+            "scores__ec": dict(meta, pooling="SUM", use_weight=True),
+            "query__ec": meta,
+            "ids__ec": {"embedding_name": table.name, "pooling": "NONE"},
         }
         dense = {
             "sequence__ec": [
@@ -740,33 +745,70 @@ class DistributedEmbeddingLookupTest(unittest.TestCase):
                 for key in (feat, feat.removesuffix("__ec") + "__lengths")
             ]
         }
-        _write_export(self.export_dir, [table], features, dense)
+        _write_export(self.export_dir, [table, other], features, dense)
         device = torch.device("cuda:0")
         lookup = DistributedEmbeddingLookup(self.export_dir, [device])
         for empty in (False, True):
             rows = ([], []) if empty else ([1, 2], [3])
             weights = ([], []) if empty else ([0.25, 0.75], [1.0])
+            raw = ([], []) if empty else ([1.0, 3.0], [2.0])
             batch = _lookup_batch(
-                {"tags": rows, "query": rows, "ids": rows},
-                {"tags": weights, "query": weights},
-                [["ids"], ["tags", "query"]],
+                {"tags": rows, "scores": rows, "query": rows, "ids": rows},
+                {"tags": weights, "scores": raw, "query": raw},
+                [["ids"], ["tags", "scores", "query"]],
             )
             out = lookup(batch, device)
-            for key in ("tags@shared", "query", "ids"):
+            for key in ("tags@shared", "tags@other", "scores", "query", "ids"):
                 self.assertEqual(
                     out[key + "__lengths"].tolist(), [len(r) for r in rows]
                 )
                 self.assertEqual(out[key].size(0), sum(map(len, rows)))
                 if not empty:
+                    expected_table = other if key == "tags@other" else table
                     np.testing.assert_allclose(
                         out[key].cpu().numpy(),
-                        np.stack([table.lookup(i) for i in (1, 2, 3)]),
+                        np.stack([expected_table.lookup(i) for i in (1, 2, 3)]),
                         atol=1e-5,
                     )
-            for name in ("tags", "query"):
-                self.assertEqual(out[name + ".weights"].tolist(), sum(weights, []))
+            self.assertEqual(out["tags.weights"].tolist(), sum(weights, []))
+            self.assertNotIn("tags@shared.weights", out)
+            self.assertNotIn("tags@other.weights", out)
+            self.assertEqual(out["scores.weights"].tolist(), sum(raw, []))
+            self.assertNotIn("query.weights", out)
             self.assertNotIn("ids.weights", out)
             self.assertFalse(any(k.endswith(".values") for k in out))
+
+        missing = {k: [[1], []] for k in ("tags", "scores", "query", "ids")}
+        with self.assertRaisesRegex(ValueError, "missing weights.*scores.*tags"):
+            lookup(_lookup_batch(missing, {}), device)
+
+    def test_rejects_invalid_weighted_ec_metadata(self):
+        table = _Table("model.ec.shared", 20, 8, False, dynamic=False)
+        meta = {"embedding_name": table.name, "pooling": "SUM", "use_weight": True}
+        features = {
+            "tags@first__ec": meta,
+            "tags@second__ec": dict(meta, pooling="MEAN"),
+        }
+        _write_export(
+            self.export_dir, [table], features, {"sequence__ec": list(features)}
+        )
+        with self.assertRaisesRegex(ValueError, "inconsistent shared EC pooling"):
+            DistributedEmbeddingLookup(self.export_dir, [torch.device("cuda:0")])
+        path = os.path.join(self.export_dir, "sparse/sparse_features.json")
+        for pooling in ("NONE", None):
+            with self.subTest(pooling=pooling):
+                if pooling is None:
+                    del features["tags@first__ec"]["pooling"]
+                else:
+                    features["tags@first__ec"]["pooling"] = pooling
+                with open(path, "w") as f:
+                    json.dump(features, f)
+                with self.assertRaisesRegex(
+                    ValueError, "weighted EC requires SUM or MEAN: tags@first__ec"
+                ):
+                    DistributedEmbeddingLookup(
+                        self.export_dir, [torch.device("cuda:0")]
+                    )
 
     def setUp(self) -> None:
         self.export_dir = make_test_dir()

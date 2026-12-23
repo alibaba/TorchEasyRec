@@ -1016,7 +1016,7 @@ class ExportUtilTest(unittest.TestCase):
             self.assertNotIn("direct_input_features", metadata)
         self.assertEqual(create_fg.call_count, 0 if supplied_fg else 1)
 
-    def test_export_metadata_weighted_sequence_features(self):
+    def test_weighted_sequence_needs_no_acc_metadata(self):
         save_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, save_dir, ignore_errors=True)
         config = _create_hard_search_export_config(hard_search=False)
@@ -1037,12 +1037,7 @@ class ExportUtilTest(unittest.TestCase):
             export_util._write_export_metadata(config, features, save_dir, None, None)
             with open(os.path.join(save_dir, "model_acc.json")) as src:
                 metadata = json.load(src)
-            if enabled:
-                self.assertEqual(
-                    metadata["weighted_sequence_features"], ["click_seq__tags"]
-                )
-            else:
-                self.assertNotIn("weighted_sequence_features", metadata)
+            self.assertNotIn("weighted_sequence_features", metadata)
 
     @parameterized.expand(
         [(None,), ("item",), ("app",)],
@@ -1774,6 +1769,31 @@ class ExportUtilTest(unittest.TestCase):
                     "use_weight": False,
                 },
             },
+        )
+
+        config = feature_pb2.FeatureConfig()
+        config.sequence_id_feature.CopyFrom(
+            feature_pb2.IdFeature(
+                feature_name="seq_feat",
+                expression="user:tags",
+                embedding_dim=4,
+                num_buckets=8,
+                value_dim=0,
+                weighted=True,
+                use_weight=True,
+                pooling="sum",
+            )
+        )
+        _, _, _, weighted_meta = _get_sparse_embedding_tensor(
+            model,
+            test_dir,
+            embedding_infos,
+            embedding_bag_info,
+            create_features([config]),
+        )
+        self.assertEqual(
+            weighted_meta,
+            {k: dict(v, pooling="SUM", use_weight=True) for k, v in feat_meta.items()},
         )
 
     def test_sparse_dynamic_embedding_export_concats_training_shards(self) -> None:
