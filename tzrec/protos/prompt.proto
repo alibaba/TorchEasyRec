@@ -44,10 +44,6 @@ message PromptConfig {
     // response_type == SID_CODES. Checked at compile time against max_length
     // and again at collation time against each row.
     optional uint32 response_max_length = 9 [default = 0];
-
-    // Set to false for newest-first histories. Reverse items within each
-    // sample, preserving the order of codes or tokens within an item.
-    optional bool sequence_timestamp_is_ascending = 10 [default = true];
 }
 
 message PromptSlot {
@@ -63,6 +59,9 @@ message PromptSlot {
     // Weight-sharing key across slots. Derived groups dedupe automatically;
     // modules share only on request.
     optional string projection_name = 4;
+    // Reverse the items of this input sequence within each sample. Tokens
+    // within an item keep their order. Slots of one sequence must agree.
+    optional bool reverse_items = 5 [default = false];
 }
 
 // An optional body plus a final bare Linear to the LM hidden size. The final

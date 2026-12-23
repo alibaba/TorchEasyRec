@@ -145,7 +145,6 @@ class CompilePromptTest(unittest.TestCase):
         cfg = self._config(
             prompt="{{title}} History : {{sid}} {{prof}} {{sid}} {{age}}"
         )
-        self.assertTrue(cfg.sequence_timestamp_is_ascending)
         cfg.sid_space.codebook.extend([4, 4, 4])
         features = [
             _feature(text) for text in (_tokenize(self.tok_path), _SID, _PROF, _AGE)
@@ -164,7 +163,8 @@ class CompilePromptTest(unittest.TestCase):
         }
         ascending = self._compile(cfg, features)
         expected = PromptAssembler(ascending.prompt_plan, ascending.sid_space)(data)
-        cfg.sequence_timestamp_is_ascending = False
+        for name in ("sid", "prof"):
+            cfg.slots.add(name=name, feature_names=[name], reverse_items=True)
         descending = self._compile(cfg, features)
         assemble = PromptAssembler(descending.prompt_plan, descending.sid_space)
         data["sid.values"] = torch.tensor([3, 4, 9, 0, 5, 10, 1, 6, 11])
@@ -175,9 +175,9 @@ class CompilePromptTest(unittest.TestCase):
         torch.testing.assert_close(torch.jit.script(assemble)(data), expected)
 
     def test_reverse_sid_and_item_id_together(self) -> None:
-        cfg = self._config(
-            prompt="{{sid}}{{item_id}}", sequence_timestamp_is_ascending=False
-        )
+        cfg = self._config(prompt="{{sid}}{{item_id}}")
+        for name in ("sid", "item_id"):
+            cfg.slots.add(name=name, feature_names=[name], reverse_items=True)
         cfg.sid_space.codebook.extend([4, 4, 4])
         item_id = _feature(
             'sequence_id_feature { feature_name: "item_id" expression: "user:item_id" '
@@ -208,7 +208,8 @@ class CompilePromptTest(unittest.TestCase):
         )
 
     def test_reverse_single_value_history_without_key_lengths(self) -> None:
-        cfg = self._config(prompt="{{hist}}", sequence_timestamp_is_ascending=False)
+        cfg = self._config(prompt="{{hist}}")
+        cfg.slots.add(name="hist", feature_names=["hist"], reverse_items=True)
         cfg.sid_space.codebook.extend([4, 4, 4])
         features = [_feature(_HIST)]
         compiled = self._compile(cfg, features)
@@ -224,6 +225,55 @@ class CompilePromptTest(unittest.TestCase):
         values = out[INPUT_IDS] - compiled.sid_space.base_vocab_size
         self.assertEqual(values.tolist(), [1, 2, 3, 4, 5, 6, 7, 8, 9])
         torch.testing.assert_close(torch.jit.script(assemble)(data), out)
+
+    def test_only_the_selected_history_is_reversed(self) -> None:
+        cfg = self._config(prompt="{{recent}}{{hist}}")
+        cfg.slots.add(name="recent", feature_names=["sid"], reverse_items=True)
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        features = [_feature(_SID), _feature(_HIST)]
+        compiled = self._compile(cfg, features)
+        assemble = PromptAssembler(
+            compiled.prompt_plan, compiled.sid_space, include_response=False
+        )
+        data = DataParser(features=features).parse(
+            {"sid": pa.array([[[1, 5, 9], [0, 4, 8]]]), "hist": pa.array([[2, 3]])}
+        )
+        values = assemble(data)[INPUT_IDS] - compiled.sid_space.base_vocab_size
+        self.assertEqual(values.tolist(), [0, 4, 8, 1, 5, 9, 2, 3])
+
+    @parameterized.expand([["age"], ["answer"]], name_func=parameterized_name_func)
+    def test_reverse_items_requires_a_body_sequence(self, name) -> None:
+        cfg = self._config(prompt="{{age}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.slots.add(name=name, feature_names=[name], reverse_items=True)
+        with self.assertRaisesRegex(ValueError, "reverse_items requires a sequence"):
+            self._compile(cfg, [_feature(_AGE)])
+
+    def test_slots_of_one_sequence_require_matching_reverse_items(self) -> None:
+        fc = feature_pb2.FeatureConfig()
+        text_format.Merge(_GROUPED_SID, fc)
+        text_format.Merge(
+            'id_feature { feature_name: "item_id" expression: "item:id" '
+            "num_buckets: 128 embedding_dim: 8 }",
+            fc.sequence_feature.features.add(),
+        )
+        features = create_features([fc], fg_mode=FgMode.FG_NONE)
+        cfg = self._config(prompt="{{clk__sid}}{{items}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.slots.add(name="items", feature_names=["clk__item_id"], reverse_items=True)
+        with self.assertRaisesRegex(
+            ValueError, r"share sequence \[clk\].*reverse_items"
+        ):
+            self._compile(cfg, features)
+        cfg.slots.add(name="clk__sid", feature_names=["clk__sid"], reverse_items=True)
+        compiled = self._compile(cfg, features)
+        self.assertTrue(
+            all(
+                seg.reverse_items
+                for seg in compiled.prompt_plan.segments
+                if isinstance(seg, SlotSeg)
+            )
+        )
 
     def test_tokenize_without_embedding_is_inline_with_no_shift(self) -> None:
         cfg = self._config(prompt="Title : {{title}} History : {{hist}}")
