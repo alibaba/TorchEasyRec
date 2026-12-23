@@ -483,9 +483,8 @@ def compile_prompt(
     for name, slot in resolved_slots_by_name.items():
         group_type = group_types_by_slot_name[name]
         fill_mode = fill_modes_by_slot_name[name]
-        if fill_mode is FillMode.INLINE and name not in response_slot_names:
-            _check_inline_member(members[name][0], cfg, sid_space)
         if name in response_slot_names:
+            reverse_items = False
             if response_type is ResponseType.TOKEN_IDS:
                 width = Width(WidthKind.BOUNDED, int(cfg.response_max_length))
                 id_shift = 0
@@ -493,8 +492,18 @@ def compile_prompt(
                 width = Width(WidthKind.STATIC, sid_space.num_levels)
                 id_shift = sid_space.base_vocab_size
         else:
+            if fill_mode is FillMode.INLINE:
+                _check_inline_member(members[name][0], cfg, sid_space)
             width = _slot_width(members[name], group_type, fill_mode)
             id_shift = _id_shift(members[name], fill_mode, sid_space.base_vocab_size)
+            reverse_items = (
+                not cfg.sequence_timestamp_is_ascending
+                and group_type == FeatureGroupType.JAGGED_SEQUENCE
+                and not any(
+                    getattr(member.config, "tokens_as_sequence", False)
+                    for member in members[name]
+                )
+            )
         segs[name] = SlotSeg(
             slot_id=slot_ids[name],
             name=name,
@@ -506,15 +515,7 @@ def compile_prompt(
             fill=fill_mode,
             width=width,
             id_shift=id_shift,
-            reverse_items=(
-                not cfg.sequence_timestamp_is_ascending
-                and name not in response_slot_names
-                and group_type == FeatureGroupType.JAGGED_SEQUENCE
-                and not any(
-                    getattr(member.config, "tokens_as_sequence", False)
-                    for member in members[name]
-                )
-            ),
+            reverse_items=reverse_items,
         )
 
     body = _build_template_segments(body_runs, body_names, segs, tok)

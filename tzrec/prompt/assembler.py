@@ -218,9 +218,6 @@ class PromptAssembler(nn.Module):
         self.num_body = len(segments)
         if include_response:
             segments = segments + tuple(prompt_plan.response_segments)
-        self.reverse_items = [
-            isinstance(seg, SlotSeg) and seg.reverse_items for seg in segments
-        ]
 
         # compile reserves a sentinel whenever a slot is PROJECTED, so -1 is
         # never written
@@ -232,6 +229,7 @@ class PromptAssembler(nn.Module):
         self.static_tokens = []
         self.hole_slots = []
         self.is_sequences = []
+        self.reverse_items = []
         self.member_names = []
         self.id_shifts = []
         # the first slot member sizes the batch; an all-static plan reads the
@@ -259,6 +257,7 @@ class PromptAssembler(nn.Module):
                     is_sequence,
                     [seg.feature_names[0]],
                     int(seg.id_shift),
+                    reverse_items=seg.reverse_items,
                 )
             else:
                 self._append(
@@ -268,6 +267,7 @@ class PromptAssembler(nn.Module):
                     is_sequence,
                     list(seg.feature_names),
                     0,
+                    reverse_items=seg.reverse_items,
                 )
                 occurrences += 1
 
@@ -282,12 +282,14 @@ class PromptAssembler(nn.Module):
         is_sequence: bool,
         members: List[str],
         id_shift: int,
+        reverse_items: bool = False,
     ) -> None:
         """Record one unrolled segment's constants."""
         self.kinds.append(kind)
         self.static_tokens.append(tokens)
         self.hole_slots.append(hole_slot)
         self.is_sequences.append(is_sequence)
+        self.reverse_items.append(reverse_items)
         self.member_names.append(members)
         self.id_shifts.append(id_shift)
 
