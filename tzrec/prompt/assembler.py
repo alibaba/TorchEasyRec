@@ -157,7 +157,7 @@ def _destinations(
     """Map items to packed positions, keeping the tokens of each item in order.
 
     ``item_widths`` gives the token count of each item across all rows.
-    Projected items occupy a single position each and need no widths.
+    Without widths, each item occupies one position.
     """
     if reverse:
         base = seg_start + torch.cumsum(seg_len, dim=0)
@@ -218,7 +218,6 @@ class PromptAssembler(nn.Module):
         self.num_body = len(segments)
         if include_response:
             segments = segments + tuple(prompt_plan.response_segments)
-        self.num_levels = sid_space.num_levels
         self.reverse_items = [
             isinstance(seg, SlotSeg) and seg.reverse_items for seg in segments
         ]
@@ -412,20 +411,15 @@ class PromptAssembler(nn.Module):
         response_lengths = torch.zeros(batch_size, dtype=torch.int64, device=device)
         dests: List[torch.Tensor] = []
         for i in range(self.num_segments):
-            size = seg_values[i].numel()
             widths: Optional[torch.Tensor] = None
             if self.reverse_items[i] and self.kinds[i] == self.KIND_INLINE:
                 key = self.member_names[i][0] + ".key_lengths"
                 if key in batch:
                     widths = batch[key].reshape(-1)
-                else:
-                    widths = seg_lens[i].new_full(
-                        (size // self.num_levels,), self.num_levels
-                    )
             dest = _destinations(
                 row_start + seg_offsets[i],
                 seg_lens[i],
-                output_size=size,
+                output_size=seg_values[i].numel(),
                 reverse=self.reverse_items[i],
                 item_widths=widths,
             )

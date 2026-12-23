@@ -285,14 +285,15 @@ class PromptAssemblerTest(unittest.TestCase):
         for key in (INPUT_IDS, CU_SEQLENS, HOLE_POSITIONS, MAX_SEQLEN):
             self.assertTrue(torch.equal(flat[key], items[key]), key)
 
-    def test_reverse_flat_sids_and_variable_width_item_text(self) -> None:
+    def test_reverse_sids_and_variable_width_item_text(self) -> None:
         sid = _slot("sid", FillMode.INLINE, reverse_items=True)
         text = _slot("text", FillMode.INLINE, id_shift=0, reverse_items=True)
         asm = _asm((sid, text))
         out = asm(
             {
                 "sid.values": torch.tensor([3, 4, 9, 0, 5, 10, 1, 6, 11]),
-                "sid.lengths": torch.tensor([6, 3]),
+                "sid.lengths": torch.tensor([2, 1]),
+                "sid.key_lengths": torch.tensor([3, 3, 3]),
                 "text.values": torch.tensor([7, 8, 9, 5, 6]),
                 "text.lengths": torch.tensor([2, 1]),
                 "text.key_lengths": torch.tensor([2, 1, 2]),

@@ -207,6 +207,24 @@ class CompilePromptTest(unittest.TestCase):
             [0, 4, 8, 1, 5, 9, 2, 6, 10, 100, 101, 102, 0, 4, 8, 3, 7, 11, 100, 103],
         )
 
+    def test_reverse_single_value_history_without_key_lengths(self) -> None:
+        cfg = self._config(prompt="{{hist}}", sequence_timestamp_is_ascending=False)
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        features = [_feature(_HIST)]
+        compiled = self._compile(cfg, features)
+        assemble = PromptAssembler(
+            compiled.prompt_plan, compiled.sid_space, include_response=False
+        )
+        data = DataParser(features=features).parse(
+            {"hist": pa.array([[6, 5, 4, 3, 2, 1], [], [8, 7], [9]])}
+        )
+        self.assertNotIn("hist.key_lengths", data)
+        out = assemble(data)
+        self.assertEqual(out[CU_SEQLENS].tolist(), [0, 6, 6, 8, 9])
+        values = out[INPUT_IDS] - compiled.sid_space.base_vocab_size
+        self.assertEqual(values.tolist(), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        torch.testing.assert_close(torch.jit.script(assemble)(data), out)
+
     def test_tokenize_without_embedding_is_inline_with_no_shift(self) -> None:
         cfg = self._config(prompt="Title : {{title}} History : {{hist}}")
         cfg.sid_space.codebook.extend([4, 4, 4])
