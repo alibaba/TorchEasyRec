@@ -44,6 +44,10 @@ message PromptConfig {
     // response_type == SID_CODES. Checked at compile time against max_length
     // and again at collation time against each row.
     optional uint32 response_max_length = 9 [default = 0];
+
+    // Set to false for newest-first histories. Reverse items within each
+    // sample, preserving the order of codes or tokens within an item.
+    optional bool sequence_timestamp_is_ascending = 10 [default = true];
 }
 
 message PromptSlot {

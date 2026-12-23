@@ -132,6 +132,14 @@ model_config {
 
 `sid_space.codebook` 应与生成样本 SID 时使用的各层码本大小一致；使用冲突后处理结果时，应与工具的 `--codebook` 一致。
 
+#### 历史行为顺序
+
+`prompt_config.sequence_timestamp_is_ascending` 默认为 `true`，适用于从旧到新排列的历史。若输入从新到旧排列，在 `prompt_config` 中设置 `sequence_timestamp_is_ascending: false`。训练、评估和预测会逐样本反转已保留的历史物品及对应属性。
+
+例如，输入的 `hist__sid` 为 `[[3, 8196, 16393], [0, 8197, 16394]]`，反转后为 `[[0, 8197, 16394], [3, 8196, 16393]]`。`history_tags` 同步反转。单个物品内的编码和词序、独立文本（`tokens_as_sequence: true`）及 `response` 保持原顺序。
+
+此配置作用于所有行为序列，请保证各序列的输入方向一致。调整配置后，线上使用的模型需重新导出。
+
 #### 模板与槽位
 
 直接引用单个特征时，可在模板中使用其特征名，例如 `{{hist__sid}}`。组合多个特征或配置投影时，在 `slots` 中声明，例如上面的 `{{recent_meta}}`。`slots.name` 须与模板中的占位符一致，声明的槽位必须在模板中使用。

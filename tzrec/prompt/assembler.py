@@ -148,14 +148,20 @@ def validate_response_tokens(
 
 
 def _destinations(
-    seg_start: torch.Tensor, seg_len: torch.Tensor, output_size: Optional[int] = None
+    seg_start: torch.Tensor,
+    seg_len: torch.Tensor,
+    output_size: Optional[int] = None,
+    reverse: bool = False,
 ) -> torch.Tensor:
     """Absolute index of every value of one segment in the packed stream."""
-    row_starts = _exclusive_cumsum(seg_len)
-    repeated_base = torch.repeat_interleave(
-        seg_start - row_starts, seg_len, output_size=output_size
-    )
-    return repeated_base + (torch.cumsum(torch.ones_like(repeated_base), dim=0) - 1)
+    # In a source row [start, end), position i maps to i - start or end - 1 - i.
+    if reverse:
+        base = seg_start + torch.cumsum(seg_len, dim=0) - 1
+    else:
+        base = seg_start - _exclusive_cumsum(seg_len)
+    base = torch.repeat_interleave(base, seg_len, output_size=output_size)
+    positions = torch.cumsum(torch.ones_like(base), dim=0) - 1
+    return base - positions if reverse else base + positions
 
 
 class PromptAssembler(nn.Module):
@@ -182,6 +188,7 @@ class PromptAssembler(nn.Module):
     static_tokens: List[List[int]]
     hole_slots: List[int]
     is_sequences: List[bool]
+    reverse_items: List[bool]
     member_names: List[List[str]]
     id_shifts: List[int]
 
@@ -196,6 +203,10 @@ class PromptAssembler(nn.Module):
         self.num_body = len(segments)
         if include_response:
             segments = segments + tuple(prompt_plan.response_segments)
+        self.num_levels = sid_space.num_levels
+        self.reverse_items = [
+            isinstance(seg, SlotSeg) and seg.reverse_items for seg in segments
+        ]
 
         # compile reserves a sentinel whenever a slot is PROJECTED, so -1 is
         # never written
@@ -386,11 +397,24 @@ class PromptAssembler(nn.Module):
         response_lengths = torch.zeros(batch_size, dtype=torch.int64, device=device)
         dests: List[torch.Tensor] = []
         for i in range(self.num_segments):
+            # Projected embeddings and cache keys share the same destination.
             dest = _destinations(
                 row_start + seg_offsets[i],
                 seg_lens[i],
                 output_size=seg_values[i].numel(),
+                reverse=self.reverse_items[i],
             )
+            if self.reverse_items[i] and self.kinds[i] == self.KIND_INLINE:
+                # Restore the order of codes or tokens within each item.
+                key = self.member_names[i][0] + ".key_lengths"
+                if key in batch:
+                    widths = batch[key].reshape(-1)
+                    order = _destinations(
+                        _exclusive_cumsum(widths), widths, dest.numel(), reverse=True
+                    )
+                    dest = dest.index_select(0, order)
+                else:
+                    dest = dest.reshape(-1, self.num_levels).flip([1]).reshape(-1)
             dests.append(dest)
             slot = self.hole_slots[i]
             if slot >= 0:

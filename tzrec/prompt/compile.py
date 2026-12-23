@@ -506,6 +506,15 @@ def compile_prompt(
             fill=fill_mode,
             width=width,
             id_shift=id_shift,
+            reverse_items=(
+                not cfg.sequence_timestamp_is_ascending
+                and name not in response_slot_names
+                and group_type == FeatureGroupType.JAGGED_SEQUENCE
+                and not any(
+                    getattr(member.config, "tokens_as_sequence", False)
+                    for member in members[name]
+                )
+            ),
         )
 
     body = _build_template_segments(body_runs, body_names, segs, tok)

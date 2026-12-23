@@ -22,6 +22,7 @@ from tokenizers import Tokenizer
 
 from tzrec.datasets.data_parser import DataParser
 from tzrec.features.feature import FgMode, create_features
+from tzrec.prompt.assembler import HOLE_POSITIONS, PromptAssembler
 from tzrec.prompt.compile import compile_prompt, save_tokenizer_dir
 from tzrec.prompt.types import (
     FillMode,
@@ -134,6 +135,39 @@ class CompilePromptTest(unittest.TestCase):
         self.assertIsNotNone(compiled.sid_space.sentinel_token_id)
         self.assertEqual(by_name["hist"].id_shift, compiled.sid_space.base_vocab_size)
         self.assertEqual(by_name["prof"].id_shift, 0)
+
+    def test_newest_first_histories_match_chronological_prompts(self) -> None:
+        cfg = self._config(
+            prompt="{{title}} History : {{sid}} {{prof}} {{sid}} {{age}}"
+        )
+        self.assertTrue(cfg.sequence_timestamp_is_ascending)
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        features = [
+            _feature(text) for text in (_tokenize(self.tok_path), _SID, _PROF, _AGE)
+        ]
+        lengths = torch.tensor([2, 0, 1], dtype=torch.int32)
+        data = {
+            "title.values": torch.tensor([3, 2, 1, 0]),
+            "title.lengths": torch.tensor([2, 1, 1]),
+            "sid.values": torch.tensor([0, 5, 10, 3, 4, 9, 1, 6, 11]),
+            "sid.lengths": lengths,
+            "sid.key_lengths": torch.tensor([3, 3, 3], dtype=torch.int32),
+            "prof.lengths": lengths,
+            "age.values": torch.tensor([1, 2, 3]),
+            "answer.values": torch.tensor([1, 5, 9, 2, 6, 10, 3, 7, 11, 0, 4, 8]),
+            "answer.lengths": torch.tensor([6, 3, 3]),
+        }
+        ascending = self._compile(cfg, features)
+        expected = PromptAssembler(ascending.prompt_plan, ascending.sid_space)(data)
+        cfg.sequence_timestamp_is_ascending = False
+        descending = self._compile(cfg, features)
+        assemble = PromptAssembler(descending.prompt_plan, descending.sid_space)
+        data["sid.values"] = torch.tensor([3, 4, 9, 0, 5, 10, 1, 6, 11])
+        # Projections and cache keys stay paired in input order, so only the
+        # first two holes of the history slot exchange destinations.
+        expected[HOLE_POSITIONS] = expected[HOLE_POSITIONS][[1, 0, 2, 3, 4, 5]]
+        torch.testing.assert_close(assemble(data), expected)
+        torch.testing.assert_close(torch.jit.script(assemble)(data), expected)
 
     def test_tokenize_without_embedding_is_inline_with_no_shift(self) -> None:
         cfg = self._config(prompt="Title : {{title}} History : {{hist}}")
