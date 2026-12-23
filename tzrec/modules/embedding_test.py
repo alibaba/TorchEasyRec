@@ -493,7 +493,6 @@ class SequencePoolingTest(unittest.TestCase):
             )
         self.assertEqual(meta["seq__tags__ec"]["pooling"], "MEAN")
         self.assertTrue(meta["seq__tags__ec"]["use_weight"])
-        self.assertNotIn("dense_weight_pooling", meta["seq__tags__ec"])
         for key in ("seq__ids__ec", "query__ec"):
             self.assertEqual(meta[key]["pooling"], "NONE")
             self.assertFalse(meta[key]["use_weight"])

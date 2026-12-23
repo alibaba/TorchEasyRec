@@ -621,7 +621,7 @@ class DistributedEmbeddingLookup:
             meta = self._feat_meta[feat]
             name = _input_name(feat)
             weighted = meta.get("use_weight", False)
-            mode = meta["pooling"] if weighted else "NONE"
+            mode = meta.get("pooling", "NONE") if weighted else "NONE"
             if weighted and mode not in ("SUM", "MEAN"):
                 raise ValueError(f"weighted EC requires SUM or MEAN: {feat}")
             if ec_weight_modes.setdefault(name, mode) != mode:
@@ -958,6 +958,7 @@ class DistributedEmbeddingLookup:
                     for f in feats
                 ]
             )
+            # The dense graph pools weighted EC rows, so NVE needs no EC weights.
             use_weight = [
                 pooling != "NONE" and self._feat_meta[f].get("use_weight", False)
                 for f in feats
@@ -1008,7 +1009,8 @@ class DistributedEmbeddingLookup:
         Returns:
             The dense graph's embedding inputs on ``device``: one concatenated
             embedding tensor per ``dense_meta`` group and ``<feat>`` /
-            ``<feat>__lengths`` of every sequence feature.
+            ``<feat>__lengths`` of every sequence feature. Weighted sequences
+            also return ``<feat>.weights`` shared by all aliases of the feature.
         """
         plan = self._plan(batch)
         tensors = plan.tensors[device]
@@ -1039,7 +1041,8 @@ class DistributedEmbeddingLookup:
             elif self._dense_weight_names and not self._dense_weight_names.isdisjoint(
                 keys
             ):
-                raise ValueError("missing weights for weighted EC input")
+                missing = sorted(self._dense_weight_names.intersection(keys))
+                raise ValueError(f"missing weights for weighted EC inputs: {missing}")
             permuted.append(
                 torch.ops.fbgemm.permute_2D_sparse_data(
                     permute,
