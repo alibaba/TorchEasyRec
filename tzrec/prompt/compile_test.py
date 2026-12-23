@@ -22,7 +22,12 @@ from tokenizers import Tokenizer
 
 from tzrec.datasets.data_parser import DataParser
 from tzrec.features.feature import FgMode, create_features
-from tzrec.prompt.assembler import HOLE_POSITIONS, PromptAssembler
+from tzrec.prompt.assembler import (
+    CU_SEQLENS,
+    HOLE_POSITIONS,
+    INPUT_IDS,
+    PromptAssembler,
+)
 from tzrec.prompt.compile import compile_prompt, save_tokenizer_dir
 from tzrec.prompt.types import (
     FillMode,
@@ -168,6 +173,39 @@ class CompilePromptTest(unittest.TestCase):
         expected[HOLE_POSITIONS] = expected[HOLE_POSITIONS][[1, 0, 2, 3, 4, 5]]
         torch.testing.assert_close(assemble(data), expected)
         torch.testing.assert_close(torch.jit.script(assemble)(data), expected)
+
+    def test_reverse_sid_and_item_id_together(self) -> None:
+        cfg = self._config(
+            prompt="{{sid}}{{item_id}}", sequence_timestamp_is_ascending=False
+        )
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        item_id = _feature(
+            'sequence_id_feature { feature_name: "item_id" expression: "user:item_id" '
+            "num_buckets: 128 embedding_dim: 8 sequence_length: 4 }"
+        )
+        features = [_feature(_SID), item_id]
+        compiled = self._compile(cfg, features)
+        assemble = PromptAssembler(
+            compiled.prompt_plan, compiled.sid_space, include_response=False
+        )
+        data = DataParser(features=features).parse(
+            {
+                "sid": pa.array(
+                    [[[2, 6, 10], [1, 5, 9], [0, 4, 8]], [], [[3, 7, 11], [0, 4, 8]]]
+                ),
+                "item_id": pa.array([[102, 101, 100], [], [103, 100]]),
+            }
+        )
+        out = assemble(data)
+        torch.testing.assert_close(torch.jit.script(assemble)(data), out)
+        self.assertEqual(out[CU_SEQLENS].tolist(), [0, 12, 12, 20])
+        # Materialize each projected position with its item ID.
+        packed = out[INPUT_IDS] - compiled.sid_space.base_vocab_size
+        packed.index_copy_(0, out[HOLE_POSITIONS], data["item_id.values"])
+        self.assertEqual(
+            packed.tolist(),
+            [0, 4, 8, 1, 5, 9, 2, 6, 10, 100, 101, 102, 0, 4, 8, 3, 7, 11, 100, 103],
+        )
 
     def test_tokenize_without_embedding_is_inline_with_no_shift(self) -> None:
         cfg = self._config(prompt="Title : {{title}} History : {{hist}}")

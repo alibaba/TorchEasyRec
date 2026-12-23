@@ -150,18 +150,33 @@ def validate_response_tokens(
 def _destinations(
     seg_start: torch.Tensor,
     seg_len: torch.Tensor,
-    output_size: Optional[int] = None,
+    output_size: int,
     reverse: bool = False,
+    item_widths: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Absolute index of every value of one segment in the packed stream."""
-    # In a source row [start, end), position i maps to i - start or end - 1 - i.
+    """Map items to packed positions, keeping the tokens of each item in order.
+
+    ``item_widths`` gives the token count of each item across all rows.
+    Projected items occupy a single position each and need no widths.
+    """
     if reverse:
-        base = seg_start + torch.cumsum(seg_len, dim=0) - 1
+        base = seg_start + torch.cumsum(seg_len, dim=0)
     else:
         base = seg_start - _exclusive_cumsum(seg_len)
     base = torch.repeat_interleave(base, seg_len, output_size=output_size)
-    positions = torch.cumsum(torch.ones_like(base), dim=0) - 1
-    return base - positions if reverse else base + positions
+    positions = torch.arange(output_size, dtype=torch.int64, device=seg_len.device)
+    if not reverse:
+        return base + positions
+    if item_widths is None:
+        return base - 1 - positions
+
+    # For item [start, end), write token i at (base - end) + (i - start).
+    ends = torch.cumsum(item_widths, dim=0)
+    starts = ends - item_widths
+    item_offsets = torch.repeat_interleave(
+        ends + starts, item_widths, output_size=output_size
+    )
+    return base - item_offsets + positions
 
 
 class PromptAssembler(nn.Module):
@@ -397,24 +412,23 @@ class PromptAssembler(nn.Module):
         response_lengths = torch.zeros(batch_size, dtype=torch.int64, device=device)
         dests: List[torch.Tensor] = []
         for i in range(self.num_segments):
-            # Projected embeddings and cache keys share the same destination.
-            dest = _destinations(
-                row_start + seg_offsets[i],
-                seg_lens[i],
-                output_size=seg_values[i].numel(),
-                reverse=self.reverse_items[i],
-            )
+            size = seg_values[i].numel()
+            widths: Optional[torch.Tensor] = None
             if self.reverse_items[i] and self.kinds[i] == self.KIND_INLINE:
-                # Restore the order of codes or tokens within each item.
                 key = self.member_names[i][0] + ".key_lengths"
                 if key in batch:
                     widths = batch[key].reshape(-1)
-                    order = _destinations(
-                        _exclusive_cumsum(widths), widths, dest.numel(), reverse=True
-                    )
-                    dest = dest.index_select(0, order)
                 else:
-                    dest = dest.reshape(-1, self.num_levels).flip([1]).reshape(-1)
+                    widths = seg_lens[i].new_full(
+                        (size // self.num_levels,), self.num_levels
+                    )
+            dest = _destinations(
+                row_start + seg_offsets[i],
+                seg_lens[i],
+                output_size=size,
+                reverse=self.reverse_items[i],
+                item_widths=widths,
+            )
             dests.append(dest)
             slot = self.hole_slots[i]
             if slot >= 0:
