@@ -491,12 +491,12 @@ class SequencePoolingTest(unittest.TestCase):
             _, _, _, meta = _get_sparse_embedding_tensor(
                 model, make_test_dir(), ec, ebc, features
             )
-        for key in ("seq__tags__ec", "seq__ids__ec", "query__ec"):
+        self.assertEqual(meta["seq__tags__ec"]["pooling"], "MEAN")
+        self.assertTrue(meta["seq__tags__ec"]["use_weight"])
+        self.assertNotIn("dense_weight_pooling", meta["seq__tags__ec"])
+        for key in ("seq__ids__ec", "query__ec"):
             self.assertEqual(meta[key]["pooling"], "NONE")
             self.assertFalse(meta[key]["use_weight"])
-        self.assertEqual(meta["seq__tags__ec"]["dense_weight_pooling"], "MEAN")
-        self.assertNotIn("dense_weight_pooling", meta["query__ec"])
-        self.assertNotIn("dense_weight_pooling", meta["seq__ids__ec"])
         self.assertTrue(meta["query__ebc"]["use_weight"])
 
         sparse_kts, seq_jts, sparse_attrs, dense_inputs = {}, {}, {}, {}

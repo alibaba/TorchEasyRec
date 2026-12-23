@@ -613,10 +613,21 @@ class DistributedEmbeddingLookup:
                     continue
                 used_feats.append(feat)
         self._used_feats = list(dict.fromkeys(used_feats))
+        # Table-qualified EC lookups share one per-ID weight tensor.
+        ec_weight_modes: Dict[str, str] = {}
+        for feat in self._used_feats:
+            if not feat.endswith("__ec"):
+                continue
+            meta = self._feat_meta[feat]
+            name = _input_name(feat)
+            weighted = meta.get("use_weight", False)
+            mode = meta["pooling"] if weighted else "NONE"
+            if weighted and mode not in ("SUM", "MEAN"):
+                raise ValueError(f"weighted EC requires SUM or MEAN: {feat}")
+            if ec_weight_modes.setdefault(name, mode) != mode:
+                raise ValueError(f"inconsistent shared EC pooling: {name}")
         self._dense_weight_names = {
-            _input_name(f)
-            for f in self._used_feats
-            if self._feat_meta[f].get("dense_weight_pooling")
+            name for name, mode in ec_weight_modes.items() if mode != "NONE"
         }
 
         storage_types = {
@@ -926,7 +937,8 @@ class DistributedEmbeddingLookup:
         for feat in self._used_feats:
             meta = self._feat_meta[feat]
             group_idx, _ = self._table_group[meta["embedding_name"]]
-            bucket_feats.setdefault((group_idx, meta["pooling"]), []).append(feat)
+            pooling = "NONE" if feat.endswith("__ec") else meta["pooling"]
+            bucket_feats.setdefault((group_idx, pooling), []).append(feat)
         permute_rows: List[List[int]] = [[] for _ in layout]
         buckets, bucket_tags, bucket_weights, cols = [], [], [], {}
         pooled_cols = 0
@@ -946,7 +958,10 @@ class DistributedEmbeddingLookup:
                     for f in feats
                 ]
             )
-            use_weight = [self._feat_meta[f].get("use_weight", False) for f in feats]
+            use_weight = [
+                pooling != "NONE" and self._feat_meta[f].get("use_weight", False)
+                for f in feats
+            ]
             bucket_weights.append(use_weight)
             buckets.append(
                 _Bucket(group_idx, pooling, feats, segments, all(use_weight))
@@ -1016,11 +1031,15 @@ class DistributedEmbeddingLookup:
             sizes = [length_per_key[j] for j in rows]
             if weights is not None:
                 weights = weights.to(device, torch.float32, non_blocking=True)
-                # Reuse the single packed H2D copy for all EC weights.
+                # DataParser normalizes MEAN per step before the packed H2D copy.
                 if self._dense_weight_names:
                     for key, part in zip(keys, weights.split(length_per_key)):
                         if key in self._dense_weight_names:
                             out[key + ".weights"] = part
+            elif self._dense_weight_names and not self._dense_weight_names.isdisjoint(
+                keys
+            ):
+                raise ValueError("missing weights for weighted EC input")
             permuted.append(
                 torch.ops.fbgemm.permute_2D_sparse_data(
                     permute,
