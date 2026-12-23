@@ -49,6 +49,7 @@ from tzrec.features.feature import BaseFeature, create_features
 from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
 from tzrec.tests.utils import stop_sample
+from tzrec.utils import checkpoint_util
 from tzrec.utils.config_util import load_pipeline_config
 from tzrec.utils.test_util import (
     ci_resources,
@@ -75,6 +76,22 @@ class _RepeatRows(_DeriveColumns):
         counts = columns["value"].to_numpy()
         indices = pa.array(np.repeat(np.arange(len(counts)), counts))
         return {k: pc.take(v, indices) for k, v in super().transform(columns).items()}
+
+
+class _GroupPairs(_DeriveColumns):
+    def __init__(self, mode, config):
+        super().__init__(mode, config)
+        self.pending = {}
+
+    def transform(self, columns):
+        pairs = []
+        for value in columns["value"].to_pylist():
+            key = value % 2
+            if key in self.pending:
+                pairs.extend([self.pending.pop(key), value])
+            else:
+                self.pending[key] = value
+        return super().transform({"value": pa.array(pairs, type=pa.int64())})
 
 
 class DatasetPreprocessorTest(unittest.TestCase):
@@ -178,6 +195,52 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.data.dataset_type = data_pb2.OdpsDatasetV1
         with self.assertRaisesRegex(ValueError, "OdpsDatasetV1.*sample_preprocessor"):
             create_dataloader(*self.dataset_args, mode=Mode.TRAIN)
+
+    @parameterized.expand(
+        [
+            ("filter", [1, 0, 0, 0, 1, 0, 1, 1], 5, [1, 1]),
+            ("expand", [3, 0, 1, 1], 1, [3, 3]),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_resume_after_source_chunk(self, _name, values, last_row, first):
+        self.plugin.class_path = f"{__name__}._RepeatRows"
+        path = self.dataset_args[2]
+        parquet.write_table(pa.table({"value": values}), path)
+        loader = create_dataloader(*self.dataset_args, mode=Mode.TRAIN)
+        batch = next(loader.get_iterator())
+        self.assertEqual(batch.sample_weights["weight"].tolist(), first)
+        self.assertEqual(batch.checkpoint_info, {f"{path}:0": last_row})
+
+        checkpoint_util.save_dataloader_state(str(self.root), batch.checkpoint_info)
+        state = checkpoint_util.restore_dataloader_state(str(self.root))
+        resumed = create_dataloader(
+            *self.dataset_args, mode=Mode.TRAIN, checkpoint_state=state
+        )
+        # Any unconsumed expansion from the committed chunk is not replayed.
+        (tail,) = resumed.get_iterator()
+        self.assertEqual(tail.sample_weights["weight"].tolist(), [1, 1])
+        self.assertEqual(tail.checkpoint_info, {f"{path}:{last_row + 1}": last_row + 2})
+
+    def test_legacy_preprocessor_checkpoint(self):
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        with self.assertRaisesRegex(ValueError, "epoch-end"):
+            dataset.load_state_dict({"__preprocessor_in_progress__": 1})
+
+    def test_resume_discards_pending_groups(self):
+        self.plugin.class_path = f"{__name__}._GroupPairs"
+        path = self.dataset_args[2]
+        parquet.write_table(pa.table({"value": [1, 2, 3, 5, 7, 9]}), path)
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        first = next(iter(dataset))
+        self.assertEqual(first.sample_weights["weight"].tolist(), [1, 3])
+        self.assertEqual(first.checkpoint_info, {f"{path}:0": 3})
+
+        # Values 2 and 5 were buffered when the first pair reached training.
+        resumed = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        resumed.load_state_dict(first.checkpoint_info)
+        (tail,) = resumed
+        self.assertEqual(tail.sample_weights["weight"].tolist(), [7, 9])
 
     def test_generated_cost(self):
         self.data.sample_cost_field = "weight"
@@ -368,8 +431,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
             result = next(iter(dataset))
         self.assertNotIn(CKPT_SOURCE_ID, dataset._reader._preprocessor._plugin.inputs)
         self.assertNotIn(CKPT_ROW_IDX, dataset._reader._preprocessor._plugin.inputs)
-        with self.assertRaisesRegex(ValueError, "epoch-end"):
-            dataset.load_state_dict(result.checkpoint_info)
+        self.assertEqual(result.checkpoint_info, {f"{self.dataset_args[2]}:0": 1})
         self.assertEqual(dataset._sampler._attr_types[1], pa.int64())
         items = result.to_dict()["item.values"].flatten().tolist()
         self.assertEqual(items, [2, 4, 3, 5, 7, 9])
