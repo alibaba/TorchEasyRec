@@ -130,7 +130,8 @@ class ResolveSidCollisionsConfigTest(unittest.TestCase):
             ("output_path", {"output_path": None}, "output_path is required"),
             ("same_generation", {"from_generation": "v1"}, "writing over the"),
             ("item_to_sid_root", {"item_to_sid_root": "input"}, "path conflict"),
-            ("item_id_field", {"item_id_field": "index"}, "item_id_field"),
+            ("item_id_field", {"item_id_field": "index"}, "'index' conflicts"),
+            ("item_id_alias", {"item_id_alias": "codebook"}, "'codebook' conflicts"),
         ],
         name_func=parameterized_name_func,
     )
@@ -883,20 +884,31 @@ class ResolveSidCollisionsTest(unittest.TestCase):
         self.assertEqual(schema.field("itemids").type, pa.list_(item_id_type))
         self._assert_item_to_sid_matches_sid_to_items(out, "v2")
 
-    def test_custom_item_id_field_in_full_and_append(self) -> None:
+    @parameterized.expand(
+        [
+            ("input_name", "itemid", None, "itemid"),
+            ("alias", "itemid", "video_id", "video_id"),
+            ("reserved_input", "index", "itemid", "itemid"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_custom_item_id_field_in_full_and_append(
+        self, _name, input_field, alias, output_field
+    ) -> None:
         inp = os.path.join(self.test_dir, "in.parquet")
         out = os.path.join(self.test_dir, "out")
-        _parquet(inp, [10], [[1, 2]], item_id_field="itemid")
-        self._run(inp, out, item_id_field="itemid")
-        self.assertEqual(self._read(out, ITEM_TO_SID)["itemid"], [10])
+        fields = dict(item_id_field=input_field, item_id_alias=alias)
+        _parquet(inp, [10], [[1, 2]], item_id_field=input_field)
+        self._run(inp, out, **fields)
+        self.assertEqual(self._read(out, ITEM_TO_SID)[output_field], [10])
 
-        _parquet(inp, [20], [[1, 2]], item_id_field="itemid")
-        self._append(inp, out, item_id_field="itemid")
+        _parquet(inp, [20], [[1, 2]], item_id_field=input_field)
+        self._append(inp, out, **fields)
         merged = self._read(out, ITEM_TO_SID, "v2")
         delta = self._read(out, DELTA_ITEM_TO_SID, "v2")
-        self.assertEqual(merged["itemid"], [10, 20])
+        self.assertEqual(merged[output_field], [10, 20])
         self.assertEqual(merged["index"], [1, 2])
-        self.assertEqual(delta["itemid"], [20])
+        self.assertEqual(delta[output_field], [20])
         self.assertEqual(self._read(out, SID_TO_ITEMS, "v2")["itemids"], [[10, 20]])
 
     def test_append_chain_stays_consistent(self) -> None:

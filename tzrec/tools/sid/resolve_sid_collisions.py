@@ -219,21 +219,22 @@ class ResolveSidCollisionsConfig:
     rate_only: bool
     odps_data_quota_name: str
     from_generation: Optional[str] = None
+    item_id_alias: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {self.batch_size}.")
         if not self.rate_only and not self.generation:
             raise ValueError("generation is required unless rate_only is set.")
-        if not self.rate_only and self.item_id_field in (
+        if not self.rate_only and self.output_item_id_field in (
             "origin_codebook",
             "codebook",
             "offset_codebook",
             "index",
         ):
             raise ValueError(
-                f"item_id_field {self.item_id_field!r} conflicts with an "
-                "item_to_sid output column."
+                f"Item ID column {self.output_item_id_field!r} conflicts with another "
+                "item_to_sid column. Choose a different --item_id_alias."
             )
         if not self.output_path and (not self.rate_only or self.is_append):
             raise ValueError(
@@ -262,6 +263,11 @@ class ResolveSidCollisionsConfig:
                 raise ValueError(conflict_message)
 
     @property
+    def output_item_id_field(self) -> str:
+        """Return the item ID column shared by full and delta mappings."""
+        return self.item_id_alias or self.item_id_field
+
+    @property
     def is_append(self) -> bool:
         """Whether this run appends onto an already-published generation."""
         return self.from_generation is not None
@@ -287,6 +293,7 @@ class ResolveSidCollisionsConfig:
             batch_size=args.batch_size,
             progress_interval=args.progress_interval,
             item_id_field=args.item_id_field,
+            item_id_alias=args.item_id_alias,
             code_field=args.code_field,
             candidate_codes_field=args.candidate_codes_field,
             codebook=codebook,
@@ -860,7 +867,7 @@ class CollisionResolutionRunner:
         """
         if not self._config.is_append:
             return 0
-        item_id_field = self._config.item_id_field
+        item_id_field = self._config.output_item_id_field
         reader = self._make_reader(
             self._bundle.from_artifact_path(ITEM_TO_SID_ARTIFACT),
             [item_id_field, "origin_codebook", "codebook", "index"],
@@ -934,7 +941,7 @@ class CollisionResolutionRunner:
         resolved_codes[:, -1] = result.resolved_last_codes
         writer_type = self._resolved_writer_type
         columns = {
-            self._config.item_id_field: self._item_id_array(item_ids),
+            self._config.output_item_id_field: self._item_id_array(item_ids),
             "origin_codebook": self._codes_column(origin_codes, writer_type),
             "codebook": self._codes_column(resolved_codes, writer_type),
             "offset_codebook": self._offset_codes_column(resolved_codes, writer_type),
@@ -1239,7 +1246,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--item_id_field",
         default="item_id",
-        help="Item ID column in the input, item_to_sid and delta_item_to_sid.",
+        help="Item ID column in the prediction input.",
+    )
+    parser.add_argument(
+        "--item_id_alias",
+        help=(
+            "Item ID column in item_to_sid and delta_item_to_sid. Defaults to "
+            "--item_id_field. Use the same output name for each generation."
+        ),
     )
     parser.add_argument("--code_field", default="codes")
     parser.add_argument(
