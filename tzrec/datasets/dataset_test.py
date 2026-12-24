@@ -71,6 +71,8 @@ class _DeriveColumns(BaseSamplePreprocessor):
 
 
 class _RepeatRows(_DeriveColumns):
+    preserves_row_order = False
+
     def transform(self, columns):
         counts = columns["value"].to_numpy()
         indices = pa.array(np.repeat(np.arange(len(counts)), counts))
@@ -121,6 +123,8 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.assertEqual(loader.dataset._selected_input_names, {"value"})
         seen = []
         for batch in batches:
+            if mode == Mode.TRAIN:
+                self.assertIn(f"{self.dataset_args[2]}:0", batch.checkpoint_info)
             weights = batch.sample_weights["weight"].tolist()
             labels = batch.labels["label"].tolist()
             items = batch.to_dict()["item.values"].flatten().tolist()
@@ -164,6 +168,34 @@ class DatasetPreprocessorTest(unittest.TestCase):
             self.assertCountEqual([len(w) for w in weights], [2, 2, 1])
             self.assertCountEqual(sum(weights, []), [1, 3, 3, 3, 1])
 
+    def test_resume_preserving_preprocessor(self):
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        first = next(iter(dataset))
+        self.assertEqual(first.checkpoint_info, {f"{self.dataset_args[2]}:0": 1})
+        loader = create_dataloader(
+            *self.dataset_args, mode=Mode.TRAIN, checkpoint_state=first.checkpoint_info
+        )
+        (remaining,) = loader.get_iterator()
+        self.assertEqual(remaining.sample_weights["weight"].tolist(), [3, 4])
+
+    def test_non_preserving_preprocessor_requires_epoch_end(self):
+        self.plugin.class_path = f"{__name__}._RepeatRows"
+        # The first chunk changes row identity without changing its length.
+        parquet.write_table(pa.table({"value": [2, 0, 1, 1]}), self.dataset_args[2])
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        first = next(iter(dataset))
+        self.assertEqual(first.sample_weights["weight"].tolist(), [2, 2])
+        with self.assertRaisesRegex(ValueError, "epoch-end"):
+            dataset.load_state_dict(first.checkpoint_info)
+
+    @parameterized.expand([(0,), (1,), (3,)], name_func=parameterized_name_func)
+    def test_preserving_preprocessor_changed_row_count(self, rows):
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        result = {name: pa.array([1] * rows) for name in self.plugin.output_columns}
+        with mock.patch.object(_DeriveColumns, "transform", return_value=result):
+            with self.assertRaisesRegex(ValueError, "preserves_row_order = False"):
+                next(iter(dataset))
+
     def test_drop_remainder_after_transform(self):
         self.data.batch_size = 4
         self.data.drop_remainder = True
@@ -200,6 +232,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
             "weight": pa.array([0.5]),
         }
         with (
+            mock.patch.object(_DeriveColumns, "preserves_row_order", False),
             mock.patch.object(
                 _DeriveColumns, "transform", side_effect=[empty, empty, kept, empty]
             ),
@@ -368,8 +401,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
             result = next(iter(dataset))
         self.assertNotIn(CKPT_SOURCE_ID, dataset._reader._preprocessor._plugin.inputs)
         self.assertNotIn(CKPT_ROW_IDX, dataset._reader._preprocessor._plugin.inputs)
-        with self.assertRaisesRegex(ValueError, "epoch-end"):
-            dataset.load_state_dict(result.checkpoint_info)
+        self.assertEqual(result.checkpoint_info, {f"{self.dataset_args[2]}:0": 1})
         self.assertEqual(dataset._sampler._attr_types[1], pa.int64())
         items = result.to_dict()["item.values"].flatten().tolist()
         self.assertEqual(items, [2, 4, 3, 5, 7, 9])

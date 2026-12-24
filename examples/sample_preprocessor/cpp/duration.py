@@ -23,6 +23,8 @@ from ..config import duration_pb2  # noqa: F401 - Register the protobuf message.
 class CppDuration(BaseSamplePreprocessor):
     """Compute the duration features with the compiled Arrow extension."""
 
+    preserves_row_order = False
+
     def __init__(self, mode: Mode, config: Optional[Message]) -> None:
         super().__init__(mode, config)
         # Load the compiled extension in the worker that processes the batch.

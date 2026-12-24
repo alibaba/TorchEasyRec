@@ -27,10 +27,15 @@ from tzrec.utils.logging_util import logger
 class BaseSamplePreprocessor(ABC):
     """Transform an Arrow chunk before sampling and feature generation.
 
+    Set preserves_row_order to False when filtering, expanding or reordering
+    rows. Only one-to-one transforms in input order can reuse source positions.
+
     Args:
         mode: Current training, evaluation or prediction mode.
         config: Unpacked plugin configuration, or None if omitted.
     """
+
+    preserves_row_order: bool = True
 
     def __init__(self, mode: Mode, config: Optional[Message]) -> None:
         self.mode = mode
@@ -82,10 +87,25 @@ class PreprocessorRunner:
     ) -> Optional[pa.RecordBatch]:
         """Transform business columns before buffering or sample shuffle."""
         columns = dict(zip(batch.schema.names, batch.columns))
-        # Raw positions do not track rows after filtering, expansion or shuffling.
-        columns.pop(CKPT_SOURCE_ID, None)
-        columns.pop(CKPT_ROW_IDX, None)
+        source_ids = columns.pop(CKPT_SOURCE_ID, None)
+        row_indices = columns.pop(CKPT_ROW_IDX, None)
         data = self.apply(columns, worker_id)
+        if (
+            self._mode == Mode.TRAIN
+            and source_ids is not None
+            and row_indices is not None
+            and self._get_plugin().preserves_row_order
+        ):
+            num_rows = len(next(iter(data.values()))) if data is not None else 0
+            if num_rows != batch.num_rows:
+                raise ValueError(
+                    f"Preprocessor {self.class_path} changed the row count from "
+                    f"{batch.num_rows} to {num_rows}. Set preserves_row_order = False "
+                    "when filtering, expanding or reordering rows."
+                )
+            if data is not None:
+                data[CKPT_SOURCE_ID] = source_ids
+                data[CKPT_ROW_IDX] = row_indices
         if data is None:
             return None
         # A stable order lets readers share one IPC schema.

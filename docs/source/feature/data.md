@@ -507,7 +507,14 @@ Python 插件和 C++ 封装类均继承 `tzrec.datasets.preprocessor.sample_prep
 
 分布式训练按固定行数组批时，请确保过滤或扩行后各 rank 的训练步数一致。
 
-- Parquet、ODPS 和 CSV 启用预处理后，仅支持从完整 epoch 结束时的检查点续训。
+#### 断点续训
+
+预处理插件的类属性 `preserves_row_order` 默认为 `True`，表示每个输入行按原顺序对应一个输出行。仅新增或改写列的插件无需额外配置。使用支持行级断点的 Parquet 或 ODPS 读取器时，框架会在预处理后保留源行位置，可用 `--continue_train` 从 epoch 中途的检查点续训。
+
+过滤、扩行或重排行的插件须在 Python 类中设置 `preserves_row_order = False`，包括 C++ 插件的 Python 封装类。框架在保留源行位置时会检查行数，行数变化会报错。即使行数相同，框架也无法自动识别重排，插件作者须保证行序一致。
+
+- 设置为 `False` 时，Parquet 和 ODPS 仅支持从完整 epoch 结束时的检查点续训。旧版预处理器生成的检查点若仅有 `__preprocessor_in_progress__` 标记，也无法从 epoch 中途恢复。
+- CSV 不提供源行位置，仅支持从完整 epoch 结束时的检查点续训。
 - Kafka 按分区 offset 续训，不保证精确恢复。整条消息被过滤时不会单独更新位点。消息跨批或样本打散后，恢复时可能跳过尚未训练的样本。
 
 #### C++ 扩展接口
