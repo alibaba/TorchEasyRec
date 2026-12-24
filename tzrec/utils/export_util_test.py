@@ -4327,9 +4327,13 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
                 info_log.assert_not_called()
                 warn_log.assert_not_called()
 
-    def test_dlrm_hstu_disables_input_tile_for_distributed_embedding(self):
+    @parameterized.expand(
+        [("dlrm_hstu",), ("ultra_hstu",), ("dlrm_hstu_onerank",)],
+        name_func=parameterized_name_func,
+    )
+    def test_dlrm_hstu_disables_input_tile_for_distributed_embedding(self, model_type):
         config = copy.deepcopy(self.pipeline_config)
-        config.model_config.dlrm_hstu.SetInParent()
+        getattr(config.model_config, model_type).SetInParent()
         with mock.patch.dict(
             os.environ,
             {"INPUT_TILE": "3", "USE_RTP": "0", "USE_DISTRIBUTED_EMBEDDING": "0"},
@@ -4337,6 +4341,86 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
             self.assertEqual(
                 export_util.ensure_input_tile_for_distributed_embedding(config),
                 (True, "0"),
+            )
+            with mock.patch.object(export_util, "export_distributed_embedding") as impl:
+                if model_type == "dlrm_hstu_onerank":
+                    export_util.export_model(
+                        config, mock.Mock(), self.checkpoint_dir, self.export_dir
+                    )
+                    impl.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(ValueError, "cand_seq_pk"):
+                        export_util.export_model(
+                            config, mock.Mock(), self.checkpoint_dir, self.export_dir
+                        )
+
+    @parameterized.expand(
+        [
+            ("configured", "dlrm_hstu", True, False),
+            ("legacy", "custom_model", False, True),
+            ("both", "custom_model", True, True),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_candidate_sequence_export_layout_and_metadata(
+        self, _name, model_type, configured, legacy
+    ):
+        config = copy.deepcopy(self.pipeline_config)
+        getattr(config.model_config, model_type).SetInParent()
+        if configured:
+            config.export_config.cand_seq_pk = "candidates"
+        extra = {"other": "keep"}
+        if legacy:
+            extra["cand_seq_pk"] = "candidates"
+        original = extra.copy()
+
+        def capture(pipeline_config, save_dir, additional_export_config, **kwargs):
+            self.assertEqual(acc_utils.get_input_tile(), "0")
+            export_util._write_export_metadata(
+                pipeline_config, [], save_dir, None, additional_export_config
+            )
+
+        with (
+            mock.patch.dict(os.environ, INPUT_TILE="3", INPUT_TILE_3_ONLINE="1"),
+            mock.patch.object(
+                export_util, "export_distributed_embedding", side_effect=capture
+            ),
+        ):
+            export_util.export_model(
+                config,
+                mock.Mock(),
+                self.checkpoint_dir,
+                self.test_dir,
+                additional_export_config=extra,
+            )
+            self.assertEqual(acc_utils.get_input_tile(), "3")
+            self.assertTrue(acc_utils.is_input_tile_3_online())
+        self.assertEqual(extra, original)
+        with open(os.path.join(self.test_dir, "model_acc.json")) as f:
+            acc = json.load(f)
+        self.assertEqual(acc["cand_seq_pk"], "candidates")
+        self.assertEqual(acc["INPUT_TILE"], "0")
+        self.assertEqual(acc["INPUT_TILE_3_ONLINE"], "0")
+        self.assertEqual(acc["other"], "keep")
+
+    @parameterized.expand(
+        [
+            ("conflict", "candidates", "other", "conflicts"),
+            ("empty_config", "", "candidates", "non-empty"),
+            ("empty_legacy", "candidates", " ", "non-empty"),
+            ("invalid_legacy", "candidates", True, "non-empty"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_invalid_candidate_sequence_name(self, _name, configured, legacy, error):
+        self.pipeline_config.export_config.cand_seq_pk = configured
+        with self.assertRaisesRegex(ValueError, f"cand_seq_pk.*{error}"):
+            export_util.export_model(
+                self.pipeline_config,
+                mock.Mock(),
+                self.checkpoint_dir,
+                self.export_dir,
+                additional_export_config={"cand_seq_pk": legacy},
             )
 
     def test_dynamicemb_auto_enables_distributed_embedding_in_export_model(self):

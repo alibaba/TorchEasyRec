@@ -182,7 +182,7 @@ train_config {
 | `num_class > 1`                                                     | 任务 token 通道只支持二分类任务                                                  |
 | KV-cache 增量推理（`OneRankSTULayer.cached_forward`）               | 增量推理未实现，serving 侧调用时才抛 `NotImplementedError`；导出不受影响，见下文 |
 
-模型导出不受上表影响：`tzrec.export` 不会拒绝 `dlrm_hstu_onerank`，也不要求 `dlrm_hstu` / `ultra_hstu` 导出所必需的 `additional_export_config.cand_seq_pk`——那是 KV-cache 增量 serving 的契约键，OneRank 无此路径。导出产物按全量 forward 加载推理即可；上表的 `NotImplementedError` 只会在 serving 栈调用 `OneRankSTULayer.cached_forward` 时抛出，而非在导出时。
+模型导出不受上表影响：`tzrec.export` 不会拒绝 `dlrm_hstu_onerank`，导出使用 `INPUT_TILE=0`。OneRank 不使用 KV-cache 增量 serving，因此无需配置 `cand_seq_pk`。导出产物按全量 forward 加载推理即可；上表的 `NotImplementedError` 只会在 serving 栈调用 `OneRankSTULayer.cached_forward` 时抛出，而非在导出时。
 
 ### 关键参数
 

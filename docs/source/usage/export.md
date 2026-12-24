@@ -15,6 +15,7 @@ export_config {
 - best_exporter_metric: 当exporter_type为best的时候，确定最优导出模型的metric，注意该metric要在对应任务的metrics设置了才行。对于多任务模型则需要设置 {metric_name}\_{tower_name}。
 - metric_larger_is_better: 确定最优导出模型的metric是越大越好，还是越小越好，默认是越大越好
 - use_dense_ema: 是否使用稠密EMA参数导出模型。未配置时默认跟随`train_config.dense_optimizer.ema`是否启用；可显式配置为`true`或`false`覆盖默认行为，在线Dense导出同样使用该配置
+- cand_seq_pk: 请求级模型的候选序列名，对应候选特征的 `sequence_feature.sequence_name`。配置后，完整导出和在线 dense 导出均使用 `INPUT_TILE=0`。完整导出会将该名称写入 `model_acc.json`，详见 [DLRM-HSTU 模型导出](../models/dlrm_hstu.md#%E6%A8%A1%E5%9E%8B%E5%AF%BC%E5%87%BA)。
 - dynamic_embedding: 分布式 embedding 导出时的 dynemb 读取块大小和可选 FeatureDB 全量上传配置，详见下文 [dynemb 流式导出与 FeatureDB 全量上传](#dynamic-embedding-full-export)
 
 ## 导出命令
@@ -52,7 +53,7 @@ torchrun --master_addr=localhost --master_port=32555 \
   - 当前仅支持在 `INPUT_TILE=2/3` 下开启，具体用法和限制见 [hard-search](#hard-search)。
 - INPUT_TILE_3_ONLINE: 配合INPUT_TILE=3使用，对User侧序列特征使用在线推理模式，序列特征在线模型服务中推理性能更好，离线预测仅支持 `batch_size=1`（`tzrec.predict` 在 `batch_size > 1` 时会直接报错）
   - **INPUT_TILE_3_ONLINE=1**：启用序列特征的在线推理模式
-- USE_DISTRIBUTED_EMBEDDING: 开启分布式 embedding 导出模式，导出 dense graph 与分片 sparse embedding 参数；默认启用 `INPUT_TILE=3`（GenRec 模型与不含候选非 user 特征的纯 user 塔，如 `MatchModel` 的 `user_tower`，会自动使用 `INPUT_TILE=0`）
+- USE_DISTRIBUTED_EMBEDDING: 开启分布式 embedding 导出模式，导出 dense graph 与分片 sparse embedding 参数；默认启用 `INPUT_TILE=3`。DLRM-HSTU 系列、配置了 `cand_seq_pk` 的模型、GenRec 模型和纯 user 塔（如 `MatchModel` 的 `user_tower`）使用 `INPUT_TILE=0`
   - **USE_DISTRIBUTED_EMBEDDING=1**：启用分布式 embedding 导出；配置了 `dynamicemb` 的特征会在非 RTP 导出时自动开启该模式
   - 普通 sparse、ZCH 和原生 dynemb 模型使用统一导出流程；`dynamic_embedding` 仅调整 dynemb 读取和上传参数
   - 配置了 zch 的特征会自动转换为动态表导出，详见 [零冲突Hash Embedding](../feature/zch.md) 的分布式 Embedding 导出章节
@@ -120,6 +121,8 @@ torchrun --standalone --nnodes=1 --nproc-per-node=1 \
 未设置 `DIST_QUANT` 时，NPZ 和 FeatureDB 使用 FP32 values，FeatureView 类型必须为 `ARRAY<FLOAT>`。在命令前增加 `DIST_QUANT=INT8` 后，两处使用同一份 UINT8 行量化结果，包含每行 4 字节的 scale/offset；FeatureView 类型必须为 `ARRAY<UINT8>`，导出时会校验已存在的表类型。量化维度必须为偶数。
 
 ## 在线学习 dense 模型热导出
+
+使用候选序列的自定义模型，请在完整导出、训练内热导出和 `tzrec.tools.online_dense_export` 使用的 `pipeline.config` 中配置相同的 `export_config.cand_seq_pk`。两个在线 dense 导出入口不读取完整导出的 `--additional_export_config`。切换输入布局时，请先重新完整导出并部署匹配的模型。
 
 在 `USE_DISTRIBUTED_EMBEDDING=1` 的在线学习场景下，sparse embedding 通过增量 embedding dump（`train_config.delta_embedding_dump_config`）持续上传 FeatureStore，训练进程可以在训练过程中同步导出 dense 图，供推理 Processor 热切换。该能力**不依赖 checkpoint**：rank 0 在训练启动时一次性构建 serving 侧 dense 图，之后每次触发时全体 rank 从内存中的 DMP 模型收集 dense 权重（仅收集 dense 图实际携带的参数，不涉及 sparse/dynamicemb/MCH 状态），rank 0 在后台线程热替换权重、重新导出模型并构建新版本目录，训练主流程不阻塞在导出上。
 
@@ -279,7 +282,7 @@ torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 - `metadata.resource`: 填写**目标在线服务所用的 EAS 专属资源组 ID**，使导出运行在与服务相同的 GPU 上，从而保证 GPU 架构匹配。
 - `metadata.gpu` / `instance`: 单卡单实例即可完成导出。
 - `containers.image`: 运行任务的容器镜像，使用 PAI 官方 TorchEasyRec 镜像（已内置 CUDA、PyTorch 等依赖），`{region}` 替换为所在地域，镜像 tag 按需选择。
-- `containers.script`: 安装 tzrec 后执行 `tzrec.export`。其中 `ENABLE_AOT=1` 开启 AOT 编译，`QUANT_EC_EMB`、`CUDA_HOME`、`ODPS_ENDPOINT` 等见上文 [环境变量](#export-env-vars) 章节按需设置；HSTU 类模型通过 `--additional_export_config '{"cand_seq_pk": "cand_seq"}'` 指定候选序列特征名。
+- `containers.script`: 安装 tzrec 后执行 `tzrec.export`。其中 `ENABLE_AOT=1` 开启 AOT 编译，`QUANT_EC_EMB`、`CUDA_HOME`、`ODPS_ENDPOINT` 等见上文 [环境变量](#export-env-vars) 章节按需设置；示例通过兼容参数 `--additional_export_config` 指定候选序列名，也可在 `pipeline.config` 中设置 `export_config.cand_seq_pk`。
 - `storage`: 挂载数据集到 `/mnt/data/`，`--export_dir` 写入该挂载路径下，供后续在线服务加载。
 - `options.enable_ram_role`: **必须设为 `true`**，任务通过 RAM 角色访问 MaxCompute、OSS/NAS、镜像仓库等云资源，无需配置长期 AccessKey。需提前在 RAM 中创建受信主体为 PAI（`eas.pai.aliyuncs.com`）的角色并授予对应资源访问权限。详见 [配置 EAS 的 RAM 角色](https://help.aliyun.com/zh/pai/configure-the-eas-ram-role)。
 

@@ -118,8 +118,12 @@ class MainTest(unittest.TestCase):
         mock_export.assert_called_once()
         self.assertEqual(mock_export.call_args.kwargs["edit_config_json"], edit)
 
+    @parameterized.expand(
+        [("default", "3"), ("configured", "0"), ("legacy", "0")],
+        name_func=parameterized_name_func,
+    )
     def test_export_edit_config_dynamicemb_enables_dist_emb_before_features(
-        self,
+        self, source, expected_tile
     ) -> None:
         """edit_config_json dynamicemb enables dist embedding before feature build."""
         config = EasyRecConfig(
@@ -135,6 +139,13 @@ class MainTest(unittest.TestCase):
                 )
             ],
         )
+        extra = None
+        if source != "default":
+            config.model_config.custom_model.class_path = "tzrec.models.model.BaseModel"
+            if source == "configured":
+                config.export_config.cand_seq_pk = "candidates"
+            else:
+                extra = {"cand_seq_pk": "candidates"}
         ckpt_manager = mock.Mock()
         ckpt_manager.latest_checkpoint.return_value = ("ckpt", 0)
         env_at_calls = []
@@ -185,14 +196,18 @@ class MainTest(unittest.TestCase):
             export(
                 pipeline_config_path="pipeline.config",
                 export_dir=os.path.join(self.test_dir, "export"),
+                additional_export_config=extra,
                 edit_config_json='{"feature_configs[0].id_feature.dynamicemb.max_capacity":1024}',
             )
 
         self.assertEqual(
             env_at_calls,
-            [("features", "1", "3"), ("model", "1", "3")],
+            [("features", "1", expected_tile), ("model", "1", expected_tile)],
         )
         mock_export_model.assert_called_once()
+        self.assertEqual(
+            mock_export_model.call_args.kwargs["input_tile"], expected_tile
+        )
 
     def test_create_custom_model(self) -> None:
         """A custom model receives its unpacked protobuf configuration."""

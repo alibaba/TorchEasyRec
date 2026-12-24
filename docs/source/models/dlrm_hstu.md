@@ -619,16 +619,23 @@ model_config {
 
 在线推理时，在 `context_features["query_time"]` 中按候选顺序为每个候选传入一个整数。使用分布式 embedding 时，请部署支持 ID 透传的 Processor 并重新导出模型。
 
-hstu模型导出时， 需要通过命令行参数 `--additional_export_config` 传入一个 JSON， 其中 `cand_seq_pk` 指定 candidate 序列特征的名称（即 `sequence_feature.sequence_name`， 例如 `cand_seq`）。该 JSON 的内容会被合并写入 `model_acc.json` 供在线推理使用。
+完整导出 `dlrm_hstu` 和 `ultra_hstu` 时，需要指定候选序列名。建议在 `pipeline.config` 的 `export_config` 中设置 `cand_seq_pk`，其值应与候选序列的 `sequence_feature.sequence_name` 一致。
 
-例如:
+```protobuf
+export_config {
+  cand_seq_pk: "cand_seq"
+}
+```
+
+完整导出会将 `cand_seq_pk` 写入 `model_acc.json` 供 Processor 使用。也可以继续使用原有命令行参数 `--additional_export_config '{"cand_seq_pk": "cand_seq"}'`。两处同时配置时，名称必须一致。
+
+DLRM-HSTU 系列和配置了 `cand_seq_pk` 的自定义模型按请求组织输入，即使开启分布式 embedding 也使用 `INPUT_TILE=0`。仅将序列命名为 `cand_seq` 不会改变自定义模型的输入布局。
 
 ```
 torchrun --master_addr=localhost --master_port=32555 \
     --nnodes=1 --nproc-per-node=1 --node_rank=0 \
     -m tzrec.export \
     --pipeline_config_path experiments/dlrm_hstu/pipeline.config \
-    --additional_export_config '{"cand_seq_pk": "cand_seq"}' \
     --export_dir experiments/dlrm_hstu/export
 ```
 

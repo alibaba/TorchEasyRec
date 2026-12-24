@@ -1310,7 +1310,7 @@ def export(
     ori_pipeline_config = copy.copy(pipeline_config)
 
     use_dist_emb, base_input_tile = ensure_input_tile_for_distributed_embedding(
-        pipeline_config
+        pipeline_config, additional_export_config=additional_export_config
     )
 
     # AOTI bakes allow_tf32 into Triton constexprs at trace time.
@@ -1351,6 +1351,7 @@ def export(
         features=features,
         use_distributed_embedding=use_dist_emb,
         input_tile=os.environ.get("INPUT_TILE"),
+        additional_export_config=additional_export_config,
     )
     is_match_cfg = pipeline_config.model_config.WhichOneof("model") == "match_model"
     # Build unexported MatchModel untiled; each wrapped tower resolves its own tile.

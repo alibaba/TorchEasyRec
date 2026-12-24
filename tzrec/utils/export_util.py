@@ -187,18 +187,47 @@ def _should_disable_input_tile(
     return _has_candidate_non_user_features(features) is False
 
 
+def _resolve_cand_seq_pk(
+    pipeline_config: Optional[EasyRecConfig],
+    additional_export_config: Optional[Dict[str, Union[bool, str]]],
+) -> str:
+    """Resolve the candidate sequence name shared by the graph and Processor."""
+    configured = ""
+    if pipeline_config is not None and pipeline_config.export_config.HasField(
+        "cand_seq_pk"
+    ):
+        configured = pipeline_config.export_config.cand_seq_pk
+        if not configured.strip():
+            raise ValueError("export_config.cand_seq_pk must be a non-empty string.")
+    if not additional_export_config or "cand_seq_pk" not in additional_export_config:
+        return configured
+    legacy = additional_export_config["cand_seq_pk"]
+    if not isinstance(legacy, str) or not legacy.strip():
+        raise ValueError(
+            "additional_export_config.cand_seq_pk must be a non-empty string."
+        )
+    if configured and configured != legacy:
+        raise ValueError(
+            f"export_config.cand_seq_pk={configured!r} conflicts with "
+            f"additional_export_config.cand_seq_pk={legacy!r}."
+        )
+    return legacy
+
+
 def ensure_input_tile_for_distributed_embedding(
     pipeline_config: Optional[EasyRecConfig] = None,
     model: Optional[nn.Module] = None,
     features: Optional[List[BaseFeature]] = None,
     use_distributed_embedding: Optional[bool] = None,
     input_tile: Optional[str] = None,
+    additional_export_config: Optional[Dict[str, Union[bool, str]]] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Resolve distributed embedding and INPUT_TILE flags without mutating env.
 
     When ``pipeline_config`` contains any feature configured with ``dynamicemb``
     and RTP export is not active, automatically resolves
-    ``use_distributed_embedding=True``. For ``BaseGenRecModel`` /
+    ``use_distributed_embedding=True``. DLRM-HSTU models and models with
+    ``cand_seq_pk`` keep request-level inputs. For ``BaseGenRecModel`` /
     ``GenRecFrontEnd``, explicit ``INPUT_TILE=2/3`` is rejected and ``"0"`` is
     returned so serving sets ``is_input_tile_ = false``. Models or towers that
     have non-stub features and lack candidate non-user features (e.g. a
@@ -213,13 +242,15 @@ def ensure_input_tile_for_distributed_embedding(
         use_distributed_embedding: Optional explicit distributed-embedding
             override.
         input_tile: Optional explicit ``INPUT_TILE`` override.
+        additional_export_config: Extra settings including the legacy
+            ``cand_seq_pk`` option for full exports.
 
     Returns:
         Tuple of ``(resolved_use_distributed_embedding, resolved_input_tile)``.
 
     Raises:
-        ValueError: If a GenRec export receives explicit ``INPUT_TILE=2`` or
-            ``"3"``.
+        ValueError: If candidate sequence names are invalid or conflict, or
+            a GenRec export receives explicit ``INPUT_TILE=2`` or ``"3"``.
     """
     use_rtp = env_util.use_rtp()
     if use_distributed_embedding is None:
@@ -250,10 +281,7 @@ def ensure_input_tile_for_distributed_embedding(
     resolved_input_tile = (
         acc_utils.get_input_tile() if input_tile is None else input_tile
     )
-    if pipeline_config is not None and pipeline_config.model_config.WhichOneof(
-        "model"
-    ) in ("dlrm_hstu", "ultra_hstu"):
-        return resolved_dist_emb, "0"
+    cand_seq_pk = _resolve_cand_seq_pk(pipeline_config, additional_export_config)
     if _is_genrec_export(pipeline_config=pipeline_config, model=model):
         if resolved_input_tile and resolved_input_tile[0] in ("2", "3"):
             raise ValueError(
@@ -263,6 +291,12 @@ def ensure_input_tile_for_distributed_embedding(
             )
         return resolved_dist_emb, "0"
 
+    if cand_seq_pk or (
+        pipeline_config is not None
+        and pipeline_config.model_config.WhichOneof("model")
+        in ("dlrm_hstu", "ultra_hstu", "dlrm_hstu_onerank")
+    ):
+        return resolved_dist_emb, "0"
     if features is None and model is not None:
         features = cast(Optional[List[BaseFeature]], getattr(model, "features", None))
     has_candidate = _has_candidate_non_user_features(features)
@@ -351,12 +385,12 @@ def export_model(
             ``INPUT_TILE=2/3``.
     """
     model_type = pipeline_config.model_config.WhichOneof("model")
-    if model_type in ("dlrm_hstu", "ultra_hstu") and (
-        not additional_export_config or "cand_seq_pk" not in additional_export_config
+    if model_type in ("dlrm_hstu", "ultra_hstu") and not _resolve_cand_seq_pk(
+        pipeline_config, additional_export_config
     ):
         raise ValueError(
-            "additional_export_config must contain cand_seq_pk when exporting "
-            f"{model_type}."
+            "Set export_config.cand_seq_pk or additional_export_config.cand_seq_pk "
+            f"when exporting {model_type}."
         )
 
     use_rtp = env_util.use_rtp()
@@ -369,6 +403,7 @@ def export_model(
             ),
             use_distributed_embedding=use_distributed_embedding,
             input_tile=input_tile,
+            additional_export_config=additional_export_config,
         )
     )
     if pipeline_config.export_config.HasField("dynamic_embedding"):
@@ -717,6 +752,12 @@ def _write_export_metadata(
         additional_export_config=additional_export_config,
         hard_search_input_tile_features=hard_search_input_tile_features,
     )
+    cand_seq_pk = _resolve_cand_seq_pk(pipeline_config, additional_export_config)
+    if cand_seq_pk:
+        acc_config["cand_seq_pk"] = cand_seq_pk
+        acc_config["INPUT_TILE"] = "0"
+        if "INPUT_TILE_3_ONLINE" in acc_config:
+            acc_config["INPUT_TILE_3_ONLINE"] = "0"
     passthrough = [f.name for f in features if f.is_passthrough and not f.stub_type]
     if passthrough:
         # Processor uses one sparse input dtype, even with custom export settings.

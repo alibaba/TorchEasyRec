@@ -18,14 +18,11 @@ from typing import Any, Dict, Optional
 import torch
 
 from tzrec.acc import utils as acc_utils
-from tzrec.main import _create_features, _create_model
+from tzrec.main import _create_model
 from tzrec.models.model import ScriptWrapper
 from tzrec.utils import config_util
 from tzrec.utils.checkpoint_util import _get_checkpoint_step
-from tzrec.utils.export_util import (
-    ensure_input_tile_for_distributed_embedding,
-    export_dense_model,
-)
+from tzrec.utils.export_util import export_dense_model
 from tzrec.utils.logging_util import logger
 from tzrec.utils.online_learning.dense_export import (
     CURRENT_JSON,
@@ -33,9 +30,9 @@ from tzrec.utils.online_learning.dense_export import (
     _prune_old_dense_versions,
     _publish_current,
     _utc_now,
+    create_online_dense_export_features,
     make_version,
     resolve_dense_export_root,
-    validate_online_dense_export_pipeline_config,
 )
 
 _VALID_DENSE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,239}$")
@@ -92,14 +89,7 @@ def export_online_dense_model(
         )
 
     pipeline_config = config_util.load_pipeline_config(pipeline_config_path)
-    validate_online_dense_export_pipeline_config(pipeline_config)
-
-    features = _create_features(
-        list(pipeline_config.feature_configs), pipeline_config.data_config
-    )
-    use_dist_emb, resolved_input_tile = ensure_input_tile_for_distributed_embedding(
-        pipeline_config, features=features
-    )
+    features, resolved_input_tile = create_online_dense_export_features(pipeline_config)
 
     if checkpoint_step is None:
         checkpoint_step = _get_checkpoint_step(checkpoint_path)
@@ -114,7 +104,7 @@ def export_online_dense_model(
         shutil.rmtree(tmp_dir)
     os.makedirs(versions_root, exist_ok=True)
     with acc_utils.export_env_scope(
-        use_distributed_embedding=use_dist_emb,
+        use_distributed_embedding=True,
         input_tile=resolved_input_tile,
         world_size=1,
         rank=0,
