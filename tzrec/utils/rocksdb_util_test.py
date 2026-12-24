@@ -158,9 +158,10 @@ class RocksDBRuntimeTest(unittest.TestCase):
         runtime.session.parallel_checkpoint_export.return_value = nullcontext()
         runtime.session.parallel_checkpoint_load.return_value = nullcontext()
         runtime.groups = [mock.Mock(spec=["flush"])]
-        self.assertTrue(runtime.use_parallel_checkpoint())
+        self.assertTrue(runtime.use_parallel_checkpoint(with_optimizer=True))
+        self.assertFalse(runtime.use_parallel_checkpoint(with_optimizer=False))
         config.enable_parallel_checkpoint = False
-        self.assertFalse(runtime.use_parallel_checkpoint())
+        self.assertFalse(runtime.use_parallel_checkpoint(with_optimizer=True))
         config.ClearField("enable_parallel_checkpoint")
         manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=runtime)
         self.addCleanup(manager.close)
@@ -215,7 +216,7 @@ class RocksDBRuntimeTest(unittest.TestCase):
         runtime.groups = [managed]
         runtime.session = mock.Mock(spec=["io_phase"])
         runtime.session.io_phase.return_value = nullcontext()
-        self.assertFalse(runtime.use_parallel_checkpoint())
+        self.assertFalse(runtime.use_parallel_checkpoint(with_optimizer=True))
         manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=runtime)
         self.addCleanup(manager.close)
 
@@ -296,6 +297,8 @@ class RocksDBRuntimeTest(unittest.TestCase):
             _backend_config(), os.path.join(self.test_dir, "warmup")
         )
         rt.session = session
+        group = mock.Mock()
+        rt.groups = [group]
         warmup_namespaces = session.get_or_create_namespace_ids(["warmup"])
         old_db = session.db
         manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=rt)
@@ -306,19 +309,17 @@ class RocksDBRuntimeTest(unittest.TestCase):
         save(model.state_dict(), checkpoint_id=os.path.join(checkpoint_dir, "model"))
 
         def load_dynamicemb(*_, **__):
+            group.reset_cache_states.assert_called_once_with()
+            group.tables.reset_for_new_working_db.assert_called_once_with()
             self.assertEqual(session.all_namespaces(), {})
             self.assertTrue(old_db.closed)
 
-        with (
-            mock.patch.object(
-                rocksdb_util, "rocksdb_modules", return_value=[mock.Mock()]
-            ),
-            mock.patch(
-                "dynamicemb.dump_load.DynamicEmbLoad", side_effect=load_dynamicemb
-            ) as load_embeddings,
-        ):
+        with mock.patch(
+            "dynamicemb.dump_load.DynamicEmbLoad", side_effect=load_dynamicemb
+        ) as load_embeddings:
             manager.restore(checkpoint_dir, model)
             self.assertEqual(session.all_namespaces(), warmup_namespaces)
+            group.reset_cache_states.assert_not_called()
             load_embeddings.assert_not_called()
 
             os.makedirs(os.path.join(checkpoint_dir, "dynamicemb"))

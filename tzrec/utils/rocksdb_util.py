@@ -290,16 +290,6 @@ class _PrefetchTarget(NamedTuple):
     group: Any
 
 
-def rocksdb_modules(model: nn.Module) -> List[Any]:
-    """Return the fused DynamicEmb modules of ``model`` stored in RocksDB."""
-    from dynamicemb.dump_load import get_dynamic_emb_module
-    from tzrec_ext.rocksdb.storage import RocksDBStorage
-
-    return [
-        m for m in get_dynamic_emb_module(model) if isinstance(m.tables, RocksDBStorage)
-    ]
-
-
 class RocksDBRuntime:
     """RocksDB state for train, eval, export or predict_checkpoint on this rank.
 
@@ -500,10 +490,11 @@ class RocksDBRuntime:
         if self.session is not None:
             self.session.refresh_background_io_rate()
 
-    def use_parallel_checkpoint(self) -> bool:
-        """Whether this single-rank training session can use parallel checkpoints."""
+    def use_parallel_checkpoint(self, with_optimizer: bool) -> bool:
+        """Whether to parallelize a full single-rank training checkpoint."""
         return (
-            self.config.enable_parallel_checkpoint
+            with_optimizer
+            and self.config.enable_parallel_checkpoint
             and self.mode == "train"
             and bool(self.groups)
             and (not dist.is_initialized() or dist.get_world_size() == 1)
@@ -523,7 +514,7 @@ class RocksDBRuntime:
         from tzrec.utils.dynamicemb_util import skip_dynamicemb_flush
 
         with self.io_phase("checkpoint_save"):
-            if not with_optimizer or not self.use_parallel_checkpoint():
+            if not self.use_parallel_checkpoint(with_optimizer):
                 yield
                 return
             logger.info("Saving parallel RocksDB checkpoint to %s", checkpoint_dir)
@@ -540,23 +531,22 @@ class RocksDBRuntime:
 
     def checkpoint_restore(self, with_optimizer: bool) -> AbstractContextManager:
         """Finish deferred table imports before returning to training."""
-        if with_optimizer and self.use_parallel_checkpoint():
+        if self.use_parallel_checkpoint(with_optimizer):
             return self.session.parallel_checkpoint_load()
         return nullcontext()
 
-    def reset_for_import(self, model: nn.Module) -> None:
+    def reset_for_import(self, _model: nn.Module) -> None:
         """Start RocksDB tables from a fresh empty DB before ``DynamicEmbLoad``.
 
         Empties the GPU caches first: rows touched before the restore (the
         optimizer warm-up step) must not be written back into the new DB.
         """
-        groups = rocksdb_modules(model)
-        if not groups:
+        if not self.groups:
             return
-        for m in groups:
+        for m in self.groups:
             m.reset_cache_states()
         self.session.swap_working_db(self._new_work_dir())
-        for m in groups:
+        for m in self.groups:
             m.tables.reset_for_new_working_db()
 
     def close(self) -> None:
