@@ -229,41 +229,34 @@ class DlrmToHstuTest(unittest.TestCase):
         _, _, blocked = converter._match_tables(src, dst, {"tables": {name: name}})
         self.assertIn("id_encodings", blocked[name]["incompatible"][name])
 
-    @parameterized.expand(
-        [
-            ("complete",),
-            ("rocksdb", "LFU"),
-            ("rocksdb", "TIMESTAMP"),
-            ("memory", "CUSTOMIZED"),
-            ("memory", "NO_EVICTION"),
-            ("score_mismatch",),
-            ("truncated",),
-            ("missing",),
-            ("capacity",),
-            ("excluded",),
-            ("absent",),
-            ("missing_meta",),
-        ],
-        name_func=parameterized_name_func,
-    )
-    def test_dynamic_split(self, case, strategy="STEP"):
+    def _dynamic_split(self, case, strategy="STEP", dtype="FP32", target_dtype="FP32"):
         if case == "rocksdb":
             self.cfg.train_config.rocksdb_config.root_dir = str(self.root / "db")
         for feature in self.cfg.feature_configs[:2]:
             video = feature.sequence_feature.features[0].id_feature
             video.ClearField("num_buckets")
-            video.data_type = "FP32"
+            video.data_type = dtype
             video.dynamicemb.max_capacity = 32768
             video.dynamicemb.score_strategy = strategy
-            video.dynamicemb.frequency_admission_strategy.threshold = 4
-            if case == "capacity":
-                video.dynamicemb.frequency_admission_strategy.counter_capacity = 1
+            if case != "new":
+                video.dynamicemb.frequency_admission_strategy.threshold = 4
         self._save_configs()
         self.cfg.train_config.ClearField("rocksdb_config")
         for feature in self.cfg.feature_configs[:2]:
             seq = feature.sequence_feature
             video = seq.features[0].id_feature
             video.embedding_name = seq.sequence_name + "_video"
+            video.data_type = target_dtype
+            policy = video.dynamicemb
+            policy.max_capacity = 1 if case == "row_capacity" else 16384
+            if case == "capacity":
+                policy.frequency_admission_strategy.counter_capacity = 1
+            elif case in ("threshold", "new"):
+                policy.frequency_admission_strategy.threshold = 8
+            elif case == "drop":
+                policy.ClearField("frequency_admission_strategy")
+            elif case == "probability":
+                policy.probabilistic_admission_strategy.probability = 0.3
             if case == "rocksdb":
                 video.dynamicemb.cache_load_factor = 0.5
             if case == "score_mismatch":
@@ -276,26 +269,67 @@ class DlrmToHstuTest(unittest.TestCase):
             / "model.model.embedding_group.emb_impls.__BASE__.ebc"
         )
         folder.mkdir(parents=True)
-        files = {
-            "_opt_args.json": json.dumps(
-                dict(num_shards=2, embedding_dim=32, embedding_dtype="float32")
-            ).encode()
+        precision = {"FP32": "float32", "FP16": "float16", "BF16": "bfloat16"}
+        meta = dict(num_shards=2, embedding_dim=32, embedding_dtype=precision[dtype])
+        if case == "invalid_dtype":
+            meta["embedding_dtype"] = "int16"
+        (folder / "video_id_emb_opt_args.json").write_text(json.dumps(meta))
+        sizes = {
+            "emb_keys": 8,
+            "emb_values": 128 if dtype == "FP32" else 64,
+            "emb_scores": 8,
         }
+        if case != "new":
+            sizes.update(counter_keys=8, counter_frequencies=8)
         for rank in range(2):
             suffix = f".rank_{rank}.world_size_2"
-            for kind in (
-                "emb_keys",
-                "emb_scores",
-                "emb_values",
-                "counter_keys",
-                "counter_frequencies",
-            ):
-                files[f"_{kind}{suffix}"] = bytes([rank + 1]) * (
-                    128 if kind == "emb_values" else 8
-                )
-        for name, data in files.items():
-            (folder / ("video_id_emb" + name)).write_bytes(data)
+            for kind, size in sizes.items():
+                (folder / f"video_id_emb_{kind}{suffix}").write_bytes(bytes(size))
         (folder / ("video_id_emb_opt_values" + suffix)).write_bytes(b"unused")
+        return folder, suffix
+
+    @parameterized.expand(
+        [
+            ("threshold", "FP16", "FP32", 4),
+            ("threshold", "FP32", "FP16", 4),
+            ("drop", "BF16", "FP16", 0),
+            ("new", "BF16", "FP32", 0),
+            ("probability", "FP16", "FP16", 0),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_dynamic_transfer(self, case, dtype, target_dtype, counters):
+        self._dynamic_split(case, dtype=dtype, target_dtype=target_dtype)
+        with self.assertLogs(converter.logger, level="WARNING") as logs:
+            report = self._generate()
+        self.assertEqual(report["dynamic_rows"], 4)
+        self.assertEqual(report["counter_rows"], counters)
+        self.assertEqual(
+            "may lose precision" in "\n".join(logs.output),
+            target_dtype == "FP16" and dtype != "FP16",
+        )
+
+    @parameterized.expand(
+        [
+            ("complete",),
+            ("rocksdb", "LFU"),
+            ("rocksdb", "TIMESTAMP"),
+            ("memory", "CUSTOMIZED"),
+            ("memory", "NO_EVICTION"),
+            ("score_mismatch",),
+            ("truncated",),
+            ("missing",),
+            ("capacity",),
+            ("row_capacity",),
+            ("invalid_dtype",),
+            ("excluded",),
+            ("absent",),
+            ("missing_meta",),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_dynamic_split(self, case, strategy="STEP"):
+        folder, suffix = self._dynamic_split(case, strategy)
         if case == "score_mismatch":
             with self.assertRaisesRegex(ValueError, "Incompatible transfer"):
                 self._generate()
@@ -317,7 +351,10 @@ class DlrmToHstuTest(unittest.TestCase):
             (folder / "video_id_emb_opt_args.json").unlink()
             with self.assertRaises(FileNotFoundError):
                 self._generate()
-        elif case == "capacity":
+        elif case == "invalid_dtype":
+            with self.assertRaisesRegex(ValueError, "Unexpected dynamic"):
+                self._generate()
+        elif case in ("capacity", "row_capacity"):
             with self.assertRaisesRegex(ValueError, "Insufficient dynamic"):
                 self._generate()
         elif case == "truncated":

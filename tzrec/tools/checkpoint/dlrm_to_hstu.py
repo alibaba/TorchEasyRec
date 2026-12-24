@@ -47,11 +47,22 @@ class _Table:
 
     def differences(self, other: "_Table") -> List[str]:
         """Return incompatibilities that a table alias cannot override."""
-        return [
-            key
-            for key in ("shape", "dtype", "id_encodings", "dynamic")
-            if getattr(self, key) != getattr(other, key)
-        ]
+        diff = []
+        if self.id_encodings != other.id_encodings:
+            diff.append("id_encodings")
+        if self.dynamic is not None and other.dynamic is not None:
+            if self.shape[1] != other.shape[1]:
+                diff.append("embedding_dim")
+            if self.dynamic.score_strategy != other.dynamic.score_strategy:
+                diff.append("score_strategy")
+        elif self.dynamic is not None or other.dynamic is not None:
+            diff.append("dynamic")
+        else:
+            if self.shape != other.shape:
+                diff.append("shape")
+            if self.dtype != other.dtype:
+                diff.append("dtype")
+        return diff
 
 
 def _id_encoding(config: Any) -> str:
@@ -74,32 +85,25 @@ def _id_encoding(config: Any) -> str:
     return json.dumps([config.DESCRIPTOR.name, encoding], sort_keys=True)
 
 
-def _dynamic_policy(config: Any) -> Optional[DynamicEmbedding]:
-    """Keep score and admission semantics independent of storage placement."""
-    if not hasattr(config, "dynamicemb") or not config.HasField("dynamicemb"):
-        return None
-    cfg = config.dynamicemb
-    policy = DynamicEmbedding(
-        max_capacity=cfg.max_capacity, score_strategy=cfg.score_strategy
-    )
-    admission = cfg.WhichOneof("admission_strategy")
-    if admission:
-        getattr(policy, admission).CopyFrom(getattr(cfg, admission))
-    return policy
-
-
-def _inventory(path: Path) -> Tuple[Dict[str, _Table], Dict[str, torch.Tensor]]:
+def _inventory(
+    path: Path, *, source: bool = False
+) -> Tuple[Dict[str, _Table], Dict[str, torch.Tensor]]:
     """Build the actual collections so wide, shared and suffixed names survive."""
     cfg = config_util.load_pipeline_config(str(path))
     data = cfg.data_config
     features = _create_features(list(cfg.feature_configs), data)
+    by_name = {f.name: f.config for f in features}
+    if source:
+        # Only the dump determines source DynamicEmb precision, including BF16.
+        for config in by_name.values():
+            if hasattr(config, "dynamicemb") and config.HasField("dynamicemb"):
+                config.ClearField("data_type")
     model = _create_model(
         cfg.model_config,
         features,
         list(data.label_fields),
         sample_weights=list(data.sample_weight_fields),
     )
-    by_name = {f.name: f.config for f in features}
     state = {"model." + k: v for k, v in model.state_dict().items()}
     tables = []
     for path_name, collection in model.named_modules():
@@ -118,12 +122,7 @@ def _inventory(path: Path) -> Tuple[Dict[str, _Table], Dict[str, torch.Tensor]]:
             ):
                 raise ValueError(f"Unsupported collection or table name: {key}")
             inputs = [by_name[n] for n in table.feature_names]
-            policy = _dynamic_policy(inputs[0])
-            if any(_dynamic_policy(c) != policy for c in inputs[1:]):
-                raise ValueError(f"Conflicting admission policies: {key}")
-            dtype = state.pop(key).dtype
-            if policy is not None and dtype != torch.float32:
-                raise ValueError(f"Only FP32 dynamic embeddings are supported: {key}")
+            dynamic = getattr(table, "use_dynamicemb", False)
             # DynamicEmbDump starts at "model" above TrainWrapper.model.
             tables.append(
                 _Table(
@@ -135,8 +134,8 @@ def _inventory(path: Path) -> Tuple[Dict[str, _Table], Dict[str, torch.Tensor]]:
                     ),
                     id_encodings=frozenset(_id_encoding(c) for c in inputs),
                     shape=(table.num_embeddings, table.embedding_dim),
-                    dtype=dtype,
-                    dynamic=policy,
+                    dtype=state.pop(key).dtype,
+                    dynamic=inputs[0].dynamicemb if dynamic else None,
                 )
             )
     counts = Counter(t.name for t in tables)
@@ -187,11 +186,11 @@ def _match_tables(
     return matched, skipped, blocked
 
 
-def _dynamic_rows(source: Path, table: _Table) -> Optional[Tuple[int, int]]:
-    """Validate FP32 DynamicEmb shards and optional admission counters."""
-    policy = table.dynamic
-    assert policy is not None
-    has_counter = policy.HasField("frequency_admission_strategy")
+def _dynamic_rows(
+    source: Path, table: _Table, target: _Table
+) -> Optional[Tuple[int, int]]:
+    """Validate the source shards and count rows the target will restore."""
+    assert table.dynamic is not None and target.dynamic is not None
     prefix = source / "dynamicemb" / table.module / table.name
     meta_path = Path(f"{prefix}_opt_args.json")
     if not meta_path.exists() and not any(
@@ -201,17 +200,22 @@ def _dynamic_rows(source: Path, table: _Table) -> Optional[Tuple[int, int]]:
         return None
     meta = json.loads(meta_path.read_text())
     count = meta["num_shards"]
-    if (
-        count < 1
-        or meta["embedding_dim"] != table.shape[1]
-        or meta["embedding_dtype"] != "float32"
-    ):
+    dtype = meta["embedding_dtype"]
+    width = {"float32": 4, "float16": 2, "bfloat16": 2}.get(dtype)
+    if not width or count < 1 or meta["embedding_dim"] != target.shape[1]:
         raise ValueError(f"Unexpected dynamic embedding layout: {table.key}")
+    if target.dtype == torch.float16 and dtype != "float16":
+        logger.warning(
+            "Converting %s to float16 for %s may lose precision", dtype, target.key
+        )
+
+    has_counter = table.dynamic.HasField("frequency_admission_strategy")
+    policy = target.dynamic
     rows = counters = 0
     for rank in range(count):
         suffix = f".rank_{rank}.world_size_{count}"
         for kind, widths in [
-            ("emb", {"keys": 8, "values": 4 * table.shape[1], "scores": 8}),
+            ("emb", {"keys": 8, "values": width * target.shape[1], "scores": 8}),
             ("counter", {"keys": 8, "frequencies": 8}),
         ]:
             parts = [Path(f"{prefix}_{kind}_{field}{suffix}") for field in widths]
@@ -219,19 +223,21 @@ def _dynamic_rows(source: Path, table: _Table) -> Optional[Tuple[int, int]]:
                 if any(p.exists() for p in parts):
                     raise ValueError(f"Unexpected admission counter: {table.key}")
                 continue
-            n = parts[0].stat().st_size // 8
-            for part, width in zip(parts, widths.values()):
-                if part.stat().st_size != n * width:
-                    raise ValueError(f"Invalid dynamic embedding shard: {part}")
+            sizes = [p.stat().st_size for p in parts]
+            n = sizes[0] // 8
+            if sizes != [n * stride for stride in widths.values()]:
+                raise ValueError(
+                    f"Invalid dynamic embedding shard: {prefix}_{kind}{suffix}"
+                )
             if kind == "emb":
                 rows += n
-            else:
+            elif policy.HasField("frequency_admission_strategy"):
                 counters += n
-    counter_capacity = (
+    capacity = (
         policy.frequency_admission_strategy.counter_capacity or policy.max_capacity
     )
-    if rows > policy.max_capacity or counters > counter_capacity:
-        raise ValueError(f"Insufficient dynamic embedding capacity: {table.key}")
+    if rows > policy.max_capacity or counters > capacity:
+        raise ValueError(f"Insufficient dynamic embedding capacity: {target.key}")
     return rows, counters
 
 
@@ -260,7 +266,7 @@ def generate_mapping(
     output = output.resolve()
     if output.exists() or source.resolve() in output.parents:
         raise ValueError("Choose a new destination outside the source checkpoint")
-    src, base_state = _inventory(base_config)
+    src, base_state = _inventory(base_config, source=True)
     dst, target_state = _inventory(hstu_config)
     matched, fresh, blocked = _match_tables(src, dst, rules)
     meta_path = source / checkpoint_util.CKPT_META_FILENAME
@@ -289,7 +295,7 @@ def generate_mapping(
             transfers[t.key] = s.key
         if t.dynamic is not None:
             rows = (
-                _dynamic_rows(source, s)
+                _dynamic_rows(source, s, t)
                 if s.module not in allowed or s.name in allowed[s.module]
                 else None
             )
