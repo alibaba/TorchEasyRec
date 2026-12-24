@@ -624,8 +624,7 @@ class CompilePromptTest(unittest.TestCase):
         self.assertIs(compiled.prompt_plan.response_type, ResponseType.TOKEN_IDS)
         self.assertIs(seg.width.kind, WidthKind.BOUNDED)
         self.assertEqual(seg.width.num_positions, 256)
-        # the response carries final LM token ids, like a TOKEN_IDS body slot
-        self.assertTrue(seg.is_token_ids)
+        self.assertFalse(seg.is_token_ids)
         # token ids are LM ids already; only offset SID codes are shifted
         self.assertEqual(seg.id_shift, 0)
 
@@ -697,12 +696,12 @@ class CompilePromptTest(unittest.TestCase):
         plan = compiled.prompt_plan
 
         self.assertIs(plan.response_type, ResponseType.TOKEN_IDS)
+        self.assertTrue(plan.response_from_features)
         response_slots = [s for s in plan.response_segments if isinstance(s, SlotSeg)]
         self.assertEqual(
             [s.name for s in response_slots], ["answer_sid", "answer_text"]
         )
         self.assertTrue(all(s.fill is FillMode.INLINE for s in response_slots))
-        self.assertTrue(all(not s.from_label_field for s in response_slots))
         self.assertEqual(response_slots[0].id_shift, compiled.sid_space.base_vocab_size)
         self.assertEqual(response_slots[0].width.num_positions, 3)
         self.assertEqual(response_slots[1].id_shift, 0)

@@ -29,6 +29,7 @@ from tzrec.prompt.types import (
     FillMode,
     PromptPlan,
     ResolvedSidSpace,
+    ResponseType,
     SlotSeg,
     Static,
 )
@@ -83,17 +84,21 @@ def batch_device(batch: Dict[str, torch.Tensor]) -> torch.device:
 
 
 def _inline_row_counts(
-    batch: Dict[str, torch.Tensor], name: str, lengths: torch.Tensor
+    batch: Dict[str, torch.Tensor],
+    name: str,
+    lengths: torch.Tensor,
+    batch_size: int,
 ) -> torch.Tensor:
     """Per-row token counts of an INLINE feature, collapsing item key lengths."""
+    lengths = lengths.to(torch.int64)
     key = name + ".key_lengths"
     if key not in batch:
-        return lengths.to(torch.int64)
+        return lengths
     key_lengths = batch[key].to(torch.int64).reshape(-1)
-    counts = torch.zeros(lengths.numel(), dtype=torch.int64, device=lengths.device)
+    counts = torch.zeros(batch_size, dtype=torch.int64, device=lengths.device)
     return counts.index_add_(
         0,
-        _row_ids(lengths.to(torch.int64), output_size=key_lengths.numel()),
+        _row_ids(lengths, output_size=key_lengths.numel()),
         key_lengths,
     )
 
@@ -124,7 +129,11 @@ def _validate_token_column(
             f"{subject} carries {values.dtype} token ids; it must be an integer "
             f"list<int> column."
         )
-    row_counts = _inline_row_counts(batch, name, lengths) if feature else lengths
+    row_counts = (
+        _inline_row_counts(batch, name, lengths, lengths.numel())
+        if feature
+        else lengths
+    )
     max_length = int(row_counts.max()) if row_counts.numel() else 0
     limit = seg.width.num_positions
     if limit is not None and max_length > limit:
@@ -179,11 +188,7 @@ def validate_response_tokens(
         if not isinstance(seg, SlotSeg):
             continue
         name = seg.feature_names[0]
-        if seg.is_token_ids:
-            _validate_token_column(
-                batch, seg, sid_space, f"response [{name}]", "response_max_length"
-            )
-        elif not seg.from_label_field:
+        if prompt_plan.response_from_features:
             _validate_token_column(
                 batch,
                 seg,
@@ -191,6 +196,10 @@ def validate_response_tokens(
                 f"response [{name}]",
                 "response width",
                 feature=True,
+            )
+        elif prompt_plan.response_type is ResponseType.TOKEN_IDS:
+            _validate_token_column(
+                batch, seg, sid_space, f"response [{name}]", "response_max_length"
             )
 
 
@@ -394,16 +403,8 @@ class PromptAssembler(nn.Module):
         count is a segmented sum rather than ``lengths`` itself.
         """
         member = self.member_names[index][0]
-        lengths = batch[member + ".lengths"].to(torch.int64)
-        key = member + ".key_lengths"
-        if key in batch:
-            key_lengths = batch[key].to(torch.int64).reshape(-1)
-            counts = torch.zeros(batch_size, dtype=torch.int64, device=lengths.device)
-            # Relies on parser contract: sum(lengths) == key_lengths.numel().
-            lengths = counts.index_add_(
-                0, _row_ids(lengths, output_size=key_lengths.numel()), key_lengths
-            )
-        return lengths
+        lengths = batch[member + ".lengths"]
+        return _inline_row_counts(batch, member, lengths, batch_size)
 
     def _segment(
         self,

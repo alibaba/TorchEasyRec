@@ -28,6 +28,7 @@ from tzrec.prompt.types import (
     FillMode,
     PromptPlan,
     ResolvedSidSpace,
+    ResponseType,
     SlotSeg,
     Static,
     Width,
@@ -73,7 +74,6 @@ def _slot(
     slot_id=0,
     id_shift=None,
     reverse_items=False,
-    from_label_field=False,
 ) -> SlotSeg:
     if id_shift is None:
         id_shift = _BASE_VOCAB_SIZE if fill is FillMode.INLINE else 0
@@ -90,12 +90,16 @@ def _slot(
         if width_n
         else Width(WidthKind.STATIC, _NUM_LEVELS),
         id_shift=id_shift,
-        from_label_field=from_label_field,
         reverse_items=reverse_items,
     )
 
 
-def _plan(segments, response=()) -> PromptPlan:
+def _plan(
+    segments,
+    response=(),
+    response_type=ResponseType.SID_CODES,
+    response_from_features=False,
+) -> PromptPlan:
     projected = tuple(
         s
         for s in segments + tuple(response)
@@ -109,6 +113,8 @@ def _plan(segments, response=()) -> PromptPlan:
         max_holes=0,
         static_prefix_len=0,
         projected_slots=projected,
+        response_type=response_type,
+        response_from_features=response_from_features,
     )
 
 
@@ -489,6 +495,8 @@ class FeatureResponseValidationTest(unittest.TestCase):
                 ),
                 _slot("answer_text", FillMode.INLINE, 8, id_shift=0),
             ),
+            response_type=ResponseType.TOKEN_IDS,
+            response_from_features=True,
         )
 
     def _batch(self, **overrides) -> dict:
@@ -525,6 +533,8 @@ class FeatureResponseValidationTest(unittest.TestCase):
         plan = _plan(
             (Static((7,)), _slot("hist", FillMode.INLINE)),
             response=(_slot("answer_hist", FillMode.INLINE, 12),),
+            response_type=ResponseType.TOKEN_IDS,
+            response_from_features=True,
         )
         batch = {
             "answer_hist.values": torch.tensor([1, 6, 11, 0, 4], dtype=torch.int64),
@@ -549,14 +559,7 @@ class FeatureResponseValidationTest(unittest.TestCase):
     def test_label_sid_response_still_skips_token_validation(self) -> None:
         plan = _plan(
             (Static((7,)),),
-            response=(
-                _slot(
-                    "answer",
-                    FillMode.INLINE,
-                    id_shift=_BASE_VOCAB_SIZE,
-                    from_label_field=True,
-                ),
-            ),
+            response=(_slot("answer", FillMode.INLINE, id_shift=_BASE_VOCAB_SIZE),),
         )
         batch = {
             "answer.values": torch.tensor([99], dtype=torch.int64),

@@ -410,13 +410,30 @@ def _special_id(tok: Tokenizer, candidates: Sequence[str]) -> int:
     )
 
 
-def _resolve_response_type(cfg: PromptConfig) -> ResponseType:
+def _resolve_response_type(
+    cfg: PromptConfig, response_from_features: bool
+) -> ResponseType:
     """Resolve and validate the response token semantics.
 
-    ``response_max_length`` is the only ceiling a token response has, so it is
-    required under TOKEN_IDS and meaningless under SID_CODES, whose width the
-    codebook fixes.
+    A response built from INLINE features is always a token sequence whose
+    ceiling comes from those features and the static text, so
+    ``response_max_length`` is illegal for it. For a label response,
+    ``response_max_length`` is the only ceiling a TOKEN_IDS span has and is
+    meaningless under SID_CODES, whose width the codebook fixes.
     """
+    if cfg.response_type not in ("SID_CODES", "TOKEN_IDS"):
+        raise ValueError(
+            "prompt_config.response_type must be SID_CODES or TOKEN_IDS, got "
+            f"{cfg.response_type!r}."
+        )
+    if response_from_features:
+        if cfg.response_max_length > 0:
+            raise ValueError(
+                "prompt_config.response_max_length applies only to a response "
+                "that names data_config.label_fields; a response built from "
+                "inline features derives its ceiling from those features."
+            )
+        return ResponseType.TOKEN_IDS
     if cfg.response_type == "TOKEN_IDS":
         if cfg.response_max_length <= 0:
             raise ValueError(
@@ -425,11 +442,6 @@ def _resolve_response_type(cfg: PromptConfig) -> ResponseType:
                 "the only ceiling a token response has."
             )
         return ResponseType.TOKEN_IDS
-    if cfg.response_type != "SID_CODES":
-        raise ValueError(
-            "prompt_config.response_type must be SID_CODES or TOKEN_IDS, got "
-            f"{cfg.response_type!r}."
-        )
     if cfg.response_max_length > 0:
         raise ValueError(
             "prompt_config.response_max_length is only meaningful when "
@@ -437,27 +449,6 @@ def _resolve_response_type(cfg: PromptConfig) -> ResponseType:
             "sid_space.num_levels positions wide."
         )
     return ResponseType.SID_CODES
-
-
-def _resolve_feature_response_type(cfg: PromptConfig) -> ResponseType:
-    """Resolve the response mode for a response built from INLINE features.
-
-    Such a response is always supervised as an autoregressive token sequence,
-    and its ceiling is derived from the referenced features and static text, so
-    no ``response_max_length`` is needed.
-    """
-    if cfg.response_type not in ("SID_CODES", "TOKEN_IDS"):
-        raise ValueError(
-            "prompt_config.response_type must be SID_CODES or TOKEN_IDS, got "
-            f"{cfg.response_type!r}."
-        )
-    if cfg.response_max_length > 0:
-        raise ValueError(
-            "prompt_config.response_max_length applies only to a response that "
-            "names data_config.label_fields; a response built from inline "
-            "features derives its ceiling from those features."
-        )
-    return ResponseType.TOKEN_IDS
 
 
 def compile_prompt(
@@ -497,58 +488,36 @@ def compile_prompt(
 
     response_slot_names = set(resp_names)
     label_field_names = set(label_fields)
-
-    response_sources: Dict[str, str] = {}
-    for name in response_slot_names:
+    response_from_labels = False
+    response_from_features = False
+    for name in sorted(response_slot_names):
         slot = resolved_slots_by_name[name]
-        names = list(slot.feature_names)
-        if all(source_name in label_field_names for source_name in names):
-            response_sources[name] = "label"
-        elif all(source_name in features_by_name for source_name in names):
-            response_sources[name] = "feature"
-        else:
-            if any(source_name in label_field_names for source_name in names) and any(
-                source_name in features_by_name for source_name in names
-            ):
-                raise ValueError(
-                    f"response slot [{name}] mixes data_config.label_fields and "
-                    f"feature_configs: {names}."
-                )
-            missing = [
-                source_name
-                for source_name in names
-                if source_name not in label_field_names
-                and source_name not in features_by_name
-            ]
+        if len(slot.feature_names) != 1:
             raise ValueError(
-                f"prompt slot [{name}] names {missing}, which are not in "
+                f"response slot [{name}] names {list(slot.feature_names)}; a "
+                "response is one label field or one feature, because it "
+                "compiles to one supervised span."
+            )
+        member_name = slot.feature_names[0]
+        if member_name in label_field_names:
+            response_from_labels = True
+        elif member_name in features_by_name:
+            response_from_features = True
+        else:
+            raise ValueError(
+                f"prompt slot [{name}] names {[member_name]}, which are not in "
                 "data_config.label_fields or feature_configs."
             )
-    response_kinds = set(response_sources.values())
-    if len(response_kinds) > 1:
+    if response_from_labels and response_from_features:
         raise ValueError(
             "prompt_config.response cannot mix data_config.label_fields and "
             "feature_configs placeholders; use one source for the whole response."
         )
-    response_source = response_kinds.pop() if response_kinds else None
-    if response_source == "feature":
-        response_type = _resolve_feature_response_type(cfg)
-    else:
-        response_type = _resolve_response_type(cfg)
+    response_type = _resolve_response_type(cfg, response_from_features)
 
     members: Dict[str, List[BaseFeature]] = {}
     for name, slot in resolved_slots_by_name.items():
-        is_label_response = (
-            name in response_slot_names and response_sources.get(name) == "label"
-        )
-        if name in response_slot_names and len(slot.feature_names) != 1:
-            kind = "label field" if is_label_response else "feature"
-            raise ValueError(
-                f"response slot [{name}] names {list(slot.feature_names)}; a "
-                f"response is one {kind}, because it compiles to one "
-                f"supervised span."
-            )
-        if is_label_response:
+        if name in response_slot_names and not response_from_features:
             members[name] = []
             continue
         missing = [
@@ -568,13 +537,13 @@ def compile_prompt(
     group_types_by_slot_name: Dict[str, "FeatureGroupType.ValueType"] = {}
     fill_modes_by_slot_name: Dict[str, FillMode] = {}
     for name, slot_members in members.items():
-        if name in response_slot_names and response_sources.get(name) == "label":
+        if name in response_slot_names and not response_from_features:
             group_type, fill_mode = FeatureGroupType.JAGGED_SEQUENCE, FillMode.INLINE
         else:
             group_type, fill_mode = _derive_slot_layout(name, slot_members)
         if (
             name in response_slot_names
-            and response_sources.get(name) == "feature"
+            and response_from_features
             and fill_mode is not FillMode.INLINE
         ):
             raise ValueError(
@@ -650,19 +619,8 @@ def compile_prompt(
     for name, slot in resolved_slots_by_name.items():
         group_type = group_types_by_slot_name[name]
         fill_mode = fill_modes_by_slot_name[name]
-        is_label_response = (
-            name in response_slot_names and response_sources.get(name) == "label"
-        )
-        is_feature_response = (
-            name in response_slot_names and response_sources.get(name) == "feature"
-        )
-        is_token_ids = (
-            response_type is ResponseType.TOKEN_IDS
-            if is_label_response
-            else False
-            if is_feature_response
-            else slot.input_type == "TOKEN_IDS"
-        )
+        is_label_response = name in response_slot_names and not response_from_features
+        is_token_ids = slot.input_type == "TOKEN_IDS"
         if is_label_response:
             if response_type is ResponseType.TOKEN_IDS:
                 width = Width(WidthKind.BOUNDED, int(cfg.response_max_length))
@@ -691,7 +649,6 @@ def compile_prompt(
             width=width,
             id_shift=id_shift,
             is_token_ids=is_token_ids,
-            from_label_field=is_label_response,
             reverse_items=slot.reverse_items,
         )
 
@@ -714,6 +671,7 @@ def compile_prompt(
         static_prefix_len=_static_prefix_len(body),
         projected_slots=projected,
         response_type=response_type,
+        response_from_features=response_from_features,
     )
     _validate(plan)
 

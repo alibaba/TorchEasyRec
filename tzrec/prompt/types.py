@@ -143,9 +143,8 @@ class SlotSeg:
         id_shift: added to INLINE values to reach LM token ids; 0 for tokenizer
             word ids, PROJECTED and TOKEN_IDS, ``base_vocab_size`` for offset
             SID codes.
-        is_token_ids: the INLINE values are already final LM token ids.
-        from_label_field: the segment reads a ``data_config.label_fields``
-            column instead of an INLINE feature.
+        is_token_ids: a pre-tokenized input slot whose INLINE values are
+            already final LM token ids.
         reverse_items: render a newest-first history in chronological order.
     """
 
@@ -158,7 +157,6 @@ class SlotSeg:
     width: Width
     id_shift: int
     is_token_ids: bool = False
-    from_label_field: bool = False
     reverse_items: bool = False
 
 
@@ -183,6 +181,8 @@ class PromptPlan:
         response_type: whether the response carries offset SID codes or final
             LM token ids; a response built from INLINE features is supervised
             as a token sequence and uses TOKEN_IDS internally.
+        response_from_features: whether the response reads INLINE features from
+            ``feature_configs`` rather than ``data_config.label_fields``.
     """
 
     segments: Tuple[Segment, ...]
@@ -193,6 +193,7 @@ class PromptPlan:
     static_prefix_len: int
     projected_slots: Tuple[SlotSeg, ...]
     response_type: ResponseType = ResponseType.SID_CODES
+    response_from_features: bool = False
 
     def check_sid_serving(self, action: str) -> None:
         """Reject a plan that has no path through SID decoding.
