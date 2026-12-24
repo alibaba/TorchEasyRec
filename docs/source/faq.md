@@ -691,11 +691,13 @@ OSError: [Errno 27] File too large
 
 ## Q27. 如何将排序模型的检查点迁移到 DlrmHSTU？
 
-当历史序列、候选序列与原排序模型使用相同的 ID 编码和兼容的表结构时，可以直接读取原检查点。用 `dlrm_to_hstu` 生成映射文件和覆盖率报告，无需转换或复制模型权重。
+DlrmHSTU 可以直接加载原检查点，无需转换权重。同名参数自动恢复，表改名、跨模块迁移或一张表拆成多张表时，用 `dlrm_to_hstu` 生成映射。
+
+先确认两边的 ID 编码、词表顺序和表形状一致。当前工具仅支持 FP32 动态表，且要求 `score_strategy` 和准入策略一致。
 
 ### 生成映射并检查覆盖率
 
-准备生成源检查点时使用的配置、目标配置和已写完的检查点目录。使用单进程运行，输出位置应是源检查点之外的新目录。
+单进程运行以下命令，`--output` 指向检查点之外的新目录。使用 RocksDB 时，`--source` 仍指向模型检查点目录。
 
 ```bash
 python -m tzrec.tools.checkpoint.dlrm_to_hstu \
@@ -705,26 +707,29 @@ python -m tzrec.tools.checkpoint.dlrm_to_hstu \
   --output experiments/hstu_mapping
 ```
 
-输出目录只包含 `param_map.txt` 和 `coverage.json`。同名参数无需写入映射文件，文件为空时请查看报告确认实际匹配情况。若只想检查兼容性，可加 `--audit`，此时只生成报告。工具读取 DCP 元数据并检查动态表分片大小，不读取向量内容。
+在 `coverage.json` 中看 `table_coverage`，并核对 `tables` 中历史表和候选表的来源。`ready=true` 也可能只匹配了部分参数。`fresh` 和 `fresh_dense` 中的参数保留初始值。
 
-| 报告字段                                          | 如何检查                                                                                           |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `ready`、`blocked`                                | 存在歧义或不兼容的映射时，工具拒绝生成映射文件。用 `--audit` 查看冲突。无匹配参数时 `ready` 也为假 |
-| `matched`、`target_tables`、`table_coverage`      | 匹配的目标物理表数、目标物理表总数及其比值。部分匹配时 `ready` 也可能为真                          |
-| `tables`、`unused_source`                         | 检查关键 ID 表的源键、目标键、行数和维度，以及未使用的源表                                         |
-| `fresh`、`fresh_dense`                            | 未找到来源、将保留初始值的表和其他参数                                                             |
-| `matched_dynamic`、`dynamic_rows`、`counter_rows` | 按目标表累计的动态表数、向量行数和准入计数行数。一个源表初始化两个目标表时会计两次                 |
+若匹配有歧义，加 `--audit` 查看报告中的 `blocked`。例如，要用 `old_video` 同时初始化历史表和候选表，可将以下内容保存为 `rules.json`，生成映射时加 `--mapping rules.json`。
 
-### 直接从原检查点启动训练
+```json
+{
+  "tables": {
+    "uih_seq_video": "old_video",
+    "cand_seq_video": "old_video"
+  }
+}
+```
 
-将以下字段加入目标配置已有的 `train_config`。检查点路径与生成映射时的 `--source` 相同，所有训练进程均需能访问这两个路径。
+### 从原检查点启动训练
+
+在目标配置的 `train_config` 中指定原检查点和生成的 `param_map.txt`。同名参数无需写入映射文件，全部同名时可省略 `fine_tune_ckpt_param_map`。
 
 ```text
 fine_tune_checkpoint: "experiments/base/model.ckpt-1000"
 fine_tune_ckpt_param_map: "experiments/hstu_mapping/param_map.txt"
 ```
 
-在新模型目录中启动训练。下面的命令只复用权重和动态表数据，重新初始化优化器。
+首次训练使用新的模型目录，并重新初始化优化器。
 
 ```bash
 torchrun --standalone --nproc_per_node=2 -m tzrec.train_eval \
@@ -733,43 +738,4 @@ torchrun --standalone --nproc_per_node=2 -m tzrec.train_eval \
   --ignore_restore_optimizer
 ```
 
-后续用 `--continue_train` 从目标模型自己的检查点续训时，移除上述两个配置和 `--ignore_restore_optimizer`，避免对新检查点重复应用源模型映射。
-
-### 映射规则
-
-静态表、动态表（DEMB）和稠密参数共用同一个文本文件。每行依次写目标键和源键，以空格或制表符分隔。例如，将原池化表同时用于历史和候选序列。
-
-```text
-model.embedding_group.seq_emb_impls.__BASE__.ec_dict.32.embeddings.uih_seq_video.weight model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.old_video.weight
-model.embedding_group.seq_emb_impls.__BASE__.ec_dict.32.embeddings.cand_seq_video.weight model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.old_video.weight
-```
-
-- 映射文件中列出的目标键只查找指定来源，未列出的按同名查找。找不到源参数时会跳过该参数并保留目标初始值，其他参数继续恢复。普通参数的警告包含目标键和源键，动态表的警告由 `DynamicEmbLoad` 输出，列出未加载的目标表名。即使检查点中有同名参数，显式指定的来源缺失时也不会改用同名参数。
-- 整张动态表缺失与分片损坏的处理不同。例如，新增序列表在原检查点中没有来源时会保留初始值。如果已有表缺少部分分片、键值文件不配对或准入计数不完整，仍需修复检查点。生成工具还会检查文件长度、维度和类型。
-- 常规训练未配置映射时，`DynamicEmbLoad` 直接读取原目录。DEMB 跨模块、改表名或一拆多时，恢复过程用每个进程的临时软链接访问原分片，加载 ID、向量、分数及准入计数，结束后清理链接。临时目录需支持软链接。两个目标表初始化后独立训练。
-- 工具先按物理表名匹配，再按特征名和表达式查找唯一来源。即使显式指定了映射，工具也会检查分桶方式、词表配置和分桶边界。相同行数的词表可能采用不同的 ID 顺序，请另行确认上游 ID 语义和外部词表内容一致。
-- 动态表支持标准 FP32 检查点。源表与目标表的 `score_strategy` 和准入策略须一致，缓存比例可以不同。映射不会把 STEP 步数转换为 LFU 频次或时间戳。
-- 使用 RocksDB 训练时，`--source` 仍传包含 `dynamicemb/` 的模型检查点目录，请勿传 RocksDB 工作目录。目标表是否使用 RocksDB 由分片规划决定，当前可放入 RocksDB 的策略为 `STEP`、`TIMESTAMP` 和 `LFU`，详见 [动态表配置](feature/dynamicemb.md)。
-- 工具不支持托管碰撞表（MCH）、静态表与动态表互转或改变向量维度。
-- 同名稠密参数也会自动恢复，工具将实际匹配的参数计入 `dense`。请确认形状、类型、输入列顺序和业务含义一致。若 PLE 输入顺序或宽度改变，需要另外重排或调整权重矩阵。
-
-### 手动指定来源
-
-如需解决歧义或指定不同名的来源，生成映射时传入 `--mapping rules.json`。这个 JSON 只供生成工具读取，训练时仍使用生成的 `param_map.txt`。
-
-```json
-{
-  "tables": {
-    "uih_seq_video": "old_video",
-    "cand_seq_video": "old_video"
-  },
-  "dense": {}
-}
-```
-
-`tables` 使用报告中的表标识，重名时使用完整参数名。`tables` 指定目标表对应的源表，仍会检查编码、形状、类型和动态表策略。`dense` 按目标键到源键填写完整参数名。查看源检查点的 DCP 参数名和形状可运行以下命令。
-
-```bash
-python -m tzrec.tools.checkpoint.list_distcp_param \
-  --checkpoint_path experiments/base/model.ckpt-1000
-```
+后续从 DlrmHSTU 自身的检查点续训时，移除上述两个配置和 `--ignore_restore_optimizer`，改用 `--continue_train`。
