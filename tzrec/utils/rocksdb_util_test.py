@@ -158,11 +158,13 @@ class RocksDBRuntimeTest(unittest.TestCase):
         runtime.session.parallel_checkpoint_export.return_value = nullcontext()
         runtime.session.parallel_checkpoint_load.return_value = nullcontext()
         runtime.groups = [mock.Mock()]
-        self.assertFalse(runtime.use_parallel_checkpoint())
-        config.enable_parallel_checkpoint = True
         runtime.groups[0].tables.supports_parallel_checkpoint.return_value = False
         self.assertFalse(runtime.use_parallel_checkpoint())
         runtime.groups[0].tables.supports_parallel_checkpoint.return_value = True
+        self.assertTrue(runtime.use_parallel_checkpoint())
+        config.enable_parallel_checkpoint = False
+        self.assertFalse(runtime.use_parallel_checkpoint())
+        config.ClearField("enable_parallel_checkpoint")
         manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=runtime)
         self.addCleanup(manager.close)
         model = nn.Linear(1, 1)
@@ -211,7 +213,6 @@ class RocksDBRuntimeTest(unittest.TestCase):
 
     def test_parallel_checkpoint_skips_only_managed_flushes(self):
         config = self.train_config.rocksdb_config
-        config.enable_parallel_checkpoint = True
         runtime = rocksdb_util.RocksDBRuntime(config, self.test_dir, "train")
         managed, other = mock.Mock(), mock.Mock()
         runtime.groups = [managed]

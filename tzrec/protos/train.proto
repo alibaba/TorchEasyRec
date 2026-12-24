@@ -242,7 +242,7 @@ message RocksDBConfig {
     // where cpus_per_rank is the process CPU affinity floor-divided by local ranks.
     optional uint32 max_background_jobs_per_rank = 20;
     // Use parallel checkpoint I/O for single-rank FP32 STEP/FTRL training.
-    optional bool enable_parallel_checkpoint = 21 [default = false];
+    optional bool enable_parallel_checkpoint = 21 [default = true];
 }
 
 message TrainConfig {
