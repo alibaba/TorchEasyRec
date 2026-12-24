@@ -24,7 +24,7 @@ from tzrec.utils.load_class import import_class
 from tzrec.utils.logging_util import logger
 
 # Cleared with the rest of the dataloader state at each completed epoch.
-PREPROCESSOR_IN_PROGRESS = "__preprocessor_in_progress__"
+PREPROCESSOR_REQUIRES_EPOCH_END = "__preprocessor_requires_epoch_end__"
 
 
 class BaseSamplePreprocessor(ABC):
@@ -98,7 +98,7 @@ class PreprocessorRunner:
             num_rows = len(next(iter(data.values())))
             if num_rows != batch.num_rows:
                 # Keep the schema stable when a batch spans different chunks.
-                source_ids = pa.repeat(PREPROCESSOR_IN_PROGRESS, num_rows)
+                source_ids = pa.repeat(PREPROCESSOR_REQUIRES_EPOCH_END, num_rows)
                 row_indices = pa.repeat(1, num_rows)
             data[CKPT_SOURCE_ID] = source_ids
             data[CKPT_ROW_IDX] = row_indices

@@ -49,6 +49,7 @@ from tzrec.features.feature import BaseFeature, create_features
 from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
 from tzrec.tests.utils import stop_sample
+from tzrec.utils import checkpoint_util
 from tzrec.utils.config_util import load_pipeline_config
 from tzrec.utils.test_util import (
     ci_resources,
@@ -175,6 +176,20 @@ class DatasetPreprocessorTest(unittest.TestCase):
         )
         (remaining,) = loader.get_iterator()
         self.assertEqual(remaining.sample_weights["weight"].tolist(), [3, 4])
+
+    @parameterized.expand([(False,), (True,)], name_func=parameterized_name_func)
+    def test_resume_legacy_preprocessor_checkpoint(self, has_position):
+        positions = {f"{self.dataset_args[2]}:0": 1} if has_position else {}
+        checkpoint_util.save_dataloader_state(
+            str(self.root), {"__preprocessor_in_progress__": 1, **positions}
+        )
+        state = checkpoint_util.restore_dataloader_state(str(self.root))
+        self.assertEqual(state, positions)
+        loader = create_dataloader(
+            *self.dataset_args, mode=Mode.TRAIN, checkpoint_state=state
+        )
+        weights = [b.sample_weights["weight"].tolist() for b in loader.get_iterator()]
+        self.assertEqual(weights, [[3, 4]] if has_position else [[1, 2], [3, 4]])
 
     @parameterized.expand(
         [([1, 0, 1, 1],), ([2, 1, 1, 1],)], name_func=parameterized_name_func
