@@ -104,17 +104,6 @@ def _slot_width(
     return Width(WidthKind.BOUNDED, max(caps) * per_item)
 
 
-def _fills_inline(member: BaseFeature) -> bool:
-    """Whether one sequence member carries LM-ready ids rather than an embedding.
-
-    An id or tokenize feature says so by omitting ``embedding_dim``; a raw
-    sequence feature by having no dense embedding.
-    """
-    if isinstance(member.config, (feature_pb2.IdFeature, feature_pb2.TokenizeFeature)):
-        return not member.config.HasField("embedding_dim")
-    return not member.has_embedding
-
-
 def _derive_slot_layout(
     name: str, members: Sequence[BaseFeature]
 ) -> Tuple["FeatureGroupType.ValueType", FillMode]:
@@ -132,7 +121,7 @@ def _derive_slot_layout(
     )
     fill_mode = (
         FillMode.INLINE
-        if is_sequence and len(members) == 1 and _fills_inline(members[0])
+        if is_sequence and len(members) == 1 and not members[0].has_embedding
         else FillMode.PROJECTED
     )
     return group_type, fill_mode
@@ -514,7 +503,27 @@ def compile_prompt(
             group_type, fill_mode = _derive_slot_layout(name, slot_members)
         group_types_by_slot_name[name] = group_type
         fill_modes_by_slot_name[name] = fill_mode
+
+    slot_by_sequence: Dict[str, PromptSlot] = {}
     for name, slot in resolved_slots_by_name.items():
+        if slot.reverse_items and (
+            name in response_slot_names
+            or group_types_by_slot_name[name] != FeatureGroupType.JAGGED_SEQUENCE
+        ):
+            raise ValueError(
+                f"prompt slot [{name}]: reverse_items requires a sequence slot "
+                "in the prompt body."
+            )
+        for member in members[name]:
+            sequence = member.sequence_name
+            if sequence is None:
+                continue
+            first = slot_by_sequence.setdefault(sequence, slot)
+            if first.reverse_items != slot.reverse_items:
+                raise ValueError(
+                    f"prompt slots [{first.name}] and [{name}] share sequence "
+                    f"[{sequence}] and must use the same reverse_items value."
+                )
         if fill_modes_by_slot_name[name] is FillMode.INLINE and slot.HasField(
             "projection"
         ):
@@ -565,12 +574,6 @@ def compile_prompt(
             if name in response_slot_names
             else slot.input_type == "TOKEN_IDS"
         )
-        if (
-            fill_mode is FillMode.INLINE
-            and name not in response_slot_names
-            and slot.input_type != "TOKEN_IDS"
-        ):
-            _check_inline_member(members[name][0], cfg, sid_space)
         if name in response_slot_names:
             if response_type is ResponseType.TOKEN_IDS:
                 width = Width(WidthKind.BOUNDED, int(cfg.response_max_length))
@@ -579,6 +582,8 @@ def compile_prompt(
                 width = Width(WidthKind.STATIC, sid_space.num_levels)
                 id_shift = sid_space.base_vocab_size
         else:
+            if fill_mode is FillMode.INLINE and not is_token_ids:
+                _check_inline_member(members[name][0], cfg, sid_space)
             width = _slot_width(members[name], group_type, fill_mode)
             id_shift = (
                 0
@@ -597,6 +602,7 @@ def compile_prompt(
             width=width,
             id_shift=id_shift,
             is_token_ids=is_token_ids,
+            reverse_items=slot.reverse_items,
         )
 
     body = _build_template_segments(body_runs, body_names, segs, tok)

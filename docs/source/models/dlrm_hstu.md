@@ -10,9 +10,133 @@ HSTU (Hierarchical Sequential Trans-duction Units) 是Meta提出的一种生成�
 
 ## 配置说明
 
+以下两个示例均包含 `data_config`、`feature_configs` 和 `model_config`，可任选一组加入训练配置。`cand_seq__action_weight` 是按候选顺序排列的标签序列，`uih_seq__action_weight` 是历史行为特征。
+
+历史行为时间 `action_timestamp` 和候选请求时间 `query_time` 均使用 `id_feature`，省略 `embedding_dim`，以 int64 计算时间差。每个时间戳应与对应的行为或候选按位置对齐。请用整数或整数字符串传入非负 Unix 秒数，避免先转为 float32 而丢失秒级精度。
+
 ### MetaGR Style 配置方式
 
-```
+```protobuf
+data_config {
+    batch_size: 8
+    dataset_type: ParquetDataset
+    fg_mode: FG_DAG
+    label_fields: "cand_seq__action_weight"
+}
+feature_configs {
+    sequence_feature {
+        sequence_name: "uih_seq"
+        sequence_length: 8000
+        sequence_delim: "|"
+        features {
+            id_feature {
+                feature_name: "video_id"
+                expression: "item:video_id"
+                embedding_name: "video_id_emb"
+                embedding_dim: 32
+                num_buckets: 10000000
+                default_value: "0"
+            }
+        }
+        features {
+            id_feature {
+                feature_name: "action_timestamp"
+                expression: "user:action_timestamp"
+                sequence_fields: "action_timestamp"
+                value_dim: 1
+                num_buckets: 9223372036854775807
+                default_value: "0"
+            }
+        }
+        features {
+            raw_feature {
+                feature_name: "action_weight"
+                expression: "user:action_weight"
+            }
+        }
+        features {
+            raw_feature {
+                feature_name: "watch_time"
+                expression: "user:watch_time"
+            }
+        }
+    }
+}
+feature_configs {
+    sequence_feature {
+        sequence_name: "cand_seq"
+        sequence_length: 8000
+        sequence_delim: "|"
+        features {
+            id_feature {
+                feature_name: "video_id"
+                expression: "item:video_id"
+                embedding_name: "video_id_emb"
+                embedding_dim: 32
+                num_buckets: 10000000
+                default_value: "0"
+            }
+        }
+        features {
+            id_feature {
+                feature_name: "query_time"
+                expression: "context:query_time"
+                sequence_fields: "query_time"
+                value_dim: 1
+                num_buckets: 9223372036854775807
+                default_value: "0"
+            }
+        }
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "user_id"
+        expression: "user:user_id"
+        embedding_dim: 32
+        num_buckets: 10000000
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "user_active_degree"
+        expression: "user:user_active_degree"
+        embedding_dim: 32
+        num_buckets: 8
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "follow_user_num_range"
+        expression: "user:follow_user_num_range"
+        embedding_dim: 32
+        num_buckets: 9
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "fans_user_num_range"
+        expression: "user:fans_user_num_range"
+        embedding_dim: 32
+        num_buckets: 9
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "friend_user_num_range"
+        expression: "user:friend_user_num_range"
+        embedding_dim: 32
+        num_buckets: 8
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "register_days_range"
+        expression: "user:register_days_range"
+        embedding_dim: 32
+        num_buckets: 8
+    }
+}
 model_config {
     feature_groups {
         group_name: "contextual"
@@ -31,7 +155,7 @@ model_config {
     }
     feature_groups {
         group_name: "candidate"
-        feature_names: "cand_seq___video_id"
+        feature_names: "cand_seq__video_id"
         group_type: JAGGED_SEQUENCE
     }
     feature_groups {
@@ -51,7 +175,7 @@ model_config {
     }
     feature_groups {
         group_name: "candidate_timestamp"
-        feature_names: "cand_seq___query_time"
+        feature_names: "cand_seq__query_time"
         group_type: JAGGED_SEQUENCE
     }
     dlrm_hstu {
@@ -109,7 +233,7 @@ model_config {
             }
             task_configs {
                 task_name: "is_click"
-                label_name: "cand_seq___action_weight"
+                label_name: "cand_seq__action_weight"
                 task_bitmask: 1
                 losses {
                     binary_cross_entropy {}
@@ -120,7 +244,7 @@ model_config {
             }
             task_configs {
                 task_name: "is_like"
-                label_name: "cand_seq___action_weight"
+                label_name: "cand_seq__action_weight"
                 task_bitmask: 2
                 losses {
                     binary_cross_entropy {}
@@ -138,11 +262,11 @@ model_config {
 
 - feature_groups: 特征组
 
-  - 包含feature_group: contextual, uih, candidate, uih_action, uih_watchtime, uih_timestamp, candidate_timestamp **group name不能变**, 三个group的
+  - 以下特征组名称固定。
     - contextual: 用户侧的ID特征；类型为DEEP
     - uih: 用户历史行为序列，可增加side info；类型为JAGGED_SEQUENCE
     - candidate: 用户当前样本时间窗交互的物品的行为序列，可增加side info；类型为JAGGED_SEQUENCE
-    - uih_action: 用户历史交互的行为事件序列，注: 该行为事件按位存储，如expr, click, add, buy三个行为，则一般expr=0, click=1, add=2, buy=4；类型为JAGGED_SEQUENCE
+    - uih_action: 历史行为按位存储。示例中点击为 1，点赞为 2，同时点击和点赞为 3。类型为 JAGGED_SEQUENCE
     - uih_watchtime: 用户历史交互的行为时长序列；类型为JAGGED_SEQUENCE
     - uih_timestamp: 用户历史交互的行为时间戳序列；类型为JAGGED_SEQUENCE
     - candidate_timestamp: 用户当前样本时间窗交互的物品请求时间序列；类型为JAGGED_SEQUENCE
@@ -173,9 +297,189 @@ model_config {
 
 ### MTGR Style 配置方式
 
-MTGR在candidate特征组中增加u-i交叉特征的序列，可使用mlp_content_encoder将uih和candidate的序列token拉齐到统一的特征空间，示例如下：
+MTGR 示例需要在历史和候选序列中额外提供两级视频类目 `video_cate1`、`video_cate2`。候选侧用 `combo_feature` 将用户属性与视频类目交叉。`mlp_content_encoder` 将 64 维的历史特征和 96 维的候选特征分别映射到 256 维。
 
-```
+```protobuf
+data_config {
+    batch_size: 8
+    dataset_type: ParquetDataset
+    fg_mode: FG_DAG
+    label_fields: "cand_seq__action_weight"
+}
+feature_configs {
+    sequence_feature {
+        sequence_name: "uih_seq"
+        sequence_length: 8000
+        sequence_delim: "|"
+        features {
+            id_feature {
+                feature_name: "video_id"
+                expression: "item:video_id"
+                embedding_name: "video_id_emb"
+                embedding_dim: 32
+                num_buckets: 10000000
+                default_value: "0"
+            }
+        }
+        features {
+            id_feature {
+                feature_name: "video_cate1"
+                expression: "item:video_cate1"
+                embedding_name: "video_cate1_emb"
+                embedding_dim: 16
+                num_buckets: 256
+                default_value: "0"
+            }
+        }
+        features {
+            id_feature {
+                feature_name: "video_cate2"
+                expression: "item:video_cate2"
+                embedding_name: "video_cate2_emb"
+                embedding_dim: 16
+                num_buckets: 4096
+                default_value: "0"
+            }
+        }
+        features {
+            id_feature {
+                feature_name: "action_timestamp"
+                expression: "user:action_timestamp"
+                sequence_fields: "action_timestamp"
+                value_dim: 1
+                num_buckets: 9223372036854775807
+                default_value: "0"
+            }
+        }
+        features {
+            raw_feature {
+                feature_name: "action_weight"
+                expression: "user:action_weight"
+            }
+        }
+        features {
+            raw_feature {
+                feature_name: "watch_time"
+                expression: "user:watch_time"
+            }
+        }
+    }
+}
+feature_configs {
+    sequence_feature {
+        sequence_name: "cand_seq"
+        sequence_length: 8000
+        sequence_delim: "|"
+        features {
+            id_feature {
+                feature_name: "video_id"
+                expression: "item:video_id"
+                embedding_name: "video_id_emb"
+                embedding_dim: 32
+                num_buckets: 10000000
+                default_value: "0"
+            }
+        }
+        features {
+            id_feature {
+                feature_name: "video_cate1"
+                expression: "item:video_cate1"
+                embedding_name: "video_cate1_emb"
+                embedding_dim: 16
+                num_buckets: 256
+                default_value: "0"
+            }
+        }
+        features {
+            id_feature {
+                feature_name: "video_cate2"
+                expression: "item:video_cate2"
+                embedding_name: "video_cate2_emb"
+                embedding_dim: 16
+                num_buckets: 4096
+                default_value: "0"
+            }
+        }
+        features {
+            combo_feature {
+                feature_name: "user_video_cross1"
+                expression: ["user:user_active_degree", "item:video_cate1"]
+                sequence_fields: "video_cate1"
+                embedding_dim: 16
+                hash_bucket_size: 4096
+                default_value: "0"
+            }
+        }
+        features {
+            combo_feature {
+                feature_name: "user_video_cross2"
+                expression: ["user:register_days_range", "item:video_cate2"]
+                sequence_fields: "video_cate2"
+                embedding_dim: 16
+                hash_bucket_size: 4096
+                default_value: "0"
+            }
+        }
+        features {
+            id_feature {
+                feature_name: "query_time"
+                expression: "context:query_time"
+                sequence_fields: "query_time"
+                value_dim: 1
+                num_buckets: 9223372036854775807
+                default_value: "0"
+            }
+        }
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "user_id"
+        expression: "user:user_id"
+        embedding_dim: 32
+        num_buckets: 10000000
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "user_active_degree"
+        expression: "user:user_active_degree"
+        embedding_dim: 32
+        num_buckets: 8
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "follow_user_num_range"
+        expression: "user:follow_user_num_range"
+        embedding_dim: 32
+        num_buckets: 9
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "fans_user_num_range"
+        expression: "user:fans_user_num_range"
+        embedding_dim: 32
+        num_buckets: 9
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "friend_user_num_range"
+        expression: "user:friend_user_num_range"
+        embedding_dim: 32
+        num_buckets: 8
+    }
+}
+feature_configs {
+    id_feature {
+        feature_name: "register_days_range"
+        expression: "user:register_days_range"
+        embedding_dim: 32
+        num_buckets: 8
+    }
+}
 model_config {
     feature_groups {
         group_name: "contextual"
@@ -196,11 +500,11 @@ model_config {
     }
     feature_groups {
         group_name: "candidate"
-        feature_names: "cand_seq___video_id"
-        feature_names: "cand_seq___video_cate1" # 物品属性
-        feature_names: "cand_seq___video_cate2"
-        feature_names: "cand_seq___user_video_cross1"  # 交叉特征
-        feature_names: "cand_seq___user_video_cross2"
+        feature_names: "cand_seq__video_id"
+        feature_names: "cand_seq__video_cate1" # 物品属性
+        feature_names: "cand_seq__video_cate2"
+        feature_names: "cand_seq__user_video_cross1"  # 交叉特征
+        feature_names: "cand_seq__user_video_cross2"
         group_type: JAGGED_SEQUENCE
     }
     feature_groups {
@@ -220,7 +524,7 @@ model_config {
     }
     feature_groups {
         group_name: "candidate_timestamp"
-        feature_names: "cand_seq___query_time"
+        feature_names: "cand_seq__query_time"
         group_type: JAGGED_SEQUENCE
     }
     dlrm_hstu {
@@ -256,10 +560,10 @@ model_config {
                     content_encoder {
                         mlp_content_encoder {
                             uih_mlp {
-                                hidden_dim: 256
+                                hidden_units: 256
                             }
                             target_mlp {
-                                hidden_dim: 256
+                                hidden_units: 256
                             }
                         }
                     }
@@ -282,7 +586,7 @@ model_config {
             }
             task_configs {
                 task_name: "is_click"
-                label_name: "cand_seq___action_weight"
+                label_name: "cand_seq__action_weight"
                 task_bitmask: 1
                 losses {
                     binary_cross_entropy {}
@@ -312,6 +616,8 @@ model_config {
 注: 如遇到训练不稳定问题，可优先考虑调整混合精度相关的配置: 去除train_config中的mixed_precision，去除feature_configs中的data_type，设置train_config.cuda_matmul_allow_tf32=true
 
 ### 模型导出
+
+在线推理时，在 `context_features["query_time"]` 中按候选顺序为每个候选传入一个整数。使用分布式 embedding 时，请部署支持 ID 透传的 Processor 并重新导出模型。
 
 hstu模型导出时， 需要通过命令行参数 `--additional_export_config` 传入一个 JSON， 其中 `cand_seq_pk` 指定 candidate 序列特征的名称（即 `sequence_feature.sequence_name`， 例如 `cand_seq`）。该 JSON 的内容会被合并写入 `model_acc.json` 供在线推理使用。
 

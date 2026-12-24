@@ -1,6 +1,7 @@
 syntax = "proto2";
 package tzrec.protos;
 
+import "google/protobuf/any.proto";
 import "tzrec/protos/sampler.proto";
 
 enum DatasetType {
@@ -66,6 +67,16 @@ message Field {
     optional FieldType input_type = 2;
 }
 
+message SamplePreprocessor {
+    // Importable Python class, including for wrappers around native extensions.
+    required string class_path = 1;
+    // The plugin module imports its generated *_pb2 to register this type.
+    optional google.protobuf.Any config = 2;
+    reserved 3;
+    // New columns returned by transform, excluded from the reader projection.
+    repeated string output_columns = 4;
+}
+
 message DataConfig {
     // mini batch size to use for training and evaluation.
     optional uint32 batch_size = 1 [default = 1024];
@@ -92,7 +103,8 @@ message DataConfig {
     optional bool pin_memory = 7 [default = true];
 
     // the input fields must be the same number and in the
-    // same order as data in csv files
+    // same order as data in csv files. With a sample preprocessor, explicitly
+    // listed source fields are also included in the reader projection.
     repeated Field input_fields = 8;
 
     // delimiter of column features, only used for CsvDataset
@@ -175,6 +187,9 @@ message DataConfig {
     // enable Kafka logs when > 0: workers log every N decoded messages and
     // main ranks log cumulative offset progress every log_step_count_steps
     optional uint32 kafka_log_every_n_messages = 32 [default = 0];
+
+    // Transform a complete Arrow batch before sampling and feature generation.
+    optional SamplePreprocessor sample_preprocessor = 33;
 
     // negative sampler
     oneof sampler {

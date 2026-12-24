@@ -83,6 +83,8 @@ feature_configs {
         expression: "item:tag_ids"
         weight_expression: "item:tag_weights"
         use_weight: true
+        default_value: "0"
+        default_weight: 1.0
         hash_bucket_size: 100000
         embedding_dim: 16
     }
@@ -132,11 +134,21 @@ feature_configs {
   - 与**expression**按位置一一对应，两列均支持array类型或按**separator**分隔的字符串；同一行id与权重个数须相同（id为空的行忽略权重），array中不能有null元素
   - 重复的id会累加权重
 
-- **use_weight**: 默认值是false，仅在**weighted**=true时生效。默认情况下，权重仅用于从`k:v`格式的输入中解析出id，解析后即被丢弃，不参与模型计算，也不会传输给模型。设置为true时，权重会参与embedding pooling。注意：开启后，同一**数据组**（data group）内的所有特征都会带上权重（其余特征填充为1），会有一定的内存和计算开销
+- **use_weight**: 默认值为 false。使用 `weighted: true` 或 `weight_expression` 时，设置 `use_weight: true` 让权重参与池化。关闭时仍解析 ID，权重不传入模型。
 
-- **value_dim**: 默认值是0，可以设置1，value_dim=0时支持多值ID输出
+- **default_weight**: 带权 ID 特征填充默认 ID 时使用的权重，默认值为 `0.0`，此时默认 ID 的 Embedding 为零向量。推荐设置为 `1.0`，使默认 ID 的 Embedding 生效，与非加权特征的默认值语义保持一致。
 
-- **embedding_dim** 可省略：省略时该特征不建 embedding 表，只能作为 prompt_config 中的 inline slot，此时 `value_dim` 需等于 `sid_space.codebook` 的层数，每个序列元素携带每层一个 offset SID 编码，且不能再声明 `hash_bucket_size`/`vocab_*`/`zch`/`dynamicemb`；`num_buckets` 只能等于 `sid_space.codebook` 之和（各层编码总数）。需要 FG 时（训练时 fg_mode 不是 FG_NONE，或线上 Processor 按导出的 fg.json 做 FG）必须这样配置，否则 FG 不处理该序列特征，这个取值下每个编码原样输出
+- **pooling**: 设置 `use_weight: true` 时，`sum` 计算加权和，`mean` 将加权和除以权重之和。权重之和为 0 时，除数取 1。序列特征在每个时间步分别池化。
+
+- **value_dim**：普通 ID 特征默认值为 0，序列 ID 特征默认值为 1。取 0 时支持变长多值 ID。
+
+- **embedding_dim**：配置正整数时查表。省略时直接输出 FG 处理后的 int64 ID，不建表。显式配置 0 会报错。
+
+  - 需要保留原始整数时，使用覆盖取值范围的 `num_buckets`，避免使用哈希或词表。透传特征不能配置 `zch`、`dynamicemb` 或 `use_weight: true`。
+  - 加入 `DEEP`、`SEQUENCE` 或 `JAGGED_SEQUENCE` 组的透传特征需要 `value_dim >= 1`。每个样本或序列位置按指定宽度输出，不足补 0，超出截断。普通单值 ID 要显式设置 `value_dim: 1`。
+  - 透传序列只能加入 `SEQUENCE` 或 `JAGGED_SEQUENCE` 组。非序列透传 ID 还可以加入不带序列编码器的 `DEEP` 组。`WIDE` 组不支持透传。
+  - 同一个输出张量可以拼接多个透传 ID。将浮点特征与透传 ID 拼入同一张量会在构建模型时触发 `ValueError`。序列组的 query 和 sequence 分别输出，可以使用不同的数据类型。
+  - 仅用于会话分组或 prompt 内联输入时，可以不加入特征组。对于 prompt 中的内联 SID，`value_dim` 需等于 `sid_space.codebook` 的层数，每个序列元素携带每层一个 offset SID 编码。不能设置 `hash_bucket_size` 或 `vocab_*`。无论是否使用 FG，配置的 `num_buckets` 都必须等于各层编码总数。使用 FG 时必须配置该字段。
 
 - **default_bucketize_value**: （可选）指定超出词表的词的编码。当配置了default_bucketize_value时，vocab_list和vocab_dict将不会预留编码给默认值和超出词表的词，用户可完全自主控制vocab_list或vocab_dict
 
@@ -612,7 +624,7 @@ feature_configs {
 
 - **vocab_file**: 分词字典，完全兼容 https://github.com/mlc-ai/tokenizers-cpp 库的分词文件。未配置时自动取 `prompt_config.tokenizer_path`（未声明 `prompt_config` 时必须配置，否则创建特征时报错）；作为 inline slot 使用时，内容与之不一致会在 prompt 编译时报错
 
-- **embedding_dim** 可省略：省略时该特征不建 embedding 表，分词 id 直接作为 prompt_config 中 inline slot 的 token 输入；仅序列形态可 inline，即 `tokens_as_sequence: true`、`sequence_tokenize_feature` 或 `sequence_feature` 的子特征
+- **embedding_dim** 可省略：省略时透传 int64 分词 ID，不建 embedding 表。设置 `tokens_as_sequence: true` 后可按单值序列加入特征组，也可用作 prompt_config 中 inline slot 的 token 输入；仅序列形态可 inline，即 `tokens_as_sequence: true`、`sequence_tokenize_feature` 或 `sequence_feature` 的子特征
 
 - **tokenizer_type**: 分词类型，默认为`bpe`。`bpe`表示用huggingface tokenizers的json词典，具体是BPE还是WordPiece等由`tokenizer.json`的内容决定；`sentencepiece`表示用sentencepiece模型
 
@@ -951,6 +963,38 @@ feature_configs {
   - 支持array\<string>或array\<bigint>类型为`[item_id1,item_id2,item_id3]`（建议，性能更好）；
   - 支持多值序列array\<array\<string>>或array\<array\<bigint>>类型，多值序列需设置value_dim=0，通常情况下训练推理性能比单值序列差一些。
   - 支持array\<float>为`[price1,price2,price3]`或者array\<array\<float>>类型为`[[emb11,emb12],[emb21,emb22]]`（建议，性能更好）。
+
+**带权多值 ID 序列**
+
+当每个候选物品有多个带权标签时，可在分组序列的 `id_feature` 中设置 `value_dim: 0` 和 `use_weight: true`，其余配置同上文的 IdFeature。
+
+```protobuf
+feature_configs {
+  sequence_feature {
+    sequence_name: "candidates"
+    sequence_length: 100
+    sequence_pk: "context:item_ids"
+    sequence_delim: ";"
+    features {
+      id_feature {
+        feature_name: "tags"
+        expression: "context:tag_ids"
+        weight_expression: "context:tag_weights"
+        use_weight: true
+        default_value: "0"
+        default_weight: 1.0
+        value_dim: 0
+        embedding_dim: 8
+        hash_bucket_size: 10000
+        pooling: "mean"
+      }
+    }
+  }
+}
+```
+
+- 以上述配置为例，样本列 `candidates__tag_ids` 为 `[[4, 8], [], [9]]`，对应的 `candidates__tag_weights` 为 `[[1.0, 3.0], [], [2.0]]`。两列按物品和标签一一对应。特征名为 `candidates__tags`，第一个物品的两个标签按 0.25 和 0.75 加权平均。
+- 如果每个物品的标签已存为 Map，可使用 `ARRAY<MAP<BIGINT,FLOAT>>` 单列输入。设置 `weighted: true`，去掉 `weight_expression`，将 `expression` 指向该列。
 
 <a id="hard-search-sequences"></a>
 

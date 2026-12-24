@@ -144,6 +144,7 @@ class SlotSeg:
             word ids, PROJECTED and TOKEN_IDS, ``base_vocab_size`` for offset
             SID codes.
         is_token_ids: the INLINE values are already final LM token ids.
+        reverse_items: render a newest-first history in chronological order.
     """
 
     slot_id: int
@@ -155,6 +156,7 @@ class SlotSeg:
     width: Width
     id_shift: int
     is_token_ids: bool = False
+    reverse_items: bool = False
 
 
 Segment = Union[Static, SlotSeg]

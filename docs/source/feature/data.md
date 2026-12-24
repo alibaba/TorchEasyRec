@@ -1,7 +1,7 @@
 # 数据格式
 
 TorchEasyRec作为阿里云PAI的推荐算法包，可以无缝对接MaxCompute的数据表，也可以读取OSS、NAS或Local环境中的CSV, Parquet文件，同时支持Kafka和Datahub的流式消息。
-TorchEasyRec的OdpsDataset, ParquetDataset, KafkaDataset进一步可支持训练断点续训功能，当训练中断后可以从上次的数据位置继续训练，避免重复处理已消费的数据。
+TorchEasyRec的OdpsDataset, ParquetDataset, KafkaDataset进一步可支持训练断点续训功能，当训练中断后可以从上次的数据位置继续训练，避免重复处理已消费的数据。启用[样本预处理](#sample_preprocessor)时，请注意各数据源的续训限制。
 
 **一个最简单的data config的配置**
 
@@ -32,6 +32,11 @@ data_config {
 
   - `odps://{project}/tables/{table_name}/{partition}`，多表按逗号分隔
   - 如果单表需要设置多个分区，可以用`&`简写，来分隔多个分区，`odps://{project}/tables/{table_name}/{partition1}&{partition2}`
+
+- 读取分区列
+
+  - `input_path` 指定要读取的分区。需要在样本中使用分区值时，可在特征表达式中直接引用分区列。
+  - 如果只有 [样本预处理插件](#sample_preprocessor) 需要分区列，在 `data_config` 中添加 `input_fields { input_name: "dt" input_type: STRING }` 即可，`dt` 为示例分区名。读取多个分区时，插件通过 `columns["dt"]` 获取每行所属的分区值。
 
 - 运行训练/评估/导出/预测等命令时
 
@@ -271,11 +276,11 @@ pipeline.global-job-parameters: |
     - --ODPS_CONFIG_FILE_PATH: 该环境变量指向的是odpscmd的配置文件
   - 在[DataWorks](https://workbench.data.aliyun.com/)的独享资源组中安装pyfg，「资源组列表」- 在一个调度资源组的「操作」栏 点「运维助手」-「创建命令」（选手动输入）-「运行命令」
     ```shell
-    /home/tops/bin/pip3 install http://tzrec.oss-accelerate.aliyuncs.com/third_party/pyfg110-1.1.0-cp37-cp37m-linux_x86_64.whl --index-url=https://mirrors.aliyun.com/pypi/simple/ --trusted-host=mirrors.cloud.aliyuncs.com
+    /home/tops/bin/pip3 install http://tzrec.oss-accelerate.aliyuncs.com/third_party/pyfg112-1.1.2-cp37-cp37m-linux_x86_64.whl --index-url=https://mirrors.aliyun.com/pypi/simple/ --trusted-host=mirrors.cloud.aliyuncs.com
     ```
   - 在DataWorks中建立`PyODPS 3`节点运行FG，节点调度参数中配置好bizdate参数
     ```
-    from pyfg110 import offline_pyfg
+    from pyfg112 import offline_pyfg
     offline_pyfg.run(
       o,
       input_table="YOU_PROJECT.TABLE_NAME",
@@ -348,16 +353,17 @@ pipeline.global-job-parameters: |
 ### min_batch_size
 
 - 训练时，丢弃掉最后一个行数小于`min_batch_size`的batch，默认为0（不丢弃）；评估和预测时不生效
-- OdpsDataset和ParquetDataset按`proc`（rank）规划数据，每个`proc`每轮最多丢弃`min_batch_size - 1`行；CsvDataset按数据读取进程丢弃
+- 启用[前置预处理](#sample_preprocessor)时，按处理后的行数判断尾批。
 - 须满足`min_batch_size <= batch_size`，否则训练时报错
 - 使用BatchNorm等要求batch内至少2行样本的模型时，建议设置为2，避免样本表行数恰好使最后一个batch只剩1行导致训练失败
 
 ### batch_cost_size
 
 - 用于限制一个batch数据的最大cost，主要适用于变长序列的模型（如DlrmHSTU）同步训练时，不同worker间由于序列长度差异过大，导致workload不一样导致的
-- 注：需结合data_config.sample_cost_field使用，sample_cost_field用于指定样本表中的表示样本cost的列名，dataset会根据样本中的cost列，裁切出batch_cost_size限制下的动态Batch。
+- 通过 `data_config.sample_cost_field` 指定样本成本列。该列可以来自源表，也可以由[前置预处理插件](#sample_preprocessor)生成。单行成本不能超过 `batch_cost_size`。
   - 对于DlrmHSTU模型，cost列一般可以考虑设置为进入模型的token数 (contextual feature num + uih seq length + cand seq length)
 - 注：需将data_config.batch_size设置得较大一些，来保证有足够的数据裁切够batch_cost_size
+- 按成本组批时，批次可能小于 `min_batch_size`，且不能同时使用样本级打散。
 
 ### num_workers
 
@@ -399,7 +405,7 @@ pipeline.global-job-parameters: |
 
 - 打散模式，默认为`BATCH`
   - `BATCH`：每个读取worker各自缓存若干完整batch并随机输出，batch内样本组合不变
-  - `SAMPLE_WINDOW`：样本级打散。同一rank内所有读取单元把原始样本汇入一个共享池，填满后冻结为一个窗口，窗口内样本全排列后连续切成完整batch输出；窗口输出期间到达的新样本进入下一窗口
+  - `SAMPLE_WINDOW`：样本级打散。同一 rank 内的读取单元将样本汇入共享池。池满后冻结为一个窗口，随机排列窗口内的样本并按批输出。新到达的样本进入下一窗口。
   - `SAMPLE_ROLLING`：样本级打散。共享池填满后，每次随机抽取`batch_size`条样本输出并移出池，补满后再抽下一批
 - 仅训练（`Mode.TRAIN`）且`shuffle=true`时生效；评估、预测不生效
 - 支持的训练数据源：`KafkaDataset`、`ParquetDataset`、`OdpsDataset`，以及单rank的`CsvDataset`
@@ -464,6 +470,101 @@ data_config {
 - 逗号周围允许空格: `MAP<STRING, BIGINT>` 是有效的
 
 注意: 如果同时设置了`input_fields_str`和`input_fields`，`input_fields_str`优先级更高。
+
+### sample_preprocessor
+
+`data_config.sample_preprocessor` 用于配置样本预处理插件，支持新增或改写列、过滤、重排和扩行。
+
+Parquet、ODPS、CSV 和 Kafka 在样本打散和组批前调用插件。`OdpsDatasetV1` 不支持样本预处理。
+
+Kafka 每条消息调用一次插件，只传入业务列。输出行继承原消息的事件时间，批次时间取该批保留样本的最大事件时间。
+
+#### 配置参数
+
+| 参数             | 类型                  | 是否必填       | 说明                                                                      |
+| ---------------- | --------------------- | -------------- | ------------------------------------------------------------------------- |
+| `class_path`     | `string`              | 是             | 插件类的完整 Python 导入路径。C++ 插件填写 Python 封装类的路径。          |
+| `output_columns` | `repeated string`     | 有新增列时必填 | 插件返回的全部新增列名，每列声明一次，不能与源列重名。                    |
+| `config`         | `google.protobuf.Any` | 否             | 插件自定义的 Protobuf 消息。使用时需在插件模块中导入对应的 `*_pb2` 模块。 |
+
+- 仅供插件使用的源列需在 `data_config.input_fields` 或 `data_config.input_fields_str` 中声明。
+- 新增列用作负采样的候选物品特征时，需将其加入采样器的 `attr_fields`，并在采样数据中提供该属性。
+
+#### 插件接口
+
+Python 插件和 C++ 封装类均继承 `tzrec.datasets.preprocessor.sample_preprocessor.BaseSamplePreprocessor`。
+
+`__init__(self, mode, config)`
+
+- `mode` 为 `Mode.TRAIN`、`Mode.EVAL` 或 `Mode.PREDICT`。
+- `config` 为 TorchEasyRec 解包后的自定义 Protobuf 消息，未配置时为 `None`。
+
+`transform(self, columns)`
+
+- `columns` 为只读的 `Mapping[str, pyarrow.Array]`，包含全部已选源列。输入行数可能与 `batch_size` 不同。
+- 返回 `dict[str, pyarrow.Array]`，包含下游所需的全部列。各列须等长、逐行对齐，非空结果的列名和 Arrow 类型须保持一致。
+- 全部过滤时，保留所需列名并返回零长度数组。
+
+分布式训练按固定行数组批时，请确保过滤或扩行后各 rank 的训练步数一致。
+
+#### 断点续训
+
+使用 Parquet 或 ODPS 训练时，启用预处理后仍可用 `--continue_train` 从 epoch 中途续训，无需额外配置。框架按每个数据源已消费的最大行号保存进度。预处理只新增或改写列且保持行序时，源行号与输出样本一一对应。
+
+以下情况只能近似恢复，可能跳过或重复部分样本。
+
+- 如果一个输入块经过过滤或扩行后行数发生变化，所有输出样本都使用该块最后一行的行号。若输出分成多个训练批次，保存检查点时只训练了第一个批次，续训会跳过该块剩余的样本。
+- 如果整块数据都被过滤，该块不会单独推进进度，续训时可能重新读取。
+- 如果输入和输出行数相同，框架按位置沿用源行号。插件重排行序或同时过滤和扩行时，行号可能与实际样本不匹配。
+- 启用 shuffle 后，缓冲区中行号小于已保存进度的样本可能还未参与训练，续训时会被跳过。
+
+其他数据源沿用各自的恢复方式。
+
+- CSV 不提供源行号，从 epoch 中途续训时会重新读取当前 epoch 的数据。
+- Kafka 按分区 offset 续训，不保证精确恢复。整条消息被过滤时不会单独更新位点。消息跨批或样本打散后，恢复时可能跳过尚未训练的样本。
+
+#### C++ 扩展接口
+
+`arrow::Status Transform(const Columns& input, Columns& output)`
+
+- `input` 为只读的源列，`output` 用于写入完整批次。两者均为 `tzrec::Columns`，将列名映射到 `std::shared_ptr<arrow::Array>`。
+- 如需自定义参数，可在 `input` 和 `output` 之间声明。插件调用编译后的扩展函数时，按顺序传入列字典和自定义参数，接收完整列字典。
+- 返回值为 `arrow::Status`，成功时返回 `arrow::Status::OK()`。
+
+#### Python 和 C++ 示例
+
+两个插件共用[示例配置](../../../examples/sample_preprocessor/config/duration.config)和[参数定义](../../../examples/sample_preprocessor/config/duration.proto)。`config` 的消息类型为 `customer.DurationConfig`，参数 `watch_threshold` 为 `int64`，默认值为 0，示例设为 3。
+
+- [Python 插件](../../../examples/sample_preprocessor/python/duration.py)的 `class_path` 为 `sample_preprocessor.python.duration.PyDuration`。
+- [C++ 插件](../../../examples/sample_preprocessor/cpp/duration_op.cc)的 `class_path` 为 [Python 封装类](../../../examples/sample_preprocessor/cpp/duration.py)的路径 `sample_preprocessor.cpp.duration.CppDuration`。
+
+在 TorchEasyRec 仓库根目录执行以下命令。仅运行 Python 示例时，可跳过最后两条命令。编译 C++ 示例需要支持 C++17 的编译器。
+
+```bash
+export PYTHONPATH=.:examples:${PYTHONPATH}
+demo=examples/sample_preprocessor
+python -m grpc_tools.protoc -I examples --python_out=examples "$demo/config/duration.proto"
+python "$demo/tests/duration_example.py" python
+
+python -m tzrec.tools.build_sample_preprocessor "$demo/cpp/duration_op.cc" --name _duration
+python "$demo/tests/duration_example.py" cpp
+```
+
+[示例测试](../../../examples/sample_preprocessor/tests/duration_example.py)输入 5 条样本，过滤 1 条负时长样本后，剩余 4 条组成一个训练批次。`duration_filled` 将缺失时长补为 0，`has_watch` 表示时长是否大于 `watch_threshold`。
+
+#### 在自己的工程中编译 C++ 插件
+
+```bash
+python -m tzrec.tools.build_sample_preprocessor src/click.cc \
+    -I include --name _click --output_dir my_plugins
+```
+
+- `source` 为必填位置参数，指向定义 `Transform` 的源文件或头文件，支持相对路径和绝对路径。
+- `-I` 指定额外的头文件目录，可重复使用。
+- `--name` 指定扩展模块名，默认为源文件名去掉扩展名。
+- `--output_dir` 指定输出目录，默认为源文件所在目录。
+
+上例生成的扩展模块为 `my_plugins._click`。将工程根目录加入 `PYTHONPATH`，在 Python 插件中调用 `_click.transform`。部署时确保每个 worker 都能导入插件、生成的 `*_pb2.py` 和在目标环境编译的扩展模块。
 
 ### 更多配置
 

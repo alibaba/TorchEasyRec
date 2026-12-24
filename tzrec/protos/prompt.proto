@@ -59,10 +59,13 @@ message PromptSlot {
     // Weight-sharing key across slots. Derived groups dedupe automatically;
     // modules share only on request.
     optional string projection_name = 4;
+    // Reverse the items of this input sequence within each sample. Tokens
+    // within an item keep their order. Slots of one sequence must agree.
+    optional bool reverse_items = 5 [default = false];
     // Input token semantics for an INLINE sequence_id_feature slot: "SID_CODES"
     // (offset SID codes, shifted by the base vocabulary) or "TOKEN_IDS"
     // (pre-tokenized final LM token ids, used as they are).
-    optional string input_type = 5 [default = "SID_CODES"];
+    optional string input_type = 6 [default = "SID_CODES"];
 }
 
 // An optional body plus a final bare Linear to the LM hidden size. The final

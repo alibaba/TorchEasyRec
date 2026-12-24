@@ -124,6 +124,7 @@ model_config {
 | `response`                | 必填，监督目标模板，示例为 `{{answer}}`，其中的占位符引用 `data_config.label_fields`；预测时也必须保留配置             |
 | `slots`                   | 可选，配置模板中槽位的名称、所引用的特征及投影方式                                                                     |
 | `slots[].input_type`      | 可选，INLINE 槽位的取值语义，默认 `"SID_CODES"`；设为 `"TOKEN_IDS"` 时序列值直接作为最终 LM token id，不再叠加词表偏移 |
+| `slots[].reverse_items`   | 可选，默认 `false`。仅用于输入序列。设为 `true` 时逐样本反转物品顺序，保留物品内的编码和词序                           |
 | `sid_space.codebook`      | 必填，每层的码本大小，各项必须为正数；列表长度决定生成 SID 的层数                                                      |
 | `sid_space.token_format`  | 可选，SID token 的文本格式，默认 `<\|sid_{i}\|>`，必须包含 `{i}`；`i` 是按层偏移后的编码                               |
 | `sid_space.manifest_path` | 可选，SID 冲突后处理产出的 manifest JSON 文件本地路径，其中的码本大小须与 `sid_space.codebook` 一致                    |
@@ -136,6 +137,8 @@ model_config {
 #### 模板与槽位
 
 直接引用单个特征时，可在模板中使用其特征名，例如 `{{hist__sid}}`。组合多个特征或配置投影时，在 `slots` 中声明，例如上面的 `{{recent_meta}}`。`slots.name` 须与模板中的占位符一致，声明的槽位必须在模板中使用。
+
+若历史从新到旧排列，可在 `prompt_config` 中添加 `slots { name: "hist__sid" feature_names: "hist__sid" reverse_items: true }`，并在已有的 `history_tags` 槽位中设置 `reverse_items: true`。同一 `sequence_name` 下的槽位须使用相同的设置。其他序列可独立配置，未设置的槽位保持原序。修改后需重新导出线上模型。
 
 #### 特征填充方式
 

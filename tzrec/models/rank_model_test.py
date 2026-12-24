@@ -22,7 +22,7 @@ from tzrec.features.feature import BaseFeature
 from tzrec.loss.jrc_loss import JRCLoss
 from tzrec.loss.listwise_rank_loss import ListwiseRankLoss
 from tzrec.models.model import TrainWrapper
-from tzrec.models.rank_model import RankModel
+from tzrec.models.rank_model import RankModel, _group_ids
 from tzrec.protos import loss_pb2, metric_pb2, model_pb2
 from tzrec.protos.model_pb2 import ModelConfig
 from tzrec.utils.test_util import (
@@ -78,6 +78,22 @@ class _TestRegressionModel(RankModel):
 
 
 class RankModelTest(unittest.TestCase):
+    def test_passthrough_group_ids(self):
+        ids = torch.tensor([2**53 + 1, 2**53 + 2])
+        batch = Batch(
+            passthrough_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["session"], values=ids, lengths=torch.tensor([1, 1])
+                )
+            }
+        )
+        predictions = {TARGET_REPEAT_INTERLEAVE_KEY: torch.tensor([2, 1])}
+        torch.testing.assert_close(
+            _group_ids(predictions, batch, "session", 3), ids[[0, 0, 1]]
+        )
+        with self.assertRaisesRegex(KeyError, "Missing grouping ID missing"):
+            _group_ids({}, batch, "missing", 3)
+
     @parameterized.expand(
         [
             [TestGraphType.NORMAL, False],

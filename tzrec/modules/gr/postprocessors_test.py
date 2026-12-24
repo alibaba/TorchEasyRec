@@ -59,6 +59,15 @@ class PostprocessorTest(unittest.TestCase):
             atol=1e-4,
         )
 
+    def test_integer_timestamps_at_midnight(self):
+        postprocessor = TimestampLayerNormPostprocessor(2, [3600, 86400], [24, 7])
+        times = torch.tensor([1700006399, 1700006400])
+        embeddings = torch.zeros(2, 2)
+        features = postprocessor._concat_time_features(embeddings, times)
+        expected = postprocessor._concat_time_features(embeddings, times % 604800)
+        torch.testing.assert_close(features, expected)
+        self.assertFalse(torch.equal(features[0], features[1]))
+
     def test_timestamp_layernorm_postprocessor(self):
         postprocessor = TimestampLayerNormPostprocessor(
             embedding_dim=2,

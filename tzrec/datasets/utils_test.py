@@ -210,6 +210,24 @@ class DatasetUtilsTest(unittest.TestCase):
             )
             self.assertEqual(result, [intervals])
 
+    def test_defer_tail_trim(self):
+        # Keep the short tail, except for a row that would give one rank an extra step.
+        for rows, expected in [(10, [5, 5]), (11, [5, 5]), (12, [6, 6])]:
+            sizes = []
+            for rank in range(2):
+                ((start, end),) = calc_slice_intervals(
+                    [("src", rows)],
+                    rank,
+                    2,
+                    batch_size=4,
+                    min_batch_size=2,
+                    equalize_rank_steps=True,
+                    world_size=2,
+                    defer_tail_trim=True,
+                )[0]
+                sizes.append(end - start)
+            self.assertEqual(sizes, expected)
+
     def test_calc_slice_intervals_two_ranks_resume(self):
         # remaining [(100, 500), (600, 1000)] = 800 rows, 400 per rank; rank 1's
         # share [400, 800) spans the gap between the two remaining intervals

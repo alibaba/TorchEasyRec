@@ -16,18 +16,23 @@ import subprocess
 import sys
 import unittest
 from collections import OrderedDict
+from datetime import timedelta
 from typing import Dict
 from unittest import mock
 from unittest.mock import patch
 
+import pyarrow as pa
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from parameterized import param, parameterized
 from torch import nn
 from torchrec import JaggedTensor, KeyedJaggedTensor, KeyedTensor
 from torchrec.modules.embedding_configs import EmbeddingBagConfig, PoolingType
 
+from tzrec.datasets.data_parser import DataParser
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
-from tzrec.features.feature import create_features
+from tzrec.features.feature import FgMode, create_features
 from tzrec.models.model import ScriptWrapper
 from tzrec.models.multi_tower import MultiTower
 from tzrec.modules.embedding import (
@@ -37,9 +42,11 @@ from tzrec.modules.embedding import (
     HardSearchInputTileExpander,
     SequenceEmbeddingGroupImpl,
     _pool_sequence_values,
+    _pool_sequence_values_by_group,
     build_embedding_bag_configs,
     build_embedding_collection_configs,
 )
+from tzrec.modules.sparse_input import has_sparse_input_postproc
 from tzrec.protos import (
     feature_pb2,
     loss_pb2,
@@ -49,11 +56,12 @@ from tzrec.protos import (
     tower_pb2,
 )
 from tzrec.protos.models import rank_model_pb2
-from tzrec.utils import dynamicemb_util
+from tzrec.utils import dist_util, dynamicemb_util, misc_util
 from tzrec.utils.fx_util import fx_mark_seq_ec_jt, symbolic_trace
 from tzrec.utils.state_dict_util import init_parameters
 from tzrec.utils.test_util import (
     TestGraphType,
+    ci_resources,
     create_test_module,
     mark_ci_scope,
     parameterized_name_func,
@@ -254,6 +262,311 @@ def _create_shared_table_feature_configs(
 
 class SequencePoolingTest(unittest.TestCase):
     @parameterized.expand(
+        [("sum", 7.0), ("mean", 3.5)], name_func=parameterized_name_func
+    )
+    def test_weighted_query_keeps_ec_pooling(self, pooling, expected):
+        features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    id_feature=feature_pb2.IdFeature(
+                        feature_name="query",
+                        embedding_dim=4,
+                        num_buckets=20,
+                        value_dim=0,
+                        weighted=True,
+                        use_weight=True,
+                        pooling=pooling,
+                    )
+                ),
+                feature_pb2.FeatureConfig(
+                    sequence_feature=feature_pb2.SequenceFeature(
+                        sequence_name="s",
+                        sequence_length=3,
+                        features=[
+                            feature_pb2.SeqFeatureConfig(
+                                id_feature=feature_pb2.IdFeature(
+                                    feature_name="id", embedding_dim=4, num_buckets=20
+                                )
+                            )
+                        ],
+                    )
+                ),
+            ]
+        )
+        group = model_pb2.FeatureGroupConfig(
+            group_name="hist",
+            feature_names=["query", "s__id"],
+            group_type=model_pb2.JAGGED_SEQUENCE,
+        )
+        model = EmbeddingGroup(features, [group], device=torch.device("cpu"))
+        self.assertFalse(has_sparse_input_postproc(model))
+        with torch.no_grad():
+            for table in model.parameters():
+                table.copy_(torch.arange(20).view(-1, 1).expand_as(table))
+        batch = DataParser(features).to_batch(
+            {
+                "query.values": torch.tensor([3, 4]),
+                "query.lengths": torch.tensor([0, 2]),
+                "query.weights": torch.tensor([2.0, 3.0]),
+                "s__id.values": torch.tensor([1, 2]),
+                "s__id.lengths": torch.tensor([1, 1]),
+            }
+        )
+        self.assertEqual(list(batch.sparse_features), ["__BASE__"])
+        torch.testing.assert_close(
+            model(batch)["hist.query"], torch.tensor([[0.0], [expected]]).expand(2, 4)
+        )
+
+    @parameterized.expand([("sum",), ("mean",)], name_func=parameterized_name_func)
+    def test_unit_weight_sequence_matches_unweighted(self, pooling):
+        seq = feature_pb2.SequenceFeature(sequence_name="s", sequence_length=3)
+        for name, weighted in (("plain", False), ("tags", True)):
+            seq.features.add().id_feature.CopyFrom(
+                feature_pb2.IdFeature(
+                    feature_name=name,
+                    expression="context:" + name,
+                    default_value="0",
+                    embedding_name="shared",
+                    embedding_dim=4,
+                    num_buckets=16,
+                    value_dim=0,
+                    pooling=pooling,
+                    weighted=weighted,
+                    default_weight=1.0,
+                    use_weight=weighted,
+                )
+            )
+        features = create_features(
+            [feature_pb2.FeatureConfig(sequence_feature=seq)], fg_mode=FgMode.FG_DAG
+        )
+        group = model_pb2.FeatureGroupConfig(
+            group_name="hist",
+            feature_names=["s__plain", "s__tags"],
+            group_type=model_pb2.JAGGED_SEQUENCE,
+        )
+        model = EmbeddingGroup(features, [group], device=torch.device("cpu"))
+        parser = DataParser(features)
+        data = parser.parse(
+            {
+                "s__plain": pa.array([[[4, 8], [], [4]], []]),
+                "s__tags": pa.array([["4:1\x1d8:1", "", "4:1"], []]),
+            }
+        )
+        plain, tags = model(parser.to_batch(data))["hist.sequence"].chunk(2, dim=-1)
+        torch.testing.assert_close(tags, plain)
+        table = next(model.parameters())
+        torch.testing.assert_close(tags[1], table[0])
+        torch.testing.assert_close(
+            torch.autograd.grad(tags.sum(), table, retain_graph=True)[0],
+            torch.autograd.grad(plain.sum(), table)[0],
+        )
+
+    def test_weighted_sequence_and_query(self):
+        def feature(name, weighted, pooling):
+            return feature_pb2.IdFeature(
+                feature_name=name,
+                embedding_dim=4,
+                num_buckets=20,
+                value_dim=0,
+                weighted=weighted,
+                use_weight=weighted,
+                pooling=pooling,
+                embedding_name="shared",
+            )
+
+        features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    sequence_feature=feature_pb2.SequenceFeature(
+                        sequence_name="seq",
+                        sequence_length=3,
+                        features=[
+                            feature_pb2.SeqFeatureConfig(
+                                id_feature=feature("tags", True, "mean")
+                            ),
+                            feature_pb2.SeqFeatureConfig(
+                                id_feature=feature("ids", False, "sum")
+                            ),
+                        ],
+                    )
+                ),
+                feature_pb2.FeatureConfig(id_feature=feature("query", True, "sum")),
+                feature_pb2.FeatureConfig(id_feature=feature("plain", False, "mean")),
+            ]
+        )
+        groups = [
+            model_pb2.FeatureGroupConfig(
+                group_name="deep",
+                feature_names=["plain", "query"],
+                group_type=model_pb2.DEEP,
+            ),
+            model_pb2.FeatureGroupConfig(
+                group_name="hist",
+                feature_names=["query", "seq__tags", "seq__ids"],
+                group_type=model_pb2.JAGGED_SEQUENCE,
+            ),
+        ]
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.features = features
+                self.embedding_group = EmbeddingGroup(
+                    features, groups, device=torch.device("cpu")
+                )
+
+            def predict(self, batch):
+                result = self.embedding_group(batch)
+                return {
+                    k: result[k]
+                    for k in (
+                        "deep",
+                        "hist.query",
+                        "hist.sequence",
+                        "hist.sequence_length",
+                    )
+                }
+
+        model = ScriptWrapper(Model())
+        self.assertTrue(has_sparse_input_postproc(model))
+        tables = list(model.parameters())
+        self.assertEqual(len(tables), 2)
+        with torch.no_grad():
+            for table in tables:
+                table.copy_(torch.arange(20).view(-1, 1).expand_as(table))
+        data = {
+            "plain.values": torch.tensor([2, 4, 5]),
+            "plain.lengths": torch.tensor([2, 1]),
+            "query.values": torch.tensor([3, 4]),
+            "query.lengths": torch.tensor([0, 2]),
+            "query.weights": torch.tensor([2.0, 3.0]),
+            "seq__tags.values": torch.tensor([4, 8, 1, 2]),
+            "seq__tags.lengths": torch.tensor([2, 1]),
+            "seq__tags.key_lengths": torch.tensor([2, 0, 2]),
+            "seq__tags.weights": torch.tensor([1.0, 3.0, 0.0, 0.0]),
+            "seq__ids.values": torch.tensor([1, 3, 4]),
+            "seq__ids.lengths": torch.tensor([2, 1]),
+            "seq__ids.key_lengths": torch.tensor([1, 2, 0]),
+        }
+        expected = {
+            "deep": torch.tensor([[3.0, 0.0], [5.0, 18.0]]).repeat_interleave(4, dim=1),
+            "hist.sequence": torch.tensor(
+                [[7.0, 1.0], [0.0, 7.0], [0.0, 0.0]]
+            ).repeat_interleave(4, dim=1),
+            # The same query uses weights in the EBC but ordinary pooling in the EC.
+            "hist.query": torch.tensor([[0.0], [7.0]]).expand(2, 4),
+            "hist.sequence_length": torch.tensor([2, 1]),
+        }
+        traced = symbolic_trace(model)
+        marks = {
+            node.args[0]: len(node.args)
+            for node in traced.graph.nodes
+            if node.op == "call_function" and node.target == fx_mark_seq_ec_jt
+        }
+        self.assertEqual(marks, {"query": 2, "seq__ids": 2, "seq__tags": 3})
+        # Query and unweighted sequence share a SUM reduction. Tags use weights.
+        pool_groups = [
+            (len(node.args[0]), len(node.args[2]), node.args[3])
+            for node in traced.graph.nodes
+            if node.op == "call_function"
+            and node.target == _pool_sequence_values_by_group
+        ]
+        self.assertCountEqual(pool_groups, [(2, 0, "sum"), (1, 1, "sum")])
+        for module in [model, traced, torch.jit.script(traced)]:
+            actual = module(data)
+            torch.testing.assert_close(actual, expected)
+        (actual["hist.sequence"].sum() + actual["deep"].sum()).backward()
+        self.assertTrue(all(t.grad is not None for t in tables))
+
+        from tzrec.utils.export_util import (
+            _get_sparse_embedding_tensor,
+            _get_sparse_table_to_embedding_info,
+            _rewrite_dense_serving_graph,
+            _SparseMarkCapture,
+        )
+        from tzrec.utils.test_util import make_test_dir
+
+        ebc, ec = _get_sparse_table_to_embedding_info(model)
+        with mock.patch.dict(os.environ, RANK="0", WORLD_SIZE="1", DIST_QUANT="0"):
+            _, _, _, meta = _get_sparse_embedding_tensor(
+                model, make_test_dir(), ec, ebc, features
+            )
+        self.assertEqual(meta["seq__tags__ec"]["pooling"], "MEAN")
+        self.assertTrue(meta["seq__tags__ec"]["use_weight"])
+        for key in ("seq__ids__ec", "query__ec"):
+            self.assertEqual(meta[key]["pooling"], "NONE")
+            self.assertFalse(meta[key]["use_weight"])
+        self.assertTrue(meta["query__ebc"]["use_weight"])
+
+        sparse_kts, seq_jts, sparse_attrs, dense_inputs = {}, {}, {}, {}
+        device = torch.device("cpu")
+        _SparseMarkCapture(traced, sparse_kts, seq_jts).run(data, device)
+        for name, kt in sparse_kts.items():
+            sparse_attrs[name + "__keys"] = kt.keys()
+            sparse_attrs[name + "__length_per_key"] = kt.length_per_key()
+            dense_inputs[name] = kt.values()
+        for name, jt in seq_jts.items():
+            dense_inputs[name] = jt.values()
+            dense_inputs[name + "__lengths"] = jt.lengths()
+            if jt.weights_or_none() is not None:
+                dense_inputs[name.split("@", 1)[0] + ".weights"] = jt.weights()
+        self.assertEqual(dense_inputs["seq__tags"].shape, (4, 4))
+        self.assertEqual(dense_inputs["query__lengths"].tolist(), [0, 2])
+        for name in ("seq__ids", "seq__tags"):
+            for suffix in (".lengths", ".key_lengths"):
+                dense_inputs[name + suffix] = data[name + suffix]
+        dense, _ = _rewrite_dense_serving_graph(
+            traced.graph, traced, sparse_attrs, device
+        )
+        self.assertIn("_pool_sequence_values_by_group", dense.code)
+        self.assertIn("seq__tags.weights", dense.code)
+        self.assertNotIn("query.weights", dense.code)
+        for f in features:
+            self.assertNotIn(f.name + ".values", dense.code)
+        torch.testing.assert_close(
+            torch.jit.script(dense)(dense_inputs, device), expected
+        )
+
+    @parameterized.expand(
+        [("sum", False), ("mean", False), ("sum", True)],
+        name_func=parameterized_name_func,
+    )
+    def test_grouped_sequence_pooling_gradients(self, pooling, weighted):
+        lengths = [
+            torch.tensor([2, 0, 1]),
+            torch.tensor([0, 2]),
+            torch.empty(0, dtype=torch.long),
+        ]
+        values = [torch.randn(n, 4, requires_grad=True) for n in (3, 2, 0)]
+        weights = (
+            [torch.tensor([0.25, 0.75, 0.0]), torch.tensor([-1.0, 2.0]), torch.empty(0)]
+            if weighted
+            else []
+        )
+        pooled = _pool_sequence_values_by_group(values, lengths, weights, pooling)
+        expected = []
+        for i, value in enumerate(values):
+            if weighted:
+                value = value * weights[i].unsqueeze(1)
+            bags = value.split(lengths[i].tolist())
+            expected.append(
+                torch.stack(
+                    [
+                        bag.mean(0) if pooling == "mean" and bag.size(0) else bag.sum(0)
+                        for bag in bags
+                    ]
+                )
+                if bags
+                else value[:0]
+            )
+        torch.testing.assert_close(pooled, expected)
+        grad = [torch.randn_like(t) for t in expected]
+        torch.testing.assert_close(
+            torch.autograd.grad(pooled, values, grad),
+            torch.autograd.grad(expected, values, grad),
+        )
+
+    @parameterized.expand(
         [
             (pooling, values, lengths, expected)
             for pooling in ("sum", "mean")
@@ -276,9 +589,293 @@ class SequencePoolingTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(result).all())
 
 
+class _WeightedSequenceModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+        def feature(name, side, weighted=False, pooling="sum"):
+            return feature_pb2.IdFeature(
+                feature_name=name,
+                expression=f"{side}:{name}",
+                embedding_dim=4,
+                num_buckets=32,
+                value_dim=0,
+                weighted=weighted,
+                use_weight=weighted,
+                pooling=pooling,
+            )
+
+        seq = feature_pb2.SequenceFeature(sequence_name="s", sequence_length=3)
+        seq.features.add().id_feature.CopyFrom(feature("tags", "user", True, "mean"))
+        self.features = create_features(
+            [
+                feature_pb2.FeatureConfig(sequence_feature=seq),
+                feature_pb2.FeatureConfig(id_feature=feature("weight", "user", True)),
+                feature_pb2.FeatureConfig(
+                    id_feature=feature("plain", "user", pooling="mean")
+                ),
+                feature_pb2.FeatureConfig(id_feature=feature("item", "item")),
+            ]
+        )
+        self.embedding_group = EmbeddingGroup(
+            self.features,
+            [
+                _feature_group("deep", ["plain", "weight"]),
+                _feature_group("hist", ["item", "s__tags"], model_pb2.SEQUENCE),
+            ],
+            device=torch.device("cpu"),
+        )
+        self.head = nn.Linear(16, 1)
+
+    @staticmethod
+    def inputs(items, step=0):
+        return {
+            "plain": pa.array([[2, 4]]),
+            "weight": pa.array(["3:2\x034:3"]),
+            "item": pa.array(items),
+            "s__tags": pa.array(
+                [[{4: 1.0, 8: 3.0 + step}, {}]],
+                type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+            ),
+        }
+
+    def predict(self, batch):
+        return self.embedding_group(batch)
+
+    def forward(self, batch):
+        x = self.predict(batch)
+        pred = self.head(
+            torch.cat([x["deep"], x["hist.query"], x["hist.sequence"][:, 0]], dim=1)
+        )
+        return pred.square().mean().reshape(1), (batch.labels["step"], pred.detach())
+
+
 class EmbeddingGroupTest(unittest.TestCase):
     def tearDown(self):
         os.environ.pop("INPUT_TILE", None)
+
+    @patch.dict(os.environ, INPUT_TILE="3", INPUT_TILE_3_ONLINE="1")
+    def test_weighted_sequence_input_tile_emb(self):
+        model = _WeightedSequenceModel()
+        with torch.no_grad():
+            for table in model.embedding_group.parameters():
+                table.copy_(torch.arange(32).view(-1, 1).expand_as(table))
+        data = DataParser(model.features).parse(model.inputs([5, 6]))
+        wrapper = ScriptWrapper(model)
+        batch = wrapper.get_batch(data)
+        user_key = BASE_DATA_GROUP + "_user"
+        ebc = model.embedding_group._ebc_input(batch, user_key)
+        self.assertEqual(ebc.keys(), ["plain", "weight"])
+        torch.testing.assert_close(ebc.weights(), torch.tensor([0.5, 0.5, 2.0, 3.0]))
+        ec, weighted = model.embedding_group._ec_input(batch, user_key)
+        self.assertIsNone(ec.weights_or_none())
+        self.assertIs(
+            weighted, batch.sparse_features[BASE_DATA_GROUP + "_weighted_user"]
+        )
+
+        traced = symbolic_trace(wrapper)
+        for module in (wrapper, traced, torch.jit.script(traced)):
+            out = module(data)
+            torch.testing.assert_close(
+                out["deep"],
+                torch.tensor([[3.0, 18.0]]).repeat_interleave(4, dim=1).repeat(2, 1),
+            )
+            torch.testing.assert_close(
+                out["hist.query"], torch.tensor([[5.0], [6.0]]).expand(2, 4)
+            )
+            torch.testing.assert_close(
+                out["hist.sequence"],
+                torch.tensor([7.0, 0.0]).view(1, 2, 1).expand(2, 2, 4),
+            )
+            self.assertEqual(out["hist.sequence_length"].tolist(), [2, 2])
+
+    @mark_ci_scope("gpu")
+    @ci_resources(slots=2, split="case")
+    def test_weighted_sequence_pipeline_reattach(self):
+        if torch.cuda.device_count() < 2:
+            self.skipTest("requires two GPUs")
+        mp.spawn(
+            self._run_weighted_pipeline, args=(misc_util.get_free_port(),), nprocs=2
+        )
+
+    @staticmethod
+    def _run_weighted_pipeline(rank, port):
+        torch.cuda.set_device(rank)
+        device = torch.device("cuda", rank)
+        dist.init_process_group(
+            "nccl",
+            init_method=f"tcp://127.0.0.1:{port}",
+            rank=rank,
+            world_size=2,
+            timeout=timedelta(seconds=90),
+        )
+        try:
+            model = _WeightedSequenceModel()
+            parser = DataParser(model.features)
+
+            def batches(start, count):
+                for step in range(start, start + count):
+                    data = parser.parse(model.inputs([rank + 1], step))
+                    batch = parser.to_batch(data)
+                    batch.labels["step"] = torch.tensor([step])
+                    yield batch.pin_memory()
+
+            dmp = dist_util.DistributedModelParallel(model, device=device)
+            train = dist_util.create_train_pipeline(
+                dmp, torch.optim.SGD(dmp.parameters(), lr=0.001)
+            )
+            assert train._pipeline_postproc
+            loader = batches(0, 9)
+            for step in range(9):
+                index, pred = train.progress(loader)
+                assert index.item() == step and torch.isfinite(pred).all()
+                if step not in (1, 4):
+                    continue
+                assert len(train._pipelined_postprocs) == 2
+                train.detach()
+                dmp.eval()
+                with torch.no_grad():
+                    expected = [dmp(b.to(device))[1][1] for b in batches(10, 3)]
+                    evaluation = dist_util.create_train_pipeline(dmp, None)
+                    assert evaluation._pipeline_postproc
+                    eval_loader = batches(10, 3)
+                    for i, ref in enumerate(expected):
+                        index, pred = evaluation.progress(eval_loader)
+                        assert index.item() == 10 + i
+                        torch.testing.assert_close(pred, ref)
+                    evaluation.detach()
+                dmp.train()
+                train.attach()
+            train.detach()
+        finally:
+            dist.destroy_process_group()
+
+    def test_passthrough_token_sequence(self):
+        features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    tokenize_feature=feature_pb2.TokenizeFeature(
+                        feature_name="tokens",
+                        vocab_file="data/test/tokenizer.json",
+                        tokens_as_sequence=True,
+                        sequence_length=8,
+                    )
+                )
+            ]
+        )
+        parser = DataParser(features)
+        batch = parser.to_batch(parser.parse({"tokens": pa.array([[1, 2], [3]])}))
+        group = _feature_group("text", ["tokens"], model_pb2.JAGGED_SEQUENCE)
+        out = EmbeddingGroup(features, [group])(batch)
+        torch.testing.assert_close(out["text.sequence"], torch.tensor([[1], [2], [3]]))
+        self.assertEqual(out["text.sequence_length"].tolist(), [2, 1])
+        deep = _feature_group("deep", ["tokens"])
+        for builder in (
+            build_embedding_bag_configs,
+            build_embedding_collection_configs,
+        ):
+            with self.assertRaisesRegex(ValueError, "plain DEEP"):
+                builder(features, [deep])
+
+    @parameterized.expand([("0",), ("2",), ("3",)], name_func=parameterized_name_func)
+    def test_passthrough_ids(self, tile):
+        with patch.dict(os.environ, {"INPUT_TILE": tile}):
+            sequence = feature_pb2.SequenceFeature(
+                sequence_name="hist", sequence_length=8
+            )
+            for name, width in (("ts", 1), ("sid", 2)):
+                sequence.features.add().id_feature.CopyFrom(
+                    feature_pb2.IdFeature(
+                        feature_name=name,
+                        expression="item:" + name,
+                        num_buckets=2**63 - 1,
+                        value_dim=width,
+                    )
+                )
+            features = create_features(
+                [
+                    feature_pb2.FeatureConfig(sequence_feature=sequence),
+                    feature_pb2.FeatureConfig(
+                        id_feature=feature_pb2.IdFeature(
+                            feature_name="req",
+                            expression="user:req",
+                            num_buckets=2**63 - 1,
+                            value_dim=2,
+                        )
+                    ),
+                    feature_pb2.FeatureConfig(
+                        raw_feature=feature_pb2.RawFeature(
+                            feature_name="score",
+                            expression="item:score",
+                        )
+                    ),
+                ]
+            )
+            groups = [
+                _feature_group("ids", ["req"]),
+                _feature_group("float", ["score"]),
+                _feature_group("seq", ["req", "hist__sid"], model_pb2.SEQUENCE),
+                _feature_group(
+                    "jagged", ["hist__ts", "hist__sid"], model_pb2.JAGGED_SEQUENCE
+                ),
+            ]
+            model = EmbeddingGroup(features, groups, device=torch.device("cpu"))
+            self.assertFalse(list(model.parameters()))
+            self.assertEqual(model.group_total_dim("jagged"), 3)
+            rows = 2 if tile == "0" else 1
+            data = {
+                "score.values": torch.tensor([[0.25], [0.5]]),
+                "req.values": torch.tensor([2**53 + 1] * rows),
+                "req.lengths": torch.ones(rows, dtype=torch.int32),
+                "hist__ts.values": torch.tensor(
+                    [1700000000, 1700000001, 1700000002] * rows
+                ),
+                "hist__ts.lengths": torch.tensor([3] * rows),
+                "hist__sid.values": torch.tensor([10, 11, 12, 13] * rows),
+                "hist__sid.lengths": torch.tensor([3] * rows),
+                "hist__sid.key_lengths": torch.tensor([3, 0, 1] * rows),
+                "batch_size": torch.tensor(2),
+            }
+            out = model(DataParser(features).to_batch(data))
+            expect = torch.tensor([[10, 11], [0, 0], [13, 0]])
+            torch.testing.assert_close(out["ids"], torch.tensor([[2**53 + 1, 0]] * 2))
+            torch.testing.assert_close(out["float"], data["score.values"])
+            torch.testing.assert_close(out["seq.query"], out["ids"])
+            torch.testing.assert_close(out["seq.sequence"], expect.repeat(2, 1, 1))
+            torch.testing.assert_close(
+                out["jagged.sequence"][:, 1:], expect.repeat(2, 1)
+            )
+            self.assertEqual(
+                out["jagged.sequence"][:, 0].tolist(),
+                [1700000000, 1700000001, 1700000002] * 2,
+            )
+            self.assertEqual(out["jagged.sequence_length"].tolist(), [3, 3])
+
+    @parameterized.expand(
+        [
+            ("ragged", 0, ["id"], model_pb2.DEEP),
+            ("mixed", 1, ["id", "score"], model_pb2.DEEP),
+            ("wide", 1, ["id"], model_pb2.WIDE),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_invalid_passthrough_group(self, name, width, keys, group_type):
+        features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    id_feature=feature_pb2.IdFeature(
+                        feature_name="id",
+                        num_buckets=10,
+                        value_dim=width,
+                    )
+                ),
+                feature_pb2.FeatureConfig(
+                    raw_feature=feature_pb2.RawFeature(feature_name="score")
+                ),
+            ]
+        )
+        with self.assertRaisesRegex(ValueError, "assthrough"):
+            EmbeddingGroup(features, [_feature_group(name, keys, group_type)])
 
     @parameterized.expand(
         [

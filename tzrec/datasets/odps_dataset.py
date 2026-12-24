@@ -97,6 +97,13 @@ TYPE_TABLE_TO_PA = {
     "MAP<INT,STRING>": pa.map_(pa.int32(), pa.string()),
     "MAP<INT,INT>": pa.map_(pa.int32(), pa.int32()),
 }
+TYPE_TABLE_TO_PA.update(
+    {
+        f"ARRAY<{name}>": pa.list_(dtype)
+        for name, dtype in TYPE_TABLE_TO_PA.items()
+        if pa.types.is_map(dtype)
+    }
+)
 
 
 def _get_compression_type(compression_name: str) -> Compression:
@@ -304,12 +311,14 @@ def _get_session_record_count(
 def _create_read_session(
     client: StorageApiArrowClient,
     columns: List[str],
+    partition_columns: List[str],
     partitions: Optional[List[str]],
 ) -> Tuple[str, int]:
     """Create a batch scan session, return its id and record count."""
     scan_req = TableBatchScanRequest(
         split_options=SplitOptions(split_mode="RowOffset"),
         required_data_columns=columns,
+        required_partition_columns=partition_columns,
         required_partitions=partitions,
     )
     try:
@@ -627,7 +636,8 @@ class OdpsReader(BaseReader):
     Args:
         input_path (str): data input path.
         batch_size (int): batch size.
-        selected_cols (list): selection column names.
+        selected_cols (list): columns to read. Defaults to all data and partition
+            columns.
         drop_remainder (bool): drop last batch, same as min_batch_size=batch_size.
         shuffle (bool): shuffle data or not.
         shuffle_buffer_size (int): buffer size for shuffle.
@@ -690,21 +700,25 @@ class OdpsReader(BaseReader):
         self._sess_id_to_cli: Dict[str, StorageApiArrowClient] = {}
         self._init_client()
 
+        schema = self._input_to_cli[self._input_path.split(",")[0]].table.schema
+        selected = set(self._selected_cols or [])
+        data_columns = [
+            c for c in schema.simple_columns if not selected or c.name in selected
+        ]
+        partition_columns = [
+            c for c in schema.partitions or [] if not selected or c.name in selected
+        ]
+        self._data_cols = [c.name for c in data_columns]
+        self._partition_cols = [c.name for c in partition_columns]
         fields = []
-        self._ordered_cols = []
-        table = self._input_to_cli[self._input_path.split(",")[0]].table
-        for column in table.schema.simple_columns:
-            if not self._selected_cols or column.name in self._selected_cols:
-                column_type = str(column.type).upper()
-                if column_type not in TYPE_TABLE_TO_PA:
-                    raise ValueError(
-                        f"column [{column.name}] with dtype {column.type} "
-                        "is not supported now."
-                    )
-                fields.append(
-                    pa.field(column.name, TYPE_TABLE_TO_PA[str(column.type).upper()])
+        for column in data_columns + partition_columns:
+            column_type = str(column.type).upper()
+            if column_type not in TYPE_TABLE_TO_PA:
+                raise ValueError(
+                    f"column [{column.name}] with dtype {column.type} "
+                    "is not supported now."
                 )
-                self._ordered_cols.append(column.name)
+            fields.append(pa.field(column.name, TYPE_TABLE_TO_PA[column_type]))
         self._schema = pa.schema(fields)
         self._init_session()
         if self._rank == 0 and auto_keep_alive and self._session_manifest is None:
@@ -845,6 +859,21 @@ class OdpsReader(BaseReader):
             return [[p] for p in partitions]
         return [partitions]
 
+    def _check_session_columns(self, sid: str, resp: TableBatchScanResponse) -> None:
+        """Check the projected data and partition columns of a reused session."""
+        schema = resp.data_schema
+        if schema is None:
+            return
+        for columns, expected in (
+            (schema.data_columns, self._data_cols),
+            (schema.partition_columns, self._partition_cols),
+        ):
+            names = [c.name for c in columns or []]
+            if set(names) != set(expected):
+                raise ValueError(
+                    f"ODPS session {sid} column mismatch: {names} != {expected}"
+                )
+
     def _load_session_manifest(self, path: str) -> Dict[str, List[Tuple[str, int]]]:
         """Validate a versioned manifest and check the requested sessions."""
         with open(path, encoding="utf-8") as f:
@@ -927,13 +956,7 @@ class OdpsReader(BaseReader):
                 )
                 sessions[p] = []
                 for sid, resp in zip(ids, responses):
-                    if resp.data_schema is not None:
-                        columns = [c.name for c in resp.data_schema.data_columns]
-                        if set(columns) != set(self._ordered_cols):
-                            raise ValueError(
-                                f"ODPS session {sid} column mismatch "
-                                f"for {p}: {columns} != {self._ordered_cols}"
-                            )
+                    self._check_session_columns(sid, resp)
                     sessions[p].append((sid, resp.record_count))
         return sessions
 
@@ -970,9 +993,12 @@ class OdpsReader(BaseReader):
             with ThreadPoolExecutor(max_workers=self._init_session_threads) as executor:
                 sessions = list(
                     executor.map(
-                        _create_read_session,
-                        [client] * len(rank_groups),
-                        [self._ordered_cols] * len(rank_groups),
+                        partial(
+                            _create_read_session,
+                            client,
+                            self._data_cols,
+                            self._partition_cols,
+                        ),
                         rank_groups,
                     )
                 )
@@ -1083,6 +1109,7 @@ class OdpsReader(BaseReader):
                             f"for {input_path} has expired. Row order may have changed."
                             " Please restart training from scratch."
                         )
+                    self._check_session_columns(session_id, resp)
                     sess_reqs[sess_idx] = sess_req
                     self._sess_row_counts[session_id] = resp.record_count
                     # keep a restored session alive for the whole run, like a
