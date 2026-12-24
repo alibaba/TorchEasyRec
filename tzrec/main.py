@@ -1100,11 +1100,7 @@ def train_and_evaluate(
 
         lr_schedulers = [sparse_lr, dense_lr, *part_lrs]
         if ckpt_path is not None:
-            restore_dense_ema = (
-                dense_ema
-                if restore_from_model_dir and not ignore_restore_optimizer
-                else None
-            )
+            restore_dense_ema = dense_ema if not ignore_restore_optimizer else None
             runtime.checkpoints.restore(
                 ckpt_path,
                 model,

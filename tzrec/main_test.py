@@ -1000,7 +1000,8 @@ class MainTest(unittest.TestCase):
         [
             ("continue_train", True, False, True),
             ("ignore_optimizer", True, True, False),
-            ("fine_tune", False, False, False),
+            ("fine_tune", False, False, True),
+            ("fine_tune_ignore_optimizer", False, True, False),
         ],
         name_func=parameterized_name_func,
     )
@@ -1011,7 +1012,7 @@ class MainTest(unittest.TestCase):
         ignore_optimizer: bool,
         restored: bool,
     ) -> None:
-        """A fine-tune or weights-only restore starts EMA over the new weights."""
+        """EMA follows the optimizer switch; a weights-only restore starts fresh."""
         ckpt_dir = os.path.join(self.test_dir, "model.ckpt-0")
         os.makedirs(ckpt_dir)
         manager = mock.Mock()

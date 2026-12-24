@@ -774,6 +774,25 @@ class NewTokensOnlyTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "size mismatch"):
             split_model.lm.load_state_dict(broken)
 
+    def test_split_modules_report_unexpected_state_keys(self) -> None:
+        embedding = _SplitVocabEmbedding(nn.Embedding(10, 4), 6)
+        holder = nn.Module()
+        holder.add_module("embed", embedding)
+        state = {
+            f"embed.{key}": value
+            for key, value in nn.Embedding(10, 4).state_dict().items()
+        }
+        for extra in ("base_weight", "new_weight", "other"):
+            broken = {**state, f"embed.{extra}": torch.zeros(4, 4)}
+            with self.assertRaisesRegex(RuntimeError, "Unexpected key"):
+                holder.load_state_dict(broken, strict=True)
+            holder.load_state_dict(broken, strict=False)
+
+        linear = _SplitVocabLinear(nn.Linear(4, 10, bias=False), 6)
+        broken = {**nn.Linear(4, 10, bias=False).state_dict(), "bias": torch.zeros(10)}
+        with self.assertRaisesRegex(RuntimeError, "Unexpected key"):
+            linear.load_state_dict(broken, strict=True)
+
     def test_one_step_keeps_the_frozen_rows(self) -> None:
         model, compiled = self._token_model()
         base_vocab_size = compiled.sid_space.base_vocab_size

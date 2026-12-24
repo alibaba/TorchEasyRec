@@ -181,6 +181,8 @@ class _SplitVocabEmbedding(nn.Module):
             missing_keys,
             error_msgs,
         )
+        if strict:
+            unexpected_keys.extend(key for key in state_dict if key.startswith(prefix))
 
 
 class _SplitVocabLinear(nn.Module):
@@ -296,6 +298,8 @@ class _SplitVocabLinear(nn.Module):
                 missing_keys,
                 error_msgs,
             )
+        if strict:
+            unexpected_keys.extend(key for key in state_dict if key.startswith(prefix))
 
 
 class BaseGenRecModel(BaseModel):
