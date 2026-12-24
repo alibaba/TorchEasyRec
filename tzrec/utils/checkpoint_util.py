@@ -1741,8 +1741,6 @@ def restore_dataloader_state(
 
     with open(ckpt_path, "r") as f:
         state = json.load(f)
-    # Older versions marked every preprocessed batch, even one-to-one transforms.
-    state.pop("__preprocessor_in_progress__", None)
 
     is_local_rank_zero = int(os.environ.get("LOCAL_RANK", 0)) == 0
     if is_local_rank_zero:

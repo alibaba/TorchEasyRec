@@ -23,9 +23,6 @@ from tzrec.utils.config_util import unpack_any
 from tzrec.utils.load_class import import_class
 from tzrec.utils.logging_util import logger
 
-# Cleared with the rest of the dataloader state at each completed epoch.
-PREPROCESSOR_REQUIRES_EPOCH_END = "__preprocessor_requires_epoch_end__"
-
 
 class BaseSamplePreprocessor(ABC):
     """Transform an Arrow chunk before sampling and feature generation.
@@ -97,9 +94,9 @@ class PreprocessorRunner:
         ):
             num_rows = len(next(iter(data.values())))
             if num_rows != batch.num_rows:
-                # Keep the schema stable when a batch spans different chunks.
-                source_ids = pa.repeat(PREPROCESSOR_REQUIRES_EPOCH_END, num_rows)
-                row_indices = pa.repeat(1, num_rows)
+                # Each chunk comes from one source before batching or shuffle.
+                source_ids = pa.repeat(source_ids[-1], num_rows)
+                row_indices = pa.repeat(row_indices[-1], num_rows)
             data[CKPT_SOURCE_ID] = source_ids
             data[CKPT_ROW_IDX] = row_indices
         # A stable order lets readers share one IPC schema.

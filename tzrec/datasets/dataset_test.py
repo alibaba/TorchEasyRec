@@ -177,31 +177,28 @@ class DatasetPreprocessorTest(unittest.TestCase):
         (remaining,) = loader.get_iterator()
         self.assertEqual(remaining.sample_weights["weight"].tolist(), [3, 4])
 
-    @parameterized.expand([(False,), (True,)], name_func=parameterized_name_func)
-    def test_resume_legacy_preprocessor_checkpoint(self, has_position):
-        positions = {f"{self.dataset_args[2]}:0": 1} if has_position else {}
-        checkpoint_util.save_dataloader_state(
-            str(self.root), {"__preprocessor_in_progress__": 1, **positions}
-        )
-        state = checkpoint_util.restore_dataloader_state(str(self.root))
-        self.assertEqual(state, positions)
-        loader = create_dataloader(
-            *self.dataset_args, mode=Mode.TRAIN, checkpoint_state=state
-        )
-        weights = [b.sample_weights["weight"].tolist() for b in loader.get_iterator()]
-        self.assertEqual(weights, [[3, 4]] if has_position else [[1, 2], [3, 4]])
-
     @parameterized.expand(
-        [([1, 0, 1, 1],), ([2, 1, 1, 1],)], name_func=parameterized_name_func
+        [
+            ([1, 0, 1, 0, 1, 1], [1, 1], 3),
+            ([2, 1, 1, 1], [2, 2], 1),
+            ([0, 0, 1, 1, 1, 1], [1, 1], 3),
+        ],
+        name_func=parameterized_name_func,
     )
-    def test_changed_row_count_requires_epoch_end(self, values):
+    def test_resume_after_filter_or_expansion(self, values, weights, last_row):
         self.plugin.class_path = f"{__name__}._RepeatRows"
         parquet.write_table(pa.table({"value": values}), self.dataset_args[2])
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
-        batches = list(dataset)
-        self.assertEqual(sum(len(b.labels["label"]) for b in batches), sum(values))
-        with self.assertRaisesRegex(ValueError, "epoch-end"):
-            dataset.load_state_dict(batches[0].checkpoint_info)
+        first = next(iter(dataset))
+        self.assertEqual(first.sample_weights["weight"].tolist(), weights)
+        self.assertEqual(first.checkpoint_info, {f"{self.dataset_args[2]}:0": last_row})
+        checkpoint_util.save_dataloader_state(str(self.root), first.checkpoint_info)
+        state = checkpoint_util.restore_dataloader_state(str(self.root))
+        loader = create_dataloader(
+            *self.dataset_args, mode=Mode.TRAIN, checkpoint_state=state
+        )
+        (remaining,) = loader.get_iterator()
+        self.assertEqual(remaining.sample_weights["weight"].tolist(), [1, 1])
 
     def test_same_length_reordering_keeps_source_positions(self):
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
