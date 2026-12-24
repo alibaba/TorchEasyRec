@@ -76,7 +76,7 @@ PYTHONPATH=. torchrun --standalone --nproc_per_node=4 \
 
 | 字段              | Parquet 类型           | 含义                                                                                       |
 | ----------------- | ---------------------- | ------------------------------------------------------------------------------------------ |
-| `item_id`         | 与输入物品 ID 类型一致 | 物品 ID，表中展示默认列名                                                                  |
+| `item_id`（默认） | 与输入物品 ID 类型一致 | 物品 ID。列名由 `--item_id_alias` 指定，省略时沿用 `--item_id_field` 指定的输入列名。      |
 | `origin_codebook` | `list<int64>`          | 后处理前的原始 SID，未做层间偏移                                                           |
 | `codebook`        | `list<int64>`          | 后处理后的最终 SID，未做层间偏移                                                           |
 | `offset_codebook` | `list<int64>`          | 最终 SID 加上各层码本大小的累计偏移                                                        |
