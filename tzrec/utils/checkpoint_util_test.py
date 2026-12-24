@@ -446,13 +446,19 @@ def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
         dist.destroy_process_group()
 
 
-@mark_ci_scope("gpu")
-@unittest.skipUnless(checkpoint_util.has_dynamicemb, "requires dynamicemb")
-class DynamicEmbMappingTest(unittest.TestCase):
+class CheckpointUtilTest(unittest.TestCase):
     def setUp(self):
-        self.root = Path(make_test_dir())
-        self.addCleanup(shutil.rmtree, self.root)
-        self.source = self.root / "dynamicemb" / "model.model.ebc"
+        self.test_dir = make_test_dir()
+
+    def tearDown(self):
+        if os.path.exists(self.test_dir):
+            shutil.rmtree(self.test_dir)
+
+    def _prepare_dynamicemb_checkpoint(self):
+        if not checkpoint_util.has_dynamicemb:
+            self.skipTest("requires dynamicemb")
+        root = Path(self.test_dir)
+        self.source = root / "dynamicemb" / "model.model.ebc"
         self.dest = "model.model.ec_dict.32"
         self.source.mkdir(parents=True)
         self.files = ["_opt_args.json"] + [
@@ -469,19 +475,19 @@ class DynamicEmbMappingTest(unittest.TestCase):
         for name in ["old", "old_extra"]:
             for suffix in self.files:
                 (self.source / (name + suffix)).write_bytes(b"data")
-        self.meta = self.root / checkpoint_util.CKPT_META_FILENAME
+        self.meta = root / checkpoint_util.CKPT_META_FILENAME
         self.meta.write_text(json.dumps({"load_model": False}))
-        self.mapping = self.root / "param_map.txt"
+        self.mapping = root / "param_map.txt"
         self.src = "model.ebc.embedding_bags.old.weight"
         self.dst = "model.ec_dict.32.embeddings.history.weight"
         self.mapping.write_text(f"{self.dst} {self.src}\n")
 
-    def _restore(self, load_fn):
+    def _restore_dynamicemb(self, load_fn):
         with mock.patch(
             "dynamicemb.dump_load.DynamicEmbLoad", side_effect=load_fn
         ) as loader:
             checkpoint_util.restore_model(
-                str(self.root),
+                self.test_dir,
                 nn.Module(),
                 ckpt_param_map_path=str(self.mapping)
                 if self.mapping.exists()
@@ -489,7 +495,9 @@ class DynamicEmbMappingTest(unittest.TestCase):
             )
         return loader
 
-    def test_split_and_filter(self):
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_split_and_filter(self):
+        self._prepare_dynamicemb_checkpoint()
         self.meta.write_text(
             json.dumps(
                 {
@@ -520,7 +528,7 @@ class DynamicEmbMappingTest(unittest.TestCase):
                     self.assertTrue(link.is_symlink())
                     self.assertTrue(link.samefile(self.source / ("old" + suffix)))
 
-        loader = self._restore(inspect)
+        loader = self._restore_dynamicemb(inspect)
         self.assertFalse(Path(loader.call_args.args[0]).exists())
         self.assertEqual(len(list(self.source.iterdir())), 2 * len(self.files))
 
@@ -528,7 +536,9 @@ class DynamicEmbMappingTest(unittest.TestCase):
         [("explicit", "absent"), ("excluded", "old_extra"), ("unknown", None)],
         name_func=parameterized_name_func,
     )
-    def test_missing_source_hides_same_name(self, case, table):
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_missing_source_hides_same_name(self, case, table):
+        self._prepare_dynamicemb_checkpoint()
         source = self.src.replace(".old.", f".{table}.") if table else "unknown"
         self.mapping.write_text(f"{self.src} {source}\n")
         if case == "excluded":
@@ -549,14 +559,18 @@ class DynamicEmbMappingTest(unittest.TestCase):
                 (folder / "old_extra_opt_args.json").exists(), case != "excluded"
             )
 
-        self._restore(inspect).assert_called_once()
+        self._restore_dynamicemb(inspect).assert_called_once()
 
-    def test_no_dynamicemb_directory(self):
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_missing_directory(self):
+        self._prepare_dynamicemb_checkpoint()
         shutil.rmtree(self.source.parent)
         self.mapping.unlink()
-        self._restore(None).assert_not_called()
+        self._restore_dynamicemb(None).assert_not_called()
 
-    def test_swap_uses_original_tables(self):
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_swap_uses_original_tables(self):
+        self._prepare_dynamicemb_checkpoint()
         other = self.src.replace(".old.", ".old_extra.")
         self.mapping.write_text(f"{self.src} {other}\n{other} {self.src}\n")
 
@@ -568,15 +582,19 @@ class DynamicEmbMappingTest(unittest.TestCase):
                         (folder / (dst + suffix)).samefile(self.source / (src + suffix))
                     )
 
-        self._restore(inspect).assert_called_once()
+        self._restore_dynamicemb(inspect).assert_called_once()
 
-    def test_metadata_without_shards_is_corrupt(self):
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_metadata_without_shards_is_corrupt(self):
+        self._prepare_dynamicemb_checkpoint()
         for path in self.source.glob("old_*.rank_*"):
             path.unlink()
         with self.assertRaisesRegex(RuntimeError, "Incomplete DynamicEmb"):
-            self._restore(None)
+            self._restore_dynamicemb(None)
 
-    def test_incomplete_shard_set(self):
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_incomplete_shard_set(self):
+        self._prepare_dynamicemb_checkpoint()
         for path in self.source.glob("old_emb_keys.*"):
             path.rename(
                 path.with_name(path.name.replace("world_size_1", "world_size_2"))
@@ -590,13 +608,15 @@ class DynamicEmbMappingTest(unittest.TestCase):
             )
 
         with self.assertRaisesRegex(RuntimeError, "corrupted"):
-            self._restore(load_shards)
+            self._restore_dynamicemb(load_shards)
 
     @parameterized.expand(
         [("no_map", None), ("dense", "model.static.weight model.other.weight\n")],
         name_func=parameterized_name_func,
     )
-    def test_native_load_unchanged(self, _case, mapping):
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_native_load_unchanged(self, _case, mapping):
+        self._prepare_dynamicemb_checkpoint()
         if mapping:
             self.mapping.write_text(mapping)
         else:
@@ -608,10 +628,10 @@ class DynamicEmbMappingTest(unittest.TestCase):
         with mock.patch.object(
             checkpoint_util, "_make_dynamicemb_mapping_view"
         ) as make_view:
-            loader = self._restore(None)
+            loader = self._restore_dynamicemb(None)
             make_view.assert_not_called()
         loader.assert_called_once_with(
-            str(self.source.parent),
+            os.path.join(self.test_dir, "dynamicemb"),
             mock.ANY,
             table_names=filters,
             optim=False,
@@ -627,7 +647,11 @@ class DynamicEmbMappingTest(unittest.TestCase):
         ],
         name_func=parameterized_name_func,
     )
-    def test_user_table_resolution(self, _case, existing, base, override, expected):
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_user_table_resolution(
+        self, _case, existing, base, override, expected
+    ):
+        self._prepare_dynamicemb_checkpoint()
         user_key = self.src.replace(".ebc.", ".ebc_user.")
         user = self.source.with_name("model.model.ebc_user")
         if existing:
@@ -653,10 +677,12 @@ class DynamicEmbMappingTest(unittest.TestCase):
                 self.assertTrue(alias.samefile(str(source) + suffix))
 
         with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
-            loader = self._restore(inspect)
+            loader = self._restore_dynamicemb(inspect)
         loader.assert_called_once()
 
-    def test_missing_inherited_source(self):
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_missing_inherited_source(self):
+        self._prepare_dynamicemb_checkpoint()
         self.mapping.write_text(f"{self.src} {self.dst}\n")
 
         def inspect(view, model, **kwargs):
@@ -666,9 +692,11 @@ class DynamicEmbMappingTest(unittest.TestCase):
             self.assertTrue((user / "old_extra_opt_args.json").exists())
 
         with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
-            self._restore(inspect).assert_called_once()
+            self._restore_dynamicemb(inspect).assert_called_once()
 
-    def test_tile_twin_and_cleanup_on_failure(self):
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_tile_twin_and_cleanup_on_failure(self):
+        self._prepare_dynamicemb_checkpoint()
         twin = self.dest.replace("ec_dict", "ec_dict_user")
         paths = []
 
@@ -679,22 +707,15 @@ class DynamicEmbMappingTest(unittest.TestCase):
 
         with mock.patch.object(checkpoint_util, "is_input_tile_emb", return_value=True):
             with self.assertRaisesRegex(RuntimeError, "test loader failure"):
-                self._restore(fail)
+                self._restore_dynamicemb(fail)
         self.assertFalse(paths[0].exists())
 
-    def test_invalid_source_path(self):
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_invalid_source_path(self):
+        self._prepare_dynamicemb_checkpoint()
         self.mapping.write_text(f"{self.dst} model.ebc.embedding_bags.../old.weight\n")
         with self.assertRaisesRegex(ValueError, "Invalid DynamicEmb"):
-            self._restore(None)
-
-
-class CheckpointUtilTest(unittest.TestCase):
-    def setUp(self):
-        self.test_dir = make_test_dir()
-
-    def tearDown(self):
-        if os.path.exists(self.test_dir):
-            shutil.rmtree(self.test_dir)
+            self._restore_dynamicemb(None)
 
     def test_latest_checkpoint_with_model_dir(self):
         os.makedirs(os.path.join(self.test_dir, "model.ckpt-0"))
