@@ -24,8 +24,6 @@ from ..config import duration_pb2  # noqa: F401 - Register the protobuf message.
 class PyDuration(BaseSamplePreprocessor):
     """Derive two integer features with PyArrow Compute."""
 
-    preserves_row_order = False
-
     def __init__(self, mode: Mode, config: Optional[Message]) -> None:
         super().__init__(mode, config)
         self.watch_threshold = config.watch_threshold if config is not None else 0

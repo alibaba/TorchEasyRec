@@ -71,8 +71,6 @@ class _DeriveColumns(BaseSamplePreprocessor):
 
 
 class _RepeatRows(_DeriveColumns):
-    preserves_row_order = False
-
     def transform(self, columns):
         counts = columns["value"].to_numpy()
         indices = pa.array(np.repeat(np.arange(len(counts)), counts))
@@ -178,23 +176,29 @@ class DatasetPreprocessorTest(unittest.TestCase):
         (remaining,) = loader.get_iterator()
         self.assertEqual(remaining.sample_weights["weight"].tolist(), [3, 4])
 
-    def test_non_preserving_preprocessor_requires_epoch_end(self):
+    @parameterized.expand(
+        [([1, 0, 1, 1],), ([2, 1, 1, 1],)], name_func=parameterized_name_func
+    )
+    def test_changed_row_count_requires_epoch_end(self, values):
         self.plugin.class_path = f"{__name__}._RepeatRows"
-        # The first chunk changes row identity without changing its length.
-        parquet.write_table(pa.table({"value": [2, 0, 1, 1]}), self.dataset_args[2])
+        parquet.write_table(pa.table({"value": values}), self.dataset_args[2])
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
-        first = next(iter(dataset))
-        self.assertEqual(first.sample_weights["weight"].tolist(), [2, 2])
+        batches = list(dataset)
+        self.assertEqual(sum(len(b.labels["label"]) for b in batches), sum(values))
         with self.assertRaisesRegex(ValueError, "epoch-end"):
-            dataset.load_state_dict(first.checkpoint_info)
+            dataset.load_state_dict(batches[0].checkpoint_info)
 
-    @parameterized.expand([(0,), (1,), (3,)], name_func=parameterized_name_func)
-    def test_preserving_preprocessor_changed_row_count(self, rows):
+    def test_same_length_reordering_keeps_source_positions(self):
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
-        result = {name: pa.array([1] * rows) for name in self.plugin.output_columns}
+        result = {
+            "item": pa.array([4, 2]),
+            "label": pa.array([1, 0]),
+            "weight": pa.array([2, 1], pa.float32()),
+        }
         with mock.patch.object(_DeriveColumns, "transform", return_value=result):
-            with self.assertRaisesRegex(ValueError, "preserves_row_order = False"):
-                next(iter(dataset))
+            first = next(iter(dataset))
+        self.assertEqual(first.sample_weights["weight"].tolist(), [2, 1])
+        self.assertEqual(first.checkpoint_info, {f"{self.dataset_args[2]}:0": 1})
 
     def test_drop_remainder_after_transform(self):
         self.data.batch_size = 4
@@ -232,7 +236,6 @@ class DatasetPreprocessorTest(unittest.TestCase):
             "weight": pa.array([0.5]),
         }
         with (
-            mock.patch.object(_DeriveColumns, "preserves_row_order", False),
             mock.patch.object(
                 _DeriveColumns, "transform", side_effect=[empty, empty, kept, empty]
             ),

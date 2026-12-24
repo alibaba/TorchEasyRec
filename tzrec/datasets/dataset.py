@@ -24,7 +24,10 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from tzrec.acc import utils as acc_utils
 from tzrec.constant import Mode
 from tzrec.datasets.data_parser import DataParser
-from tzrec.datasets.preprocessor.sample_preprocessor import PreprocessorRunner
+from tzrec.datasets.preprocessor.sample_preprocessor import (
+    PREPROCESSOR_IN_PROGRESS,
+    PreprocessorRunner,
+)
 from tzrec.datasets.sample_shuffle import (
     ReadPlan,
     SampleShuffleHandle,
@@ -59,9 +62,6 @@ from tzrec.protos import data_pb2
 from tzrec.utils import config_util
 from tzrec.utils.load_class import get_register_class_meta
 from tzrec.utils.logging_util import logger
-
-# Cleared with the rest of the dataloader state at each completed epoch.
-_PREPROCESSOR_IN_PROGRESS = "__preprocessor_in_progress__"
 
 _DATASET_CLASS_MAP = {}
 _READER_CLASS_MAP = {}
@@ -396,7 +396,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             state: dict mapping source_key to max consumed row index.
         """
         assert self._reader is not None
-        if state and state.get(_PREPROCESSOR_IN_PROGRESS):
+        if state and state.get(PREPROCESSOR_IN_PROGRESS):
             raise ValueError(
                 "Cannot resume a partially consumed preprocessed epoch. "
                 "Use an epoch-end checkpoint."
@@ -475,7 +475,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         if self._reader._preprocessor is not None:
             if self._mode == Mode.TRAIN and checkpoint_info is None:
                 # Raw offsets can advance beyond buffered, unconsumed rows.
-                checkpoint_info = {_PREPROCESSOR_IN_PROGRESS: 1}
+                checkpoint_info = {PREPROCESSOR_IN_PROGRESS: 1}
             if self._sampler is not None and not self._sampler_types_bound:
                 self._sampler.bind_attr_types(
                     {name: col.type for name, col in input_data.items()},
