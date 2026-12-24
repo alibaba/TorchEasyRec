@@ -214,7 +214,7 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 #### SID 编码
 
-使用 [SID 冲突后处理工具](../usage/sid_collision.md) 生成物品 SID 后，按物品 ID 列关联同一代的 `item_to_sid`，直接使用 **`offset_codebook` 列**构建 GenRec 样本。关联列默认沿用输入的物品 ID 列名，设置了 `--item_id_alias` 时使用该别名。
+使用 [SID 冲突后处理工具](../usage/sid_collision.md) 生成物品 SID 后，按物品 ID 列关联同一代的 `item_to_sid`，直接使用 **`offset_codebook` 列**构建 GenRec 样本。
 
 - 历史物品：按行为序列的顺序组合各物品的 `offset_codebook`，作为历史 SID 序列输入。
 - 目标物品：使用目标物品的 `offset_codebook` 作为标签。

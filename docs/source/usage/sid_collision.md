@@ -2,9 +2,7 @@
 
 `resolve_sid_collisions` 处理 SID 预测结果：保留每个 SID 容量内的物品，将超出容量的物品重新分配到同一 SID 前缀下的末层码。前缀是除最后一层外的 SID，不会在后处理时改变。所有输入物品都会保留；`greedy` 和 `iterative` 无法分配的物品保留原 SID，`uniform` 会继续均匀分配，最终仍超过容量的物品计为未解决。
 
-输入需要包含物品 ID 列（默认 `item_id`）和 `codes`。用 `--item_id_field` 指定输入的物品 ID 列。输出默认沿用输入列名，也可以用 `--item_id_alias` 指定输出列名。
-
-例如，[离线预测](predict.md)时用 `--reserved_columns itemid` 保留了 `itemid`，下游按 `video_id` 关联。全量和增量处理时都传入 `--item_id_field itemid --item_id_alias video_id`，工具就会读取 `itemid`，在物品映射表中输出 `video_id`。
+输入需包含物品 ID 列和 `codes` 列。`--item_id_field` 指定物品 ID 列名，默认为 `item_id`。
 
 默认的 `greedy` 策略及 `iterative` 策略还需要 `candidate_codes`。该字段由 SID 模型在预测阶段输出，需要在模型配置中启用 `candidate_output_config.enabled`，相关配置参见 [SID 模型文档](../models/sid_model.rst)。Parquet 的 `codes` 是整数列表，`candidate_codes` 是按候选顺序展开的 `topk × SID 层数` 个整数。CSV 使用逗号分隔的字符串表示这些列表。
 
@@ -46,9 +44,7 @@ PYTHONPATH=. torchrun --standalone --nproc_per_node=4 \
 
 每一代的 `item_to_sid` 和 `sid_to_items` 都包含完整语料。新增物品处理还写出 `delta_item_to_sid` 和 `delta_sid_to_items`，后者包含本次获得新物品的完整 SID 分组，方便下游进行幂等更新。新增物品 ID 如果已存在于上一代，会报错。
 
-追加时，合并表 `item_to_sid` 和增量表 `delta_item_to_sid` 的物品 ID 列名必须与上一代一致。工具在读取预测数据前核对上一代 `manifest.json` 中的 `item_id_field`。这个字段记录实际输出列名，旧版清单未记录时按 `item_id` 处理。
-
-例如，上一代输出列为 `item_id`，本次输入列为 `itemid`，请传入 `--item_id_field itemid --item_id_alias item_id`。如果列名不匹配，工具会提示需要设置的别名。`--rate_only` 不写映射表，跳过这项校验。
+增量处理时，物品 ID 输出列名须与上一代一致。
 
 ## 选择策略
 
