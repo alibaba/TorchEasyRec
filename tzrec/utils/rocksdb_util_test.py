@@ -157,10 +157,11 @@ class RocksDBRuntimeTest(unittest.TestCase):
         runtime.session.io_phase.return_value = nullcontext()
         runtime.session.parallel_checkpoint_export.return_value = nullcontext()
         runtime.session.parallel_checkpoint_load.return_value = nullcontext()
-        runtime.groups = [mock.Mock()]
-        runtime.groups[0].tables.supports_parallel_checkpoint.return_value = False
-        self.assertFalse(runtime.use_parallel_checkpoint())
+        runtime.groups = [mock.Mock(), mock.Mock()]
         runtime.groups[0].tables.supports_parallel_checkpoint.return_value = True
+        runtime.groups[1].tables.supports_parallel_checkpoint.return_value = False
+        self.assertFalse(runtime.use_parallel_checkpoint())
+        runtime.groups[1].tables.supports_parallel_checkpoint.return_value = True
         self.assertTrue(runtime.use_parallel_checkpoint())
         config.enable_parallel_checkpoint = False
         self.assertFalse(runtime.use_parallel_checkpoint())

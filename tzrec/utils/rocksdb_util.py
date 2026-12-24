@@ -501,18 +501,17 @@ class RocksDBRuntime:
             self.session.refresh_background_io_rate()
 
     def use_parallel_checkpoint(self) -> bool:
-        """Select parallel I/O only for compatible single-rank training groups."""
-        if (
-            not self.config.enable_parallel_checkpoint
-            or not self.groups
-            or self.mode != "train"
-        ):
-            return False
-        if dist.is_initialized() and dist.get_world_size() != 1:
-            return False
+        """Let each storage validate its cache before skipping any flushes."""
         # Earlier writers depend on flush to capture GPU rows.
-        return hasattr(self.session, "parallel_checkpoint_export") and all(
-            group.tables.supports_parallel_checkpoint() for group in self.groups
+        return (
+            self.config.enable_parallel_checkpoint
+            and self.mode == "train"
+            and bool(self.groups)
+            and (not dist.is_initialized() or dist.get_world_size() == 1)
+            and hasattr(self.session, "parallel_checkpoint_export")
+            and all(
+                group.tables.supports_parallel_checkpoint() for group in self.groups
+            )
         )
 
     @contextmanager
