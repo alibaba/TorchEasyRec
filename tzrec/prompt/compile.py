@@ -87,14 +87,26 @@ def _slot_width(
 ) -> Width:
     """Derive a slot's position count from its members.
 
-    A DEEP slot pools to exactly one position. A PROJECTED sequence slot holds
-    one per item, bounded by its members' sequence_length. An INLINE slot emits
-    every value of every item, so its bound is that cap times the values an
-    item carries; unbounded when no member declares a cap, or when an item may
-    carry any number of values.
+    A PROJECTED DEEP slot pools to exactly one position. A DEEP INLINE slot
+    emits the values of a scalar passthrough feature, bounded by its
+    ``value_dim`` or, for tokenizers, its ``sequence_length``. An INLINE
+    sequence slot emits every value of every item, so its bound is that cap
+    times the values an item carries; unbounded when no member declares a cap,
+    or when an item may carry any number of values.
     """
     if group_type == FeatureGroupType.DEEP:
-        return Width(WidthKind.STATIC, 1)
+        if fill_mode is not FillMode.INLINE:
+            return Width(WidthKind.STATIC, 1)
+        member = members[0]
+        per_item = member.value_dim
+        if per_item:
+            return Width(WidthKind.BOUNDED, per_item)
+        cap = member.sequence_length
+        if cap is None and member.config.HasField("sequence_length"):
+            cap = member.config.sequence_length
+        if cap:
+            return Width(WidthKind.BOUNDED, cap)
+        return Width(WidthKind.UNBOUNDED)
     # BaseFeature.sequence_length, not config: a member of a SequenceFeature
     # group inherits the group's cap and never sets its own field.
     caps = [f.sequence_length for f in members if f.sequence_length]
@@ -121,7 +133,9 @@ def _derive_slot_layout(
     )
     fill_mode = (
         FillMode.INLINE
-        if is_sequence and len(members) == 1 and not members[0].has_embedding
+        if len(members) == 1
+        and not members[0].has_embedding
+        and (is_sequence or members[0].is_passthrough)
         else FillMode.PROJECTED
     )
     return group_type, fill_mode
@@ -425,6 +439,27 @@ def _resolve_response_type(cfg: PromptConfig) -> ResponseType:
     return ResponseType.SID_CODES
 
 
+def _resolve_feature_response_type(cfg: PromptConfig) -> ResponseType:
+    """Resolve the response mode for a response built from INLINE features.
+
+    Such a response is always supervised as an autoregressive token sequence,
+    and its ceiling is derived from the referenced features and static text, so
+    no ``response_max_length`` is needed.
+    """
+    if cfg.response_type not in ("SID_CODES", "TOKEN_IDS"):
+        raise ValueError(
+            "prompt_config.response_type must be SID_CODES or TOKEN_IDS, got "
+            f"{cfg.response_type!r}."
+        )
+    if cfg.response_max_length > 0:
+        raise ValueError(
+            "prompt_config.response_max_length applies only to a response that "
+            "names data_config.label_fields; a response built from inline "
+            "features derives its ceiling from those features."
+        )
+    return ResponseType.TOKEN_IDS
+
+
 def compile_prompt(
     cfg: PromptConfig,
     features: Sequence[BaseFeature],
@@ -446,8 +481,6 @@ def compile_prompt(
     features_by_name = {feature.name: feature for feature in features}
     declared_slots_by_name = {slot.name: slot for slot in cfg.slots}
 
-    response_type = _resolve_response_type(cfg)
-
     body_runs, body_names = _split_template(cfg.prompt)
     resp_runs, resp_names = _split_template(cfg.response or "")
     resolved_slots_by_name = {
@@ -465,42 +498,90 @@ def compile_prompt(
     response_slot_names = set(resp_names)
     label_field_names = set(label_fields)
 
+    response_sources: Dict[str, str] = {}
+    for name in response_slot_names:
+        slot = resolved_slots_by_name[name]
+        names = list(slot.feature_names)
+        if all(source_name in label_field_names for source_name in names):
+            response_sources[name] = "label"
+        elif all(source_name in features_by_name for source_name in names):
+            response_sources[name] = "feature"
+        else:
+            if any(source_name in label_field_names for source_name in names) and any(
+                source_name in features_by_name for source_name in names
+            ):
+                raise ValueError(
+                    f"response slot [{name}] mixes data_config.label_fields and "
+                    f"feature_configs: {names}."
+                )
+            missing = [
+                source_name
+                for source_name in names
+                if source_name not in label_field_names
+                and source_name not in features_by_name
+            ]
+            raise ValueError(
+                f"prompt slot [{name}] names {missing}, which are not in "
+                "data_config.label_fields or feature_configs."
+            )
+    response_kinds = set(response_sources.values())
+    if len(response_kinds) > 1:
+        raise ValueError(
+            "prompt_config.response cannot mix data_config.label_fields and "
+            "feature_configs placeholders; use one source for the whole response."
+        )
+    response_source = response_kinds.pop() if response_kinds else None
+    if response_source == "feature":
+        response_type = _resolve_feature_response_type(cfg)
+    else:
+        response_type = _resolve_response_type(cfg)
+
     members: Dict[str, List[BaseFeature]] = {}
     for name, slot in resolved_slots_by_name.items():
-        source = label_field_names if name in response_slot_names else features_by_name
+        is_label_response = (
+            name in response_slot_names and response_sources.get(name) == "label"
+        )
+        if name in response_slot_names and len(slot.feature_names) != 1:
+            kind = "label field" if is_label_response else "feature"
+            raise ValueError(
+                f"response slot [{name}] names {list(slot.feature_names)}; a "
+                f"response is one {kind}, because it compiles to one "
+                f"supervised span."
+            )
+        if is_label_response:
+            members[name] = []
+            continue
         missing = [
             source_name
             for source_name in slot.feature_names
-            if source_name not in source
+            if source_name not in features_by_name
         ]
         if missing:
-            declared_in = (
-                "data_config.label_fields"
-                if name in response_slot_names
-                else "feature_configs"
-            )
             raise ValueError(
-                f"prompt slot [{name}] names {missing}, which are not in {declared_in}."
+                f"prompt slot [{name}] names {missing}, which are not in "
+                "feature_configs."
             )
-        if name in response_slot_names and len(slot.feature_names) != 1:
-            raise ValueError(
-                f"response slot [{name}] names {list(slot.feature_names)}; a "
-                f"response is one label field, because it compiles to one "
-                f"supervised span."
-            )
-        members[name] = (
-            []
-            if name in response_slot_names
-            else [features_by_name[source_name] for source_name in slot.feature_names]
-        )
+        members[name] = [
+            features_by_name[source_name] for source_name in slot.feature_names
+        ]
 
     group_types_by_slot_name: Dict[str, "FeatureGroupType.ValueType"] = {}
     fill_modes_by_slot_name: Dict[str, FillMode] = {}
     for name, slot_members in members.items():
-        if name in response_slot_names:
+        if name in response_slot_names and response_sources.get(name) == "label":
             group_type, fill_mode = FeatureGroupType.JAGGED_SEQUENCE, FillMode.INLINE
         else:
             group_type, fill_mode = _derive_slot_layout(name, slot_members)
+        if (
+            name in response_slot_names
+            and response_sources.get(name) == "feature"
+            and fill_mode is not FillMode.INLINE
+        ):
+            raise ValueError(
+                f"response slot [{name}] must be INLINE; its feature must omit "
+                "embedding_dim so its ids fill the response directly, with no "
+                "projection."
+            )
         group_types_by_slot_name[name] = group_type
         fill_modes_by_slot_name[name] = fill_mode
 
@@ -528,8 +609,8 @@ def compile_prompt(
             "projection"
         ):
             raise ValueError(
-                f"prompt slot [{name}] is INLINE -- one sequence feature with no "
-                f"embedding -- so it has no group to project; drop its projection."
+                f"prompt slot [{name}] is INLINE -- one passthrough feature with "
+                f"no embedding -- so it has no group to project; drop its projection."
             )
         if not slot.HasField("input_type"):
             continue
@@ -569,12 +650,20 @@ def compile_prompt(
     for name, slot in resolved_slots_by_name.items():
         group_type = group_types_by_slot_name[name]
         fill_mode = fill_modes_by_slot_name[name]
+        is_label_response = (
+            name in response_slot_names and response_sources.get(name) == "label"
+        )
+        is_feature_response = (
+            name in response_slot_names and response_sources.get(name) == "feature"
+        )
         is_token_ids = (
             response_type is ResponseType.TOKEN_IDS
-            if name in response_slot_names
+            if is_label_response
+            else False
+            if is_feature_response
             else slot.input_type == "TOKEN_IDS"
         )
-        if name in response_slot_names:
+        if is_label_response:
             if response_type is ResponseType.TOKEN_IDS:
                 width = Width(WidthKind.BOUNDED, int(cfg.response_max_length))
                 id_shift = 0
@@ -602,6 +691,7 @@ def compile_prompt(
             width=width,
             id_shift=id_shift,
             is_token_ids=is_token_ids,
+            from_label_field=is_label_response,
             reverse_items=slot.reverse_items,
         )
 

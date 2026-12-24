@@ -47,8 +47,9 @@ from tzrec.datasets.utils import (
 )
 from tzrec.features.feature import BaseFeature, create_features
 from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
+from tzrec.prompt.compile import compile_prompt
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
-from tzrec.protos.prompt_pb2 import PromptSlot
+from tzrec.protos.prompt_pb2 import PromptConfig, PromptSlot
 from tzrec.tests.utils import stop_sample
 from tzrec.utils import checkpoint_util
 from tzrec.utils.config_util import load_pipeline_config
@@ -56,6 +57,7 @@ from tzrec.utils.test_util import (
     GENREC_ANSWER_CODES,
     ci_resources,
     create_genrec_test_prompt,
+    create_genrec_test_tokenizer,
     make_test_dir,
     parameterized_name_func,
 )
@@ -1996,6 +1998,146 @@ class PromptTokenValidationTest(unittest.TestCase):
             self._build_batch(
                 pa.array([[1] * 9], type=pa.list_(pa.int64())), mode=Mode.PREDICT
             )
+
+
+class MixedTaskFeatureResponseTest(unittest.TestCase):
+    """One FG_DAG template assembles five CPT tasks without extra tokenization."""
+
+    _WORDS = [
+        "History",
+        "Profile",
+        "Predict",
+        ":",
+        ".",
+        "Histor0",
+        "<unk>",
+        "<|im_end|>",
+    ]
+
+    def setUp(self) -> None:
+        self.test_dir = make_test_dir()
+        self.tok_path = create_genrec_test_tokenizer(
+            os.path.join(self.test_dir, "tok.json"), self._WORDS
+        )
+
+        def _tokenize(name: str) -> feature_pb2.FeatureConfig:
+            return feature_pb2.FeatureConfig(
+                tokenize_feature=feature_pb2.TokenizeFeature(
+                    feature_name=name,
+                    expression=f"user:{name}",
+                    tokens_as_sequence=True,
+                    sequence_length=8,
+                    vocab_file=self.tok_path,
+                )
+            )
+
+        self.features = create_features(
+            [
+                _tokenize("prefix_text"),
+                feature_pb2.FeatureConfig(
+                    sequence_feature=feature_pb2.SequenceFeature(
+                        sequence_name="hist",
+                        sequence_length=4,
+                        sequence_delim=";",
+                        features=[
+                            feature_pb2.SeqFeatureConfig(
+                                id_feature=feature_pb2.IdFeature(
+                                    feature_name="sid",
+                                    expression="item:sid_codes",
+                                    separator=",",
+                                    value_dim=3,
+                                    num_buckets=12,
+                                )
+                            )
+                        ],
+                    )
+                ),
+                _tokenize("suffix_text"),
+                feature_pb2.FeatureConfig(
+                    id_feature=feature_pb2.IdFeature(
+                        feature_name="answer_sid",
+                        expression="user:answer_sid",
+                        separator=",",
+                        value_dim=3,
+                        num_buckets=12,
+                    )
+                ),
+                _tokenize("answer_text"),
+            ],
+            fg_mode=data_pb2.FgMode.FG_DAG,
+        )
+        prompt_config = PromptConfig(
+            tokenizer_path=self.tok_path,
+            prompt="{{prefix_text}}{{hist__sid}}{{suffix_text}}",
+            response="{{answer_sid}}{{answer_text}}",
+        )
+        prompt_config.sid_space.codebook.extend([4, 4, 4])
+        self.compiled_prompt = compile_prompt(prompt_config, self.features, [])
+
+    def _rows(self) -> Dict[str, pa.Array]:
+        a, b, c = [1, 6, 11], [2, 7, 8], [0, 4, 10]
+        return {
+            "prefix_text": pa.array(
+                ["Predict History", "", "Predict", "", "History ."],
+                type=pa.string(),
+            ),
+            "hist__sid_codes": pa.array(
+                [[], [[*a], [*b]], [[*a], [*b]], [[*a], [*b]], []],
+                type=pa.list_(pa.list_(pa.int64())),
+            ),
+            "suffix_text": pa.array(
+                ["", "", "History :", "Predict :", "Predict :"], type=pa.string()
+            ),
+            "answer_sid": pa.array([a, [], b, [], c], type=pa.list_(pa.int64())),
+            "answer_text": pa.array(
+                ["", "History", "", "History .", ""], type=pa.string()
+            ),
+        }
+
+    def _build_batch(self, rows: Dict[str, pa.Array]) -> Any:
+        dataset = _TestDataset(
+            data_config=data_pb2.DataConfig(
+                batch_size=len(rows["prefix_text"]),
+                dataset_type=data_pb2.DatasetType.OdpsDataset,
+                fg_mode=data_pb2.FgMode.FG_DAG,
+                label_fields=[],
+            ),
+            features=self.features,
+            input_path="",
+            input_fields=[],
+            mode=Mode.TRAIN,
+            compiled_prompt=self.compiled_prompt,
+        )
+        return dataset._build_batch(rows)
+
+    def test_five_tasks_assemble_in_one_batch(self) -> None:
+        batch = self._build_batch(self._rows())
+        self.assertEqual(
+            batch.additional_infos[RESPONSE_LENGTHS].tolist(), [3, 1, 3, 2, 3]
+        )
+        base = self.compiled_prompt.sid_space.base_vocab_size
+        ids = batch.additional_infos[INPUT_IDS]
+        ends = batch.additional_infos[CU_SEQLENS].tolist()[1:]
+        lengths = batch.additional_infos[RESPONSE_LENGTHS].tolist()
+        tails = [ids[end - n : end].tolist() for end, n in zip(ends, lengths)]
+        self.assertEqual(
+            tails,
+            [
+                [base + 1, base + 6, base + 11],
+                [0],
+                [base + 2, base + 7, base + 8],
+                [0, 4],
+                [base, base + 4, base + 10],
+            ],
+        )
+
+    def test_response_rejects_an_incomplete_sid(self) -> None:
+        rows = self._rows()
+        rows["answer_sid"] = pa.array(
+            [[1, 6], [], [2, 7, 8], [], [0, 4, 10]], type=pa.list_(pa.int64())
+        )
+        with self.assertRaisesRegex(ValueError, "multiple of 3 levels"):
+            self._build_batch(rows)
 
 
 if __name__ == "__main__":

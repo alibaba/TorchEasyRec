@@ -22,6 +22,7 @@ from tzrec.prompt.assembler import (
     MAX_SEQLEN,
     RESPONSE_LENGTHS,
     PromptAssembler,
+    validate_response_tokens,
 )
 from tzrec.prompt.types import (
     FillMode,
@@ -72,6 +73,7 @@ def _slot(
     slot_id=0,
     id_shift=None,
     reverse_items=False,
+    from_label_field=False,
 ) -> SlotSeg:
     if id_shift is None:
         id_shift = _BASE_VOCAB_SIZE if fill is FillMode.INLINE else 0
@@ -88,6 +90,7 @@ def _slot(
         if width_n
         else Width(WidthKind.STATIC, _NUM_LEVELS),
         id_shift=id_shift,
+        from_label_field=from_label_field,
         reverse_items=reverse_items,
     )
 
@@ -426,6 +429,140 @@ class PromptAssemblerTest(unittest.TestCase):
         scripted = torch.jit.script(module)
         for key, value in scripted(batch).items():
             self.assertTrue(torch.equal(eager[key], value), key)
+
+    def test_feature_response_shifts_sid_and_text_independently(self) -> None:
+        plan = _plan(
+            (Static((7,)), _slot("hist", FillMode.INLINE)),
+            response=(
+                _slot(
+                    "answer_sid",
+                    FillMode.INLINE,
+                    3,
+                    group_type=FeatureGroupType.DEEP,
+                ),
+                Static((9,)),
+                _slot("answer_text", FillMode.INLINE, 8, id_shift=0),
+            ),
+        )
+        parsed = _parsed(
+            {
+                "hist": [np.array([1, 6, 11])],
+                "answer_sid": [np.array([2, 7, 10])],
+                "answer_text": [np.array([3, 5])],
+            }
+        )
+        module = PromptAssembler(plan, _sid_space())
+        out = module(parsed)
+        self.assertEqual(
+            out[INPUT_IDS].tolist(),
+            [
+                7,
+                _BASE_VOCAB_SIZE + 1,
+                _BASE_VOCAB_SIZE + 6,
+                _BASE_VOCAB_SIZE + 11,
+                _BASE_VOCAB_SIZE + 2,
+                _BASE_VOCAB_SIZE + 7,
+                _BASE_VOCAB_SIZE + 10,
+                9,
+                3,
+                5,
+            ],
+        )
+        self.assertEqual(out[RESPONSE_LENGTHS].tolist(), [6])
+        scripted = torch.jit.script(module)
+        for key, value in scripted(parsed).items():
+            self.assertTrue(torch.equal(out[key], value), key)
+
+
+class FeatureResponseValidationTest(unittest.TestCase):
+    """Feature responses are validated with their id shift and SID width."""
+
+    def _plan(self, sid_width: int = 3) -> PromptPlan:
+        return _plan(
+            (Static((7,)), _slot("hist", FillMode.INLINE)),
+            response=(
+                _slot(
+                    "answer_sid",
+                    FillMode.INLINE,
+                    sid_width,
+                    group_type=FeatureGroupType.DEEP,
+                ),
+                _slot("answer_text", FillMode.INLINE, 8, id_shift=0),
+            ),
+        )
+
+    def _batch(self, **overrides) -> dict:
+        batch = {
+            "answer_sid.values": torch.tensor([1, 6, 11], dtype=torch.int64),
+            "answer_sid.lengths": torch.tensor([3], dtype=torch.int64),
+            "answer_text.values": torch.tensor([2, 0], dtype=torch.int64),
+            "answer_text.lengths": torch.tensor([2], dtype=torch.int64),
+        }
+        batch.update(overrides)
+        return batch
+
+    def test_valid_feature_response_passes(self) -> None:
+        validate_response_tokens(self._batch(), self._plan(), _sid_space())
+
+    def test_feature_response_over_slot_width_is_rejected(self) -> None:
+        batch = self._batch(
+            **{"answer_sid.lengths": torch.tensor([3], dtype=torch.int64)}
+        )
+        with self.assertRaisesRegex(ValueError, "response width is 2"):
+            validate_response_tokens(batch, self._plan(sid_width=2), _sid_space())
+
+    def test_feature_response_sid_length_must_be_multiple_of_levels(self) -> None:
+        batch = self._batch(
+            **{
+                "answer_sid.values": torch.tensor([1, 6], dtype=torch.int64),
+                "answer_sid.lengths": torch.tensor([2], dtype=torch.int64),
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "multiple of 3 levels"):
+            validate_response_tokens(batch, self._plan(sid_width=6), _sid_space())
+
+    def test_feature_response_sid_uses_key_lengths_for_row_lengths(self) -> None:
+        plan = _plan(
+            (Static((7,)), _slot("hist", FillMode.INLINE)),
+            response=(_slot("answer_hist", FillMode.INLINE, 12),),
+        )
+        batch = {
+            "answer_hist.values": torch.tensor([1, 6, 11, 0, 4], dtype=torch.int64),
+            "answer_hist.lengths": torch.tensor([2], dtype=torch.int64),
+            "answer_hist.key_lengths": torch.tensor([3, 2], dtype=torch.int32),
+        }
+        with self.assertRaisesRegex(ValueError, "multiple of 3 levels"):
+            validate_response_tokens(batch, plan, _sid_space())
+
+    @torch.no_grad()
+    def test_feature_response_out_of_content_vocab_is_rejected(self) -> None:
+        for values in ([12, 1, 6], [-1, 1, 6]):
+            with self.subTest(values=values):
+                batch = self._batch(
+                    **{"answer_sid.values": torch.tensor(values, dtype=torch.int64)}
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "outside the content vocabulary"
+                ):
+                    validate_response_tokens(batch, self._plan(), _sid_space())
+
+    def test_label_sid_response_still_skips_token_validation(self) -> None:
+        plan = _plan(
+            (Static((7,)),),
+            response=(
+                _slot(
+                    "answer",
+                    FillMode.INLINE,
+                    id_shift=_BASE_VOCAB_SIZE,
+                    from_label_field=True,
+                ),
+            ),
+        )
+        batch = {
+            "answer.values": torch.tensor([99], dtype=torch.int64),
+            "answer.lengths": torch.tensor([1], dtype=torch.int64),
+        }
+        validate_response_tokens(batch, plan, _sid_space())
 
 
 if __name__ == "__main__":

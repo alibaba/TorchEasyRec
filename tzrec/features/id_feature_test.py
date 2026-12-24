@@ -1310,6 +1310,67 @@ class SequenceIdFeatureTest(unittest.TestCase):
         )
         np.testing.assert_allclose(parsed_feat.seq_lengths, np.array([6, 1, 4]))
 
+    @parameterized.expand(
+        [[FgMode.FG_NONE], [FgMode.FG_NORMAL], [FgMode.FG_DAG]],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_passthrough_sequence_empty_rows_have_zero_length(self, fg_mode):
+        from tzrec.datasets.data_parser import DataParser
+        from tzrec.features.feature import create_features
+
+        config = feature_pb2.FeatureConfig(
+            sequence_id_feature=feature_pb2.IdFeature(
+                feature_name="sid",
+                expression="user:sid",
+                separator=",",
+                value_dim=3,
+                num_buckets=24,
+                sequence_length=4,
+                sequence_delim=";",
+            )
+        )
+        features = create_features([config], fg_mode=fg_mode)
+        self.assertTrue(features[0].is_passthrough)
+        self.assertEqual(features[0].default_value, "")
+        data = DataParser(features).parse(
+            {
+                "sid": pa.array(
+                    [[[1, 5, 9], [0, 4, 8]], [], None],
+                    type=pa.list_(pa.list_(pa.int64())),
+                )
+            }
+        )
+        np.testing.assert_array_equal(data["sid.values"], [1, 5, 9, 0, 4, 8])
+        np.testing.assert_array_equal(data["sid.lengths"], [2, 0, 0])
+        np.testing.assert_array_equal(data["sid.key_lengths"], [3, 3])
+
+    @parameterized.expand(
+        [[FgMode.FG_NORMAL], [FgMode.FG_DAG]],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_passthrough_sequence_empty_string_rows(self, fg_mode):
+        from tzrec.datasets.data_parser import DataParser
+        from tzrec.features.feature import create_features
+
+        config = feature_pb2.FeatureConfig(
+            sequence_id_feature=feature_pb2.IdFeature(
+                feature_name="sid",
+                expression="user:sid",
+                separator=",",
+                value_dim=3,
+                num_buckets=24,
+                sequence_length=4,
+                sequence_delim=";",
+            )
+        )
+        features = create_features([config], fg_mode=fg_mode)
+        data = DataParser(features).parse(
+            {"sid": pa.array(["1,5,9;0,4,8", "", None], type=pa.string())}
+        )
+        np.testing.assert_array_equal(data["sid.values"], [1, 5, 9, 0, 4, 8])
+        np.testing.assert_array_equal(data["sid.lengths"], [2, 0, 0])
+        np.testing.assert_array_equal(data["sid.key_lengths"], [3, 3])
+
     # TODO(hongsheng.jhs): add max sequence length tests.
 
 

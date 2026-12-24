@@ -144,6 +144,8 @@ class SlotSeg:
             word ids, PROJECTED and TOKEN_IDS, ``base_vocab_size`` for offset
             SID codes.
         is_token_ids: the INLINE values are already final LM token ids.
+        from_label_field: the segment reads a ``data_config.label_fields``
+            column instead of an INLINE feature.
         reverse_items: render a newest-first history in chronological order.
     """
 
@@ -156,6 +158,7 @@ class SlotSeg:
     width: Width
     id_shift: int
     is_token_ids: bool = False
+    from_label_field: bool = False
     reverse_items: bool = False
 
 
@@ -178,7 +181,8 @@ class PromptPlan:
             ascending hole position; nothing may reorder them by slot id or by
             shared module, because the serving scatter is positional.
         response_type: whether the response carries offset SID codes or final
-            LM token ids.
+            LM token ids; a response built from INLINE features is supervised
+            as a token sequence and uses TOKEN_IDS internally.
     """
 
     segments: Tuple[Segment, ...]

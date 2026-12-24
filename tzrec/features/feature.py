@@ -234,6 +234,42 @@ def _parse_fg_encoded_dense_feature_impl(
     return DenseData(name, feat_values)
 
 
+def _trim_empty_sequence_placeholders(
+    key_lengths: np.ndarray, seq_lengths: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Drop the zero-length placeholders pyfg emits for empty sequence rows.
+
+    With an empty default value pyfg writes one zero key length for every
+    empty row, and an empty item can carry a zero key length as well. The values
+    buffer already omits them, so key lengths and row lengths are realigned.
+
+    Args:
+        key_lengths: per-item value counts from pyfg.
+        seq_lengths: per-row item counts from pyfg.
+
+    Returns:
+        Tuple of trimmed ``(key_lengths, seq_lengths)``.
+    """
+    if key_lengths.size == 0:
+        return key_lengths, seq_lengths
+    kept_key_lengths = []
+    kept_seq_lengths = []
+    offset = 0
+    for length in seq_lengths:
+        count = max(int(length), 1)
+        row = key_lengths[offset : offset + count]
+        offset += count
+        positive = row[row > 0]
+        kept_key_lengths.append(positive)
+        kept_seq_lengths.append(positive.size)
+    trimmed_key_lengths = (
+        np.concatenate(kept_key_lengths).astype(key_lengths.dtype, copy=False)
+        if kept_key_lengths
+        else np.zeros(0, dtype=key_lengths.dtype)
+    )
+    return trimmed_key_lengths, np.asarray(kept_seq_lengths, dtype=seq_lengths.dtype)
+
+
 def _parse_fg_encoded_sequence_sparse_feature_impl(
     name: str,
     feat: pa.Array,
@@ -675,11 +711,14 @@ class BaseFeature(object, metaclass=_meta_cls):
         if default_value is None:
             val = self.config.default_value
             if self.is_sequence and not val:
-                logger.warning(
-                    f"Sequence{self.__class__.__name__}[{self.name}] "
-                    "not support empty default value now. reset to zero."
-                )
-                default_value = "0"
+                if self.is_passthrough:
+                    default_value = ""
+                else:
+                    logger.warning(
+                        f"Sequence{self.__class__.__name__}[{self.name}] "
+                        "not support empty default value now. reset to zero."
+                    )
+                    default_value = "0"
             else:
                 default_value = val
             self._default_value = default_value
@@ -1108,11 +1147,17 @@ class BaseFeature(object, metaclass=_meta_cls):
             feat_data = fgout[self.name]
             if self.is_sequence:
                 if self.is_sparse:
+                    key_lengths = feat_data.np_key_lengths
+                    seq_lengths = feat_data.np_lengths
+                    if self.is_passthrough and not self.default_value:
+                        key_lengths, seq_lengths = _trim_empty_sequence_placeholders(
+                            key_lengths, seq_lengths
+                        )
                     parsed_feat = SequenceSparseData(
                         name=self.name,
                         values=feat_data.np_values,
-                        key_lengths=feat_data.np_key_lengths,
-                        seq_lengths=feat_data.np_lengths,
+                        key_lengths=key_lengths,
+                        seq_lengths=seq_lengths,
                         weights=feat_data.np_weights if self._use_weight else None,
                     )
                 else:
@@ -1169,7 +1214,7 @@ class BaseFeature(object, metaclass=_meta_cls):
                 # TokenizeFeature) may not have default_value in their dict,
                 # pyfg asserts non-empty default_value for sequence features.
                 if not fg_cfg.get("default_value"):
-                    fg_cfg["default_value"] = "0"
+                    fg_cfg["default_value"] = "" if self.is_passthrough else "0"
                 if not self._is_grouped_seq:
                     fg_cfg["sequence_delim"] = self.sequence_delim
                     fg_cfg["sequence_length"] = self.sequence_length

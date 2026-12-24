@@ -52,7 +52,10 @@ _PROF = (
     'sequence_id_feature { feature_name: "prof" expression: "user:prof" '
     "num_buckets: 768 embedding_dim: 16 sequence_length: 4 }"
 )
-_AGE = 'id_feature { feature_name: "age" expression: "user:age" num_buckets: 8 }'
+_AGE = (
+    'id_feature { feature_name: "age" expression: "user:age" num_buckets: 8 '
+    "embedding_dim: 8 }"
+)
 _SID = (
     'sequence_id_feature { feature_name: "sid" expression: "user:sid" '
     "value_dim: 3 sequence_length: 4 }"
@@ -66,6 +69,18 @@ _GROUPED_SID = """sequence_feature {
      features { id_feature { feature_name: "sid" expression: "item:sid"
                 value_dim: 3 } }
    }"""
+_ANSWER_SID = (
+    'id_feature { feature_name: "answer_sid" expression: "user:answer_sid" '
+    'separator: "," value_dim: 3 num_buckets: 12 }'
+)
+
+
+def _tokenize_named(name: str, vocab_file: str) -> str:
+    return (
+        f'tokenize_feature {{ feature_name: "{name}" expression: "user:{name}" '
+        f"tokens_as_sequence: true sequence_length: 8 "
+        f'vocab_file: "{vocab_file}" }}'
+    )
 
 
 def _tokenize(vocab_file: str = "", embedding_dim: int = 0) -> str:
@@ -319,6 +334,30 @@ class CompilePromptTest(unittest.TestCase):
         seg = next(s for s in compiled.prompt_plan.segments if isinstance(s, SlotSeg))
         self.assertIs(seg.fill, FillMode.PROJECTED)
         self.assertEqual(seg.id_shift, 0)
+
+    def test_non_sequence_passthrough_tokenize_is_inline(self) -> None:
+        text = (
+            'tokenize_feature { feature_name: "tokens" expression: "user:tokens" '
+            f'sequence_length: 8 vocab_file: "{self.tok_path}" }}'
+        )
+        cfg = self._config(prompt="Tokens : {{tokens}}")
+        cfg.sid_space.codebook.extend([4])
+        compiled = self._compile(cfg, [_feature(text)])
+        seg = next(s for s in compiled.prompt_plan.segments if isinstance(s, SlotSeg))
+        self.assertIs(seg.fill, FillMode.INLINE)
+        self.assertEqual(seg.id_shift, 0)
+        self.assertIs(seg.width.kind, WidthKind.BOUNDED)
+        self.assertEqual(seg.width.num_positions, 8)
+
+    def test_non_sequence_passthrough_id_feature_is_inline(self) -> None:
+        cfg = self._config(prompt="Answer : {{answer_sid}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        compiled = self._compile(cfg, [_feature(_ANSWER_SID)])
+        seg = next(s for s in compiled.prompt_plan.segments if isinstance(s, SlotSeg))
+        self.assertIs(seg.fill, FillMode.INLINE)
+        self.assertIs(seg.width.kind, WidthKind.BOUNDED)
+        self.assertEqual(seg.width.num_positions, 3)
+        self.assertEqual(seg.id_shift, compiled.sid_space.base_vocab_size)
 
     def test_sid_id_feature_without_embedding_is_inline(self) -> None:
         cfg = self._config(prompt="History : {{sid}}")
@@ -628,16 +667,95 @@ class CompilePromptTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "can reach"):
             self._compile(cfg, [_feature(_PROF)])
 
-    def test_response_must_name_a_label_field(self) -> None:
+    def test_response_feature_must_be_inline(self) -> None:
         cfg = self._config(prompt="History : {{hist}}", response="{{prof}}")
         cfg.sid_space.codebook.extend([4, 4, 4])
 
-        with self.assertRaisesRegex(
-            ValueError,
-            r"\[prof\] names \['prof'\], which are not in "
-            r"data_config.label_fields",
-        ):
+        with self.assertRaisesRegex(ValueError, r"\[prof\] must be INLINE"):
             self._compile(cfg, [_feature(_HIST), _feature(_PROF)])
+
+    def test_response_names_must_exist(self) -> None:
+        cfg = self._config(prompt="History : {{hist}}", response="{{ghost}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+
+        with self.assertRaisesRegex(
+            ValueError, r"\[ghost\] names \['ghost'\], which are not in"
+        ):
+            self._compile(cfg, [_feature(_HIST)])
+
+    def test_response_from_inline_features_is_token_sequence(self) -> None:
+        features = [
+            _feature(_tokenize_named("title", self.tok_path)),
+            _feature(_ANSWER_SID),
+            _feature(_tokenize_named("answer_text", self.tok_path)),
+        ]
+        cfg = self._config(
+            prompt="Title : {{title}}", response="{{answer_sid}}{{answer_text}}"
+        )
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        compiled = self._compile(cfg, features)
+        plan = compiled.prompt_plan
+
+        self.assertIs(plan.response_type, ResponseType.TOKEN_IDS)
+        response_slots = [s for s in plan.response_segments if isinstance(s, SlotSeg)]
+        self.assertEqual(
+            [s.name for s in response_slots], ["answer_sid", "answer_text"]
+        )
+        self.assertTrue(all(s.fill is FillMode.INLINE for s in response_slots))
+        self.assertTrue(all(not s.from_label_field for s in response_slots))
+        self.assertEqual(response_slots[0].id_shift, compiled.sid_space.base_vocab_size)
+        self.assertEqual(response_slots[0].width.num_positions, 3)
+        self.assertEqual(response_slots[1].id_shift, 0)
+        self.assertEqual(response_slots[1].width.num_positions, 8)
+        static_tokens = sum(
+            len(s.token_ids)
+            for s in plan.segments + plan.response_segments
+            if isinstance(s, Static)
+        )
+        self.assertEqual(plan.max_total_length, static_tokens + 8 + 3 + 8)
+        self.assertEqual(len(compiled.projection_plan.feature_groups), 0)
+        self.assertIsNone(compiled.sid_space.sentinel_token_id)
+
+    def test_response_from_features_counts_static_text(self) -> None:
+        features = [
+            _feature(_tokenize_named("title", self.tok_path)),
+            _feature(_ANSWER_SID),
+        ]
+        cfg = self._config(
+            prompt="History : {{title}}", response="{{answer_sid}} History"
+        )
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        compiled = self._compile(cfg, features)
+        static_runs = [
+            s for s in compiled.prompt_plan.response_segments if isinstance(s, Static)
+        ]
+        self.assertEqual(len(static_runs), 1)
+        self.assertEqual(static_runs[0].token_ids, (0,))
+
+    def test_response_rejects_mixing_labels_and_features(self) -> None:
+        cfg = self._config(
+            prompt="History : {{hist}}",
+            response="{{answer}}{{answer_sid}}",
+        )
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        with self.assertRaisesRegex(ValueError, "cannot mix"):
+            self._compile(cfg, [_feature(_HIST), _feature(_ANSWER_SID)])
+
+    def test_response_feature_rejects_reverse_items(self) -> None:
+        cfg = self._config(prompt="History : {{hist}}", response="{{answer_sid}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.slots.add(
+            name="answer_sid", feature_names=["answer_sid"], reverse_items=True
+        )
+        with self.assertRaisesRegex(ValueError, "reverse_items requires a sequence"):
+            self._compile(cfg, [_feature(_HIST), _feature(_ANSWER_SID)])
+
+    def test_response_feature_rejects_response_max_length(self) -> None:
+        cfg = self._config(prompt="History : {{hist}}", response="{{answer_sid}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.response_max_length = 8
+        with self.assertRaisesRegex(ValueError, "response_max_length applies only"):
+            self._compile(cfg, [_feature(_HIST), _feature(_ANSWER_SID)])
 
     def test_response_slot_takes_exactly_one_label_field(self) -> None:
         cfg = self._config(prompt="History : {{hist}}", response="{{answer}}")

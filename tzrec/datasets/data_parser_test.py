@@ -291,6 +291,54 @@ class DataParserTest(unittest.TestCase):
         self.assertEqual(result["events__sid.lengths"].tolist(), [2, 1])
         self.assertEqual(result["events__sid.key_lengths"].tolist(), [2, 1, 2])
 
+    def test_passthrough_grouped_sid_empty_rows_have_zero_length(self):
+        seq = feature_pb2.SequenceFeature(
+            sequence_name="hist",
+            sequence_length=4,
+            sequence_delim=";",
+            features=[
+                feature_pb2.SeqFeatureConfig(
+                    id_feature=feature_pb2.IdFeature(
+                        feature_name="sid",
+                        expression="item:sid_codes",
+                        separator=",",
+                        value_dim=3,
+                        num_buckets=24,
+                    )
+                )
+            ],
+        )
+        config = feature_pb2.FeatureConfig(sequence_feature=seq)
+        nested = pa.array(
+            [[[1, 5, 9], [0, 4, 8]], [], None],
+            type=pa.list_(pa.list_(pa.int64())),
+        )
+        for mode, input_name in (
+            (FgMode.FG_NONE, "hist__sid"),
+            (FgMode.FG_NORMAL, "hist__sid_codes"),
+            (FgMode.FG_DAG, "hist__sid_codes"),
+        ):
+            with self.subTest(mode=mode):
+                parser = DataParser(create_features([config], fg_mode=mode))
+                data = parser.parse({input_name: nested})
+                self.assertEqual(data["hist__sid.values"].tolist(), [1, 5, 9, 0, 4, 8])
+                self.assertEqual(data["hist__sid.lengths"].tolist(), [2, 0, 0])
+                self.assertEqual(data["hist__sid.key_lengths"].tolist(), [3, 3])
+
+        for mode in (FgMode.FG_NORMAL, FgMode.FG_DAG):
+            with self.subTest(mode=mode, input="string"):
+                parser = DataParser(create_features([config], fg_mode=mode))
+                data = parser.parse(
+                    {
+                        "hist__sid_codes": pa.array(
+                            ["1,5,9;0,4,8", "", None], type=pa.string()
+                        )
+                    }
+                )
+                self.assertEqual(data["hist__sid.values"].tolist(), [1, 5, 9, 0, 4, 8])
+                self.assertEqual(data["hist__sid.lengths"].tolist(), [2, 0, 0])
+                self.assertEqual(data["hist__sid.key_lengths"].tolist(), [3, 3])
+
     def test_nofg(self):
         feature_cfgs = [
             feature_pb2.FeatureConfig(

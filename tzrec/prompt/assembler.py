@@ -82,12 +82,29 @@ def batch_device(batch: Dict[str, torch.Tensor]) -> torch.device:
     return torch.device("cpu")
 
 
+def _inline_row_counts(
+    batch: Dict[str, torch.Tensor], name: str, lengths: torch.Tensor
+) -> torch.Tensor:
+    """Per-row token counts of an INLINE feature, collapsing item key lengths."""
+    key = name + ".key_lengths"
+    if key not in batch:
+        return lengths.to(torch.int64)
+    key_lengths = batch[key].to(torch.int64).reshape(-1)
+    counts = torch.zeros(lengths.numel(), dtype=torch.int64, device=lengths.device)
+    return counts.index_add_(
+        0,
+        _row_ids(lengths.to(torch.int64), output_size=key_lengths.numel()),
+        key_lengths,
+    )
+
+
 def _validate_token_column(
     batch: Dict[str, torch.Tensor],
     seg: SlotSeg,
     sid_space: ResolvedSidSpace,
     subject: str,
     limit_name: str,
+    feature: bool = False,
 ) -> None:
     """Reject one token-id column the model cannot score."""
     name = seg.feature_names[0]
@@ -107,17 +124,29 @@ def _validate_token_column(
             f"{subject} carries {values.dtype} token ids; it must be an integer "
             f"list<int> column."
         )
-    max_length = int(lengths.max()) if lengths.numel() else 0
+    row_counts = _inline_row_counts(batch, name, lengths) if feature else lengths
+    max_length = int(row_counts.max()) if row_counts.numel() else 0
     limit = seg.width.num_positions
-    assert limit is not None
-    if max_length > limit:
+    if limit is not None and max_length > limit:
         raise ValueError(
             f"{subject} has a row of {max_length} tokens but {limit_name} is {limit}."
         )
+    shift = int(seg.id_shift) if feature else 0
+    if feature and shift > 0:
+        num_levels = sid_space.num_levels
+        invalid = row_counts[(row_counts > 0) & (row_counts % num_levels != 0)]
+        if invalid.numel():
+            bad_lengths = sorted(set(int(length) for length in invalid.tolist()))
+            raise ValueError(
+                f"{subject} has rows of {bad_lengths} tokens; a SID response "
+                f"must be empty or a multiple of {num_levels} levels."
+            )
     if values.numel():
-        lo, hi = int(values.min()), int(values.max())
+        raw_lo, raw_hi = int(values.min()), int(values.max())
+        lo = raw_lo if raw_lo < 0 else raw_lo + shift
+        hi = raw_hi + shift
         content_vocab_size = sid_space.content_vocab_size
-        if lo < 0 or hi >= content_vocab_size:
+        if raw_lo < 0 or lo < 0 or hi >= content_vocab_size:
             raise ValueError(
                 f"{subject} carries token ids in [{lo}, {hi}], outside the "
                 f"content vocabulary [0, {content_vocab_size}); a token id may "
@@ -135,7 +164,7 @@ def validate_response_tokens(
 
     Runs on the host in the collator, outside the exported graph: token labels
     are arbitrary data, so neither their length nor their ids can be proven by
-    the plan. SID responses are left alone; the codebook fixes them.
+    the plan. SID label responses are left alone; the codebook fixes them.
 
     Args:
         batch: the parsed batch, keyed ``{label}.values`` / ``.lengths``.
@@ -147,10 +176,21 @@ def validate_response_tokens(
             declared ceiling, or carries a token id that is not content.
     """
     for seg in prompt_plan.response_segments:
-        if isinstance(seg, SlotSeg) and seg.is_token_ids:
-            name = seg.feature_names[0]
+        if not isinstance(seg, SlotSeg):
+            continue
+        name = seg.feature_names[0]
+        if seg.is_token_ids:
             _validate_token_column(
                 batch, seg, sid_space, f"response [{name}]", "response_max_length"
+            )
+        elif not seg.from_label_field:
+            _validate_token_column(
+                batch,
+                seg,
+                sid_space,
+                f"response [{name}]",
+                "response width",
+                feature=True,
             )
 
 
