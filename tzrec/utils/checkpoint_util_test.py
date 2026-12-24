@@ -475,17 +475,11 @@ class DynamicEmbMappingTest(unittest.TestCase):
         self.src = "model.ebc.embedding_bags.old.weight"
         self.dst = "model.ec_dict.32.embeddings.history.weight"
         self.mapping.write_text(f"{self.dst} {self.src}\n")
-        self.targets = {self.dst: (self.dest, "history")}
 
     def _restore(self, load_fn):
-        with (
-            mock.patch.object(
-                checkpoint_util, "_dynamicemb_targets", return_value=self.targets
-            ),
-            mock.patch(
-                "dynamicemb.dump_load.DynamicEmbLoad", side_effect=load_fn
-            ) as loader,
-        ):
+        with mock.patch(
+            "dynamicemb.dump_load.DynamicEmbLoad", side_effect=load_fn
+        ) as loader:
             checkpoint_util.restore_model(
                 str(self.root),
                 nn.Module(),
@@ -496,20 +490,6 @@ class DynamicEmbMappingTest(unittest.TestCase):
         return loader
 
     def test_split_and_filter(self):
-        self.targets.update(
-            {
-                "model.ec_dict.32.embeddings.candidate.weight": (
-                    self.dest,
-                    "candidate",
-                ),
-                "model.ec_dict.32.embeddings.fresh.weight": (self.dest, "fresh"),
-                self.src: ("model.model.ebc", "old"),
-                "model.ebc.embedding_bags.old_extra.weight": (
-                    "model.model.ebc",
-                    "old_extra",
-                ),
-            }
-        )
         self.meta.write_text(
             json.dumps(
                 {
@@ -524,58 +504,71 @@ class DynamicEmbMappingTest(unittest.TestCase):
         )
 
         def inspect(view, model, table_names, optim, counter):
-            self.assertEqual(
-                table_names,
-                {self.dest: ["history", "candidate"], "model.model.ebc": ["old"]},
-            )
+            self.assertEqual(table_names, {"model.model.ebc": ["old"]})
+            self.assertTrue((Path(view) / self.source.name).is_symlink())
             self.assertFalse(optim)
             self.assertTrue(counter)
-            for module, names in table_names.items():
-                folder = Path(view) / module
-                self.assertCountEqual(
-                    [f.name for f in folder.iterdir()],
-                    [name + suffix for name in names for suffix in self.files],
-                )
-                for name in names:
-                    for suffix in self.files:
-                        link = folder / (name + suffix)
-                        self.assertTrue(link.is_symlink())
-                        self.assertTrue(link.samefile(self.source / ("old" + suffix)))
+            folder = Path(view) / self.dest
+            names = ["history", "candidate"]
+            self.assertCountEqual(
+                [f.name for f in folder.iterdir()],
+                [name + suffix for name in names for suffix in self.files],
+            )
+            for name in names:
+                for suffix in self.files:
+                    link = folder / (name + suffix)
+                    self.assertTrue(link.is_symlink())
+                    self.assertTrue(link.samefile(self.source / ("old" + suffix)))
 
         loader = self._restore(inspect)
         self.assertFalse(Path(loader.call_args.args[0]).exists())
         self.assertEqual(len(list(self.source.iterdir())), 2 * len(self.files))
 
     @parameterized.expand(
-        [("explicit",), ("same_name",), ("no_directory",), ("excluded",)],
+        [("explicit", "absent"), ("excluded", "old_extra"), ("unknown", None)],
         name_func=parameterized_name_func,
     )
-    def test_missing_source_warns_and_keeps_target(self, case):
-        key = self.src
-        source = self.src
-        if case == "explicit":
-            source = self.src.replace(".old.", ".absent.")
-            self.mapping.write_text(f"{key} {source}\n")
-        else:
-            self.mapping.unlink()
-            if case == "same_name":
-                key = source = self.src.replace(".old.", ".absent.")
-            elif case == "no_directory":
-                shutil.rmtree(self.source.parent)
-            else:
-                self.meta.write_text(
-                    json.dumps(
-                        {
-                            "load_model": False,
-                            "dynamicemb_load_table_names": {"model.model.ebc": []},
-                        }
-                    )
+    def test_missing_source_hides_same_name(self, case, table):
+        source = self.src.replace(".old.", f".{table}.") if table else "unknown"
+        self.mapping.write_text(f"{self.src} {source}\n")
+        if case == "excluded":
+            self.meta.write_text(
+                json.dumps(
+                    {
+                        "load_model": False,
+                        "dynamicemb_load_table_names": {self.source.name: ["old"]},
+                    }
                 )
-        self.targets = {key: ("model.model.ebc", key.split(".")[-2])}
-        with self.assertLogs(checkpoint_util.logger, level="WARNING") as logs:
-            self._restore(None).assert_not_called()
-        self.assertIn(key, logs.output[0])
-        self.assertIn(source, logs.output[0])
+            )
+
+        def inspect(view, model, **kwargs):
+            folder = Path(view) / self.source.name
+            self.assertTrue(folder.is_dir())
+            self.assertFalse((folder / "old_opt_args.json").exists())
+            self.assertEqual(
+                (folder / "old_extra_opt_args.json").exists(), case != "excluded"
+            )
+
+        self._restore(inspect).assert_called_once()
+
+    def test_no_dynamicemb_directory(self):
+        shutil.rmtree(self.source.parent)
+        self.mapping.unlink()
+        self._restore(None).assert_not_called()
+
+    def test_swap_uses_original_tables(self):
+        other = self.src.replace(".old.", ".old_extra.")
+        self.mapping.write_text(f"{self.src} {other}\n{other} {self.src}\n")
+
+        def inspect(view, model, **kwargs):
+            folder = Path(view) / self.source.name
+            for suffix in self.files:
+                for dst, src in [("old", "old_extra"), ("old_extra", "old")]:
+                    self.assertTrue(
+                        (folder / (dst + suffix)).samefile(self.source / (src + suffix))
+                    )
+
+        self._restore(inspect).assert_called_once()
 
     def test_metadata_without_shards_is_corrupt(self):
         for path in self.source.glob("old_*.rank_*"):
@@ -588,16 +581,41 @@ class DynamicEmbMappingTest(unittest.TestCase):
             path.rename(
                 path.with_name(path.name.replace("world_size_1", "world_size_2"))
             )
-        with self.assertRaises(RuntimeError):
-            self._restore(None)
 
-    def test_static_mapping_leaves_native_load_unchanged(self):
-        self.targets = {self.src: ("model.model.ebc", "old")}
-        self.mapping.write_text("model.static.weight model.other.weight\n")
-        loader = self._restore(None)
-        self.assertEqual(loader.call_args.args[0], str(self.source.parent))
-        self.assertEqual(
-            loader.call_args.kwargs["table_names"], {"model.model.ebc": ["old"]}
+        def load_shards(view, model, **kwargs):
+            from dynamicemb.checkpoint.files import get_loading_files
+
+            get_loading_files(
+                str(Path(view) / self.dest), "history", rank=0, world_size=1
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "corrupted"):
+            self._restore(load_shards)
+
+    @parameterized.expand(
+        [("no_map", None), ("dense", "model.static.weight model.other.weight\n")],
+        name_func=parameterized_name_func,
+    )
+    def test_native_load_unchanged(self, _case, mapping):
+        if mapping:
+            self.mapping.write_text(mapping)
+        else:
+            self.mapping.unlink()
+        filters = {self.source.name: ["old"]}
+        self.meta.write_text(
+            json.dumps({"load_model": False, "dynamicemb_load_table_names": filters})
+        )
+        with mock.patch.object(
+            checkpoint_util, "_make_dynamicemb_mapping_view"
+        ) as make_view:
+            loader = self._restore(None)
+            make_view.assert_not_called()
+        loader.assert_called_once_with(
+            str(self.source.parent),
+            mock.ANY,
+            table_names=filters,
+            optim=False,
+            counter=True,
         )
 
     @parameterized.expand(
@@ -612,7 +630,6 @@ class DynamicEmbMappingTest(unittest.TestCase):
     def test_user_table_resolution(self, _case, existing, base, override, expected):
         user_key = self.src.replace(".ebc.", ".ebc_user.")
         user = self.source.with_name("model.model.ebc_user")
-        self.targets = {user_key: (user.name, "old")}
         if existing:
             shutil.copytree(self.source, user)
         elif base:
@@ -640,18 +657,19 @@ class DynamicEmbMappingTest(unittest.TestCase):
         loader.assert_called_once()
 
     def test_missing_inherited_source(self):
-        user_key = self.src.replace(".ebc.", ".ebc_user.")
-        self.targets = {user_key: ("model.model.ebc_user", "old")}
         self.mapping.write_text(f"{self.src} {self.dst}\n")
+
+        def inspect(view, model, **kwargs):
+            user = Path(view) / "model.model.ebc_user"
+            self.assertTrue(user.is_dir())
+            self.assertFalse((user / "old_opt_args.json").exists())
+            self.assertTrue((user / "old_extra_opt_args.json").exists())
+
         with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
-            with self.assertLogs(checkpoint_util.logger, level="WARNING") as logs:
-                self._restore(None).assert_not_called()
-            self.assertIn(user_key, logs.output[0])
-            self.assertIn(self.dst, logs.output[0])
+            self._restore(inspect).assert_called_once()
 
     def test_tile_twin_and_cleanup_on_failure(self):
         twin = self.dest.replace("ec_dict", "ec_dict_user")
-        self.targets[self.dst.replace("ec_dict", "ec_dict_user")] = (twin, "history")
         paths = []
 
         def fail(view, model, **kwargs):

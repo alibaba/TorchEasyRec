@@ -23,7 +23,8 @@ import warnings
 import weakref
 from contextlib import nullcontext
 from dataclasses import replace
-from itertools import chain
+from functools import lru_cache
+from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -982,110 +983,98 @@ def _redistribute_mch_state(model: nn.Module) -> None:
             m._buffers[name].copy_(new_meta)
 
 
-def _dynamicemb_targets(model: nn.Module) -> Dict[str, Tuple[str, str]]:
-    """Index actual native tables by DCP key, excluding static collection members."""
-    from dynamicemb.dump_load import find_sharded_modules, get_dynamic_emb_module
-    from torchrec.distributed.embeddingbag import ShardedEmbeddingBagCollection
-
-    targets = {}
-    for path, _, collection in find_sharded_modules(model, ""):
-        weights = (
-            "embedding_bags"
-            if isinstance(collection, ShardedEmbeddingBagCollection)
-            else "embeddings"
-        )
-        # DynamicEmbDump starts one "model." above TrainWrapper.state_dict().
-        prefix = path[len("model.") :]
-        for module in get_dynamic_emb_module(collection):
-            for name in cast(List[str], module.table_names):
-                targets[f"{prefix}.{weights}.{name}.weight"] = (path, name)
-    return targets
-
-
-def _select_dynamicemb_tables(
+def _make_dynamicemb_mapping_view(
     root: str,
-    view: Optional[str],
-    targets: Dict[str, Tuple[str, str]],
+    view: str,
     mapping: Dict[str, str],
     table_names: Optional[Dict[str, List[str]]],
-) -> Dict[str, List[str]]:
-    """Select available native tables and create aliases only when needed.
+) -> Optional[Dict[str, List[str]]]:
+    """Alias native tables in a private directory without traversing the model.
 
-    Resolve all aliases against the original checkpoint, including swaps and
-    one-to-many mappings. The native loader still handles resharding, optimizer
-    state and admission counters. Its table filter must use destination names.
+    Unchanged collections are directory links. Only collections with table
+    overrides need file links. Resolve every source in the original checkpoint
+    so swaps and one-to-many mappings remain independent of iteration order.
     """
-    from dynamicemb.checkpoint.files import (
-        encode_meta_json_file_path,
-        get_loading_files,
-        list_checkpoint_files,
-    )
+    modules = {p.name: p for p in Path(root).absolute().iterdir() if p.is_dir()}
+    filters = dict(table_names or {})
 
-    listings: Dict[str, List[str]] = {}
+    @lru_cache(maxsize=None)
+    def files(module: str) -> Dict[str, Dict[str, Path]]:
+        """Index original files by table and suffix for affected collections."""
+        groups: Dict[str, Dict[str, Path]] = {}
+        if module not in modules:
+            return groups
+        allowed = (table_names or {}).get(module)
+        for path in modules[module].rglob("*"):
+            match = re.fullmatch(
+                r"(.+)(_opt_args\.json|_(?:emb|counter)_\w+\.rank_.*)",
+                str(path.relative_to(modules[module])),
+            )
+            if match and (allowed is None or match[1] in allowed):
+                groups.setdefault(match[1], {})[match[2]] = path
+        return groups
 
-    def source_files(key: str) -> Tuple[str, List[str]]:
-        """Return a native table prefix and its files, listing each directory once."""
+    def table_key(key: str) -> Tuple[str, str]:
+        """Translate a DCP weight key to the native dump directory and table."""
         match = re.fullmatch(
             r"([^/]+)\.(?:embeddings|embedding_bags)\.([^.*?\[\]]+)\.weight", key
         )
-        if not match:
-            if "/" in key:
-                raise ValueError(f"Invalid DynamicEmb source key: {key}")
-            return "", []
-        path, table = match.groups()
-        if os.path.isabs(table) or ".." in table.split("/"):
-            raise ValueError(f"Invalid DynamicEmb table name: {table}")
-        module = "model." + path
-        allowed = (table_names or {}).get(module)
-        if allowed is not None and table not in allowed:
-            return "", []
-        prefix = os.path.abspath(os.path.join(root, module, table))
-        folder, base = os.path.split(prefix)
-        if folder not in listings:
-            listings[folder] = (
-                list_checkpoint_files(folder, [base]) if os.path.isdir(folder) else []
-            )
-        if not listings[folder]:
-            return prefix, []
-        files = get_loading_files(
-            folder,
-            base,
-            rank=0,
-            world_size=1,
-            sorted_file_names=listings[folder],
-            read_all=True,
-        )
-        meta = encode_meta_json_file_path(folder, base)
-        if not files[0]:
-            if any(files) or os.path.isfile(meta):
-                raise RuntimeError(f"Incomplete DynamicEmb shards for {key}")
-            return prefix, []
-        parts = list(chain.from_iterable(files))
-        if os.path.isfile(meta):
-            parts.append(meta)
-        return prefix, parts
+        if not match and "/" not in key:
+            return "", ""
+        if not match or os.path.isabs(match[2]):
+            raise ValueError(f"Invalid DynamicEmb key: {key}")
+        return "model." + match[1], match[2]
 
-    selected: Dict[str, List[str]] = {}
-    for key, (module, name) in targets.items():
-        selected.setdefault(module, [])
-        source = _resolve_checkpoint_key(
-            key, mapping, lambda candidate: bool(source_files(candidate)[1])
-        )
-        prefix, files = source_files(source)
-        if not files:
-            logger.warning(
-                "Skip restore state [%s]: source [%s] not found", key, source
-            )
+    def present(key: str) -> bool:
+        """Check a user-side source before falling back to its training table."""
+        module, name = table_key(key)
+        return name in files(module)
+
+    overrides = {}
+    for key in mapping:
+        module, name = table_key(key)
+        if not module:
             continue
-        if view is not None:
-            if os.path.isabs(name) or ".." in name.split("/"):
-                raise ValueError(f"Invalid DynamicEmb table name: {name}")
-            dest = os.path.join(view, module, name)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            for src in files:
-                os.symlink(src, dest + src[len(prefix) :])
-        selected[module].append(name)
-    return selected
+        source = _resolve_checkpoint_key(key, mapping, present)
+        src_module, old = table_key(source)
+        parts = files(src_module).get(old, {})
+        if parts and not any(s.startswith("_emb_keys.") for s in parts):
+            raise RuntimeError(f"Incomplete DynamicEmb shards for {source}")
+        if module not in overrides:
+            overrides[module] = files(module).copy()
+        # An absent explicit source must also hide any same-name table.
+        overrides[module][name] = parts
+
+    view_path = Path(view).absolute()
+    if is_input_tile_emb():
+        for module in modules.keys() | overrides.keys():
+            user = re.sub(r"\.(?:mc_)?(?:ebc|ec_dict)(?=\.|$)", r"\g<0>_user", module)
+            if user == module:
+                continue
+            if user not in modules and user not in overrides:
+                (view_path / user).symlink_to(
+                    view_path / module, target_is_directory=True
+                )
+                if module in filters and module not in overrides:
+                    filters[user] = filters[module]
+            elif module in overrides or user in overrides:
+                base = overrides[module] if module in overrides else files(module)
+                own = overrides[user] if user in overrides else files(user)
+                overrides[user] = {**base, **own}
+
+    for module, path in modules.items():
+        if module not in overrides:
+            (view_path / module).symlink_to(path, target_is_directory=True)
+    for module, entries in overrides.items():
+        dest = view_path / module
+        dest.mkdir()
+        filters.pop(module, None)
+        for name, parts in entries.items():
+            for suffix, path in parts.items():
+                link = dest / (name + suffix)
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(path)
+    return filters or None
 
 
 def restore_model(
@@ -1265,24 +1254,24 @@ def restore_model(
         from dynamicemb.dump_load import DynamicEmbLoad
 
         dynamicemb_path = os.path.join(checkpoint_dir, "dynamicemb")
-        mapping = planner.ckpt_param_map
-        targets = _dynamicemb_targets(model)
-        if targets or os.path.exists(dynamicemb_path):
-            mapped = any(
-                mapping.get(k, k) != k
-                or (is_input_tile_emb() and remap_input_tile_user_key(k) != k)
-                for k in targets
-            )
+        if os.path.exists(dynamicemb_path):
+            mapping = {
+                key: source
+                for key, source in planner.ckpt_param_map.items()
+                if key != source
+                and re.search(r"\.(?:embeddings|embedding_bags)\.[^.]+\.weight$", key)
+            }
             table_names = meta.get("dynamicemb_load_table_names")
-            context = tempfile.TemporaryDirectory() if mapped else nullcontext()
+            context = (
+                tempfile.TemporaryDirectory()
+                if mapping or is_input_tile_emb()
+                else nullcontext()
+            )
             with context as view:
-                if targets:
-                    table_names = _select_dynamicemb_tables(
-                        dynamicemb_path, view, targets, mapping, table_names
-                    )
-                    if not any(table_names.values()):
-                        return
                 if view is not None:
+                    table_names = _make_dynamicemb_mapping_view(
+                        dynamicemb_path, view, mapping, table_names
+                    )
                     dynamicemb_path = view
                 logger.info(
                     f"RANK[{os.environ.get('RANK', 0)}] restoring dynamic embedding..."
