@@ -22,7 +22,7 @@ import torch
 from parameterized import parameterized
 from torch.distributed import checkpoint as dcp
 
-from tzrec.protos import model_pb2
+from tzrec.protos import feature_pb2, model_pb2
 from tzrec.tools.checkpoint import dlrm_to_hstu as converter
 from tzrec.utils import checkpoint_util, config_util
 from tzrec.utils.dynamicemb_util import has_dynamicemb
@@ -74,7 +74,7 @@ class DlrmToHstuTest(unittest.TestCase):
         config_util.save_message(self.cfg, str(self.target))
 
     def _generate(self, **kwargs):
-        return converter.generate_mapping(
+        return converter.generate_param_mapping(
             self.base, self.target, self.source, self.output, **kwargs
         )
 
@@ -150,7 +150,7 @@ class DlrmToHstuTest(unittest.TestCase):
             checkpoint_id=self.source / "model",
             no_dist=True,
         )
-        report = converter.generate_mapping(
+        report = converter.generate_param_mapping(
             self.base, self.base, self.source, self.output
         )
         self.assertEqual(report["dense"], {bias: bias})
@@ -172,7 +172,7 @@ class DlrmToHstuTest(unittest.TestCase):
             {bias: torch.ones(1)}, checkpoint_id=self.source / "model", no_dist=True
         )
         with self.assertLogs(converter.logger, level="WARNING") as logs:
-            report = converter.generate_mapping(
+            report = converter.generate_param_mapping(
                 self.base,
                 self.base,
                 self.source,
@@ -209,26 +209,47 @@ class DlrmToHstuTest(unittest.TestCase):
 
     def test_alias_and_ambiguity(self):
         self._save_configs()
-        src, _ = converter._inventory(self.base)
-        table = src["video_id_emb"]
-        src["second"] = replace(table, name="second")
-        dst = {"new": replace(table, name="new")}
-        _, _, blocked = converter._match_tables(src, dst, {})
-        self.assertEqual(set(blocked["new"]["ambiguous"]), set(src))
+        src_tables, _ = converter._collect_tables_and_state(self.base)
+        table = src_tables["video_id_emb"]
+        src_tables["second"] = replace(table, name="second")
+        dst_tables = {"new": replace(table, name="new")}
+        _, _, conflicts = converter._match_tables(src_tables, dst_tables, {})
+        self.assertEqual(set(conflicts["new"]["ambiguous"]), set(src_tables))
         rules = {"tables": {"new": "second"}}
-        self.assertEqual(converter._match_tables(src, dst, rules)[0], rules["tables"])
+        self.assertEqual(
+            converter._match_tables(src_tables, dst_tables, rules)[0], rules["tables"]
+        )
+
+    def test_id_encoding_signature(self):
+        signature = converter._get_id_encoding_signature
+        first = feature_pb2.IdFeature(vocab_dict={"a": 1, "b": 2})
+        second = feature_pb2.IdFeature(vocab_dict={"b": 2, "a": 1})
+        self.assertEqual({signature(first)}, {signature(second)})
+        second.default_bucketize_value = 0
+        self.assertNotEqual(signature(first), signature(second))
+        second.ClearField("default_bucketize_value")
+        second.vocab_dict["a"] = 3
+        self.assertNotEqual(signature(first), signature(second))
+
+    def test_id_encoding_keeps_boundary_order(self):
+        feature = feature_pb2.RawFeature(boundaries=[1.0, 2.0])
+        signature = converter._get_id_encoding_signature(feature)
+        feature.boundaries.reverse()
+        self.assertNotEqual(signature, converter._get_id_encoding_signature(feature))
 
     def test_alias_preserves_id_encoding(self):
         self.video.ClearField("num_buckets")
         self.video.vocab_list.extend(["a", "b"])
         self._save_configs()
-        src, _ = converter._inventory(self.base)
+        src_tables, _ = converter._collect_tables_and_state(self.base)
         self.video.vocab_list.reverse()
         self._save_configs()
-        dst, _ = converter._inventory(self.base)
+        dst_tables, _ = converter._collect_tables_and_state(self.base)
         name = "video_id_emb"
-        _, _, blocked = converter._match_tables(src, dst, {"tables": {name: name}})
-        self.assertIn("id_encodings", blocked[name]["incompatible"][name])
+        _, _, conflicts = converter._match_tables(
+            src_tables, dst_tables, {"tables": {name: name}}
+        )
+        self.assertIn("id_encodings", conflicts[name]["incompatible"][name])
 
     def _dynamic_split(self, case, strategy="STEP", dtype="FP32", target_dtype="FP32"):
         if case == "rocksdb":
