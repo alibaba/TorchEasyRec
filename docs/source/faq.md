@@ -705,15 +705,15 @@ python -m tzrec.tools.checkpoint.dlrm_to_hstu \
   --output experiments/hstu_mapping
 ```
 
-输出目录只包含 `param_map.txt` 和 `coverage.json`。若只想检查兼容性，可加 `--audit`，此时只生成报告。工具读取 DCP 元数据并检查动态表分片大小，不读取向量内容。
+输出目录只包含 `param_map.txt` 和 `coverage.json`。同名参数无需写入映射文件，文件为空时请查看报告确认实际匹配情况。若只想检查兼容性，可加 `--audit`，此时只生成报告。工具读取 DCP 元数据并检查动态表分片大小，不读取向量内容。
 
-| 报告字段                                          | 如何检查                                                                              |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `ready`、`blocked`                                | 存在歧义、不兼容的映射或没有可迁移参数时，工具拒绝生成映射文件。用 `--audit` 查看冲突 |
-| `matched`、`target_tables`、`table_coverage`      | 匹配的目标物理表数、目标物理表总数及其比值。部分匹配时 `ready` 也可能为真             |
-| `tables`、`unused_source`                         | 检查关键 ID 表的源键、目标键、行数和维度，以及未使用的源表                            |
-| `fresh`、`fresh_dense`                            | 使用目标模型初始值的表和其他参数                                                      |
-| `matched_dynamic`、`dynamic_rows`、`counter_rows` | 按目标表累计的动态表数、向量行数和准入计数行数。一个源表初始化两个目标表时会计两次    |
+| 报告字段                                          | 如何检查                                                                                           |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `ready`、`blocked`                                | 存在歧义或不兼容的映射时，工具拒绝生成映射文件。用 `--audit` 查看冲突。无匹配参数时 `ready` 也为假 |
+| `matched`、`target_tables`、`table_coverage`      | 匹配的目标物理表数、目标物理表总数及其比值。部分匹配时 `ready` 也可能为真                          |
+| `tables`、`unused_source`                         | 检查关键 ID 表的源键、目标键、行数和维度，以及未使用的源表                                         |
+| `fresh`、`fresh_dense`                            | 未找到来源、将保留初始值的表和其他参数                                                             |
+| `matched_dynamic`、`dynamic_rows`、`counter_rows` | 按目标表累计的动态表数、向量行数和准入计数行数。一个源表初始化两个目标表时会计两次                 |
 
 ### 直接从原检查点启动训练
 
@@ -737,22 +737,22 @@ torchrun --standalone --nproc_per_node=2 -m tzrec.train_eval \
 
 ### 映射规则
 
-静态表、动态表（DEMB）和稠密参数共用同一个文本文件。每行依次写目标键和源键，以空格或制表符分隔。例如，将原池化表同时用于历史和候选序列，并让目标输出层的偏置重新初始化。
+静态表、动态表（DEMB）和稠密参数共用同一个文本文件。每行依次写目标键和源键，以空格或制表符分隔。例如，将原池化表同时用于历史和候选序列。
 
 ```text
 model.embedding_group.seq_emb_impls.__BASE__.ec_dict.32.embeddings.uih_seq_video.weight model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.old_video.weight
 model.embedding_group.seq_emb_impls.__BASE__.ec_dict.32.embeddings.cand_seq_video.weight model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.old_video.weight
-model.output_mlp.bias -
 ```
 
-- 手写映射中未列出的键仍按原名查找。源键写为 `-` 表示保留目标初始值。所有参数都同名且兼容时可以省略映射文件。
+- 映射文件中列出的目标键只查找指定来源，未列出的按同名查找。两种方式找不到源参数时都会打印包含目标键和源键的 `WARNING`，跳过该参数并保留目标初始值，其他参数继续恢复。即使检查点中有同名参数，显式指定的来源缺失时也不会改用同名参数。
+- 整张动态表缺失与分片损坏的处理不同。例如，新增序列表在原检查点中没有来源时会保留初始值。如果已有表缺少部分分片、键值文件不配对或准入计数不完整，仍需修复检查点。生成工具还会检查文件长度、维度和类型。
 - DEMB 跨模块、改表名或一拆多时，恢复过程用每个进程的临时软链接访问原分片，加载 ID、向量、分数及准入计数，结束后清理链接。临时目录需支持软链接。两个目标表初始化后独立训练。
 - 工具先按物理表名匹配，再按特征名和表达式查找唯一来源。请确认上游 ID 语义、外部词表和哈希规则保持一致。动态表检查支持原生 FP32、STEP 格式。工具不支持 RocksDB、托管碰撞表（MCH）、静态表与动态表互转或改变向量维度。
-- 工具默认保留目标稠密参数的初始值。显式复用时请确认形状、类型、输入列顺序和业务含义一致。若 PLE 输入顺序或宽度改变，需要另外重排或调整权重矩阵。
+- 同名稠密参数也会自动恢复，工具将实际匹配的参数计入 `dense`。请确认形状、类型、输入列顺序和业务含义一致。若 PLE 输入顺序或宽度改变，需要另外重排或调整权重矩阵。
 
 ### 手动指定来源
 
-如需解决歧义或跳过部分表，生成映射时传入 `--mapping rules.json`。这个 JSON 只供生成工具读取，训练时仍使用生成的 `param_map.txt`。
+如需解决歧义或指定不同名的来源，生成映射时传入 `--mapping rules.json`。这个 JSON 只供生成工具读取，训练时仍使用生成的 `param_map.txt`。
 
 ```json
 {
@@ -760,12 +760,11 @@ model.output_mlp.bias -
     "uih_seq_video": "old_video",
     "cand_seq_video": "old_video"
   },
-  "fresh": ["new_context_emb"],
   "dense": {}
 }
 ```
 
-`tables` 和 `fresh` 使用报告中的表标识，重名时使用完整参数名。`tables` 指定目标表对应的源表，仍会检查编码、形状、类型和动态表策略。`dense` 按目标键到源键填写完整参数名。查看源检查点的 DCP 参数名和形状可运行以下命令。
+`tables` 使用报告中的表标识，重名时使用完整参数名。`tables` 指定目标表对应的源表，仍会检查编码、形状、类型和动态表策略。`dense` 按目标键到源键填写完整参数名。查看源检查点的 DCP 参数名和形状可运行以下命令。
 
 ```bash
 python -m tzrec.tools.checkpoint.list_distcp_param \

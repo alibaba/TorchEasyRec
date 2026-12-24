@@ -521,7 +521,6 @@ class DynamicEmbMappingTest(unittest.TestCase):
         self.mapping.write_text(
             f"{self.dst} {self.src}\n"
             f"model.ec_dict.32.embeddings.candidate.weight {self.src}\n"
-            "model.ec_dict.32.embeddings.fresh.weight -\n"
         )
 
         def inspect(view, model, table_names, optim, counter):
@@ -547,10 +546,42 @@ class DynamicEmbMappingTest(unittest.TestCase):
         self.assertFalse(Path(loader.call_args.args[0]).exists())
         self.assertEqual(len(list(self.source.iterdir())), 2 * len(self.files))
 
-    def test_skip_existing_table(self):
-        self.targets = {self.src: ("model.model.ebc", "old")}
-        self.mapping.write_text(f"{self.src} -\n")
-        self._restore(None).assert_not_called()
+    @parameterized.expand(
+        [("explicit",), ("same_name",), ("no_directory",), ("excluded",)],
+        name_func=parameterized_name_func,
+    )
+    def test_missing_source_warns_and_keeps_target(self, case):
+        key = self.src
+        source = self.src
+        if case == "explicit":
+            source = self.src.replace(".old.", ".absent.")
+            self.mapping.write_text(f"{key} {source}\n")
+        else:
+            self.mapping.unlink()
+            if case == "same_name":
+                key = source = self.src.replace(".old.", ".absent.")
+            elif case == "no_directory":
+                shutil.rmtree(self.source.parent)
+            else:
+                self.meta.write_text(
+                    json.dumps(
+                        {
+                            "load_model": False,
+                            "dynamicemb_load_table_names": {"model.model.ebc": []},
+                        }
+                    )
+                )
+        self.targets = {key: ("model.model.ebc", key.split(".")[-2])}
+        with self.assertLogs(checkpoint_util.logger, level="WARNING") as logs:
+            self._restore(None).assert_not_called()
+        self.assertIn(key, logs.output[0])
+        self.assertIn(source, logs.output[0])
+
+    def test_metadata_without_shards_is_corrupt(self):
+        for path in self.source.glob("old_*.rank_*"):
+            path.unlink()
+        with self.assertRaisesRegex(RuntimeError, "Incomplete DynamicEmb"):
+            self._restore(None)
 
     def test_incomplete_shard_set(self):
         for path in self.source.glob("old_emb_keys.*"):
@@ -561,10 +592,13 @@ class DynamicEmbMappingTest(unittest.TestCase):
             self._restore(None)
 
     def test_static_mapping_leaves_native_load_unchanged(self):
+        self.targets = {self.src: ("model.model.ebc", "old")}
         self.mapping.write_text("model.static.weight model.other.weight\n")
         loader = self._restore(None)
         self.assertEqual(loader.call_args.args[0], str(self.source.parent))
-        self.assertIsNone(loader.call_args.kwargs["table_names"])
+        self.assertEqual(
+            loader.call_args.kwargs["table_names"], {"model.model.ebc": ["old"]}
+        )
 
     @parameterized.expand(
         [
@@ -572,7 +606,6 @@ class DynamicEmbMappingTest(unittest.TestCase):
             ("inherited", False, "old_extra", None, "old_extra"),
             ("existing", True, "old_extra", None, "user"),
             ("explicit", True, "old_extra", "old", "old"),
-            ("skip", False, "-", None, None),
         ],
         name_func=parameterized_name_func,
     )
@@ -589,9 +622,7 @@ class DynamicEmbMappingTest(unittest.TestCase):
         lines = []
         for key, alias in [(self.src, base), (user_key, override)]:
             if alias:
-                source = (
-                    "-" if alias == "-" else self.src.replace(".old.", f".{alias}.")
-                )
+                source = self.src.replace(".old.", f".{alias}.")
                 lines.append(f"{key} {source}\n")
         if lines:
             self.mapping.write_text("".join(lines))
@@ -606,18 +637,17 @@ class DynamicEmbMappingTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
             loader = self._restore(inspect)
-        if expected is None:
-            loader.assert_not_called()
-        else:
-            loader.assert_called_once()
+        loader.assert_called_once()
 
     def test_missing_inherited_source(self):
         user_key = self.src.replace(".ebc.", ".ebc_user.")
         self.targets = {user_key: ("model.model.ebc_user", "old")}
         self.mapping.write_text(f"{self.src} {self.dst}\n")
         with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
-            with self.assertRaisesRegex(ValueError, "Missing DynamicEmb source"):
-                self._restore(None)
+            with self.assertLogs(checkpoint_util.logger, level="WARNING") as logs:
+                self._restore(None).assert_not_called()
+            self.assertIn(user_key, logs.output[0])
+            self.assertIn(self.dst, logs.output[0])
 
     def test_tile_twin_and_cleanup_on_failure(self):
         twin = self.dest.replace("ec_dict", "ec_dict_user")
@@ -634,22 +664,9 @@ class DynamicEmbMappingTest(unittest.TestCase):
                 self._restore(fail)
         self.assertFalse(paths[0].exists())
 
-    @parameterized.expand(
-        [("missing", "absent"), ("invalid", "../old"), ("excluded", "old")],
-        name_func=parameterized_name_func,
-    )
-    def test_bad_source(self, case, name):
-        if case == "excluded":
-            self.meta.write_text(
-                json.dumps(
-                    {
-                        "load_model": False,
-                        "dynamicemb_load_table_names": {"model.model.ebc": []},
-                    }
-                )
-            )
-        self.mapping.write_text(f"{self.dst} model.ebc.embedding_bags.{name}.weight\n")
-        with self.assertRaisesRegex(ValueError, "DynamicEmb"):
+    def test_invalid_source_path(self):
+        self.mapping.write_text(f"{self.dst} model.ebc.embedding_bags.../old.weight\n")
+        with self.assertRaisesRegex(ValueError, "Invalid DynamicEmb"):
             self._restore(None)
 
 
@@ -1031,7 +1048,7 @@ class CheckpointUtilTest(unittest.TestCase):
             ("inherited", False, None, 1.0),
             ("existing", True, None, 2.0),
             ("override", True, "explicit", 3.0),
-            ("skip", True, "-", 0.0),
+            ("missing", True, "absent", 0.0),
         ],
         name_func=parameterized_name_func,
     )
@@ -1055,6 +1072,32 @@ class CheckpointUtilTest(unittest.TestCase):
                 self.test_dir, target, ckpt_param_map_path=str(mapping)
             )
         torch.testing.assert_close(target.state_dict()[key], torch.full((2, 4), value))
+
+    @parameterized.expand(
+        [("explicit", "missing"), ("same_name", None)],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_missing_source_warns_and_keeps_target(self, _case, alias):
+        state = {"bias": torch.ones(1)}
+        if alias:
+            state["weight"] = torch.ones(1, 1)
+        save(state, checkpoint_id=os.path.join(self.test_dir, "model"), no_dist=True)
+        mapping = Path(self.test_dir) / "param_map.txt"
+        if alias:
+            mapping.write_text(f"weight {alias}\n")
+        target = nn.Linear(1, 1)
+        initial = target.weight.detach().clone()
+        with self.assertLogs(checkpoint_util.logger, level="WARNING") as logs:
+            checkpoint_util.restore_model(
+                self.test_dir,
+                target,
+                ckpt_param_map_path=str(mapping) if alias else None,
+            )
+        self.assertIn("weight", logs.output[0])
+        self.assertIn(alias or "weight", logs.output[0])
+        torch.testing.assert_close(target.weight, initial)
+        torch.testing.assert_close(target.bias, state["bias"])
 
     def test_restore_model_error_on_missing_keys(self):
         class SmallModel(nn.Module):

@@ -162,19 +162,15 @@ def _match_tables(
 ) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, Any]]:
     """Match by explicit alias, physical name, then unique feature identity."""
     aliases = rules.get("tables", {})
-    fresh = set(rules.get("fresh", []))
-    if set(rules) - {"tables", "dense", "fresh"} or fresh.intersection(aliases):
-        raise ValueError("Unknown mapping field or conflicting fresh/alias rules")
-    unknown = (set(aliases) | fresh) - dst.keys()
+    if set(rules) - {"tables", "dense"}:
+        raise ValueError("Only tables and dense mappings are supported")
+    unknown = aliases.keys() - dst.keys()
     if unknown or set(aliases.values()) - src.keys():
         raise ValueError(
             f"Unknown mapping keys: {unknown}, {set(aliases.values()) - src.keys()}"
         )
     matched, skipped, blocked = {}, {}, {}
     for name, target in dst.items():
-        if name in fresh:
-            skipped[name] = "explicit fresh"
-            continue
         if name in aliases:
             candidates = [aliases[name]]
         else:
@@ -205,13 +201,18 @@ def _match_tables(
     return matched, skipped, blocked
 
 
-def _dynamic_rows(source: Path, table: _Table) -> Tuple[int, int]:
+def _dynamic_rows(source: Path, table: _Table) -> Optional[Tuple[int, int]]:
     """Validate every native FP32 STEP shard and its optional admission counter."""
     policy = table.dynamic
     assert policy is not None
     has_counter = policy.HasField("frequency_admission_strategy")
     prefix = source / "dynamicemb" / table.module / table.name
     meta_path = Path(f"{prefix}_opt_args.json")
+    if not meta_path.exists() and not any(
+        next(prefix.parent.glob(f"{table.name}_{kind}_*.rank_*"), None)
+        for kind in ("emb", "counter")
+    ):
+        return None
     meta = json.loads(meta_path.read_text())
     count = meta["num_shards"]
     if (
@@ -263,7 +264,7 @@ def generate_mapping(
         hstu_config: Pipeline config for the destination model.
         source: A completed TZRec checkpoint directory.
         output: New local or mounted directory outside the source.
-        rules: Optional target-to-source table and dense mappings and fresh tables.
+        rules: Optional target-to-source table and dense mappings.
         audit: Only check layouts and write coverage.json.
 
     Returns:
@@ -286,6 +287,8 @@ def generate_mapping(
     )
     tables: Dict[str, Any] = {}
     transfers = {}
+    for name in fresh:
+        logger.warning("Skip restore state [%s]: source not found", dst[name].key)
     for name, old in matched.items():
         t, s = dst[name], src[old]
         row = dict(
@@ -296,15 +299,23 @@ def generate_mapping(
             dim=t.shape[1],
             dynamic=t.dynamic is not None,
         )
+        if t.key != s.key:
+            transfers[t.key] = s.key
         if t.dynamic is not None:
-            if s.module in allowed and s.name not in allowed[s.module]:
-                raise ValueError(f"DynamicEmb source excluded by checkpoint: {s.key}")
-            n, c = _dynamic_rows(source, s)
-            row.update(
-                source_module=s.module, target_module=t.module, rows=n, counters=c
+            rows = (
+                _dynamic_rows(source, s)
+                if s.module not in allowed or s.name in allowed[s.module]
+                else None
             )
-        else:
-            info = metadata.get(s.key)
+            if rows is not None:
+                row.update(
+                    source_module=s.module,
+                    target_module=t.module,
+                    rows=rows[0],
+                    counters=rows[1],
+                )
+        elif s.key in metadata:
+            info = metadata[s.key]
             if (
                 not isinstance(info, dcp.TensorStorageMetadata)
                 or tuple(info.size) != t.shape
@@ -312,45 +323,53 @@ def generate_mapping(
             ):
                 raise ValueError(f"Base config and checkpoint disagree: {s.key}")
             row.update(rows=t.shape[0])
-        transfers[t.key] = s.key
+        if "rows" not in row:
+            logger.warning(
+                "Skip restore state [%s]: source [%s] not found", t.key, s.key
+            )
+            fresh[name] = f"missing source: {s.key}"
+            continue
         tables[name] = row
-    dense = rules.get("dense", {})
-    for new, old in dense.items():
+
+    aliases = rules.get("dense", {})
+    for new, old in aliases.items():
         if (
-            old not in base_state
-            or new not in target_state
+            new not in target_state
             or ".embedding_group." in old
             or ".embedding_group." in new
         ):
             raise ValueError(f"Expected full dense parameter names: {old} -> {new}")
-        a, b = base_state[old], target_state[new]
-        info = metadata.get(old)
+        if new != old:
+            transfers[new] = old
+
+    dense = {}
+    for new, target in target_state.items():
+        old = aliases.get(new, new)
+        if old not in metadata:
+            logger.warning("Skip restore state [%s]: source [%s] not found", new, old)
+            continue
+        info = metadata[old]
         if (
-            not isinstance(info, dcp.TensorStorageMetadata)
-            or a.shape != b.shape
-            or a.dtype != b.dtype
-            or info.size != a.shape
-            or info.properties.dtype != a.dtype
+            old not in base_state
+            or not isinstance(info, dcp.TensorStorageMetadata)
+            or base_state[old].shape != target.shape
+            or base_state[old].dtype != target.dtype
+            or info.size != target.shape
+            or info.properties.dtype != target.dtype
         ):
             raise ValueError(f"Dense mapping mismatch: {old} -> {new}")
-        transfers[new] = old
-    # Unlisted keys normally fall back to same-name checkpoint state.
-    for name in fresh:
-        transfers[dst[name].key] = checkpoint_util.SKIP_RESTORE
-    for key in target_state.keys() - dense.keys():
-        if key in metadata:
-            transfers[key] = checkpoint_util.SKIP_RESTORE
+        dense[new] = old
     dynamic_rows = [v for v in tables.values() if v["dynamic"]]
-    ready = not blocked and bool(matched or dense)
+    ready = not blocked and bool(tables or dense)
     report = dict(
         source_tables=len(src),
         target_tables=len(dst),
-        matched=len(matched),
-        table_coverage=len(matched) / len(dst) if dst else 0,
+        matched=len(tables),
+        table_coverage=len(tables) / len(dst) if dst else 0,
         tables=tables,
         fresh=fresh,
         blocked=blocked,
-        unused_source=sorted(set(src) - set(matched.values())),
+        unused_source=sorted(set(src) - {matched[name] for name in tables}),
         dense=dense,
         dense_elements=sum(target_state[k].numel() for k in dense),
         target_dense_states=len(target_state),
@@ -372,8 +391,8 @@ def generate_mapping(
     )
     if any(any(c.isspace() for c in k) for k in (*transfers, *transfers.values())):
         raise ValueError("Parameter names in the map cannot contain whitespace")
-    if not audit and not ready:
-        raise ValueError(f"Empty or incompatible transfer. Review --audit: {blocked}")
+    if not audit and blocked:
+        raise ValueError(f"Incompatible transfer. Review --audit: {blocked}")
     output.mkdir(parents=True)
     (output / "coverage.json").write_text(json.dumps(report, indent=2))
     if not audit:

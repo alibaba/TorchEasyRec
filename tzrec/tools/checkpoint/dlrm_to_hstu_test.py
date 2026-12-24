@@ -126,28 +126,19 @@ class DlrmToHstuTest(unittest.TestCase):
             self._generate()
         self.assertFalse(self.output.exists())
 
-    def test_dense_is_opt_in(self):
+    def test_dense_mapping_checks_shapes(self):
         self._save_configs()
         bias = "model.output_mlp.bias"
         dcp.save(
             {bias: torch.ones(1)}, checkpoint_id=self.source / "model", no_dist=True
         )
         rules = {
-            "fresh": ["video_id_emb"],
             "dense": {"model._multitask_module.linear.weight": bias},
         }
         with self.assertRaisesRegex(ValueError, "Dense mapping mismatch"):
             self._generate(rules=rules)
-        rules["dense"] = {bias: bias}
-        converter.generate_mapping(
-            self.base, self.base, self.source, self.output, rules
-        )
-        planner = checkpoint_util.PartialLoadPlanner(
-            ckpt_param_map_path=str(self.output / "param_map.txt")
-        )
-        self.assertEqual(planner.ckpt_param_map, {self.source_key: "-", bias: bias})
 
-    def test_same_name_fresh_weights(self):
+    def test_same_name_weights_use_default_lookup(self):
         self._save_configs()
         bias = "model.output_mlp.bias"
         dcp.save(
@@ -158,16 +149,42 @@ class DlrmToHstuTest(unittest.TestCase):
             checkpoint_id=self.source / "model",
             no_dist=True,
         )
-        converter.generate_mapping(self.base, self.base, self.source, self.output)
+        report = converter.generate_mapping(
+            self.base, self.base, self.source, self.output
+        )
+        self.assertEqual(report["dense"], {bias: bias})
+        self.assertNotIn(bias, report["fresh_dense"])
         planner = checkpoint_util.PartialLoadPlanner(
             ckpt_param_map_path=str(self.output / "param_map.txt")
         )
-        self.assertEqual(planner.ckpt_param_map[bias], "-")
+        self.assertEqual(planner.ckpt_param_map, {})
         state = {bias: torch.zeros(1)}
         dcp.load(
             state, checkpoint_id=self.source / "model", planner=planner, no_dist=True
         )
-        torch.testing.assert_close(state[bias], torch.zeros(1))
+        torch.testing.assert_close(state[bias], torch.ones(1))
+
+    def test_missing_table_and_dense_source(self):
+        self._save_configs()
+        bias = "model.output_mlp.bias"
+        dcp.save(
+            {bias: torch.ones(1)}, checkpoint_id=self.source / "model", no_dist=True
+        )
+        with self.assertLogs(converter.logger, level="WARNING") as logs:
+            report = converter.generate_mapping(
+                self.base,
+                self.base,
+                self.source,
+                self.output,
+                rules={"dense": {bias: "model.absent.bias"}},
+            )
+        self.assertEqual(report["matched"], 0)
+        self.assertIn("video_id_emb", report["fresh"])
+        self.assertIn(bias, report["fresh_dense"])
+        self.assertIn(self.source_key, " ".join(logs.output))
+        self.assertEqual(
+            (self.output / "param_map.txt").read_text(), f"{bias} model.absent.bias\n"
+        )
 
     def test_conflict_audit(self):
         self._save_configs()
@@ -203,7 +220,15 @@ class DlrmToHstuTest(unittest.TestCase):
         self.assertIn("new", converter._match_tables(src, dst, rules)[2])
 
     @parameterized.expand(
-        [("complete",), ("truncated",), ("missing",), ("capacity",), ("excluded",)],
+        [
+            ("complete",),
+            ("truncated",),
+            ("missing",),
+            ("capacity",),
+            ("excluded",),
+            ("absent",),
+            ("missing_meta",),
+        ],
         name_func=parameterized_name_func,
     )
     def test_dynamic_split(self, case):
@@ -247,11 +272,23 @@ class DlrmToHstuTest(unittest.TestCase):
         for name, data in files.items():
             (folder / ("video_id_emb" + name)).write_bytes(data)
         (folder / ("video_id_emb_opt_values" + suffix)).write_bytes(b"unused")
-        if case == "excluded":
-            (self.source / checkpoint_util.CKPT_META_FILENAME).write_text(
-                json.dumps({"dynamicemb_load_table_names": {folder.name: []}})
-            )
-            with self.assertRaisesRegex(ValueError, "excluded by checkpoint"):
+        if case in ("excluded", "absent"):
+            if case == "excluded":
+                (self.source / checkpoint_util.CKPT_META_FILENAME).write_text(
+                    json.dumps({"dynamicemb_load_table_names": {folder.name: []}})
+                )
+            else:
+                shutil.rmtree(folder)
+            with self.assertLogs(converter.logger, level="WARNING") as logs:
+                report = self._generate()
+            self.assertIn(self.source_key, " ".join(logs.output))
+            self.assertEqual(report["matched_dynamic"], 0)
+            self.assertEqual(report["dynamic_rows"], 0)
+            self.assertIn("uih_seq_video", report["fresh"])
+            return
+        elif case == "missing_meta":
+            (folder / "video_id_emb_opt_args.json").unlink()
+            with self.assertRaises(FileNotFoundError):
                 self._generate()
         elif case == "capacity":
             with self.assertRaisesRegex(ValueError, "Insufficient dynamic"):

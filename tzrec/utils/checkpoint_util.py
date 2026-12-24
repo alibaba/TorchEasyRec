@@ -132,27 +132,18 @@ def remap_input_tile_user_key(
 _PRUNE_REQUEST = object()
 
 
-# An omitted key would fall back to the same name in the source checkpoint.
-SKIP_RESTORE = "-"
-
-
 def _resolve_checkpoint_key(
     key: str,
     mapping: Dict[str, str],
     has_source: Callable[[str], bool],
-) -> Tuple[str, bool]:
-    """Resolve a source key and whether it was explicitly requested.
-
-    A missing INPUT_TILE user twin inherits the training key's mapping, even
-    when that mapping skips the table. Ordinary mappings are never chained.
-    """
+) -> str:
+    """Resolve explicit mappings and allow missing user twins to inherit one."""
     source = mapping.get(key, key)
-    explicit = key in mapping
-    if source != SKIP_RESTORE and is_input_tile_emb():
+    if is_input_tile_emb():
         twin = remap_input_tile_user_key(source)
         if twin != source and not has_source(source):
-            return mapping.get(twin, twin), explicit or twin in mapping
-    return source, explicit
+            return mapping.get(twin, twin)
+    return source
 
 
 class PartialLoadPlanner(DefaultLoadPlanner):
@@ -220,14 +211,11 @@ class PartialLoadPlanner(DefaultLoadPlanner):
             ):
                 continue
 
-            meta_fqn, _ = _resolve_checkpoint_key(
+            meta_fqn = _resolve_checkpoint_key(
                 fqn,
                 self.ckpt_param_map,
                 lambda k: k in self.metadata.state_dict_metadata,
             )
-            if meta_fqn == SKIP_RESTORE:
-                self.skipped_keys.append(fqn)
-                continue
             if meta_fqn != fqn:
                 logger.info(f"Remap restore state [{fqn}] from [{meta_fqn}]")
 
@@ -246,7 +234,9 @@ class PartialLoadPlanner(DefaultLoadPlanner):
                 md = self.metadata.state_dict_metadata[meta_fqn]
             else:
                 if self.warn_on_missing_keys:
-                    logger.warning(f"Skip restore state [{fqn}]")
+                    logger.warning(
+                        "Skip restore state [%s]: source [%s] not found", fqn, meta_fqn
+                    )
                 self.skipped_keys.append(fqn)
                 continue
 
@@ -1012,14 +1002,14 @@ def _dynamicemb_targets(model: nn.Module) -> Dict[str, Tuple[str, str]]:
     return targets
 
 
-def _make_dynamicemb_mapping_view(
+def _select_dynamicemb_tables(
     root: str,
-    view: str,
+    view: Optional[str],
     targets: Dict[str, Tuple[str, str]],
     mapping: Dict[str, str],
     table_names: Optional[Dict[str, List[str]]],
 ) -> Dict[str, List[str]]:
-    """Expose selected source shards under target names in a private directory.
+    """Select available native tables and create aliases only when needed.
 
     Resolve all aliases against the original checkpoint, including swaps and
     one-to-many mappings. The native loader still handles resharding, optimizer
@@ -1039,11 +1029,17 @@ def _make_dynamicemb_mapping_view(
             r"([^/]+)\.(?:embeddings|embedding_bags)\.([^.*?\[\]]+)\.weight", key
         )
         if not match:
-            raise ValueError(f"Invalid DynamicEmb source key: {key}")
+            if "/" in key:
+                raise ValueError(f"Invalid DynamicEmb source key: {key}")
+            return "", []
         path, table = match.groups()
         if os.path.isabs(table) or ".." in table.split("/"):
             raise ValueError(f"Invalid DynamicEmb table name: {table}")
-        prefix = os.path.abspath(os.path.join(root, "model." + path, table))
+        module = "model." + path
+        allowed = (table_names or {}).get(module)
+        if allowed is not None and table not in allowed:
+            return "", []
+        prefix = os.path.abspath(os.path.join(root, module, table))
         folder, base = os.path.split(prefix)
         if folder not in listings:
             listings[folder] = (
@@ -1059,10 +1055,12 @@ def _make_dynamicemb_mapping_view(
             sorted_file_names=listings[folder],
             read_all=True,
         )
+        meta = encode_meta_json_file_path(folder, base)
         if not files[0]:
+            if any(files) or os.path.isfile(meta):
+                raise RuntimeError(f"Incomplete DynamicEmb shards for {key}")
             return prefix, []
         parts = list(chain.from_iterable(files))
-        meta = encode_meta_json_file_path(folder, base)
         if os.path.isfile(meta):
             parts.append(meta)
         return prefix, parts
@@ -1070,28 +1068,22 @@ def _make_dynamicemb_mapping_view(
     selected: Dict[str, List[str]] = {}
     for key, (module, name) in targets.items():
         selected.setdefault(module, [])
-        source, explicit = _resolve_checkpoint_key(
+        source = _resolve_checkpoint_key(
             key, mapping, lambda candidate: bool(source_files(candidate)[1])
         )
-        if source == SKIP_RESTORE:
-            continue
         prefix, files = source_files(source)
-        path, _, old, _ = source.rsplit(".", 3)
-        allowed = (table_names or {}).get("model." + path)
-        if allowed is not None and old not in allowed:
-            if explicit:
-                raise ValueError(f"DynamicEmb source excluded by checkpoint: {source}")
-            continue
         if not files:
-            if explicit:
-                raise ValueError(f"Missing DynamicEmb source: {source}")
+            logger.warning(
+                "Skip restore state [%s]: source [%s] not found", key, source
+            )
             continue
-        if os.path.isabs(name) or ".." in name.split("/"):
-            raise ValueError(f"Invalid DynamicEmb table name: {name}")
-        dest = os.path.join(view, module, name)
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        for src in files:
-            os.symlink(src, dest + src[len(prefix) :])
+        if view is not None:
+            if os.path.isabs(name) or ".." in name.split("/"):
+                raise ValueError(f"Invalid DynamicEmb table name: {name}")
+            dest = os.path.join(view, module, name)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            for src in files:
+                os.symlink(src, dest + src[len(prefix) :])
         selected[module].append(name)
     return selected
 
@@ -1119,8 +1111,8 @@ def restore_model(
         model (nn.Module): a EasyRec model.
         optimizer (optim.Optimizer, optional): a optimizer.
         ckpt_param_map_path (str): file with target and source keys per line.
-            Native DynamicEmb tables use the same weight keys as DCP. A dash
-            in the source column keeps the target's initial value.
+            Native DynamicEmb tables use the same weight keys as DCP.
+            Missing sources leave target values unchanged in partial restores.
         error_on_missing_keys (bool): If True, raise RuntimeError when the
             model has states absent from the checkpoint instead of skipping
             them with a warning (which would leave them uninitialized).
@@ -1274,21 +1266,23 @@ def restore_model(
 
         dynamicemb_path = os.path.join(checkpoint_dir, "dynamicemb")
         mapping = planner.ckpt_param_map
-        tiled = is_input_tile_emb()
-        targets = _dynamicemb_targets(model) if mapping or tiled else {}
-        mapped = not targets.keys().isdisjoint(mapping) or (
-            tiled and any(remap_input_tile_user_key(k) != k for k in targets)
-        )
-        if os.path.exists(dynamicemb_path) or mapped:
+        targets = _dynamicemb_targets(model)
+        if targets or os.path.exists(dynamicemb_path):
+            mapped = any(
+                mapping.get(k, k) != k
+                or (is_input_tile_emb() and remap_input_tile_user_key(k) != k)
+                for k in targets
+            )
             table_names = meta.get("dynamicemb_load_table_names")
             context = tempfile.TemporaryDirectory() if mapped else nullcontext()
             with context as view:
-                if view is not None:
-                    table_names = _make_dynamicemb_mapping_view(
+                if targets:
+                    table_names = _select_dynamicemb_tables(
                         dynamicemb_path, view, targets, mapping, table_names
                     )
                     if not any(table_names.values()):
                         return
+                if view is not None:
                     dynamicemb_path = view
                 logger.info(
                     f"RANK[{os.environ.get('RANK', 0)}] restoring dynamic embedding..."
