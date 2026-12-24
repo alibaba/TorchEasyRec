@@ -240,6 +240,12 @@ class BundleTest(unittest.TestCase):
 
 
 class BundleManifestTest(unittest.TestCase):
+    def test_legacy_manifest_uses_original_item_id_column(self) -> None:
+        payload = json.loads(_manifest().to_json())
+        del payload["item_id_field"]
+        manifest = bundle.BundleManifest.from_json(json.dumps(payload))
+        self.assertEqual(manifest.item_id_field, "item_id")
+
     def test_absent_optional_fields_are_omitted_not_null(self) -> None:
         payload = json.loads(_manifest().to_json())
         self.assertNotIn("since_bundle_uuid", payload)

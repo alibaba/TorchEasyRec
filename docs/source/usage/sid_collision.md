@@ -46,7 +46,9 @@ PYTHONPATH=. torchrun --standalone --nproc_per_node=4 \
 
 每一代的 `item_to_sid` 和 `sid_to_items` 都包含完整语料。新增物品处理还写出 `delta_item_to_sid` 和 `delta_sid_to_items`，后者包含本次获得新物品的完整 SID 分组，方便下游进行幂等更新。新增物品 ID 如果已存在于上一代，会报错。
 
-追加时，输出的物品 ID 列名必须与上一代 `item_to_sid` 一致。工具用这个列名读取历史映射，并写入合并表 `item_to_sid` 和增量表 `delta_item_to_sid`。
+追加时，合并表 `item_to_sid` 和增量表 `delta_item_to_sid` 的物品 ID 列名必须与上一代一致。工具在读取预测数据前核对上一代 `manifest.json` 中的 `item_id_field`。这个字段记录实际输出列名，旧版清单未记录时按 `item_id` 处理。
+
+例如，上一代输出列为 `item_id`，本次输入列为 `itemid`，请传入 `--item_id_field itemid --item_id_alias item_id`。如果列名不匹配，工具会提示需要设置的别名。`--rate_only` 不写映射表，跳过这项校验。
 
 ## 选择策略
 

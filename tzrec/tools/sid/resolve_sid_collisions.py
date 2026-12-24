@@ -341,7 +341,9 @@ class CollisionResolutionRunner:
         self._prefix_start, self._prefix_stop = self._get_current_rank_prefix_range()
         self._check_input_locations()
         self._bundle.validate_compatibility(
-            list(config.codebook), config.max_items_per_codebook
+            list(config.codebook),
+            config.max_items_per_codebook,
+            item_id_field=None if config.rate_only else config.output_item_id_field,
         )
 
     def run(self) -> CollisionResolutionStats:
@@ -399,6 +401,7 @@ class CollisionResolutionRunner:
                 capacity=self._config.max_items_per_codebook,
                 max_observed_items_per_sid=stats.max_final_items_per_sid,
                 item_id_type=str(self._item_id_type),
+                item_id_field=self._config.output_item_id_field,
                 writer_type=self._resolved_writer_type,
             )
 
@@ -867,21 +870,21 @@ class CollisionResolutionRunner:
         """
         if not self._config.is_append:
             return 0
-        item_id_field = self._config.output_item_id_field
+        output_field = self._config.output_item_id_field
         reader = self._make_reader(
             self._bundle.from_artifact_path(ITEM_TO_SID_ARTIFACT),
-            [item_id_field, "origin_codebook", "codebook", "index"],
+            [output_field, "origin_codebook", "codebook", "index"],
         )
         writer_type = self._resolved_writer_type
         written = 0
         for batch in self._iter_batches(
             reader, "Copying published item_to_sid", "codebook"
         ):
-            item_id_column = batch[item_id_field]
+            item_id_column = batch[output_field]
             self._check_prior_item_id_type(item_id_column)
             writer.write(
                 {
-                    item_id_field: item_id_column,
+                    output_field: item_id_column,
                     "origin_codebook": self._align_codes_column(
                         batch["origin_codebook"], writer_type
                     ),

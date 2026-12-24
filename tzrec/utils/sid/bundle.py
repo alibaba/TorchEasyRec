@@ -89,6 +89,8 @@ class BundleManifest:
     artifacts: Dict[str, ArtifactEntry] = field(default_factory=dict)
     since_bundle_uuid: Optional[str] = None
     item_id_type: Optional[str] = None
+    # Generations published before column aliases always used "item_id".
+    item_id_field: str = "item_id"
 
     def to_json(self) -> str:
         """Serialize, dropping keys that carry no value."""
@@ -314,8 +316,10 @@ class Bundle:
             return location
         return os.path.join(location, f"part-*.{entry.save_type}")
 
-    def validate_compatibility(self, codebook: List[int], capacity: int) -> None:
-        """Reject an append whose SID space differs from the published corpus.
+    def validate_compatibility(
+        self, codebook: List[int], capacity: int, item_id_field: Optional[str] = None
+    ) -> None:
+        """Check the SID space and output ID column before loading an append.
 
         The codebook fixes how a SID packs into a SID key and how its layers
         shift into one vocabulary, so appending under a different one re-keys
@@ -324,8 +328,10 @@ class Bundle:
         A differing ``capacity`` is only warned about: published SIDs keep
         the occupancy they were published with.
 
+        Pass ``item_id_field=None`` for rate-only runs that skip item mappings.
+
         Raises:
-            ValueError: If the codebook differs from the published generation's.
+            ValueError: If the codebook or output ID column differs.
         """
         from_manifest = self.from_manifest
         if from_manifest is None:
@@ -337,6 +343,13 @@ class Bundle:
                 "appending would re-key every published SID and rewrite its "
                 "offset_codebook. Append with the codebook the corpus was "
                 "built with."
+            )
+        prior_field = from_manifest.item_id_field
+        if item_id_field is not None and item_id_field != prior_field:
+            raise ValueError(
+                f"Output item ID column {item_id_field!r} differs from "
+                f"{prior_field!r} in generation {self._from_generation!r}. "
+                f"Append with --item_id_alias {prior_field}."
             )
         if capacity != from_manifest.capacity:
             logger.warning(
@@ -354,6 +367,7 @@ class Bundle:
         max_observed_items_per_sid: int,
         item_id_type: Optional[str],
         writer_type: Optional[str],
+        item_id_field: str = "item_id",
     ) -> None:
         """Write the manifest atomically after all artifacts and log its location.
 
@@ -395,6 +409,7 @@ class Bundle:
             capacity=capacity,
             max_observed_items_per_sid=max_observed_items_per_sid,
             item_id_type=item_id_type,
+            item_id_field=item_id_field,
             artifacts=artifacts,
         )
         path = self._manifest_path(self._generation)

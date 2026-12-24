@@ -503,6 +503,15 @@ class ResolveSidCollisionsTest(unittest.TestCase):
                 inp, out, generation="v2", from_generation="v1", codebook=(8, 16)
             )
 
+    def test_append_rejects_mismatched_id_column_before_loading(self) -> None:
+        out = self._seed_generation()
+        inp = os.path.join(self.test_dir, "append.parquet")
+        _parquet(inp, [10], [[1, 2]], item_id_field="itemid")
+        with self.assertRaisesRegex(ValueError, "'itemid'.*--item_id_alias item_id"):
+            self._runner(
+                inp, out, generation="v2", from_generation="v1", item_id_field="itemid"
+            )
+
     def test_candidates_align_across_batches(self) -> None:
         inp = os.path.join(self.test_dir, "in.parquet")
         out = os.path.join(self.test_dir, "out")
@@ -900,12 +909,17 @@ class ResolveSidCollisionsTest(unittest.TestCase):
         fields = dict(item_id_field=input_field, item_id_alias=alias)
         _parquet(inp, [10], [[1, 2]], item_id_field=input_field)
         self._run(inp, out, **fields)
-        self.assertEqual(self._read(out, ITEM_TO_SID)[output_field], [10])
+        full = self._read(out, ITEM_TO_SID)
+        self.assertEqual(full[output_field], [10])
+        self.assertEqual(self._manifest(out).item_id_field, output_field)
 
         _parquet(inp, [20], [[1, 2]], item_id_field=input_field)
         self._append(inp, out, **fields)
         merged = self._read(out, ITEM_TO_SID, "v2")
         delta = self._read(out, DELTA_ITEM_TO_SID, "v2")
+        self.assertEqual(self._manifest(out, "v2").item_id_field, output_field)
+        for mapping in (full, merged, delta):
+            self.assertNotIn("item_id", mapping)
         self.assertEqual(merged[output_field], [10, 20])
         self.assertEqual(merged["index"], [1, 2])
         self.assertEqual(delta[output_field], [20])
@@ -1000,9 +1014,12 @@ class ResolveSidCollisionsTest(unittest.TestCase):
 
     def test_append_rate_only_publishes_no_generation(self) -> None:
         out = self._seed_generation()
+        inp = os.path.join(self.test_dir, "append.parquet")
+        _parquet(inp, [10], [[1, 2]], item_id_field="index")
         stats = self._run(
-            self._prepare_single(10),
+            inp,
             out,
+            item_id_field="index",
             rate_only=True,
             generation=None,
             from_generation="v1",
