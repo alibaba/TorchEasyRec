@@ -148,14 +148,35 @@ def validate_response_tokens(
 
 
 def _destinations(
-    seg_start: torch.Tensor, seg_len: torch.Tensor, output_size: Optional[int] = None
+    seg_start: torch.Tensor,
+    seg_len: torch.Tensor,
+    output_size: int,
+    reverse: bool = False,
+    item_widths: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Absolute index of every value of one segment in the packed stream."""
-    row_starts = _exclusive_cumsum(seg_len)
-    repeated_base = torch.repeat_interleave(
-        seg_start - row_starts, seg_len, output_size=output_size
+    """Map items to packed positions, keeping the tokens of each item in order.
+
+    ``item_widths`` gives the token count of each item across all rows.
+    Without widths, each item occupies one position.
+    """
+    if reverse:
+        base = seg_start + torch.cumsum(seg_len, dim=0)
+    else:
+        base = seg_start - _exclusive_cumsum(seg_len)
+    base = torch.repeat_interleave(base, seg_len, output_size=output_size)
+    positions = torch.arange(output_size, dtype=torch.int64, device=seg_len.device)
+    if not reverse:
+        return base + positions
+    if item_widths is None:
+        return base - 1 - positions
+
+    # For item [start, end), write token i at (base - end) + (i - start).
+    ends = torch.cumsum(item_widths, dim=0)
+    starts = ends - item_widths
+    item_offsets = torch.repeat_interleave(
+        ends + starts, item_widths, output_size=output_size
     )
-    return repeated_base + (torch.cumsum(torch.ones_like(repeated_base), dim=0) - 1)
+    return base - item_offsets + positions
 
 
 class PromptAssembler(nn.Module):
@@ -182,6 +203,7 @@ class PromptAssembler(nn.Module):
     static_tokens: List[List[int]]
     hole_slots: List[int]
     is_sequences: List[bool]
+    reverse_items: List[bool]
     member_names: List[List[str]]
     id_shifts: List[int]
 
@@ -207,6 +229,7 @@ class PromptAssembler(nn.Module):
         self.static_tokens = []
         self.hole_slots = []
         self.is_sequences = []
+        self.reverse_items = []
         self.member_names = []
         self.id_shifts = []
         # the first slot member sizes the batch; an all-static plan reads the
@@ -234,6 +257,7 @@ class PromptAssembler(nn.Module):
                     is_sequence,
                     [seg.feature_names[0]],
                     int(seg.id_shift),
+                    reverse_items=seg.reverse_items,
                 )
             else:
                 self._append(
@@ -243,6 +267,7 @@ class PromptAssembler(nn.Module):
                     is_sequence,
                     list(seg.feature_names),
                     0,
+                    reverse_items=seg.reverse_items,
                 )
                 occurrences += 1
 
@@ -257,12 +282,14 @@ class PromptAssembler(nn.Module):
         is_sequence: bool,
         members: List[str],
         id_shift: int,
+        reverse_items: bool = False,
     ) -> None:
         """Record one unrolled segment's constants."""
         self.kinds.append(kind)
         self.static_tokens.append(tokens)
         self.hole_slots.append(hole_slot)
         self.is_sequences.append(is_sequence)
+        self.reverse_items.append(reverse_items)
         self.member_names.append(members)
         self.id_shifts.append(id_shift)
 
@@ -386,10 +413,17 @@ class PromptAssembler(nn.Module):
         response_lengths = torch.zeros(batch_size, dtype=torch.int64, device=device)
         dests: List[torch.Tensor] = []
         for i in range(self.num_segments):
+            widths: Optional[torch.Tensor] = None
+            if self.reverse_items[i] and self.kinds[i] == self.KIND_INLINE:
+                key = self.member_names[i][0] + ".key_lengths"
+                if key in batch:
+                    widths = batch[key].reshape(-1)
             dest = _destinations(
                 row_start + seg_offsets[i],
                 seg_lens[i],
                 output_size=seg_values[i].numel(),
+                reverse=self.reverse_items[i],
+                item_widths=widths,
             )
             dests.append(dest)
             slot = self.hole_slots[i]
