@@ -710,15 +710,16 @@ class BaseFeature(object, metaclass=_meta_cls):
         default_value = self._default_value
         if default_value is None:
             val = self.config.default_value
-            if self.is_sequence and not val:
-                if self.is_passthrough:
-                    default_value = ""
-                else:
-                    logger.warning(
-                        f"Sequence{self.__class__.__name__}[{self.name}] "
-                        "not support empty default value now. reset to zero."
-                    )
-                    default_value = "0"
+            if (
+                self.is_sequence
+                and not val
+                and (self.stub_type or not self.is_passthrough)
+            ):
+                logger.warning(
+                    f"Sequence{self.__class__.__name__}[{self.name}] "
+                    "not support empty default value now. reset to zero."
+                )
+                default_value = "0"
             else:
                 default_value = val
             self._default_value = default_value
