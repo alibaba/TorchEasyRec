@@ -1070,10 +1070,10 @@ def _make_dynamicemb_mapping_view(
         dest.mkdir()
         filters.pop(module, None)
         for name, parts in entries.items():
+            if "/" in name:
+                (dest / name).parent.mkdir(parents=True, exist_ok=True)
             for suffix, path in parts.items():
-                link = dest / (name + suffix)
-                link.parent.mkdir(parents=True, exist_ok=True)
-                link.symlink_to(path)
+                (dest / (name + suffix)).symlink_to(path)
     return filters or None
 
 
@@ -1099,7 +1099,7 @@ def restore_model(
         checkpoint_dir (str): easyrec model checkpoint dir.
         model (nn.Module): a EasyRec model.
         optimizer (optim.Optimizer, optional): a optimizer.
-        ckpt_param_map_path (str): file with target and source keys per line.
+        ckpt_param_map_path (str, optional): file with target and source keys per line.
             Native DynamicEmb tables use the same weight keys as DCP.
             Missing sources leave target values unchanged in partial restores.
         error_on_missing_keys (bool): If True, raise RuntimeError when the

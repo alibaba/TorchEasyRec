@@ -711,7 +711,9 @@ python -m tzrec.tools.checkpoint.dlrm_to_hstu \
 
 在 `coverage.json` 中看 `table_coverage`，并核对 `tables` 中历史表和候选表的来源。`ready=true` 也可能只匹配了部分参数。`fresh` 和 `fresh_dense` 中的参数保留初始值。
 
-若匹配有歧义，加 `--audit` 查看报告中的 `blocked`。例如，要用 `old_video` 同时初始化历史表和候选表，可将以下内容保存为 `rules.json`，生成映射时加 `--mapping rules.json`。
+加 `--audit` 只生成报告。`blocked` 列出有歧义或不兼容的表，`blocked_dense` 列出同名稠密参数的冲突。存在冲突时，`ready=false`，普通模式会拒绝生成映射。稠密参数只按同名检查，请确认形状、类型和输入列顺序一致。
+
+`--mapping` 仅支持指定 Embedding 表的来源。例如，要用 `old_video` 同时初始化历史表和候选表，可将以下内容保存为 `rules.json`，生成映射时加 `--mapping rules.json`。
 
 ```json
 {

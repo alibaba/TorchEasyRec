@@ -127,17 +127,57 @@ class DlrmToHstuTest(unittest.TestCase):
             self._generate()
         self.assertFalse(self.output.exists())
 
-    def test_dense_mapping_checks_shapes(self):
+    def test_dense_conflict_audit(self):
         self._save_configs()
         bias = "model.output_mlp.bias"
+        weight = "model.output_mlp.weight"
         dcp.save(
-            {bias: torch.ones(1)}, checkpoint_id=self.source / "model", no_dist=True
+            {
+                self.source_key: torch.ones(8, 32, dtype=torch.float16),
+                bias: torch.ones(1, dtype=torch.float16),
+                weight: torch.ones(1, 8),
+            },
+            checkpoint_id=self.source / "model",
+            no_dist=True,
         )
-        rules = {
-            "dense": {"model._multitask_module.linear.weight": bias},
-        }
-        with self.assertRaisesRegex(ValueError, "Dense mapping mismatch"):
-            self._generate(rules=rules)
+        self.target = self.base
+        with self.assertRaisesRegex(ValueError, "Incompatible transfer"):
+            self._generate()
+        self.assertFalse(self.output.exists())
+        report = self._generate(audit=True)
+        self.assertEqual(report["matched"], 1)
+        self.assertFalse(report["ready"])
+        self.assertIn("torch.float16", report["blocked_dense"][bias])
+        self.assertIn("[1, 8]", report["blocked_dense"][weight])
+        self.assertIn("[1, 16]", report["blocked_dense"][weight])
+        self.assertFalse(report["dense"])
+        self.assertTrue({bias, weight}.isdisjoint(report["fresh_dense"]))
+
+    @parameterized.expand(
+        [("audit", True), ("generate", False)], name_func=parameterized_name_func
+    )
+    def test_cli(self, _case, audit):
+        self._save_configs()
+        dcp.save(
+            {self.source_key: torch.ones(8, 32, dtype=torch.float16)},
+            checkpoint_id=self.source / "model",
+            no_dist=True,
+        )
+        args = [
+            "dlrm_to_hstu",
+            f"--base-config={self.base}",
+            f"--hstu-config={self.target}",
+            f"--source={self.source}",
+            f"--output={self.output}",
+        ]
+        if audit:
+            args.append("--audit")
+        with patch.object(sys, "argv", args):
+            converter.main()
+        report = json.loads((self.output / "coverage.json").read_text())
+        self.assertTrue(report["ready"])
+        self.assertEqual(report["audit_only"], audit)
+        self.assertEqual((self.output / "param_map.txt").exists(), not audit)
 
     def test_same_name_weights_use_default_lookup(self):
         self._save_configs()
@@ -168,24 +208,17 @@ class DlrmToHstuTest(unittest.TestCase):
     def test_missing_table_and_dense_source(self):
         self._save_configs()
         bias = "model.output_mlp.bias"
-        dcp.save(
-            {bias: torch.ones(1)}, checkpoint_id=self.source / "model", no_dist=True
-        )
+        dcp.save({}, checkpoint_id=self.source / "model", no_dist=True)
         with self.assertLogs(converter.logger, level="WARNING") as logs:
             report = converter.generate_param_mapping(
-                self.base,
-                self.base,
-                self.source,
-                self.output,
-                rules={"dense": {bias: "model.absent.bias"}},
+                self.base, self.base, self.source, self.output
             )
         self.assertEqual(report["matched"], 0)
         self.assertIn("video_id_emb", report["fresh"])
         self.assertIn(bias, report["fresh_dense"])
         self.assertIn(self.source_key, " ".join(logs.output))
-        self.assertEqual(
-            (self.output / "param_map.txt").read_text(), f"{bias} model.absent.bias\n"
-        )
+        self.assertFalse(report["blocked_dense"])
+        self.assertEqual((self.output / "param_map.txt").read_text(), "")
 
     def test_conflict_audit(self):
         self._save_configs()
@@ -219,6 +252,19 @@ class DlrmToHstuTest(unittest.TestCase):
         self.assertEqual(
             converter._match_tables(src_tables, dst_tables, rules)[0], rules["tables"]
         )
+
+    @parameterized.expand(
+        [
+            ("dense", {"dense": {"a": "b"}}, "Only 'tables'"),
+            ("target", {"tables": {"unknown": "video_id_emb"}}, "Unknown mapping"),
+            ("source", {"tables": {"video_id_emb": "unknown"}}, "Unknown mapping"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_invalid_mapping(self, _case, rules, error):
+        self._save_configs()
+        with self.assertRaisesRegex(ValueError, error):
+            self._generate(rules=rules)
 
     def test_id_encoding_signature(self):
         signature = converter._get_id_encoding_signature
@@ -260,7 +306,7 @@ class DlrmToHstuTest(unittest.TestCase):
             video.data_type = dtype
             video.dynamicemb.max_capacity = 32768
             video.dynamicemb.score_strategy = strategy
-            if case != "new":
+            if case not in ("new", "unexpected_counter"):
                 video.dynamicemb.frequency_admission_strategy.threshold = 4
         self._save_configs()
         self.cfg.train_config.ClearField("rocksdb_config")
@@ -345,6 +391,7 @@ class DlrmToHstuTest(unittest.TestCase):
             ("capacity",),
             ("row_capacity",),
             ("invalid_dtype",),
+            ("unexpected_counter",),
             ("excluded",),
             ("absent",),
             ("missing_meta",),
@@ -377,6 +424,9 @@ class DlrmToHstuTest(unittest.TestCase):
                 self._generate()
         elif case == "invalid_dtype":
             with self.assertRaisesRegex(ValueError, "Unexpected dynamic"):
+                self._generate()
+        elif case == "unexpected_counter":
+            with self.assertRaisesRegex(ValueError, "Unexpected admission counter"):
                 self._generate()
         elif case in ("capacity", "row_capacity"):
             with self.assertRaisesRegex(ValueError, "Insufficient dynamic"):

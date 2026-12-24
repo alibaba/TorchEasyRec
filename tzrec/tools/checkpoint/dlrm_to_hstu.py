@@ -166,8 +166,8 @@ def _match_tables(
 ) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, Any]]:
     """Match by explicit alias, physical name, then unique feature identity."""
     aliases = rules.get("tables", {})
-    if set(rules) - {"tables", "dense"}:
-        raise ValueError("Only tables and dense mappings are supported")
+    if set(rules) - {"tables"}:
+        raise ValueError("Only 'tables' mappings are supported")
     unknown_targets = aliases.keys() - dst_tables.keys()
     unknown_sources = set(aliases.values()) - src_tables.keys()
     if unknown_targets or unknown_sources:
@@ -217,7 +217,7 @@ def _match_tables(
 def _validate_dynamicemb_shards(
     source: Path, src_table: _EmbeddingTable, dst_table: _EmbeddingTable
 ) -> Optional[Tuple[int, int]]:
-    """Validate the source shards and count rows the target will restore."""
+    """Count restorable rows and counters, or return None for a missing table."""
     src_config = src_table.dynamicemb_config
     dst_config = dst_table.dynamicemb_config
     assert src_config is not None and dst_config is not None
@@ -293,7 +293,7 @@ def generate_param_mapping(
         hstu_config: Pipeline config for the destination model.
         source: A completed TZRec checkpoint directory.
         output: New local or mounted directory outside the source.
-        rules: Optional target-to-source table and dense mappings.
+        rules: Optional target-to-source embedding table mappings.
         audit: Only check layouts and write coverage.json.
 
     Returns:
@@ -369,40 +369,33 @@ def generate_param_mapping(
             continue
         tables[dst_name] = row
 
-    dense_aliases = rules.get("dense", {})
-    for dst_key, src_key in dense_aliases.items():
-        if (
-            dst_key not in dst_state
-            or ".embedding_group." in src_key
-            or ".embedding_group." in dst_key
+    dense, blocked_dense = {}, {}
+    for key, target in dst_state.items():
+        if key not in metadata:
+            logger.warning("Skip restore state [%s]: source not found", key)
+            continue
+        info = metadata[key]
+        if key not in src_state or not isinstance(info, dcp.TensorStorageMetadata):
+            blocked_dense[key] = "Expected a tensor in both base config and checkpoint"
+            continue
+        base = src_state[key]
+        if not (
+            base.shape == info.size == target.shape
+            and base.dtype == info.properties.dtype == target.dtype
         ):
-            raise ValueError(
-                f"Expected full dense parameter names: {src_key} -> {dst_key}"
-            )
-        if dst_key != src_key:
-            param_mapping[dst_key] = src_key
-
-    dense = {}
-    for dst_key, dst_tensor in dst_state.items():
-        src_key = dense_aliases.get(dst_key, dst_key)
-        if src_key not in metadata:
-            logger.warning(
-                "Skip restore state [%s]: source [%s] not found", dst_key, src_key
+            blocked_dense[key] = (
+                f"base {list(base.shape)} {base.dtype}, "
+                f"checkpoint {list(info.size)} {info.properties.dtype}, "
+                f"target {list(target.shape)} {target.dtype}"
             )
             continue
-        info = metadata[src_key]
-        if (
-            src_key not in src_state
-            or not isinstance(info, dcp.TensorStorageMetadata)
-            or src_state[src_key].shape != dst_tensor.shape
-            or src_state[src_key].dtype != dst_tensor.dtype
-            or info.size != dst_tensor.shape
-            or info.properties.dtype != dst_tensor.dtype
-        ):
-            raise ValueError(f"Dense mapping mismatch: {src_key} -> {dst_key}")
-        dense[dst_key] = src_key
+        dense[key] = key
+    if not audit and (conflicts or blocked_dense):
+        raise ValueError(
+            f"Incompatible transfer. Review --audit: tables={conflicts}, "
+            f"dense={blocked_dense}"
+        )
     dynamic_tables = [row for row in tables.values() if row["dynamic"]]
-    ready = not conflicts and bool(tables or dense)
     report = dict(
         source_tables=len(src_tables),
         target_tables=len(dst_tables),
@@ -417,7 +410,8 @@ def generate_param_mapping(
         dense=dense,
         dense_elements=sum(dst_state[key].numel() for key in dense),
         target_dense_states=len(dst_state),
-        fresh_dense=sorted(dst_state.keys() - dense.keys()),
+        fresh_dense=sorted(dst_state.keys() - metadata.keys()),
+        blocked_dense=blocked_dense,
         target_static_elements=sum(
             table.shape[0] * table.shape[1]
             for table in dst_tables.values()
@@ -437,15 +431,13 @@ def generate_param_mapping(
         dynamic_rows=sum(row["rows"] for row in dynamic_tables),
         counter_rows=sum(row["counters"] for row in dynamic_tables),
         audit_only=audit,
-        ready=ready,
+        ready=not conflicts and not blocked_dense and bool(tables or dense),
     )
     if any(
         any(c.isspace() for c in key)
         for key in (*param_mapping, *param_mapping.values())
     ):
         raise ValueError("Parameter names in the map cannot contain whitespace")
-    if not audit and conflicts:
-        raise ValueError(f"Incompatible transfer. Review --audit: {conflicts}")
     output.mkdir(parents=True)
     (output / "coverage.json").write_text(json.dumps(report, indent=2))
     if not audit:
@@ -467,9 +459,13 @@ def main() -> None:
         "--output", type=Path, required=True, help="New output directory"
     )
     parser.add_argument(
-        "--mapping", type=Path, help="JSON target-to-source mapping rules"
+        "--mapping", type=Path, help="JSON target-to-source embedding table mappings"
     )
-    parser.add_argument("--audit", action="store_true", help="Only write coverage.json")
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        help="Report table and dense conflicts in coverage.json without writing a map",
+    )
     args = parser.parse_args()
     rules = json.loads(args.mapping.read_text()) if args.mapping else {}
     report = generate_param_mapping(

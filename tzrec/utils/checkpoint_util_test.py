@@ -638,6 +638,21 @@ class CheckpointUtilTest(unittest.TestCase):
             counter=True,
         )
 
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_tile_inherits_table_filter(self):
+        self._prepare_dynamicemb_checkpoint()
+        self.mapping.unlink()
+        filters = {self.source.name: ["old"]}
+        self.meta.write_text(
+            json.dumps({"load_model": False, "dynamicemb_load_table_names": filters})
+        )
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            loader = self._restore_dynamicemb(None)
+        self.assertEqual(
+            loader.call_args.kwargs["table_names"],
+            {self.source.name: ["old"], "model.model.ebc_user": ["old"]},
+        )
+
     @parameterized.expand(
         [
             ("implicit", False, None, None, "old"),
