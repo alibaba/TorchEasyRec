@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 import torch
+from google.protobuf.json_format import MessageToDict
 from torch.distributed import checkpoint as dcp
 from torchrec.modules.embedding_modules import (
     EmbeddingBagCollection,
@@ -39,7 +40,7 @@ class _Table:
     key: str
     module: str
     fields: FrozenSet[Tuple[str, str]]
-    codecs: FrozenSet[bytes]
+    id_encodings: FrozenSet[str]
     shape: Tuple[int, int]
     dtype: torch.dtype
     dynamic: Optional[DynamicEmbedding]
@@ -48,63 +49,48 @@ class _Table:
         """Return incompatibilities that a table alias cannot override."""
         return [
             key
-            for key in ("shape", "dtype", "codecs", "dynamic")
+            for key in ("shape", "dtype", "id_encodings", "dynamic")
             if getattr(self, key) != getattr(other, key)
         ]
 
 
-def _codec(config: Any) -> bytes:
-    """Compare ID-producing feature config independently of sequence layout."""
-    spec = type(config)()
-    spec.CopyFrom(config)
-    for field in (
-        "feature_name",
-        "embedding_name",
-        "embedding_dim",
-        "expression",
-        "init_fn",
-        "trainable",
-        "dynamicemb",
-        "embedding_constraints",
-        "data_type",
-        "sequence_length",
-        "sequence_delim",
-        "sequence_fields",
-        "value_dim",
-        "pooling",
-        "separator",
-        "use_mask",
-        "use_weight",
-        "weight_expression",
-        "weighted",
-    ):
-        if field in spec.DESCRIPTOR.fields_by_name:
-            spec.ClearField(field)
-    return (
-        config.DESCRIPTOR.full_name.encode()
-        + b"\0"
-        + spec.SerializePartialToString(deterministic=True)
-    )
+def _id_encoding(config: Any) -> str:
+    """Compare ID assignment even when the table and feature names change."""
+    fields = {
+        "hash_bucket_size",
+        "num_buckets",
+        "vocab_list",
+        "vocab_dict",
+        "vocab_file",
+        "asset_dir",
+        "default_bucketize_value",
+        "default_value",
+        "boundaries",
+        "normalizer",
+        "fg_value_type",
+    }
+    values = MessageToDict(config, preserving_proto_field_name=True)
+    encoding = {k: values[k] for k in fields & values.keys()}
+    return json.dumps([config.DESCRIPTOR.name, encoding], sort_keys=True)
 
 
 def _dynamic_policy(config: Any) -> Optional[DynamicEmbedding]:
-    """Compare native dynamic storage and admission settings, excluding init."""
+    """Keep score and admission semantics independent of storage placement."""
     if not hasattr(config, "dynamicemb") or not config.HasField("dynamicemb"):
         return None
-    dynamic = DynamicEmbedding()
-    dynamic.CopyFrom(config.dynamicemb)
-    for field in ("initializer_args", "eval_initializer_args", "init_table"):
-        dynamic.ClearField(field)
-    if dynamic.score_strategy != "STEP":
-        raise ValueError("Only STEP-scored dynamic embeddings are supported")
-    return dynamic
+    cfg = config.dynamicemb
+    policy = DynamicEmbedding(
+        max_capacity=cfg.max_capacity, score_strategy=cfg.score_strategy
+    )
+    admission = cfg.WhichOneof("admission_strategy")
+    if admission:
+        getattr(policy, admission).CopyFrom(getattr(cfg, admission))
+    return policy
 
 
 def _inventory(path: Path) -> Tuple[Dict[str, _Table], Dict[str, torch.Tensor]]:
     """Build the actual collections so wide, shared and suffixed names survive."""
     cfg = config_util.load_pipeline_config(str(path))
-    if cfg.train_config.HasField("rocksdb_config"):
-        raise ValueError("RocksDB checkpoints require a backend-specific conversion")
     data = cfg.data_config
     features = _create_features(list(cfg.feature_configs), data)
     model = _create_model(
@@ -147,7 +133,7 @@ def _inventory(path: Path) -> Tuple[Dict[str, _Table], Dict[str, torch.Tensor]]:
                     fields=frozenset(
                         (c.feature_name, getattr(c, "expression", "")) for c in inputs
                     ),
-                    codecs=frozenset(_codec(c) for c in inputs),
+                    id_encodings=frozenset(_id_encoding(c) for c in inputs),
                     shape=(table.num_embeddings, table.embedding_dim),
                     dtype=dtype,
                     dynamic=policy,
@@ -202,7 +188,7 @@ def _match_tables(
 
 
 def _dynamic_rows(source: Path, table: _Table) -> Optional[Tuple[int, int]]:
-    """Validate every native FP32 STEP shard and its optional admission counter."""
+    """Validate FP32 DynamicEmb shards and optional admission counters."""
     policy = table.dynamic
     assert policy is not None
     has_counter = policy.HasField("frequency_admission_strategy")

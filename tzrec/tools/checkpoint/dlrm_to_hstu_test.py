@@ -216,12 +216,27 @@ class DlrmToHstuTest(unittest.TestCase):
         self.assertEqual(set(blocked["new"]["ambiguous"]), set(src))
         rules = {"tables": {"new": "second"}}
         self.assertEqual(converter._match_tables(src, dst, rules)[0], rules["tables"])
-        dst["new"] = replace(dst["new"], codecs=frozenset([b"changed"]))
-        self.assertIn("new", converter._match_tables(src, dst, rules)[2])
+
+    def test_alias_preserves_id_encoding(self):
+        self.video.ClearField("num_buckets")
+        self.video.vocab_list.extend(["a", "b"])
+        self._save_configs()
+        src, _ = converter._inventory(self.base)
+        self.video.vocab_list.reverse()
+        self._save_configs()
+        dst, _ = converter._inventory(self.base)
+        name = "video_id_emb"
+        _, _, blocked = converter._match_tables(src, dst, {"tables": {name: name}})
+        self.assertIn("id_encodings", blocked[name]["incompatible"][name])
 
     @parameterized.expand(
         [
             ("complete",),
+            ("rocksdb", "LFU"),
+            ("rocksdb", "TIMESTAMP"),
+            ("memory", "CUSTOMIZED"),
+            ("memory", "NO_EVICTION"),
+            ("score_mismatch",),
             ("truncated",),
             ("missing",),
             ("capacity",),
@@ -231,19 +246,28 @@ class DlrmToHstuTest(unittest.TestCase):
         ],
         name_func=parameterized_name_func,
     )
-    def test_dynamic_split(self, case):
+    def test_dynamic_split(self, case, strategy="STEP"):
+        if case == "rocksdb":
+            self.cfg.train_config.rocksdb_config.root_dir = str(self.root / "db")
         for feature in self.cfg.feature_configs[:2]:
             video = feature.sequence_feature.features[0].id_feature
             video.ClearField("num_buckets")
             video.data_type = "FP32"
             video.dynamicemb.max_capacity = 32768
+            video.dynamicemb.score_strategy = strategy
             video.dynamicemb.frequency_admission_strategy.threshold = 4
             if case == "capacity":
                 video.dynamicemb.frequency_admission_strategy.counter_capacity = 1
         self._save_configs()
+        self.cfg.train_config.ClearField("rocksdb_config")
         for feature in self.cfg.feature_configs[:2]:
             seq = feature.sequence_feature
-            seq.features[0].id_feature.embedding_name = seq.sequence_name + "_video"
+            video = seq.features[0].id_feature
+            video.embedding_name = seq.sequence_name + "_video"
+            if case == "rocksdb":
+                video.dynamicemb.cache_load_factor = 0.5
+            if case == "score_mismatch":
+                video.dynamicemb.score_strategy = "LFU"
         config_util.save_message(self.cfg, str(self.target))
         dcp.save({}, checkpoint_id=self.source / "model", no_dist=True)
         folder = (
@@ -272,7 +296,10 @@ class DlrmToHstuTest(unittest.TestCase):
         for name, data in files.items():
             (folder / ("video_id_emb" + name)).write_bytes(data)
         (folder / ("video_id_emb_opt_values" + suffix)).write_bytes(b"unused")
-        if case in ("excluded", "absent"):
+        if case == "score_mismatch":
+            with self.assertRaisesRegex(ValueError, "Incompatible transfer"):
+                self._generate()
+        elif case in ("excluded", "absent"):
             if case == "excluded":
                 (self.source / checkpoint_util.CKPT_META_FILENAME).write_text(
                     json.dumps({"dynamicemb_load_table_names": {folder.name: []}})
