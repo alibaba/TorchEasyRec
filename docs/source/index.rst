@@ -38,6 +38,7 @@ Welcome to TorchEasyRec's documentation!
    :caption: USAGE
 
    usage/train
+   usage/checkpoint
    usage/eval
    usage/export
    usage/predict

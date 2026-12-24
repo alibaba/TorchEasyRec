@@ -1,0 +1,255 @@
+# Copyright (c) 2026, Alibaba Group;
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#    http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+import runpy
+import shutil
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+import torch
+from parameterized import parameterized
+from torch.distributed import checkpoint as dcp
+
+from tzrec.protos import model_pb2
+from tzrec.tools.checkpoint import dlrm_to_hstu as converter
+from tzrec.utils import checkpoint_util, config_util
+from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
+
+
+@mark_ci_scope("gpu")
+class DlrmToHstuTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(make_test_dir())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.source = self.root / "base"
+        self.output = self.root / "seed"
+        self.base = self.root / "base.config"
+        self.target = self.root / "target.config"
+        self.cfg = config_util.load_pipeline_config(
+            "tzrec/tests/configs/dlrm_hstu_kuairand_1k.config"
+        )
+        for feature in self.cfg.feature_configs:
+            if feature.HasField("sequence_feature"):
+                feature.sequence_feature.features[0].id_feature.num_buckets = 8
+            else:
+                feature.id_feature.num_buckets = 8
+        self.video = self.cfg.feature_configs[0].sequence_feature.features[0].id_feature
+        self.source_key = (
+            "model.embedding_group.emb_impls.__BASE__.ebc."
+            "embedding_bags.video_id_emb.weight"
+        )
+        self.target_key = (
+            "model.embedding_group.seq_emb_impls.__BASE__.ec_dict.32."
+            "embeddings.video_id_emb.weight"
+        )
+
+    def _save_configs(self):
+        base = type(self.cfg)()
+        base.CopyFrom(self.cfg)
+        del base.feature_configs[:]
+        base.feature_configs.add().id_feature.CopyFrom(self.video)
+        del base.data_config.label_fields[:]
+        base.data_config.label_fields.append("click")
+        base.ClearField("model_config")
+        model = base.model_config
+        model.feature_groups.add(
+            group_name="deep", group_type=model_pb2.DEEP, feature_names=["video_id"]
+        )
+        model.dlrm.final.hidden_units.append(16)
+        model.losses.add().binary_cross_entropy.SetInParent()
+        config_util.save_message(base, str(self.base))
+        config_util.save_message(self.cfg, str(self.target))
+
+    def _convert(self, **kwargs):
+        return converter.convert(
+            self.base, self.target, self.source, self.output, **kwargs
+        )
+
+    def test_static_round_trip(self):
+        self._save_configs()
+        weight = torch.arange(256, dtype=torch.float16).reshape(8, 32)
+        bias = "model.output_mlp.bias"
+        dcp.save(
+            {self.source_key: weight, bias: torch.ones(1)},
+            checkpoint_id=self.source / "model",
+            no_dist=True,
+        )
+        report = self._convert()
+        self.assertEqual((report["matched"], report["target_tables"]), (1, 7))
+        self.assertEqual(len(report["fresh"]), 6)
+        self.assertTrue((self.output / checkpoint_util.CKPT_SUCCESS_FILENAME).exists())
+        self.assertEqual(
+            checkpoint_util.latest_checkpoint(str(self.output))[0], str(self.output)
+        )
+        self.assertEqual(
+            checkpoint_util.list_distcp_param(str(self.output)), [self.target_key]
+        )
+        state = {self.target_key: torch.zeros_like(weight)}
+        dcp.load(state, checkpoint_id=self.output / "model", no_dist=True)
+        torch.testing.assert_close(state[self.target_key], weight, rtol=0, atol=0)
+        with self.assertRaisesRegex(ValueError, "new destination"):
+            self._convert()
+        with (
+            patch.object(sys, "argv", ["list", "--checkpoint_path", str(self.output)]),
+            self.assertLogs(checkpoint_util.logger) as logs,
+        ):
+            runpy.run_module(
+                "tzrec.tools.checkpoint.list_distcp_param", run_name="__main__"
+            )
+        self.assertIn(self.target_key, "\n".join(logs.output))
+
+    @parameterized.expand(
+        [("dtype", 8, torch.float32), ("rows", 7, torch.float16)],
+        name_func=parameterized_name_func,
+    )
+    def test_checkpoint_mismatch(self, _name, rows, dtype):
+        self._save_configs()
+        dcp.save(
+            {self.source_key: torch.zeros(rows, 32, dtype=dtype)},
+            checkpoint_id=self.source / "model",
+            no_dist=True,
+        )
+        with self.assertRaisesRegex(ValueError, "config and checkpoint disagree"):
+            self._convert()
+        self.assertFalse(self.output.exists())
+
+    def test_dense_is_opt_in(self):
+        self._save_configs()
+        bias = "model.output_mlp.bias"
+        dcp.save(
+            {bias: torch.ones(1)}, checkpoint_id=self.source / "model", no_dist=True
+        )
+        rules = {
+            "fresh": ["video_id_emb"],
+            "dense": {"model._multitask_module.linear.weight": bias},
+        }
+        with self.assertRaisesRegex(ValueError, "Dense mapping mismatch"):
+            self._convert(rules=rules)
+        rules["dense"] = {bias: bias}
+        converter.convert(self.base, self.base, self.source, self.output, rules)
+        self.assertEqual(checkpoint_util.list_distcp_param(str(self.output)), [bias])
+
+    def test_conflict_audit(self):
+        self._save_configs()
+        self.video.expression = "item:other"
+        self.cfg.feature_configs[1].sequence_feature.features[
+            0
+        ].id_feature.expression = "item:other"
+        config_util.save_message(self.cfg, str(self.target))
+        dcp.save(
+            {self.source_key: torch.ones(8, 32, dtype=torch.float16)},
+            checkpoint_id=self.source / "model",
+            no_dist=True,
+        )
+        with self.assertRaisesRegex(ValueError, "feature identity"):
+            self._convert()
+        self.assertFalse(self.output.exists())
+        report = self._convert(audit=True)
+        self.assertFalse(report["ready"])
+        self.assertIn("video_id_emb", report["blocked"])
+        self.assertEqual(list(self.output.iterdir()), [self.output / "coverage.json"])
+
+    def test_alias_and_ambiguity(self):
+        self._save_configs()
+        src, _ = converter._inventory(self.base)
+        table = src["video_id_emb"]
+        src["second"] = replace(table, name="second")
+        dst = {"new": replace(table, name="new")}
+        _, _, blocked = converter._match_tables(src, dst, {})
+        self.assertEqual(set(blocked["new"]["ambiguous"]), set(src))
+        rules = {"tables": {"new": "second"}}
+        self.assertEqual(converter._match_tables(src, dst, rules)[0], rules["tables"])
+        dst["new"] = replace(dst["new"], codecs=frozenset([b"changed"]))
+        self.assertIn("new", converter._match_tables(src, dst, rules)[2])
+
+    @parameterized.expand(
+        [("complete",), ("truncated",), ("missing",), ("capacity",)],
+        name_func=parameterized_name_func,
+    )
+    def test_dynamic_split(self, case):
+        for feature in self.cfg.feature_configs[:2]:
+            video = feature.sequence_feature.features[0].id_feature
+            video.ClearField("num_buckets")
+            video.data_type = "FP32"
+            video.dynamicemb.max_capacity = 32768
+            video.dynamicemb.frequency_admission_strategy.threshold = 4
+            if case == "capacity":
+                video.dynamicemb.frequency_admission_strategy.counter_capacity = 1
+        self._save_configs()
+        for feature in self.cfg.feature_configs[:2]:
+            seq = feature.sequence_feature
+            seq.features[0].id_feature.embedding_name = seq.sequence_name + "_video"
+        config_util.save_message(self.cfg, str(self.target))
+        dcp.save({}, checkpoint_id=self.source / "model", no_dist=True)
+        folder = (
+            self.source
+            / "dynamicemb"
+            / "model.model.embedding_group.emb_impls.__BASE__.ebc"
+        )
+        folder.mkdir(parents=True)
+        files = {
+            "_opt_args.json": json.dumps(
+                dict(num_shards=2, embedding_dim=32, embedding_dtype="float32")
+            ).encode()
+        }
+        for rank in range(2):
+            suffix = f".rank_{rank}.world_size_2"
+            for kind in (
+                "emb_keys",
+                "emb_scores",
+                "emb_values",
+                "counter_keys",
+                "counter_frequencies",
+            ):
+                files[f"_{kind}{suffix}"] = bytes([rank + 1]) * (
+                    128 if kind == "emb_values" else 8
+                )
+        for name, data in files.items():
+            (folder / ("video_id_emb" + name)).write_bytes(data)
+        (folder / ("video_id_emb_opt_values" + suffix)).write_bytes(b"unused")
+        if case == "capacity":
+            with self.assertRaisesRegex(ValueError, "Insufficient dynamic"):
+                self._convert()
+        elif case == "truncated":
+            (folder / ("video_id_emb_emb_values" + suffix)).write_bytes(b"x")
+            with self.assertRaisesRegex(ValueError, "Invalid dynamic embedding shard"):
+                self._convert()
+        elif case == "missing":
+            (folder / ("video_id_emb_counter_keys" + suffix)).unlink()
+            with self.assertRaises(FileNotFoundError):
+                self._convert()
+        else:
+            report = self._convert()
+            self.assertEqual(report["matched_dynamic"], 2)
+            self.assertEqual((report["dynamic_rows"], report["counter_rows"]), (4, 4))
+            meta = json.loads(
+                (self.output / checkpoint_util.CKPT_META_FILENAME).read_text()
+            )
+            self.assertFalse(meta["dynamicemb_load_optim"])
+            self.assertFalse(meta["load_model"])
+            module = "model.model.embedding_group.seq_emb_impls.__BASE__.ec_dict.32"
+            names = ["uih_seq_video", "cand_seq_video"]
+            self.assertCountEqual(meta["dynamicemb_load_table_names"][module], names)
+            copied = self.output / "dynamicemb" / module
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in copied.iterdir()},
+                {t + k: v for t in names for k, v in files.items()},
+            )
+            return
+        self.assertFalse(self.output.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

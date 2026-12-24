@@ -112,7 +112,7 @@ LR策略可以支持按epoch更新或者按step更新
     - 现在的模型和原有模型参数名不完全匹配，但想迁移，如embedding的名字不一样
       - 原有模型checkpoint的参数列表名可以通过如下命令获取
       ```bash
-      python -m tzrec.tools.list_distcp_param --checkpoint_path experiments/multi_tower_din_taobao_local/model.ckpt-0
+      python -m tzrec.tools.checkpoint.list_distcp_param --checkpoint_path experiments/multi_tower_din_taobao_local/model.ckpt-0
       ```
     - 现在的模型需要让模型加载一些预训练的Embedding参数
       - 预训练的参数可以通过如下方式转成tzrec的检查点
