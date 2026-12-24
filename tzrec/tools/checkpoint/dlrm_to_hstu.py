@@ -9,13 +9,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Convert TZRec ranker checkpoints to partial fine-tune seeds for DlrmHSTU."""
+"""Generate a parameter map and check DlrmHSTU warm-start coverage."""
 
 import argparse
-import filecmp
 import json
-import shutil
-import tempfile
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -208,7 +205,7 @@ def _match_tables(
     return matched, skipped, blocked
 
 
-def _dynamic_files(source: Path, table: _Table) -> Tuple[List[Path], int, int]:
+def _dynamic_rows(source: Path, table: _Table) -> Tuple[int, int]:
     """Validate every native FP32 STEP shard and its optional admission counter."""
     policy = table.dynamic
     assert policy is not None
@@ -223,7 +220,6 @@ def _dynamic_files(source: Path, table: _Table) -> Tuple[List[Path], int, int]:
         or meta["embedding_dtype"] != "float32"
     ):
         raise ValueError(f"Unexpected dynamic embedding layout: {table.key}")
-    files = [meta_path]
     rows = counters = 0
     for rank in range(count):
         suffix = f".rank_{rank}.world_size_{count}"
@@ -240,7 +236,6 @@ def _dynamic_files(source: Path, table: _Table) -> Tuple[List[Path], int, int]:
             for part, width in zip(parts, widths.values()):
                 if part.stat().st_size != n * width:
                     raise ValueError(f"Invalid dynamic embedding shard: {part}")
-            files.extend(parts)
             if kind == "emb":
                 rows += n
             else:
@@ -250,48 +245,10 @@ def _dynamic_files(source: Path, table: _Table) -> Tuple[List[Path], int, int]:
     )
     if rows > policy.max_capacity or counters > counter_capacity:
         raise ValueError(f"Insufficient dynamic embedding capacity: {table.key}")
-    return files, rows, counters
+    return rows, counters
 
 
-def _write_seed(
-    source: Path,
-    stage: Path,
-    transfers: Dict[str, str],
-    metadata: Dict[str, Any],
-    dynamic: Dict[str, List[str]],
-    copies: List[Tuple[Path, Path]],
-) -> None:
-    """Write DCP tensors and native table shards without optimizer state."""
-    inputs = {
-        k: torch.empty(metadata[k].size, dtype=metadata[k].properties.dtype)
-        for k in set(transfers.values())
-    }
-    if inputs:
-        dcp.load(inputs, checkpoint_id=source / "model", no_dist=True)
-    dcp.save(
-        {k: inputs[v] for k, v in transfers.items()},
-        checkpoint_id=stage / "model",
-        storage_writer=checkpoint_util._create_streaming_writer(str(stage / "model")),
-        planner=checkpoint_util._ChunkedSavePlanner(),
-        no_dist=True,
-    )
-    if copies:
-        for module in dynamic:
-            (stage / "dynamicemb" / module).mkdir(parents=True, exist_ok=True)
-        for src, dst in copies:
-            shutil.copyfile(src, dst)
-            if not filecmp.cmp(src, dst, shallow=False):
-                raise RuntimeError(f"Dynamic embedding copy mismatch: {src}")
-    meta = dict(
-        load_model=bool(inputs),
-        load_optim=False,
-        dynamicemb_load_optim=False,
-        dynamicemb_load_table_names=dynamic,
-    )
-    (stage / checkpoint_util.CKPT_META_FILENAME).write_text(json.dumps(meta, indent=2))
-
-
-def convert(
+def generate_mapping(
     base_config: Path,
     hstu_config: Path,
     source: Path,
@@ -299,7 +256,7 @@ def convert(
     rules: Optional[Dict[str, Any]] = None,
     audit: bool = False,
 ) -> Dict[str, Any]:
-    """Publish a partial warm start or a metadata-only coverage report.
+    """Inspect source metadata and generate a target-to-source parameter map.
 
     Args:
         base_config: Pipeline config used to produce the source checkpoint.
@@ -319,12 +276,15 @@ def convert(
     src, base_state = _inventory(base_config)
     dst, target_state = _inventory(hstu_config)
     matched, fresh, blocked = _match_tables(src, dst, rules)
+    meta_path = source / checkpoint_util.CKPT_META_FILENAME
+    meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+    allowed = meta.get("dynamicemb_load_table_names") or {}
     metadata = (
         dcp.FileSystemReader(source / "model").read_metadata().state_dict_metadata
+        if meta.get("load_model", True)
+        else {}
     )
-    dynamic = {t.module: [] for t in dst.values() if t.dynamic is not None}
     tables: Dict[str, Any] = {}
-    copies = []
     transfers = {}
     for name, old in matched.items():
         t, s = dst[name], src[old]
@@ -337,14 +297,12 @@ def convert(
             dynamic=t.dynamic is not None,
         )
         if t.dynamic is not None:
-            files, n, c = _dynamic_files(source, s)
+            if s.module in allowed and s.name not in allowed[s.module]:
+                raise ValueError(f"DynamicEmb source excluded by checkpoint: {s.key}")
+            n, c = _dynamic_rows(source, s)
             row.update(
                 source_module=s.module, target_module=t.module, rows=n, counters=c
             )
-            dynamic[t.module].append(t.name)
-            for file in files:
-                new_name = t.name + file.name[len(s.name) :]
-                copies.append((file, Path("dynamicemb") / t.module / new_name))
         else:
             info = metadata.get(s.key)
             if (
@@ -354,7 +312,7 @@ def convert(
             ):
                 raise ValueError(f"Base config and checkpoint disagree: {s.key}")
             row.update(rows=t.shape[0])
-            transfers[t.key] = s.key
+        transfers[t.key] = s.key
         tables[name] = row
     dense = rules.get("dense", {})
     for new, old in dense.items():
@@ -376,6 +334,12 @@ def convert(
         ):
             raise ValueError(f"Dense mapping mismatch: {old} -> {new}")
         transfers[new] = old
+    # Unlisted keys normally fall back to same-name checkpoint state.
+    for name in fresh:
+        transfers[dst[name].key] = checkpoint_util.SKIP_RESTORE
+    for key in target_state.keys() - dense.keys():
+        if key in metadata:
+            transfers[key] = checkpoint_util.SKIP_RESTORE
     dynamic_rows = [v for v in tables.values() if v["dynamic"]]
     ready = not blocked and bool(matched or dense)
     report = dict(
@@ -406,30 +370,21 @@ def convert(
         audit_only=audit,
         ready=ready,
     )
+    if any(any(c.isspace() for c in k) for k in (*transfers, *transfers.values())):
+        raise ValueError("Parameter names in the map cannot contain whitespace")
     if not audit and not ready:
         raise ValueError(f"Empty or incompatible transfer. Review --audit: {blocked}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
-        stage = Path(temp) / "seed"
-        stage.mkdir()
-        if not audit:
-            _write_seed(
-                source,
-                stage,
-                transfers,
-                metadata,
-                dynamic,
-                [(a, stage / b) for a, b in copies],
-            )
-        (stage / "coverage.json").write_text(json.dumps(report, indent=2))
-        if not audit:
-            (stage / checkpoint_util.CKPT_SUCCESS_FILENAME).touch()
-        stage.rename(output)
+    output.mkdir(parents=True)
+    (output / "coverage.json").write_text(json.dumps(report, indent=2))
+    if not audit:
+        (output / "param_map.txt").write_text(
+            "".join(f"{key} {transfers[key]}\n" for key in sorted(transfers))
+        )
     return report
 
 
 def main() -> None:
-    """Audit mappings or write a fine-tune checkpoint for a new model."""
+    """Audit coverage or write param_map.txt alongside coverage.json."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-config", type=Path, required=True)
     parser.add_argument("--hstu-config", type=Path, required=True)
@@ -445,7 +400,7 @@ def main() -> None:
     parser.add_argument("--audit", action="store_true", help="Only write coverage.json")
     args = parser.parse_args()
     rules = json.loads(args.mapping.read_text()) if args.mapping else {}
-    report = convert(
+    report = generate_mapping(
         args.base_config, args.hstu_config, args.source, args.output, rules, args.audit
     )
     logger.info(

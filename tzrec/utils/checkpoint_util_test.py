@@ -18,6 +18,7 @@ import shutil
 import tempfile
 import unittest
 import weakref
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -53,7 +54,7 @@ from tzrec.optim.lr_scheduler import (
 )
 from tzrec.protos.export_pb2 import ExportConfig
 from tzrec.utils import checkpoint_util, filesystem_util, misc_util
-from tzrec.utils.test_util import make_test_dir, mark_ci_scope
+from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
 
 
 def _create_test_model(large_table_cnt=2, small_table_cnt=2):
@@ -443,6 +444,156 @@ def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
         torch.testing.assert_close(restore_dt_sd["plain_rep"], full_plain)
     finally:
         dist.destroy_process_group()
+
+
+@mark_ci_scope("gpu")
+@unittest.skipUnless(checkpoint_util.has_dynamicemb, "requires dynamicemb")
+class DynamicEmbMappingTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(make_test_dir())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.source = self.root / "dynamicemb" / "model.model.ebc"
+        self.dest = "model.model.ec_dict.32"
+        self.source.mkdir(parents=True)
+        self.files = ["_opt_args.json"] + [
+            f"_{field}.rank_0.world_size_1"
+            for field in (
+                "emb_keys",
+                "emb_values",
+                "emb_scores",
+                "emb_opt_values",
+                "counter_keys",
+                "counter_frequencies",
+            )
+        ]
+        for name in ["old", "old_extra"]:
+            for suffix in self.files:
+                (self.source / (name + suffix)).write_bytes(b"data")
+        self.meta = self.root / checkpoint_util.CKPT_META_FILENAME
+        self.meta.write_text(json.dumps({"load_model": False}))
+        self.mapping = self.root / "param_map.txt"
+        self.src = "model.ebc.embedding_bags.old.weight"
+        self.dst = "model.ec_dict.32.embeddings.history.weight"
+        self.mapping.write_text(f"{self.dst} {self.src}\n")
+        self.targets = {self.dst: (self.dest, "history")}
+
+    def _restore(self, load_fn):
+        with (
+            mock.patch.object(
+                checkpoint_util, "_dynamicemb_targets", return_value=self.targets
+            ),
+            mock.patch(
+                "dynamicemb.dump_load.DynamicEmbLoad", side_effect=load_fn
+            ) as loader,
+        ):
+            checkpoint_util.restore_model(
+                str(self.root), nn.Module(), ckpt_param_map_path=str(self.mapping)
+            )
+        return loader
+
+    def test_split_and_filter(self):
+        self.targets.update(
+            {
+                "model.ec_dict.32.embeddings.candidate.weight": (
+                    self.dest,
+                    "candidate",
+                ),
+                "model.ec_dict.32.embeddings.fresh.weight": (self.dest, "fresh"),
+                self.src: ("model.model.ebc", "old"),
+                "model.ebc.embedding_bags.old_extra.weight": (
+                    "model.model.ebc",
+                    "old_extra",
+                ),
+            }
+        )
+        self.meta.write_text(
+            json.dumps(
+                {
+                    "load_model": False,
+                    "dynamicemb_load_table_names": {"model.model.ebc": ["old"]},
+                }
+            )
+        )
+        self.mapping.write_text(
+            f"{self.dst} {self.src}\n"
+            f"model.ec_dict.32.embeddings.candidate.weight {self.src}\n"
+            "model.ec_dict.32.embeddings.fresh.weight -\n"
+        )
+
+        def inspect(view, model, table_names, optim, counter):
+            self.assertEqual(
+                table_names,
+                {self.dest: ["history", "candidate"], "model.model.ebc": ["old"]},
+            )
+            self.assertFalse(optim)
+            self.assertTrue(counter)
+            for module, names in table_names.items():
+                folder = Path(view) / module
+                self.assertCountEqual(
+                    [f.name for f in folder.iterdir()],
+                    [name + suffix for name in names for suffix in self.files],
+                )
+                for name in names:
+                    for suffix in self.files:
+                        link = folder / (name + suffix)
+                        self.assertTrue(link.is_symlink())
+                        self.assertTrue(link.samefile(self.source / ("old" + suffix)))
+
+        loader = self._restore(inspect)
+        self.assertFalse(Path(loader.call_args.args[0]).exists())
+        self.assertEqual(len(list(self.source.iterdir())), 2 * len(self.files))
+
+    def test_skip_existing_table(self):
+        self.targets = {self.src: ("model.model.ebc", "old")}
+        self.mapping.write_text(f"{self.src} -\n")
+        self._restore(None).assert_not_called()
+
+    def test_incomplete_shard_set(self):
+        for path in self.source.glob("old_emb_keys.*"):
+            path.rename(
+                path.with_name(path.name.replace("world_size_1", "world_size_2"))
+            )
+        with self.assertRaises(RuntimeError):
+            self._restore(None)
+
+    def test_static_mapping_leaves_native_load_unchanged(self):
+        self.mapping.write_text("model.static.weight model.other.weight\n")
+        loader = self._restore(None)
+        self.assertEqual(loader.call_args.args[0], str(self.source.parent))
+        self.assertIsNone(loader.call_args.kwargs["table_names"])
+
+    def test_tile_twin_and_cleanup_on_failure(self):
+        twin = self.dest.replace("ec_dict", "ec_dict_user")
+        self.targets[self.dst.replace("ec_dict", "ec_dict_user")] = (twin, "history")
+        paths = []
+
+        def fail(view, model, **kwargs):
+            paths.append(Path(view))
+            self.assertTrue((paths[0] / twin / "history_opt_args.json").is_symlink())
+            raise RuntimeError("test loader failure")
+
+        with mock.patch.object(checkpoint_util, "is_input_tile_emb", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "test loader failure"):
+                self._restore(fail)
+        self.assertFalse(paths[0].exists())
+
+    @parameterized.expand(
+        [("missing", "absent"), ("invalid", "../old"), ("excluded", "old")],
+        name_func=parameterized_name_func,
+    )
+    def test_bad_source(self, case, name):
+        if case == "excluded":
+            self.meta.write_text(
+                json.dumps(
+                    {
+                        "load_model": False,
+                        "dynamicemb_load_table_names": {"model.model.ebc": []},
+                    }
+                )
+            )
+        self.mapping.write_text(f"{self.dst} model.ebc.embedding_bags.{name}.weight\n")
+        with self.assertRaisesRegex(ValueError, "DynamicEmb"):
+            self._restore(None)
 
 
 class CheckpointUtilTest(unittest.TestCase):

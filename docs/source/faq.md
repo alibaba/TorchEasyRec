@@ -691,98 +691,83 @@ OSError: [Errno 27] File too large
 
 ## Q27. 如何将排序模型的检查点迁移到 DlrmHSTU？
 
-新增历史序列和候选序列时，可以复用原排序模型学到的 ID 向量。工具根据两份训练配置构建模型，查找实际的 EmbeddingBagCollection 和 EmbeddingCollection，处理池化方式变化带来的参数改名。同一个源表可以初始化多个目标表。
+当历史序列、候选序列与原排序模型使用相同的 ID 编码和兼容的表结构时，可以直接读取原检查点。用 `dlrm_to_hstu` 生成映射文件和覆盖率报告，无需转换或复制模型权重。
 
-### 是否需要转换检查点？
+### 生成映射并检查覆盖率
 
-如果只是静态 Embedding 或稠密参数改名，且形状、类型、ID 编码和输入列顺序都兼容，可以直接加载原检查点。在目标配置已有的 `train_config` 中设置以下字段。
-
-```text
-fine_tune_checkpoint: "experiments/base/model.ckpt-1000"
-fine_tune_ckpt_param_map: "configs/param_map.txt"
-```
-
-`param_map.txt` 每行用空格分隔目标键和源键。例如，将池化表迁移到序列模块时可以使用下面的映射。多个目标键也可以引用同一个源键。
-
-```text
-model.embedding_group.seq_emb_impls.__BASE__.ec_dict.32.embeddings.video_id_emb.weight model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.video_id_emb.weight
-```
-
-未列出的键仍按原名加载。同名参数都可复用且没有改名时，可省略映射文件。只想复用权重时，使用新的模型目录并加上 `--ignore_restore_optimizer`。
-
-以下情况需要额外处理。
-
-- 动态表（DEMB）按模块目录和物理表名加载。两者不变且存储格式兼容时，可直接恢复。跨模块迁移、改表名或拆表时，参数映射不会重定向向量、分数和准入计数文件，可使用下方的转换工具。
-- 如需跳过同名参数并保留目标初始值，可用转换工具生成只含选定参数的检查点。若 PLE 输入顺序或宽度变化，复用首层权重还需要按特征重排或调整矩阵，通用工具不会自动执行这一步。
-
-### 使用转换工具检查映射
-
-准备生成源检查点时使用的配置、目标配置和已写完的检查点目录。以下命令在单进程中运行，路径应为本地目录或挂载目录。审计和正式转换各自使用一个新目录，均须位于源检查点之外。
+准备生成源检查点时使用的配置、目标配置和已写完的检查点目录。使用单进程运行，输出位置应是源检查点之外的新目录。
 
 ```bash
 python -m tzrec.tools.checkpoint.dlrm_to_hstu \
   --base-config configs/dlrm.config \
   --hstu-config configs/dlrm_hstu.config \
   --source experiments/base/model.ckpt-1000 \
-  --output experiments/hstu_audit --audit
+  --output experiments/hstu_mapping
 ```
 
-审计只写入 `coverage.json`。先检查 `ready`，再确认关键表是否出现在 `tables` 中。部分表可迁移时，`ready` 也可能为真。
+输出目录只包含 `param_map.txt` 和 `coverage.json`。若只想检查兼容性，可加 `--audit`，此时只生成报告。工具读取 DCP 元数据并检查动态表分片大小，不读取向量内容。
 
-| 字段                            | 含义                                                                             |
-| ------------------------------- | -------------------------------------------------------------------------------- |
-| `matched` / `target_tables`     | 已匹配的目标物理表数和目标物理表总数，含静态表和动态表                           |
-| `tables`                        | 各表的源参数名、目标参数名、行数和维度                                           |
-| `fresh` / `fresh_dense`         | 使用目标模型初始值的表和其他参数                                                 |
-| `blocked`                       | 存在多个可用来源，或特征标识、编码、形状、类型、动态表策略不兼容。正式转换会失败 |
-| `unused_source`                 | 未被使用的源表                                                                   |
-| `dynamic_rows` / `counter_rows` | 按目标表累计的向量行数和准入计数行数。一张源表拆到两张目标表时会计两次           |
+| 报告字段                                          | 如何检查                                                                              |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `ready`、`blocked`                                | 存在歧义、不兼容的映射或没有可迁移参数时，工具拒绝生成映射文件。用 `--audit` 查看冲突 |
+| `matched`、`target_tables`、`table_coverage`      | 匹配的目标物理表数、目标物理表总数及其比值。部分匹配时 `ready` 也可能为真             |
+| `tables`、`unused_source`                         | 检查关键 ID 表的源键、目标键、行数和维度，以及未使用的源表                            |
+| `fresh`、`fresh_dense`                            | 使用目标模型初始值的表和其他参数                                                      |
+| `matched_dynamic`、`dynamic_rows`、`counter_rows` | 按目标表累计的动态表数、向量行数和准入计数行数。一个源表初始化两个目标表时会计两次    |
 
-工具优先匹配物理表名，找不到同名表时再按特征名和表达式匹配。需自行确认上游 ID 含义、外部词表内容和哈希规则一致。审计检查元数据和动态表分片大小，不读取静态表的向量值。
+### 直接从原检查点启动训练
 
-### 指定转换规则
+将以下字段加入目标配置已有的 `train_config`。检查点路径与生成映射时的 `--source` 相同，所有训练进程均需能访问这两个路径。
 
-转换工具的 `--mapping` 接受 JSON 文件，与训练时的 `fine_tune_ckpt_param_map` 文本文件格式不同。使用转换结果训练时，请移除原来的参数映射，避免再次改名。
+```text
+fine_tune_checkpoint: "experiments/base/model.ckpt-1000"
+fine_tune_ckpt_param_map: "experiments/hstu_mapping/param_map.txt"
+```
 
-自动匹配满足要求时可以省略 `--mapping`。需要改名、指定来源或跳过表时，创建 JSON 文件，并在审计和转换时传入同一个 `--mapping mapping.json`。映射方向为**目标到源**。
+在新模型目录中启动训练。下面的命令只复用权重和动态表数据，重新初始化优化器。
+
+```bash
+torchrun --standalone --nproc_per_node=2 -m tzrec.train_eval \
+  --pipeline_config_path configs/dlrm_hstu.config \
+  --model_dir experiments/hstu_train \
+  --ignore_restore_optimizer
+```
+
+后续用 `--continue_train` 从目标模型自己的检查点续训时，移除上述两个配置和 `--ignore_restore_optimizer`，避免对新检查点重复应用源模型映射。
+
+### 映射规则
+
+静态表、动态表（DEMB）和稠密参数共用同一个文本文件。每行依次写目标键和源键，以空格或制表符分隔。例如，将原池化表同时用于历史和候选序列，并让目标输出层的偏置重新初始化。
+
+```text
+model.embedding_group.seq_emb_impls.__BASE__.ec_dict.32.embeddings.uih_seq_video.weight model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.old_video.weight
+model.embedding_group.seq_emb_impls.__BASE__.ec_dict.32.embeddings.cand_seq_video.weight model.embedding_group.emb_impls.__BASE__.ebc.embedding_bags.old_video.weight
+model.output_mlp.bias -
+```
+
+- 手写映射中未列出的键仍按原名查找。源键写为 `-` 表示保留目标初始值。所有参数都同名且兼容时可以省略映射文件。
+- DEMB 跨模块、改表名或一拆多时，恢复过程用每个进程的临时软链接访问原分片，加载 ID、向量、分数及准入计数，结束后清理链接。临时目录需支持软链接。两个目标表初始化后独立训练。
+- 工具先按物理表名匹配，再按特征名和表达式查找唯一来源。请确认上游 ID 语义、外部词表和哈希规则保持一致。动态表检查支持原生 FP32、STEP 格式。工具不支持 RocksDB、托管碰撞表（MCH）、静态表与动态表互转或改变向量维度。
+- 工具默认保留目标稠密参数的初始值。显式复用时请确认形状、类型、输入列顺序和业务含义一致。若 PLE 输入顺序或宽度改变，需要另外重排或调整权重矩阵。
+
+### 手动指定来源
+
+如需解决歧义或跳过部分表，生成映射时传入 `--mapping rules.json`。这个 JSON 只供生成工具读取，训练时仍使用生成的 `param_map.txt`。
 
 ```json
 {
   "tables": {
-    "uih_seq_video": "video_id_emb",
-    "cand_seq_video": "video_id_emb"
+    "uih_seq_video": "old_video",
+    "cand_seq_video": "old_video"
   },
   "fresh": ["new_context_emb"],
   "dense": {}
 }
 ```
 
-- `tables` 和 `fresh` 使用报告中的表标识。遇到重名时使用完整参数名。显式映射允许更换特征名和表达式，仍会检查编码、形状、类型和动态表策略。
-- `dense` 只迁移显式列出的完整参数名，要求形状和类型一致。请确认输入列顺序和业务含义一致。工具不会重排或扩展 PLE 的输入权重。
-- 使用以下命令查看源检查点的 DCP 参数名和形状。原来的 `tzrec.tools.list_distcp_param` 已移至 `tzrec.tools.checkpoint`。
+`tables` 和 `fresh` 使用报告中的表标识，重名时使用完整参数名。`tables` 指定目标表对应的源表，仍会检查编码、形状、类型和动态表策略。`dense` 按目标键到源键填写完整参数名。查看源检查点的 DCP 参数名和形状可运行以下命令。
 
 ```bash
 python -m tzrec.tools.checkpoint.list_distcp_param \
   --checkpoint_path experiments/base/model.ckpt-1000
 ```
-
-### 转换并启动训练
-
-```bash
-python -m tzrec.tools.checkpoint.dlrm_to_hstu \
-  --base-config configs/dlrm.config \
-  --hstu-config configs/dlrm_hstu.config \
-  --source experiments/base/model.ckpt-1000 \
-  --output experiments/hstu_seed
-
-torchrun --standalone --nproc_per_node=1 -m tzrec.train_eval \
-  --pipeline_config_path configs/dlrm_hstu.config \
-  --fine_tune_checkpoint experiments/hstu_seed \
-  --model_dir experiments/hstu_train
-```
-
-训练使用新的模型目录。转换结果仅用于初始化模型，优化器、训练步数和数据读取进度从头开始。日志中跳过未映射的 HSTU 层是预期行为。
-
-- 静态表和显式指定的稠密参数会载入主机内存。请按匹配的源参数总大小预留内存，并为读写缓冲区留出余量。
-- 动态表支持原生 FP32、STEP 格式，保留 ID、向量、分数和频次准入计数。缺失或截断的分片会导致转换失败。一拆多会为每张目标表写入独立副本，请预留磁盘空间。
-- 不支持 RocksDB、托管碰撞表（MCH）、静态表与动态表互转或改变向量维度。需要改变 ID 编码时，请将相应目标表加入 `fresh`。
