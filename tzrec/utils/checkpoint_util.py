@@ -436,7 +436,7 @@ class CheckpointManager:
         """Save a checkpoint at the given step, then request an async prune."""
         ckpt_dir = os.path.join(self._model_dir, f"model.ckpt-{step}")
         with (
-            self._rocksdb.checkpoint_save(ckpt_dir, optimizer is not None)
+            self._rocksdb.checkpoint_save_scope(ckpt_dir, optimizer is not None)
             if self._rocksdb is not None
             else nullcontext()
         ):
@@ -695,7 +695,7 @@ class CheckpointManager:
     ) -> None:
         """Restore model/optimizer state from a checkpoint dir."""
         with (
-            self._rocksdb.checkpoint_restore(optimizer is not None)
+            self._rocksdb.checkpoint_restore_scope(optimizer is not None)
             if self._rocksdb is not None
             else nullcontext()
         ):

@@ -247,7 +247,7 @@ class RocksDBRuntimeTest(unittest.TestCase):
             managed.flush()
             self.assertEqual(managed.flush.call_count, 5)
 
-    def test_checkpoint_save_uses_the_bound_background_io_rate(self):
+    def test_checkpoint_save_scope_uses_the_bound_background_io_rate(self):
         from tzrec_ext.rocksdb import RocksDBSession
 
         rt = rocksdb_util.RocksDBRuntime(
@@ -286,7 +286,7 @@ class RocksDBRuntimeTest(unittest.TestCase):
 
     @mark_ci_scope("gpu")
     @unittest.skipUnless(checkpoint_util.has_dynamicemb, "DynamicEmb is required.")
-    def test_checkpoint_restore_replaces_the_db_only_for_dynamicemb(self):
+    def test_checkpoint_restore_scope_replaces_the_db_only_for_dynamicemb(self):
         from tzrec_ext.rocksdb import RocksDBSession
 
         rt = rocksdb_util.RocksDBRuntime(

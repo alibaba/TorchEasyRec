@@ -502,7 +502,7 @@ class RocksDBRuntime:
         )
 
     @contextmanager
-    def checkpoint_save(
+    def checkpoint_save_scope(
         self, checkpoint_dir: str, with_optimizer: bool
     ) -> Iterator[None]:
         """Keep the snapshot and flush policy active throughout model serialization.
@@ -529,8 +529,10 @@ class RocksDBRuntime:
                 shutil.rmtree(checkpoint_dir, ignore_errors=True)
                 raise
 
-    def checkpoint_restore(self, with_optimizer: bool) -> AbstractContextManager:
-        """Finish deferred table imports before returning to training."""
+    def checkpoint_restore_scope(
+        self, with_optimizer: bool
+    ) -> AbstractContextManager[None]:
+        """Return a scope that finishes deferred imports before training resumes."""
         if self.use_parallel_checkpoint(with_optimizer):
             return self.session.parallel_checkpoint_load()
         return nullcontext()
