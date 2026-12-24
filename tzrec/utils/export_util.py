@@ -104,6 +104,8 @@ from tzrec.utils.runtime import ShardedModelRuntime
 from tzrec.utils.state_dict_util import fix_mch_state, init_parameters
 from tzrec.utils.zch_util import iter_zch_tables
 
+_DLRM_HSTU_MODELS = ("dlrm_hstu", "ultra_hstu", "dlrm_hstu_onerank")
+
 
 def _has_dynamicemb_in_pipeline_config(
     pipeline_config: Optional[EasyRecConfig],
@@ -293,8 +295,7 @@ def ensure_input_tile_for_distributed_embedding(
 
     if cand_seq_pk or (
         pipeline_config is not None
-        and pipeline_config.model_config.WhichOneof("model")
-        in ("dlrm_hstu", "ultra_hstu", "dlrm_hstu_onerank")
+        and pipeline_config.model_config.WhichOneof("model") in _DLRM_HSTU_MODELS
     ):
         return resolved_dist_emb, "0"
     if features is None and model is not None:
@@ -379,13 +380,13 @@ def export_model(
         input_tile: Optional explicit ``INPUT_TILE`` override.
 
     Raises:
-        ValueError: If ``dlrm_hstu``/``ultra_hstu`` is missing ``cand_seq_pk``,
+        ValueError: If a DLRM-HSTU model is missing ``cand_seq_pk``,
             if ``export_config.dynamic_embedding`` is configured with RTP export
             or without distributed embedding, or if GenRec receives
             ``INPUT_TILE=2/3``.
     """
     model_type = pipeline_config.model_config.WhichOneof("model")
-    if model_type in ("dlrm_hstu", "ultra_hstu") and not _resolve_cand_seq_pk(
+    if model_type in _DLRM_HSTU_MODELS and not _resolve_cand_seq_pk(
         pipeline_config, additional_export_config
     ):
         raise ValueError(

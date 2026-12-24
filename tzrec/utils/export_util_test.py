@@ -4342,21 +4342,16 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
                 export_util.ensure_input_tile_for_distributed_embedding(config),
                 (True, "0"),
             )
-            with mock.patch.object(export_util, "export_distributed_embedding") as impl:
-                if model_type == "dlrm_hstu_onerank":
-                    export_util.export_model(
-                        config, mock.Mock(), self.checkpoint_dir, self.export_dir
-                    )
-                    impl.assert_called_once()
-                else:
-                    with self.assertRaisesRegex(ValueError, "cand_seq_pk"):
-                        export_util.export_model(
-                            config, mock.Mock(), self.checkpoint_dir, self.export_dir
-                        )
+            with self.assertRaisesRegex(ValueError, "cand_seq_pk"):
+                export_util.export_model(
+                    config, mock.Mock(), self.checkpoint_dir, self.export_dir
+                )
 
     @parameterized.expand(
         [
             ("configured", "dlrm_hstu", True, False),
+            ("onerank_configured", "dlrm_hstu_onerank", True, False),
+            ("onerank_legacy", "dlrm_hstu_onerank", False, True),
             ("legacy", "custom_model", False, True),
             ("both", "custom_model", True, True),
         ],

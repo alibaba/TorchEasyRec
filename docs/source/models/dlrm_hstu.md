@@ -14,7 +14,7 @@ HSTU (Hierarchical Sequential Trans-duction Units) 是Meta提出的一种生成�
 
 历史行为时间 `action_timestamp` 和候选请求时间 `query_time` 均使用 `id_feature`，省略 `embedding_dim`，以 int64 计算时间差。每个时间戳应与对应的行为或候选按位置对齐。请用整数或整数字符串传入非负 Unix 秒数，避免先转为 float32 而丢失秒级精度。
 
-完整导出 `dlrm_hstu` 和 `ultra_hstu` 时，需要指定候选序列名。示例中的 `export_config.cand_seq_pk` 与候选序列的 `sequence_name` 一致，均为 `cand_seq`。
+完整导出 `dlrm_hstu`、`ultra_hstu` 和 `dlrm_hstu_onerank` 时，需要指定候选序列名。示例中的 `export_config.cand_seq_pk` 与候选序列的 `sequence_name` 一致，均为 `cand_seq`。
 
 ### MetaGR Style 配置方式
 
@@ -627,7 +627,7 @@ model_config {
 
 在线推理时，在 `context_features["query_time"]` 中按候选顺序为每个候选传入一个整数。使用分布式 embedding 时，请部署支持 ID 透传的 Processor 并重新导出模型。
 
-完整导出会将 `cand_seq_pk` 写入 `model_acc.json` 供 Processor 使用。也可以继续使用原有命令行参数 `--additional_export_config '{"cand_seq_pk": "cand_seq"}'`。两处同时配置时，名称必须一致。
+完整导出也可以继续使用原有命令行参数 `--additional_export_config '{"cand_seq_pk": "cand_seq"}'`。两处同时配置时，名称必须一致。
 
 DLRM-HSTU 系列和显式配置了 `cand_seq_pk` 的自定义模型均按请求组织输入，分布式导出时使用 `INPUT_TILE=0`。
 

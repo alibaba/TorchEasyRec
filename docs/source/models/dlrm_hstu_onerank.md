@@ -22,7 +22,7 @@
 
 `dlrm_hstu_onerank` 的字段 1-7 与 `dlrm_hstu` 完全一致，现有 `dlrm_hstu` 配置块可直接复用；OneRank 会自动把 `stu.contextual_seq_len` 的 `-1` 哨兵值解析为 0。`fusion_mtl_tower.mlp` 与 `item_embedding_hidden_dim` 被本模型忽略（打分头替换了融合塔，`mlp` 为 optional 字段，可不配置）。
 
-`task_configs` 的字段与 DlrmHSTU 完全一致：标签须为 jagged 候选序列标签（如 `cand_seq___action_weight`，配合 `task_bitmask` 解码），损失和指标分别用 `losses` / `metrics` 重复字段表达，GAUC 为 `metrics { grouped_auc { grouping_key: "user_id" } }`。
+`task_configs` 的字段与 DlrmHSTU 完全一致：标签须为 jagged 候选序列标签（如 `cand_seq__action_weight`，配合 `task_bitmask` 解码），损失和指标分别用 `losses` / `metrics` 重复字段表达，GAUC 为 `metrics { grouped_auc { grouping_key: "user_id" } }`。
 
 ```
 model_config {
@@ -39,7 +39,7 @@ model_config {
     }
     feature_groups {
         group_name: "candidate"
-        feature_names: "cand_seq___video_id"
+        feature_names: "cand_seq__video_id"
         group_type: JAGGED_SEQUENCE
     }
     feature_groups {
@@ -54,7 +54,7 @@ model_config {
     }
     feature_groups {
         group_name: "candidate_timestamp"
-        feature_names: "cand_seq___query_time"
+        feature_names: "cand_seq__query_time"
         group_type: JAGGED_SEQUENCE
     }
     dlrm_hstu_onerank {
@@ -106,7 +106,7 @@ model_config {
             }
             task_configs {
                 task_name: "is_click"
-                label_name: "cand_seq___action_weight"
+                label_name: "cand_seq__action_weight"
                 task_bitmask: 1
                 losses {
                     binary_cross_entropy {}
@@ -165,6 +165,9 @@ train_config {
     # CUTLASS 注意力内核要求 fp16/bf16 混合精度
     mixed_precision: "BF16"
 }
+export_config {
+    cand_seq_pk: "cand_seq"
+}
 ```
 
 ### 不支持的配置
@@ -182,7 +185,7 @@ train_config {
 | `num_class > 1`                                                     | 任务 token 通道只支持二分类任务                                                  |
 | KV-cache 增量推理（`OneRankSTULayer.cached_forward`）               | 增量推理未实现，serving 侧调用时才抛 `NotImplementedError`；导出不受影响，见下文 |
 
-模型导出不受上表影响：`tzrec.export` 不会拒绝 `dlrm_hstu_onerank`，导出使用 `INPUT_TILE=0`。OneRank 不使用 KV-cache 增量 serving，因此无需配置 `cand_seq_pk`。导出产物按全量 forward 加载推理即可；上表的 `NotImplementedError` 只会在 serving 栈调用 `OneRankSTULayer.cached_forward` 时抛出，而非在导出时。
+完整导出 OneRank 时，需要指定候选序列名 `cand_seq_pk`，导出使用 `INPUT_TILE=0`。配置方式见 [DLRM-HSTU 模型导出](./dlrm_hstu.md#%E6%A8%A1%E5%9E%8B%E5%AF%BC%E5%87%BA)。OneRank 支持全量 forward 推理，调用 `OneRankSTULayer.cached_forward` 时会抛出 `NotImplementedError`。
 
 ### 关键参数
 
