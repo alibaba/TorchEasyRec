@@ -38,7 +38,7 @@ import hashlib
 import os
 import shutil
 import time
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -52,7 +52,9 @@ from typing import (
     cast,
 )
 
+from torch import distributed as dist
 from torch import nn
+from torch.distributed.collective_utils import broadcast
 
 from tzrec.protos import train_pb2
 from tzrec.utils.logging_util import logger
@@ -289,16 +291,6 @@ class _PrefetchTarget(NamedTuple):
     group: Any
 
 
-def rocksdb_modules(model: nn.Module) -> List[Any]:
-    """Return the fused DynamicEmb modules of ``model`` stored in RocksDB."""
-    from dynamicemb.dump_load import get_dynamic_emb_module
-    from tzrec_ext.rocksdb.storage import RocksDBStorage
-
-    return [
-        m for m in get_dynamic_emb_module(model) if isinstance(m.tables, RocksDBStorage)
-    ]
-
-
 class RocksDBRuntime:
     """RocksDB state for train, eval, export or predict_checkpoint on this rank.
 
@@ -499,19 +491,60 @@ class RocksDBRuntime:
         if self.session is not None:
             self.session.refresh_background_io_rate()
 
-    def reset_for_import(self, model: nn.Module) -> None:
+    def use_parallel_checkpoint(self) -> bool:
+        """Whether this rank has RocksDB groups to save or restore in parallel."""
+        return self.config.enable_parallel_checkpoint and bool(self.groups)
+
+    @contextmanager
+    def checkpoint_save_scope(self, checkpoint_dir: str) -> Iterator[None]:
+        """Drain this rank's writers before the shared success marker is published.
+
+        Args:
+            checkpoint_dir: Fresh target shared by all ranks. Only a single-rank
+                save can safely remove its directory on failure.
+        """
+        from tzrec.utils.dynamicemb_util import skip_dynamicemb_flush
+
+        with self.io_phase("checkpoint_save"):
+            shared = dist.is_initialized() and dist.get_world_size() > 1
+            if shared and self.config.enable_parallel_checkpoint:
+                # Ranks without local RocksDB tables must join directory creation too.
+                broadcast(lambda: os.makedirs(checkpoint_dir), pg=dist.group.WORLD)
+            if not self.use_parallel_checkpoint():
+                yield
+                return
+            logger.info("Saving parallel RocksDB checkpoint to %s", checkpoint_dir)
+            if not shared:
+                os.makedirs(checkpoint_dir)
+            try:
+                with (
+                    self.session.parallel_checkpoint_export(),
+                    skip_dynamicemb_flush(self.groups),
+                ):
+                    yield
+            except BaseException:
+                if not shared:
+                    shutil.rmtree(checkpoint_dir, ignore_errors=True)
+                raise
+
+    def checkpoint_restore_scope(self) -> AbstractContextManager[None]:
+        """Drain local imports for either writer's standard DynamicEmb files."""
+        if self.use_parallel_checkpoint():
+            return self.session.parallel_checkpoint_load()
+        return nullcontext()
+
+    def reset_for_import(self, _model: nn.Module) -> None:
         """Start RocksDB tables from a fresh empty DB before ``DynamicEmbLoad``.
 
         Empties the GPU caches first: rows touched before the restore (the
         optimizer warm-up step) must not be written back into the new DB.
         """
-        groups = rocksdb_modules(model)
-        if not groups:
+        if not self.groups:
             return
-        for m in groups:
+        for m in self.groups:
             m.reset_cache_states()
         self.session.swap_working_db(self._new_work_dir())
-        for m in groups:
+        for m in self.groups:
             m.tables.reset_for_new_working_db()
 
     def close(self) -> None:

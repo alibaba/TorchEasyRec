@@ -436,7 +436,7 @@ class CheckpointManager:
         """Save a checkpoint at the given step, then request an async prune."""
         ckpt_dir = os.path.join(self._model_dir, f"model.ckpt-{step}")
         with (
-            self._rocksdb.io_phase("checkpoint_save")
+            self._rocksdb.checkpoint_save_scope(ckpt_dir)
             if self._rocksdb is not None
             else nullcontext()
         ):
@@ -694,17 +694,24 @@ class CheckpointManager:
         lr_schedulers: Optional[List[BaseLR]] = None,
     ) -> None:
         """Restore model/optimizer state from a checkpoint dir."""
-        restore_model(
-            ckpt_path,
-            model,
-            optimizer,
-            ckpt_param_map_path,
-            dense_ema=dense_ema,
-            use_dense_ema=use_dense_ema,
-            before_dynamicemb_load=(
-                self._rocksdb.reset_for_import if self._rocksdb is not None else None
-            ),
-        )
+        with (
+            self._rocksdb.checkpoint_restore_scope()
+            if self._rocksdb is not None
+            else nullcontext()
+        ):
+            restore_model(
+                ckpt_path,
+                model,
+                optimizer,
+                ckpt_param_map_path,
+                dense_ema=dense_ema,
+                use_dense_ema=use_dense_ema,
+                before_dynamicemb_load=(
+                    self._rocksdb.reset_for_import
+                    if self._rocksdb is not None
+                    else None
+                ),
+            )
         if lr_schedulers is not None:
             restore_lr_schedulers(ckpt_path, lr_schedulers)
 
