@@ -487,7 +487,11 @@ class DynamicEmbMappingTest(unittest.TestCase):
             ) as loader,
         ):
             checkpoint_util.restore_model(
-                str(self.root), nn.Module(), ckpt_param_map_path=str(self.mapping)
+                str(self.root),
+                nn.Module(),
+                ckpt_param_map_path=str(self.mapping)
+                if self.mapping.exists()
+                else None,
             )
         return loader
 
@@ -561,6 +565,59 @@ class DynamicEmbMappingTest(unittest.TestCase):
         loader = self._restore(None)
         self.assertEqual(loader.call_args.args[0], str(self.source.parent))
         self.assertIsNone(loader.call_args.kwargs["table_names"])
+
+    @parameterized.expand(
+        [
+            ("implicit", False, None, None, "old"),
+            ("inherited", False, "old_extra", None, "old_extra"),
+            ("existing", True, "old_extra", None, "user"),
+            ("explicit", True, "old_extra", "old", "old"),
+            ("skip", False, "-", None, None),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_user_table_resolution(self, _case, existing, base, override, expected):
+        user_key = self.src.replace(".ebc.", ".ebc_user.")
+        user = self.source.with_name("model.model.ebc_user")
+        self.targets = {user_key: (user.name, "old")}
+        if existing:
+            shutil.copytree(self.source, user)
+        elif base:
+            user.mkdir()
+            for suffix in self.files:
+                (user / ("other" + suffix)).write_bytes(b"other")
+        lines = []
+        for key, alias in [(self.src, base), (user_key, override)]:
+            if alias:
+                source = (
+                    "-" if alias == "-" else self.src.replace(".old.", f".{alias}.")
+                )
+                lines.append(f"{key} {source}\n")
+        if lines:
+            self.mapping.write_text("".join(lines))
+        else:
+            self.mapping.unlink()
+
+        def inspect(view, model, **kwargs):
+            source = user / "old" if expected == "user" else self.source / expected
+            for suffix in self.files:
+                alias = Path(view) / user.name / ("old" + suffix)
+                self.assertTrue(alias.samefile(str(source) + suffix))
+
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            loader = self._restore(inspect)
+        if expected is None:
+            loader.assert_not_called()
+        else:
+            loader.assert_called_once()
+
+    def test_missing_inherited_source(self):
+        user_key = self.src.replace(".ebc.", ".ebc_user.")
+        self.targets = {user_key: ("model.model.ebc_user", "old")}
+        self.mapping.write_text(f"{self.src} {self.dst}\n")
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            with self.assertRaisesRegex(ValueError, "Missing DynamicEmb source"):
+                self._restore(None)
 
     def test_tile_twin_and_cleanup_on_failure(self):
         twin = self.dest.replace("ec_dict", "ec_dict_user")
@@ -968,6 +1025,36 @@ class CheckpointUtilTest(unittest.TestCase):
                     target.state_dict()[".".join(target_path) + ".weight"],
                     source.state_dict()[".".join(source_path) + ".weight"],
                 )
+
+    @parameterized.expand(
+        [
+            ("inherited", False, None, 1.0),
+            ("existing", True, None, 2.0),
+            ("override", True, "explicit", 3.0),
+            ("skip", True, "-", 0.0),
+        ],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_input_tile_mapping_priority(self, _case, existing, override, value):
+        path = ("group", "ec_dict_user", "4", "embeddings", "video")
+        key = ".".join(path) + ".weight"
+        twin = key.replace("ec_dict_user", "ec_dict")
+        state = {"original": torch.ones(2, 4), "explicit": torch.full((2, 4), 3.0)}
+        if existing:
+            state[key] = torch.full((2, 4), 2.0)
+        save(state, checkpoint_id=os.path.join(self.test_dir, "model"), no_dist=True)
+        mapping = Path(self.test_dir) / "param_map.txt"
+        lines = [f"{twin} original\n", "original explicit\n"]
+        if override:
+            lines.append(f"{key} {override}\n")
+        mapping.write_text("".join(lines))
+        target = _create_nested_embedding_model(path, 0.0)
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            checkpoint_util.restore_model(
+                self.test_dir, target, ckpt_param_map_path=str(mapping)
+            )
+        torch.testing.assert_close(target.state_dict()[key], torch.full((2, 4), value))
 
     def test_restore_model_error_on_missing_keys(self):
         class SmallModel(nn.Module):

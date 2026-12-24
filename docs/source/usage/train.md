@@ -100,6 +100,7 @@ LR策略可以支持按epoch更新或者按step更新
 - keep_checkpoint_max: 最多保留的最近checkpoint数量，超出后会异步删除最旧的checkpoint，默认0表示全部保留；当exporter_type为best时，会额外保留指标最优的checkpoint
 - fine_tune_checkpoint: 增量训练的checkpoint路径，也可以设置checkpoint目录，将会使用目录下最新的checkpoint。迁移到 DlrmHSTU 时，请参见 {ref}`FAQ 中的参数映射步骤 <q27>`。
 - fine_tune_ckpt_param_map: 参数映射文件路径。每行依次填写当前模型和 checkpoint 中的完整键名，用空格或制表符分隔。映射按完整键名精确匹配，其余键按原名查找。动态表也使用权重的完整键名，支持跨模块改名或一个源表初始化多个目标表。源键写为 `-` 表示跳过该键。
+  - 在 `INPUT_TILE=3` 下，用户侧参数优先使用自己的显式映射。未指定时先查找用户侧同名参数，找不到时才回退到对应的训练侧参数，并应用该参数的映射或跳过规则。静态表和动态表遵循相同的顺序。
   - 例如，将 `old.weight` 改名为 `new.weight`，并恢复 Adam 状态和累积窗口内的梯度时，分别列出各个键。
     ```text
     new.weight old.weight
