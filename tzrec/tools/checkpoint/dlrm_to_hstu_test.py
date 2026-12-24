@@ -25,6 +25,7 @@ from torch.distributed import checkpoint as dcp
 from tzrec.protos import model_pb2
 from tzrec.tools.checkpoint import dlrm_to_hstu as converter
 from tzrec.utils import checkpoint_util, config_util
+from tzrec.utils.dynamicemb_util import has_dynamicemb
 from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
 
 
@@ -298,6 +299,7 @@ class DlrmToHstuTest(unittest.TestCase):
         ],
         name_func=parameterized_name_func,
     )
+    @unittest.skipUnless(has_dynamicemb, "dynamicemb is not installed; skipping.")
     def test_dynamic_transfer(self, case, dtype, target_dtype, counters):
         self._dynamic_split(case, dtype=dtype, target_dtype=target_dtype)
         with self.assertLogs(converter.logger, level="WARNING") as logs:
@@ -328,6 +330,7 @@ class DlrmToHstuTest(unittest.TestCase):
         ],
         name_func=parameterized_name_func,
     )
+    @unittest.skipUnless(has_dynamicemb, "dynamicemb is not installed; skipping.")
     def test_dynamic_split(self, case, strategy="STEP"):
         folder, suffix = self._dynamic_split(case, strategy)
         if case == "score_mismatch":
