@@ -222,6 +222,19 @@ def _find_shards(
     return dict(shards_by_table)
 
 
+def sparse_export_chunk_rows(
+    read_chunk_bytes: int, embedding_dim: int, embedding_name: str
+) -> int:
+    """Compute bounded row count per key/value chunk for sparse export."""
+    chunk_rows = read_chunk_bytes // (8 + embedding_dim * 4)
+    if chunk_rows == 0:
+        raise ValueError(
+            f"read_chunk_bytes={read_chunk_bytes} cannot fit one key/value "
+            f"row of {embedding_name} (requires {8 + embedding_dim * 4} bytes)"
+        )
+    return chunk_rows
+
+
 def _build_streaming_arrays(
     shards_by_table: Mapping[str, List[_CheckpointShard]],
     embedding_dimensions: Mapping[str, int],
@@ -241,12 +254,7 @@ def _build_streaming_arrays(
     metadata: Dict[str, Dict[str, Any]] = {}
     for name, all_shards in shards_by_table.items():
         dimension = embedding_dimensions[name]
-        chunk_rows = read_chunk_bytes // (8 + dimension * 4)
-        if chunk_rows == 0:
-            raise ValueError(
-                f"read_chunk_bytes={read_chunk_bytes} cannot fit one key/value "
-                f"row of {name} (requires {8 + dimension * 4} bytes)"
-            )
+        chunk_rows = sparse_export_chunk_rows(read_chunk_bytes, dimension, name)
         shards = (
             [s for s in all_shards if shard_filter(s)]
             if shard_filter is not None
@@ -351,6 +359,64 @@ def get_dynamic_embedding_export(
         quant_format,
         on_values,
     )
+
+
+def prepare_dynamic_embedding_upload(
+    checkpoint_path: str,
+    embedding_dimensions: Mapping[str, int],
+    read_chunk_bytes: int,
+    quant_format: str,
+    on_values: Callable[[str, np.ndarray, np.ndarray], None],
+) -> Tuple[Dict[str, int], Callable[[], None]]:
+    """Validate dynamic checkpoint shards and build a single-pass upload streamer.
+
+    Args:
+        checkpoint_path: Training checkpoint directory.
+        embedding_dimensions: Normalized export table FQN to logical dimension.
+        read_chunk_bytes: Maximum combined raw key/value bytes per block.
+        quant_format: Distributed quantization format, or empty for FP32.
+        on_values: Synchronous callback receiving each exported key/value block.
+
+    Returns:
+        Tuple of per-table total row counts and a single-use streaming function
+        that reads aligned keys and values once without writing NPZ files.
+
+    Raises:
+        FileNotFoundError: A checkpoint shard file is missing.
+        ValueError: The read budget, dimensions, quantization, or shards are invalid.
+    """
+    if read_chunk_bytes <= 0:
+        raise ValueError("read_chunk_bytes must be positive")
+    shards_by_table = _find_shards(checkpoint_path, embedding_dimensions)
+    row_counts: Dict[str, int] = {}
+    chunk_rows_by_table: Dict[str, int] = {}
+    for name, shards in shards_by_table.items():
+        dimension = embedding_dimensions[name]
+        chunk_rows = sparse_export_chunk_rows(read_chunk_bytes, dimension, name)
+        if quant_format:
+            # NOTE: Dry-run on 0 rows validates even embedding_dim before dense export.
+            quant_util.distributed_quantize_embeddings(
+                np.empty((0, dimension), dtype=np.float32),
+                dimension,
+                name,
+                quant_format,
+            )
+        row_counts[name] = sum(shard.rows for shard in shards)
+        chunk_rows_by_table[name] = chunk_rows
+
+    def _stream() -> None:
+        for name, shards in shards_by_table.items():
+            for _ in _iter_values(
+                shards,
+                name,
+                embedding_dimensions[name],
+                chunk_rows_by_table[name],
+                quant_format,
+                on_values,
+            ):
+                pass
+
+    return row_counts, _stream
 
 
 def get_sharded_dynamic_embedding_export(
