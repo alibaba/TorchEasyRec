@@ -60,9 +60,6 @@ from tzrec.utils import config_util
 from tzrec.utils.load_class import get_register_class_meta
 from tzrec.utils.logging_util import logger
 
-# Cleared with the rest of the dataloader state at each completed epoch.
-_PREPROCESSOR_IN_PROGRESS = "__preprocessor_in_progress__"
-
 _DATASET_CLASS_MAP = {}
 _READER_CLASS_MAP = {}
 _WRITER_CLASS_MAP = {}
@@ -396,11 +393,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             state: dict mapping source_key to max consumed row index.
         """
         assert self._reader is not None
-        if state and state.get(_PREPROCESSOR_IN_PROGRESS):
-            raise ValueError(
-                "Cannot resume a partially consumed preprocessed epoch. "
-                "Use an epoch-end checkpoint."
-            )
         self._reader.load_state_dict(state)
 
     def __iter__(self) -> Iterator[Batch]:
@@ -472,16 +464,16 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             if max_ts is not None:
                 data_timestamp = max_ts
 
-        if self._reader._preprocessor is not None:
-            if self._mode == Mode.TRAIN and checkpoint_info is None:
-                # Raw offsets can advance beyond buffered, unconsumed rows.
-                checkpoint_info = {_PREPROCESSOR_IN_PROGRESS: 1}
-            if self._sampler is not None and not self._sampler_types_bound:
-                self._sampler.bind_attr_types(
-                    {name: col.type for name, col in input_data.items()},
-                    bool(self._sampler_seq_delim),
-                )
-                self._sampler_types_bound = True
+        if (
+            self._reader._preprocessor is not None
+            and self._sampler is not None
+            and not self._sampler_types_bound
+        ):
+            self._sampler.bind_attr_types(
+                {name: col.type for name, col in input_data.items()},
+                bool(self._sampler_seq_delim),
+            )
+            self._sampler_types_bound = True
 
         use_sample_mask = self._mode == Mode.TRAIN and (
             self._data_config.negative_sample_mask_prob > 0
