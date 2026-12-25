@@ -1295,8 +1295,8 @@ def export(
         checkpoint_path (str, optional): if specified, will use this model instead of
             model specified by model_dir in pipeline_config_path.
         asset_files (str, optional): more files will be copied to export_dir.
-        additional_export_config (dict, optional): extra key/value pairs merged
-            into model_acc.json (e.g. ``{"cand_seq_pk": "cand_seq"}`` for DlrmHSTU).
+        additional_export_config (dict, optional): extra metadata for this full
+            export only. Set ``export_config.cand_seq_pk`` for online dense exports.
         item_input_path (str, optional): override for the item tower's
             predict-mode dataloader input path. When set, the item tower
             reads from this path instead of ``train_input_path``.
@@ -1310,7 +1310,7 @@ def export(
     ori_pipeline_config = copy.copy(pipeline_config)
 
     use_dist_emb, base_input_tile = ensure_input_tile_for_distributed_embedding(
-        pipeline_config
+        pipeline_config, additional_export_config=additional_export_config
     )
 
     # AOTI bakes allow_tf32 into Triton constexprs at trace time.
@@ -1319,6 +1319,17 @@ def export(
     if is_rank_zero:
         if os.path.exists(export_dir):
             raise RuntimeError(f"directory {export_dir} already exist.")
+        if (
+            pipeline_config.model_config.HasField("custom_model")
+            and additional_export_config
+            and "cand_seq_pk" in additional_export_config
+            and not pipeline_config.export_config.HasField("cand_seq_pk")
+        ):
+            logger.warning(
+                "Only this full export uses additional_export_config.cand_seq_pk. "
+                "Set export_config.cand_seq_pk in pipeline.config for online "
+                "dense exports to use the same input layout."
+            )
 
     assets = []
     if asset_files:
@@ -1351,6 +1362,7 @@ def export(
         features=features,
         use_distributed_embedding=use_dist_emb,
         input_tile=os.environ.get("INPUT_TILE"),
+        additional_export_config=additional_export_config,
     )
     is_match_cfg = pipeline_config.model_config.WhichOneof("model") == "match_model"
     # Build unexported MatchModel untiled; each wrapped tower resolves its own tile.
@@ -1384,6 +1396,7 @@ def export(
                         ),
                         use_distributed_embedding=use_dist_emb,
                         input_tile=os.environ.get("INPUT_TILE"),
+                        additional_export_config=additional_export_config,
                     )
                 )
                 wrapper = (

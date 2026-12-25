@@ -10,9 +10,11 @@ HSTU (Hierarchical Sequential Trans-duction Units) 是Meta提出的一种生成�
 
 ## 配置说明
 
-以下两个示例均包含 `data_config`、`feature_configs` 和 `model_config`，可任选一组加入训练配置。`cand_seq__action_weight` 是按候选顺序排列的标签序列，`uih_seq__action_weight` 是历史行为特征。
+以下两个示例均包含 `data_config`、`export_config`、`feature_configs` 和 `model_config`，可任选一组加入 `pipeline.config`。`cand_seq__action_weight` 是按候选顺序排列的标签序列，`uih_seq__action_weight` 是历史行为特征。
 
 历史行为时间 `action_timestamp` 和候选请求时间 `query_time` 均使用 `id_feature`，省略 `embedding_dim`，以 int64 计算时间差。每个时间戳应与对应的行为或候选按位置对齐。请用整数或整数字符串传入非负 Unix 秒数，避免先转为 float32 而丢失秒级精度。
+
+完整导出 `dlrm_hstu`、`ultra_hstu` 和 `dlrm_hstu_onerank` 时，需要指定候选序列名。示例中的 `export_config.cand_seq_pk` 与候选序列的 `sequence_name` 一致，均为 `cand_seq`。
 
 ### MetaGR Style 配置方式
 
@@ -22,6 +24,9 @@ data_config {
     dataset_type: ParquetDataset
     fg_mode: FG_DAG
     label_fields: "cand_seq__action_weight"
+}
+export_config {
+    cand_seq_pk: "cand_seq"
 }
 feature_configs {
     sequence_feature {
@@ -305,6 +310,9 @@ data_config {
     dataset_type: ParquetDataset
     fg_mode: FG_DAG
     label_fields: "cand_seq__action_weight"
+}
+export_config {
+    cand_seq_pk: "cand_seq"
 }
 feature_configs {
     sequence_feature {
@@ -619,16 +627,13 @@ model_config {
 
 在线推理时，在 `context_features["query_time"]` 中按候选顺序为每个候选传入一个整数。使用分布式 embedding 时，请部署支持 ID 透传的 Processor 并重新导出模型。
 
-hstu模型导出时， 需要通过命令行参数 `--additional_export_config` 传入一个 JSON， 其中 `cand_seq_pk` 指定 candidate 序列特征的名称（即 `sequence_feature.sequence_name`， 例如 `cand_seq`）。该 JSON 的内容会被合并写入 `model_acc.json` 供在线推理使用。
-
-例如:
+导出 HSTU 模型时，需要在 `export_config` 中配置 `cand_seq_pk`，指定候选序列特征的名称（即 `sequence_feature.sequence_name`，例如 `cand_seq`）。在线推理时，Processor 使用该配置识别候选序列。
 
 ```
 torchrun --master_addr=localhost --master_port=32555 \
     --nnodes=1 --nproc-per-node=1 --node_rank=0 \
     -m tzrec.export \
     --pipeline_config_path experiments/dlrm_hstu/pipeline.config \
-    --additional_export_config '{"cand_seq_pk": "cand_seq"}' \
     --export_dir experiments/dlrm_hstu/export
 ```
 

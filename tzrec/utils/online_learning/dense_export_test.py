@@ -25,6 +25,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 import torch.distributed as dist
+from parameterized import parameterized
 from torch import nn
 from torch.distributed._shard.metadata import ShardMetadata
 from torch.distributed._shard.sharded_tensor import Shard, ShardedTensor
@@ -66,7 +67,11 @@ from tzrec.utils.online_learning.dense_export import (
     resolve_dense_export_root,
 )
 from tzrec.utils.state_dict_util import init_parameters
-from tzrec.utils.test_util import gpu_unavailable, mark_ci_scope
+from tzrec.utils.test_util import (
+    gpu_unavailable,
+    mark_ci_scope,
+    parameterized_name_func,
+)
 
 
 def _base_env(tmp_dir: str, **extra: str) -> Dict[str, str]:
@@ -1340,7 +1345,13 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                         model_dir=tmp_dir,
                     )
 
-    def test_aot_build_and_worker_preserve_tf32_and_mixed_precision(self) -> None:
+    @parameterized.expand(
+        [("default", None), ("candidate", "candidates")],
+        name_func=parameterized_name_func,
+    )
+    def test_aot_build_and_worker_preserve_tf32_and_mixed_precision(
+        self, _name, cand_seq_pk
+    ) -> None:
         """AOTI build and worker apply export AMP without mutating TF32 globals."""
         cfg = EasyRecConfig(
             train_config=train_pb2.TrainConfig(
@@ -1352,6 +1363,8 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                 cuda_matmul_allow_tf32=False,
             ),
         )
+        if cand_seq_pk:
+            cfg.export_config.cand_seq_pk = cand_seq_pk
         fake_gm = _TinyModel()
         observed: List[Dict[str, Any]] = []
 
@@ -1453,8 +1466,8 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                 self.assertIs(observed[2]["dense_model_traced"], fake_gm)
                 for call in observed:
                     self.assertIs(call["use_dist_emb"], True)
-                    self.assertIs(call["input_tile"], True)
-                    self.assertIs(call["input_tile_3_online"], True)
+                    self.assertIs(call["input_tile"], not cand_seq_pk)
+                    self.assertIs(call["input_tile_3_online"], not cand_seq_pk)
                 mock_stream_cls.assert_called_once_with(device=torch.device("cuda:0"))
                 mock_cuda_sync.assert_called_once_with(torch.device("cuda:0"))
                 self.assertEqual(fake_stream.synchronize.call_count, 2)

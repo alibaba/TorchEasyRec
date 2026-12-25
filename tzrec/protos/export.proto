@@ -39,4 +39,6 @@ message ExportConfig {
     optional bool use_dense_ema = 7;
     // Dynamic checkpoint reads and NPZ writes are streamed even when unset.
     optional DynamicEmbeddingExportConfig dynamic_embedding = 8;
+    // Candidate sequence name for request-level serving without input tiling.
+    optional string cand_seq_pk = 9;
 }
