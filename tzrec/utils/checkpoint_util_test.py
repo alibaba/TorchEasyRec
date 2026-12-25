@@ -1496,11 +1496,38 @@ class DataloaderCheckpointTest(unittest.TestCase):
                 10, model=None, dataloader_state=state, data_timestamp=3600.0
             )
         )
-        # the trigger is off, so no resume watermark is stamped
         saved_state = mgr.save.call_args.args[3]
-        self.assertNotIn(checkpoint_util.DATA_TS_WATERMARK, saved_state)
-        # but the checkpoint still reports which data it covers
+        self.assertEqual(saved_state[checkpoint_util.DATA_TS_WATERMARK], 3600.0)
         self.assertEqual(mgr.save.call_args.args[5], 3600.0)
+        self.assertNotIn(checkpoint_util.DATA_TS_WATERMARK, state)
+
+    def test_step_save_updates_restored_watermark(self):
+        mgr = checkpoint_util.CheckpointManager(self.test_dir)
+        key = checkpoint_util.DATA_TS_WATERMARK
+        checkpoint_util.save_dataloader_state(
+            self.test_dir, {"topic:0": 5, key: 3600.0}
+        )
+        state = mgr.restore_dataloader_state(self.test_dir)
+        mgr.set_save_policy(
+            save_steps=10, save_epochs=0, ts_interval_s=0, ts_targets=[], ts_quorum=0.5
+        )
+        state["topic:0"] = 15
+        with mock.patch.object(checkpoint_util, "save_model"):
+            self.assertTrue(
+                mgr.maybe_save(
+                    10, model=None, dataloader_state=state, data_timestamp=7200.0
+                )
+            )
+        ckpt_dir = os.path.join(self.test_dir, "model.ckpt-10")
+        self.assertEqual(self._read_meta(ckpt_dir)["data_ts"], 7200.0)
+        self.assertEqual(mgr._last_data_ts, 7200.0)
+        self.assertEqual(state[key], 3600.0)
+        saved = checkpoint_util.restore_dataloader_state(ckpt_dir)
+        self.assertEqual(saved, {"topic:0": 15, key: 7200.0})
+        self.assertFalse(
+            mgr.maybe_save(10, model=None, dataloader_state=state, final=True)
+        )
+        self.assertEqual(checkpoint_util.restore_dataloader_state(ckpt_dir), saved)
 
     def test_maybe_save_no_event_time_reports_none(self):
         """A source without event-times reports nothing to the marker."""

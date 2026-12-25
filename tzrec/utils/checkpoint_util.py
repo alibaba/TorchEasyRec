@@ -571,12 +571,6 @@ class CheckpointManager:
             True if a checkpoint was saved.
         """
         data_ts = self._reconcile_event_time(data_timestamp)
-        # copy so the watermark isn't leaked back into the train loop's state
-        if dataloader_state is not None:
-            dataloader_state = dict(dataloader_state)
-            if data_ts is not None:
-                dataloader_state[DATA_TS_WATERMARK] = data_ts
-
         want = final
         if self._save_steps > 0 and step > 0 and step % self._save_steps == 0:
             want = True
@@ -599,7 +593,17 @@ class CheckpointManager:
         if not want:
             return False
 
-        if step == self._last_ckpt_step:
+        same_step = step == self._last_ckpt_step
+        # Boundary refreshes must keep the timestamp already written to meta.
+        report_ts = self._last_data_ts if same_step else data_ts
+        if not same_step and not self.needs_worker_timestamps():
+            report_ts = self._reconcile_event_time(data_timestamp, force=True)
+        if report_ts is not None:
+            self._last_data_ts = report_ts
+            if dataloader_state is not None:
+                dataloader_state = {**dataloader_state, DATA_TS_WATERMARK: report_ts}
+
+        if same_step:
             # a boundary save dedup'd against an already-saved step: refresh
             # that checkpoint's state so the cleared + bumped bookkeeping is
             # not lost to the dedupe (lockstep across ranks, so the collective
@@ -615,18 +619,6 @@ class CheckpointManager:
             return False
 
         self._last_ckpt_step = step
-        if data_ts is not None:
-            # advance the watermark on every save so resume is exact
-            self._last_data_ts = data_ts
-        # The checkpoint records what data it covers whether or not the event-time
-        # triggers are on. With the triggers on the gather above already produced
-        # that value, and repeating it would return the same result, so gather
-        # only when they are off: at most one gather per saved checkpoint, none
-        # per step. Doing it after the save decision is safe because that
-        # decision is identical on every rank, so the gather stays in lockstep.
-        report_ts = data_ts
-        if report_ts is None and not self.needs_worker_timestamps():
-            report_ts = self._reconcile_event_time(data_timestamp, force=True)
         self.save(
             step,
             model,
