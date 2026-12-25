@@ -53,7 +53,7 @@ from tzrec.optim.lr_scheduler import (
 )
 from tzrec.protos.export_pb2 import ExportConfig
 from tzrec.utils import checkpoint_util, filesystem_util, misc_util
-from tzrec.utils.test_util import make_test_dir, mark_ci_scope
+from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
 
 
 def _create_test_model(large_table_cnt=2, small_table_cnt=2):
@@ -1501,7 +1501,8 @@ class DataloaderCheckpointTest(unittest.TestCase):
         self.assertEqual(mgr.save.call_args.args[5], 3600.0)
         self.assertNotIn(checkpoint_util.DATA_TS_WATERMARK, state)
 
-    def test_step_save_updates_restored_watermark(self):
+    @parameterized.expand([(0,), (3600,)], name_func=parameterized_name_func)
+    def test_step_save_updates_restored_watermark(self, ts_interval_s):
         mgr = checkpoint_util.CheckpointManager(self.test_dir)
         key = checkpoint_util.DATA_TS_WATERMARK
         checkpoint_util.save_dataloader_state(
@@ -1509,7 +1510,11 @@ class DataloaderCheckpointTest(unittest.TestCase):
         )
         state = mgr.restore_dataloader_state(self.test_dir)
         mgr.set_save_policy(
-            save_steps=10, save_epochs=0, ts_interval_s=0, ts_targets=[], ts_quorum=0.5
+            save_steps=10,
+            save_epochs=0,
+            ts_interval_s=ts_interval_s,
+            ts_targets=[],
+            ts_quorum=0.5,
         )
         state["topic:0"] = 15
         with mock.patch.object(checkpoint_util, "save_model"):
@@ -1524,10 +1529,35 @@ class DataloaderCheckpointTest(unittest.TestCase):
         self.assertEqual(state[key], 3600.0)
         saved = checkpoint_util.restore_dataloader_state(ckpt_dir)
         self.assertEqual(saved, {"topic:0": 15, key: 7200.0})
+        state["topic:0"] = 20
         self.assertFalse(
-            mgr.maybe_save(10, model=None, dataloader_state=state, final=True)
+            mgr.maybe_save(
+                10,
+                model=None,
+                dataloader_state=state,
+                data_timestamp=10800.0,
+                final=True,
+            )
         )
-        self.assertEqual(checkpoint_util.restore_dataloader_state(ckpt_dir), saved)
+        refreshed = checkpoint_util.restore_dataloader_state(ckpt_dir)
+        self.assertEqual(refreshed, {"topic:0": 20, key: 7200.0})
+        self.assertEqual(self._read_meta(ckpt_dir)["data_ts"], 7200.0)
+
+    @parameterized.expand([(0,), (3600,)], name_func=parameterized_name_func)
+    def test_missing_event_time_preserves_last_valid_watermark(self, ts_interval_s):
+        mgr = self._policy_manager(save_steps=10, ts_interval_s=ts_interval_s)
+        key = checkpoint_util.DATA_TS_WATERMARK
+        checkpoint_util.save_dataloader_state(
+            self.test_dir, {"topic:0": 5, key: 3600.0}
+        )
+        state = mgr.restore_dataloader_state(self.test_dir)
+        mgr.maybe_save(10, model=None, dataloader_state=state, data_timestamp=7200.0)
+        self.assertTrue(
+            mgr.maybe_save(20, model=None, dataloader_state=state, data_timestamp=-1.0)
+        )
+        self.assertIsNone(mgr.save.call_args.args[5])
+        self.assertEqual(mgr.save.call_args.args[3][key], 7200.0)
+        self.assertEqual(state[key], 3600.0)
 
     def test_maybe_save_no_event_time_reports_none(self):
         """A source without event-times reports nothing to the marker."""

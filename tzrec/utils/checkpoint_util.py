@@ -558,8 +558,8 @@ class CheckpointManager:
             step: current global step.
             model: model to save.
             optimizer: optimizer to save, if any.
-            dataloader_state: dataloader resume state; the event-time watermark is
-                stamped into it on save.
+            dataloader_state: dataloader resume state. The saved copy retains the
+                last valid watermark even when this save lacks an event-time.
             dense_ema: Dense EMA state to save, if enabled.
             epoch: current epoch; enables the epoch trigger when not None.
             data_timestamp: this rank's consumed event-time (seconds), -1.0 if none;
@@ -594,14 +594,18 @@ class CheckpointManager:
             return False
 
         same_step = step == self._last_ckpt_step
-        # Boundary refreshes must keep the timestamp already written to meta.
-        report_ts = self._last_data_ts if same_step else data_ts
-        if not same_step and not self.needs_worker_timestamps():
-            report_ts = self._reconcile_event_time(data_timestamp, force=True)
-        if report_ts is not None:
-            self._last_data_ts = report_ts
-            if dataloader_state is not None:
-                dataloader_state = {**dataloader_state, DATA_TS_WATERMARK: report_ts}
+        report_ts = data_ts
+        if not same_step:
+            if not self.needs_worker_timestamps():
+                report_ts = self._reconcile_event_time(data_timestamp, force=True)
+            if report_ts is not None:
+                self._last_data_ts = report_ts
+
+        if dataloader_state is not None and self._last_data_ts is not None:
+            dataloader_state = {
+                **dataloader_state,
+                DATA_TS_WATERMARK: self._last_data_ts,
+            }
 
         if same_step:
             # a boundary save dedup'd against an already-saved step: refresh
