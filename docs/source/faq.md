@@ -735,13 +735,12 @@ fine_tune_checkpoint: "experiments/base/model.ckpt-1000"
 fine_tune_ckpt_param_map: "experiments/param_mapping/param_map.txt"
 ```
 
-首次训练使用新的模型目录，并重新初始化优化器。
+首次训练使用新的模型目录。默认尝试恢复检查点中的优化器状态。
 
 ```bash
 torchrun --standalone --nproc_per_node=2 -m tzrec.train_eval \
   --pipeline_config_path configs/dlrm_hstu.config \
-  --model_dir experiments/hstu_train \
-  --ignore_restore_optimizer
+  --model_dir experiments/hstu_train
 ```
 
-后续从目标模型自身的检查点续训时，移除上述两个配置和 `--ignore_restore_optimizer`，改用 `--continue_train`。
+后续从目标模型自身的检查点续训时，移除上述两个配置，改用 `--continue_train`。
