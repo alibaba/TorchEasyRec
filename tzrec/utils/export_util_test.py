@@ -4363,14 +4363,16 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
         config = copy.deepcopy(self.pipeline_config)
         getattr(config.model_config, model_type).SetInParent()
         if configured:
-            config.export_config.cand_seq_pk = "candidates"
+            config.export_config.cand_seq_pk = " candidates"
         extra = {"other": "keep"}
         if legacy:
-            extra["cand_seq_pk"] = "candidates"
+            extra["cand_seq_pk"] = "candidates "
         original = extra.copy()
+        original_config = copy.deepcopy(config.export_config)
 
         def capture(pipeline_config, save_dir, additional_export_config, **kwargs):
             self.assertEqual(acc_utils.get_input_tile(), "0")
+            self.assertFalse(acc_utils.is_input_tile_3_online())
             export_util._write_export_metadata(
                 pipeline_config, [], save_dir, None, additional_export_config
             )
@@ -4391,6 +4393,11 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
             self.assertEqual(acc_utils.get_input_tile(), "3")
             self.assertTrue(acc_utils.is_input_tile_3_online())
         self.assertEqual(extra, original)
+        self.assertEqual(config.export_config, original_config)
+        saved = config_util.load_pipeline_config(
+            os.path.join(self.test_dir, "pipeline.config")
+        )
+        self.assertEqual(saved.export_config, original_config)
         with open(os.path.join(self.test_dir, "model_acc.json")) as f:
             acc = json.load(f)
         self.assertEqual(acc["cand_seq_pk"], "candidates")

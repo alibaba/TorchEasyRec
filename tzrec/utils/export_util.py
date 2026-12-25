@@ -198,13 +198,14 @@ def _resolve_cand_seq_pk(
     if pipeline_config is not None and pipeline_config.export_config.HasField(
         "cand_seq_pk"
     ):
-        configured = pipeline_config.export_config.cand_seq_pk
-        if not configured.strip():
+        configured = pipeline_config.export_config.cand_seq_pk.strip()
+        if not configured:
             raise ValueError("export_config.cand_seq_pk must be a non-empty string.")
     if not additional_export_config or "cand_seq_pk" not in additional_export_config:
         return configured
     legacy = additional_export_config["cand_seq_pk"]
-    if not isinstance(legacy, str) or not legacy.strip():
+    legacy = legacy.strip() if isinstance(legacy, str) else ""
+    if not legacy:
         raise ValueError(
             "additional_export_config.cand_seq_pk must be a non-empty string."
         )
