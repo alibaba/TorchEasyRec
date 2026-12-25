@@ -23,6 +23,8 @@ import warnings
 import weakref
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import lru_cache
+from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -131,6 +133,20 @@ def remap_input_tile_user_key(
 _PRUNE_REQUEST = object()
 
 
+def _resolve_checkpoint_key(
+    key: str,
+    mapping: Dict[str, str],
+    has_source: Callable[[str], bool],
+) -> str:
+    """Resolve explicit mappings and allow missing user twins to inherit one."""
+    source = mapping.get(key, key)
+    if is_input_tile_emb():
+        twin = remap_input_tile_user_key(source)
+        if twin != source and not has_source(source):
+            return mapping.get(twin, twin)
+    return source
+
+
 class PartialLoadPlanner(DefaultLoadPlanner):
     """Support restore partial states.
 
@@ -196,20 +212,13 @@ class PartialLoadPlanner(DefaultLoadPlanner):
             ):
                 continue
 
-            meta_fqn = self.ckpt_param_map.get(fqn, fqn)
+            meta_fqn = _resolve_checkpoint_key(
+                fqn,
+                self.ckpt_param_map,
+                lambda k: k in self.metadata.state_dict_metadata,
+            )
             if meta_fqn != fqn:
                 logger.info(f"Remap restore state [{fqn}] from [{meta_fqn}]")
-
-            # INPUT_TILE=3 export adds user-side twin modules absent from
-            # training checkpoints. Remap them before EC compatibility handling.
-            if (
-                is_input_tile_emb()
-                and meta_fqn not in self.metadata.state_dict_metadata
-            ):
-                candidate = remap_input_tile_user_key(meta_fqn)
-                if candidate != meta_fqn:
-                    logger.info(f"Remap INPUT_TILE=3 state [{fqn}] from [{candidate}]")
-                    meta_fqn = candidate
 
             if meta_fqn not in self.metadata.state_dict_metadata:
                 for ec_new, ec_old in ec_compat_map.items():
@@ -226,7 +235,9 @@ class PartialLoadPlanner(DefaultLoadPlanner):
                 md = self.metadata.state_dict_metadata[meta_fqn]
             else:
                 if self.warn_on_missing_keys:
-                    logger.warning(f"Skip restore state [{fqn}]")
+                    logger.warning(
+                        "Skip restore state [%s]: source [%s] not found", fqn, meta_fqn
+                    )
                 self.skipped_keys.append(fqn)
                 continue
 
@@ -975,48 +986,108 @@ def _redistribute_mch_state(model: nn.Module) -> None:
             m._buffers[name].copy_(new_meta)
 
 
-# Module-name segments that get a `_user` twin when INPUT_TILE=3 export
-# duplicates the embedding group into item/user halves. See
-# tzrec/modules/embedding.py:EmbeddingGroupImpl /
-# SequenceEmbeddingGroupImpl for the construction.
-_INPUT_TILE_USER_SEGMENTS = frozenset({"ebc", "mc_ebc", "ec_dict", "mc_ec_dict"})
+def _parse_dynamicemb_key(key: str) -> Tuple[str, str]:
+    """Return the native collection and table, or empty names for other keys."""
+    match = re.fullmatch(
+        r"([^/]+)\.(?:embeddings|embedding_bags)\.([^.*?\[\]]+)\.weight", key
+    )
+    if not match and "/" not in key:
+        return "", ""
+    if not match or os.path.isabs(match[2]):
+        raise ValueError(f"Invalid DynamicEmb key: {key}")
+    return "model." + match[1], match[2]
 
 
-def _make_dynamicemb_input_tile_user_view(dynamicemb_path: str, view_path: str) -> str:
-    """Create a local symlink view for INPUT_TILE=3 dynamicemb loading.
+def _index_dynamicemb_files(
+    collection_dir: Path, table_names: Optional[List[str]]
+) -> Dict[str, Dict[str, Path]]:
+    """Group selected checkpoint files by table name and file suffix."""
+    allowed_tables = frozenset(table_names) if table_names is not None else None
+    tables: Dict[str, Dict[str, Path]] = {}
+    for path in collection_dir.rglob("*"):
+        match = re.fullmatch(
+            r"(.+)(_opt_args\.json|_(?:emb|counter)_\w+\.rank_.*)",
+            str(path.relative_to(collection_dir)),
+        )
+        if match and (allowed_tables is None or match[1] in allowed_tables):
+            tables.setdefault(match[1], {})[match[2]] = path
+    return tables
 
-    The training checkpoint has non-user module paths, while INPUT_TILE=3
-    export adds user-side twins. Build aliases in a temporary local directory
-    instead of mutating the checkpoint directory.
+
+def _prepare_dynamicemb_load_dir(
+    checkpoint_dir: str,
+    load_dir: Path,
+    param_mapping: Dict[str, str],
+    table_names_by_collection: Optional[Dict[str, List[str]]],
+) -> Optional[Dict[str, List[str]]]:
+    """Link mapped tables and INPUT_TILE twins for DynamicEmbLoad.
+
+    Return the remaining collection filters. Mapped collections already
+    apply their source filters when indexing the original checkpoint.
     """
-    entries = []
-    for entry in os.listdir(dynamicemb_path):
-        full_path = os.path.abspath(os.path.join(dynamicemb_path, entry))
-        if not os.path.isdir(full_path):
-            continue
-        entries.append((entry, full_path))
-        link_path = os.path.join(view_path, entry)
-        if not os.path.lexists(link_path):
-            os.symlink(full_path, link_path, target_is_directory=True)
+    root = Path(checkpoint_dir).absolute()
+    collection_dirs = {p.name: p for p in root.iterdir() if p.is_dir()}
+    table_names_by_collection = table_names_by_collection or {}
+    load_table_names = table_names_by_collection.copy()
 
-    for entry, full_path in entries:
-        segs = entry.split(".")
-        if any(seg.endswith("_user") for seg in segs):
+    @lru_cache(maxsize=None)
+    def source_tables(collection: str) -> Dict[str, Dict[str, Path]]:
+        """Read each original collection at most once, even for swaps."""
+        if collection not in collection_dirs:
+            return {}
+        return _index_dynamicemb_files(
+            collection_dirs[collection], table_names_by_collection.get(collection)
+        )
+
+    def has_source(key: str) -> bool:
+        """Check a user-side source before falling back to its training table."""
+        collection, table_name = _parse_dynamicemb_key(key)
+        return table_name in source_tables(collection)
+
+    mapped_collections = {}
+    for key in param_mapping:
+        collection, table_name = _parse_dynamicemb_key(key)
+        if not collection:
             continue
-        for i, seg in enumerate(segs):
-            if seg not in _INPUT_TILE_USER_SEGMENTS:
+        source = _resolve_checkpoint_key(key, param_mapping, has_source)
+        src_collection, src_table_name = _parse_dynamicemb_key(source)
+        table_files = source_tables(src_collection).get(src_table_name, {})
+        if table_files and not any(s.startswith("_emb_keys.") for s in table_files):
+            raise RuntimeError(f"Incomplete DynamicEmb shards for {source}")
+        if collection not in mapped_collections:
+            mapped_collections[collection] = source_tables(collection).copy()
+        # An absent explicit source must also hide any same-name table.
+        mapped_collections[collection][table_name] = table_files
+
+    if is_input_tile_emb():
+        collections = collection_dirs.keys() | mapped_collections.keys()
+        for base in collections:
+            user = re.sub(r"\.(?:mc_)?(?:ebc|ec_dict)(?=\.|$)", r"\g<0>_user", base)
+            if user == base:
                 continue
-            user_segs = list(segs)
-            user_segs[i] = f"{seg}_user"
-            user_entry = ".".join(user_segs)
-            user_path = os.path.join(view_path, user_entry)
-            if os.path.lexists(user_path):
-                continue
-            os.symlink(full_path, user_path, target_is_directory=True)
-            logger.info(
-                f"created INPUT_TILE=3 dynamicemb alias {user_entry} -> {entry}"
-            )
-    return view_path
+            if user not in collections:
+                collection_dirs[user] = Path(base)
+                if base in table_names_by_collection and base not in mapped_collections:
+                    load_table_names[user] = table_names_by_collection[base]
+            elif base in mapped_collections or user in mapped_collections:
+                base_tables = mapped_collections.get(base) or source_tables(base)
+                user_tables = mapped_collections.get(user) or source_tables(user)
+                mapped_collections[user] = {**base_tables, **user_tables}
+
+    for collection in collection_dirs.keys() | mapped_collections.keys():
+        dest = load_dir / collection
+        tables = mapped_collections.get(collection)
+        if tables is None:
+            dest.symlink_to(collection_dirs[collection], target_is_directory=True)
+            continue
+        dest.mkdir()
+        load_table_names.pop(collection, None)
+        for table_name, table_files in tables.items():
+            if "/" in table_name:
+                (dest / table_name).parent.mkdir(parents=True, exist_ok=True)
+            for suffix, path in table_files.items():
+                (dest / (table_name + suffix)).symlink_to(path)
+    return load_table_names or None
 
 
 def restore_model(
@@ -1041,7 +1112,9 @@ def restore_model(
         checkpoint_dir (str): easyrec model checkpoint dir.
         model (nn.Module): a EasyRec model.
         optimizer (optim.Optimizer, optional): a optimizer.
-        ckpt_param_map_path (str): parameter mapping for checkpoint.
+        ckpt_param_map_path (str, optional): file with target and source keys per line.
+            Native DynamicEmb tables use the same weight keys as DCP.
+            Missing sources leave target values unchanged in partial restores.
         error_on_missing_keys (bool): If True, raise RuntimeError when the
             model has states absent from the checkpoint instead of skipping
             them with a warning (which would leave them uninitialized).
@@ -1195,40 +1268,39 @@ def restore_model(
 
         dynamicemb_path = os.path.join(checkpoint_dir, "dynamicemb")
         if os.path.exists(dynamicemb_path):
-            # Training never sets INPUT_TILE, but exporting with
-            # INPUT_TILE=3 adds twin user-side modules (`ebc_user`,
-            # `mc_ebc_user`, `ec_dict_user`, `mc_ec_dict_user`) that
-            # share dynamic-embedding tables with their non-user counterparts.
-            # Build a local symlink view instead of mutating the checkpoint
-            # directory, which may be read-only or remote-mounted.
-            dynamicemb_load_path = dynamicemb_path
-            dynamicemb_view = None
-            if is_input_tile_emb():
-                dynamicemb_view = tempfile.TemporaryDirectory(
-                    prefix=f"tzrec_dynamicemb_rank{os.environ.get('RANK', '0')}_"
-                )
-                dynamicemb_load_path = _make_dynamicemb_input_tile_user_view(
-                    dynamicemb_path, dynamicemb_view.name
-                )
-            logger.info(
-                f"RANK[{os.environ.get('RANK', 0)}] restoring dynamic embedding..."
+            param_mapping = {
+                key: source
+                for key, source in planner.ckpt_param_map.items()
+                if key != source
+                and re.search(r"\.(?:embeddings|embedding_bags)\.[^.]+\.weight$", key)
+            }
+            load_table_names = meta.get("dynamicemb_load_table_names")
+            context = (
+                tempfile.TemporaryDirectory()
+                if param_mapping or is_input_tile_emb()
+                else nullcontext()
             )
-            try:
-                # Immediately before the logical import: an offloading
-                # backend prepares its tables here; the files themselves do
-                # not depend on which backend saved them.
+            with context as load_dir:
+                if load_dir is not None:
+                    load_table_names = _prepare_dynamicemb_load_dir(
+                        dynamicemb_path,
+                        Path(load_dir),
+                        param_mapping,
+                        load_table_names,
+                    )
+                    dynamicemb_path = load_dir
+                logger.info(
+                    f"RANK[{os.environ.get('RANK', 0)}] restoring dynamic embedding..."
+                )
                 if before_dynamicemb_load is not None:
                     before_dynamicemb_load(model)
                 DynamicEmbLoad(
-                    dynamicemb_load_path,
+                    dynamicemb_path,
                     model,
-                    table_names=meta.get("dynamicemb_load_table_names", None),
+                    table_names=load_table_names,
                     optim=meta.get("dynamicemb_load_optim", optimizer is not None),
                     counter=True,
                 )
-            finally:
-                if dynamicemb_view is not None:
-                    dynamicemb_view.cleanup()
             logger.info(
                 f"RANK[{os.environ.get('RANK', 0)}] restore dynamic embedding finished."
             )
