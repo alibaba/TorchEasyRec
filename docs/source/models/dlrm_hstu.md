@@ -627,9 +627,7 @@ model_config {
 
 在线推理时，在 `context_features["query_time"]` 中按候选顺序为每个候选传入一个整数。使用分布式 embedding 时，请部署支持 ID 透传的 Processor 并重新导出模型。
 
-完整导出也可以继续使用原有命令行参数 `--additional_export_config '{"cand_seq_pk": "cand_seq"}'`。两处同时配置时，名称必须一致。
-
-DLRM-HSTU 系列和显式配置了 `cand_seq_pk` 的自定义模型均按请求组织输入，分布式导出时使用 `INPUT_TILE=0`。
+导出 HSTU 模型时，需要在 `export_config` 中配置 `cand_seq_pk`，指定候选序列特征的名称（即 `sequence_feature.sequence_name`，例如 `cand_seq`）。在线推理时，Processor 使用该配置识别候选序列。
 
 ```
 torchrun --master_addr=localhost --master_port=32555 \

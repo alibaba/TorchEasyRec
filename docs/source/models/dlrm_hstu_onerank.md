@@ -185,7 +185,7 @@ export_config {
 | `num_class > 1`                                                     | 任务 token 通道只支持二分类任务                                                  |
 | KV-cache 增量推理（`OneRankSTULayer.cached_forward`）               | 增量推理未实现，serving 侧调用时才抛 `NotImplementedError`；导出不受影响，见下文 |
 
-完整导出 OneRank 时，需要指定候选序列名 `cand_seq_pk`，导出使用 `INPUT_TILE=0`。配置方式见 [DLRM-HSTU 模型导出](./dlrm_hstu.md#%E6%A8%A1%E5%9E%8B%E5%AF%BC%E5%87%BA)。OneRank 支持全量 forward 推理，调用 `OneRankSTULayer.cached_forward` 时会抛出 `NotImplementedError`。
+完整导出 OneRank 时，需要指定候选序列名 `cand_seq_pk`，导出使用 `INPUT_TILE=0`。配置方式见 [DLRM-HSTU 模型导出](./dlrm_hstu.md#%E6%A8%A1%E5%9E%8B%E5%AF%BC%E5%87%BA)。
 
 ### 关键参数
 
