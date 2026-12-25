@@ -13,7 +13,6 @@
 
 import argparse
 import json
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
@@ -46,8 +45,10 @@ class _EmbeddingTable:
     dynamicemb_config: Optional[DynamicEmbedding]
 
     def get_incompatibilities(self, other: "_EmbeddingTable") -> List[str]:
-        """Return incompatibilities that a table alias cannot override."""
+        """Return differences that prevent automatic table reuse."""
         mismatches = []
+        if self.feature_identities != other.feature_identities:
+            mismatches.append("feature identity")
         if self.id_encodings != other.id_encodings:
             mismatches.append("id_encodings")
         config, other_config = self.dynamicemb_config, other.dynamicemb_config
@@ -97,7 +98,7 @@ def _get_id_encoding_signature(config: Message) -> Tuple[Any, ...]:
 
 def _collect_tables_and_state(
     config_path: Path, *, is_source: bool = False
-) -> Tuple[Dict[str, _EmbeddingTable], Dict[str, torch.Tensor]]:
+) -> Tuple[List[_EmbeddingTable], Dict[str, torch.Tensor]]:
     """Collect physical embedding tables and the remaining model state."""
     cfg = config_util.load_pipeline_config(str(config_path))
     data = cfg.data_config
@@ -151,64 +152,42 @@ def _collect_tables_and_state(
                     dynamicemb_config=inputs[0].dynamicemb if use_dynamicemb else None,
                 )
             )
-    name_counts = Counter(table.name for table in tables)
-    tables_by_name = {
-        table.name if name_counts[table.name] == 1 else table.key: table
-        for table in tables
-    }
-    return tables_by_name, state
+    return tables, state
 
 
 def _match_tables(
-    src_tables: Dict[str, _EmbeddingTable],
-    dst_tables: Dict[str, _EmbeddingTable],
-    table_mapping: Dict[str, str],
-) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, Any]]:
-    """Match by explicit alias, physical name, then unique feature identity."""
-    unknown_targets = table_mapping.keys() - dst_tables.keys()
-    unknown_sources = set(table_mapping.values()) - src_tables.keys()
-    if unknown_targets or unknown_sources:
-        raise ValueError(f"Unknown mapping keys: {unknown_targets}, {unknown_sources}")
-
-    matched_tables, unmatched_tables, conflicts = {}, {}, {}
-    for dst_name, dst_table in dst_tables.items():
-        if dst_name in table_mapping:
-            candidates = [table_mapping[dst_name]]
-        else:
-            candidates = [
-                name
-                for name, table in src_tables.items()
-                if table.name == dst_table.name
-            ]
-            if not candidates:
-                candidates = [
-                    name
-                    for name, table in src_tables.items()
-                    if dst_table.feature_identities == table.feature_identities
-                    and not table.name.endswith("_wide")
-                ]
+    src_tables: List[_EmbeddingTable], dst_tables: List[_EmbeddingTable]
+) -> Tuple[List[Tuple[_EmbeddingTable, _EmbeddingTable]], Dict[str, str]]:
+    """Match by physical name first, then by feature identity if the name changed."""
+    matches = []
+    conflicts = {}
+    for dst in dst_tables:
+        candidates = [src for src in src_tables if src.name == dst.name]
         if not candidates:
-            unmatched_tables[dst_name] = "new table"
+            candidates = [
+                src
+                for src in src_tables
+                if src.feature_identities == dst.feature_identities
+                and not src.name.endswith("_wide")
+            ]
+        if not candidates:
+            logger.warning("Unmatched embedding table: %s", dst.key)
             continue
-        valid = []
-        incompatible = {}
-        for src_name in candidates:
-            src_table = src_tables[src_name]
-            mismatches = dst_table.get_incompatibilities(src_table)
-            if (
-                dst_name not in table_mapping
-                and dst_table.feature_identities != src_table.feature_identities
-            ):
-                mismatches.append("feature identity")
-            if mismatches:
-                incompatible[src_name] = mismatches
-            else:
-                valid.append(src_name)
-        if len(valid) != 1:
-            conflicts[dst_name] = {"ambiguous": valid, "incompatible": incompatible}
+        mismatches = {src.key: dst.get_incompatibilities(src) for src in candidates}
+        valid = [src for src in candidates if not mismatches[src.key]]
+        if len(valid) == 1:
+            matches.append((dst, valid[0]))
+        elif valid:
+            logger.warning(
+                "Ambiguous source for %s, skipping automatic mapping. Candidates: %s",
+                dst.key,
+                ", ".join(src.key for src in valid),
+            )
         else:
-            matched_tables[dst_name] = valid[0]
-    return matched_tables, unmatched_tables, conflicts
+            conflicts[dst.key] = ", ".join(
+                f"{key} ({', '.join(fields)})" for key, fields in mismatches.items()
+            )
+    return matches, conflicts
 
 
 def _validate_dynamicemb_shards(
@@ -281,33 +260,26 @@ def generate_param_map(
     source_config_path: Path,
     target_config_path: Path,
     source_checkpoint_path: Path,
-    output_dir: Path,
-    table_mapping: Optional[Dict[str, str]] = None,
-    audit: bool = False,
-) -> Dict[str, Any]:
-    """Inspect source metadata and generate a target-to-source parameter map.
+    output_path: Optional[Path] = None,
+) -> None:
+    """Log checkpoint matches and optionally write a target-to-source parameter map.
 
     Args:
         source_config_path: Pipeline config used to produce the source checkpoint.
         target_config_path: Pipeline config for the destination model.
         source_checkpoint_path: A completed TZRec checkpoint directory.
-        output_dir: New directory outside the source checkpoint.
-        table_mapping: Optional mapping from target to source embedding table names.
-        audit: Only check layouts and write coverage.json.
-
-    Returns:
-        Coverage details, including rejected matches in audit mode.
+        output_path: New mapping file outside the checkpoint. Omit to only log matches.
     """
-    output_dir = output_dir.resolve()
-    if output_dir.exists() or source_checkpoint_path.resolve() in output_dir.parents:
-        raise ValueError("Choose a new destination outside the source checkpoint")
+    if output_path is not None and (
+        output_path.exists()
+        or source_checkpoint_path.resolve() in output_path.resolve().parents
+    ):
+        raise ValueError("Choose a new file outside the source checkpoint")
     src_tables, src_state = _collect_tables_and_state(
         source_config_path, is_source=True
     )
     dst_tables, dst_state = _collect_tables_and_state(target_config_path)
-    matched_tables, unmatched_tables, conflicts = _match_tables(
-        src_tables, dst_tables, table_mapping or {}
-    )
+    matches, conflicts = _match_tables(src_tables, dst_tables)
     meta_path = source_checkpoint_path / checkpoint_util.CKPT_META_FILENAME
     meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
     allowed_tables = meta.get("dynamicemb_load_table_names") or {}
@@ -318,141 +290,83 @@ def generate_param_map(
         if meta.get("load_model", True)
         else {}
     )
-    tables: Dict[str, Any] = {}
-    param_mapping = {}
-    for dst_name in unmatched_tables:
-        logger.warning(
-            "Skip restore state [%s]: source not found", dst_tables[dst_name].key
-        )
-    for dst_name, src_name in matched_tables.items():
-        dst_table, src_table = dst_tables[dst_name], src_tables[src_name]
-        row = dict(
-            source=src_table.key,
-            target=dst_table.key,
-            source_name=src_table.name,
-            target_name=dst_table.name,
-            dim=dst_table.shape[1],
-            dynamic=dst_table.dynamicemb_config is not None,
-        )
-        if dst_table.key != src_table.key:
-            param_mapping[dst_table.key] = src_table.key
-        if dst_table.dynamicemb_config is not None:
-            row_counts = (
-                _validate_dynamicemb_shards(
-                    source_checkpoint_path, src_table, dst_table
-                )
-                if src_table.module not in allowed_tables
-                or src_table.name in allowed_tables[src_table.module]
+    param_map = {}
+    matched = matched_dynamic = matched_dense = 0
+    for dst, src in matches:
+        if dst.dynamicemb_config is not None:
+            allowed = allowed_tables.get(src.module)
+            counts = (
+                _validate_dynamicemb_shards(source_checkpoint_path, src, dst)
+                if allowed is None or src.name in allowed
                 else None
             )
-            if row_counts is not None:
-                row.update(
-                    source_module=src_table.module,
-                    target_module=dst_table.module,
-                    rows=row_counts[0],
-                    counters=row_counts[1],
-                )
-        elif src_table.key in metadata:
-            info = metadata[src_table.key]
+            if counts is None:
+                logger.warning("No DynamicEmb data for %s from %s", dst.key, src.key)
+                continue
+            matched_dynamic += 1
+            logger.info("DynamicEmb %s: %d rows, %d counters", dst.key, *counts)
+        else:
+            info = metadata.get(src.key)
+            if info is None:
+                logger.warning("No checkpoint data for %s from %s", dst.key, src.key)
+                continue
             if (
                 not isinstance(info, dcp.TensorStorageMetadata)
-                or tuple(info.size) != dst_table.shape
-                or info.properties.dtype != dst_table.dtype
+                or tuple(info.size) != dst.shape
+                or info.properties.dtype != dst.dtype
             ):
-                raise ValueError(
-                    f"Source config and checkpoint disagree: {src_table.key}"
-                )
-            row.update(rows=dst_table.shape[0])
-        if "rows" not in row:
-            logger.warning(
-                "Skip restore state [%s]: source [%s] not found",
-                dst_table.key,
-                src_table.key,
-            )
-            unmatched_tables[dst_name] = f"missing source: {src_table.key}"
-            continue
-        tables[dst_name] = row
-
-    dense, blocked_dense = {}, {}
+                raise ValueError(f"Source config and checkpoint disagree: {src.key}")
+        matched += 1
+        if dst.key != src.key:
+            param_map[dst.key] = src.key
+            logger.info("Map embedding table: %s <- %s", dst.key, src.key)
     for key, target in dst_state.items():
         if key not in metadata:
-            logger.warning("Skip restore state [%s]: source not found", key)
+            logger.warning("Unmatched dense state: %s", key)
             continue
         info = metadata[key]
         if key not in src_state or not isinstance(info, dcp.TensorStorageMetadata):
-            blocked_dense[key] = "Expected a tensor in source config and checkpoint"
+            conflicts[key] = "Expected a tensor in source config and checkpoint"
             continue
         source = src_state[key]
         if not (
             source.shape == info.size == target.shape
             and source.dtype == info.properties.dtype == target.dtype
         ):
-            blocked_dense[key] = (
+            conflicts[key] = (
                 f"source {list(source.shape)} {source.dtype}, "
                 f"checkpoint {list(info.size)} {info.properties.dtype}, "
                 f"target {list(target.shape)} {target.dtype}"
             )
             continue
-        dense[key] = key
-    if not audit and (conflicts or blocked_dense):
-        raise ValueError(
-            f"Incompatible transfer. Review --audit: tables={conflicts}, "
-            f"dense={blocked_dense}"
-        )
-    dynamic_tables = [row for row in tables.values() if row["dynamic"]]
-    report = dict(
-        source_tables=len(src_tables),
-        target_tables=len(dst_tables),
-        matched=len(tables),
-        table_coverage=len(tables) / len(dst_tables) if dst_tables else 0,
-        tables=tables,
-        fresh=unmatched_tables,
-        blocked=conflicts,
-        unused_source=sorted(
-            set(src_tables) - {matched_tables[name] for name in tables}
-        ),
-        dense=dense,
-        dense_elements=sum(dst_state[key].numel() for key in dense),
-        target_dense_states=len(dst_state),
-        fresh_dense=sorted(dst_state.keys() - metadata.keys()),
-        blocked_dense=blocked_dense,
-        target_static_elements=sum(
-            table.shape[0] * table.shape[1]
-            for table in dst_tables.values()
-            if table.dynamicemb_config is None
-        ),
-        matched_static_elements=sum(
-            row["rows"] * row["dim"] for row in tables.values() if not row["dynamic"]
-        ),
-        target_dynamic=sum(
-            table.dynamicemb_config is not None for table in dst_tables.values()
-        ),
-        matched_dynamic=len(dynamic_tables),
-        source_dynamic_tables_used=len({row["source"] for row in dynamic_tables}),
-        inherited_embedding_elements=sum(
-            row["rows"] * row["dim"] for row in tables.values()
-        ),
-        dynamic_rows=sum(row["rows"] for row in dynamic_tables),
-        counter_rows=sum(row["counters"] for row in dynamic_tables),
-        audit_only=audit,
-        ready=not conflicts and not blocked_dense and bool(tables or dense),
+        matched_dense += 1
+
+    logger.info(
+        "Matched %d/%d embedding tables (%d/%d dynamic) and %d/%d dense states. "
+        "Parameter mappings: %d.",
+        matched,
+        len(dst_tables),
+        matched_dynamic,
+        sum(table.dynamicemb_config is not None for table in dst_tables),
+        matched_dense,
+        len(dst_state),
+        len(param_map),
     )
-    if any(
-        any(c.isspace() for c in key)
-        for key in (*param_mapping, *param_mapping.values())
-    ):
+    if conflicts:
+        details = "\n".join(f"{key}: {reason}" for key, reason in conflicts.items())
+        raise ValueError(f"Incompatible transfer:\n{details}")
+    if any(any(c.isspace() for c in key) for key in (*param_map, *param_map.values())):
         raise ValueError("Parameter names in the map cannot contain whitespace")
-    output_dir.mkdir(parents=True)
-    (output_dir / "coverage.json").write_text(json.dumps(report, indent=2))
-    if not audit:
-        (output_dir / "param_map.txt").write_text(
-            "".join(f"{key} {param_mapping[key]}\n" for key in sorted(param_mapping))
-        )
-    return report
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_path.open("x") as f:
+            for target_key, source_key in sorted(param_map.items()):
+                f.write(f"{target_key} {source_key}\n")
+        logger.info("Parameter map saved to %s", output_path)
 
 
 def main() -> None:
-    """Audit coverage or write param_map.txt alongside coverage.json."""
+    """Check parameter matches and write a map if requested."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source_config_path", type=Path, required=True)
     parser.add_argument("--target_config_path", type=Path, required=True)
@@ -463,46 +377,16 @@ def main() -> None:
         help="Source checkpoint directory (model.ckpt-N)",
     )
     parser.add_argument(
-        "--output_dir",
+        "--output_path",
         type=Path,
-        required=True,
-        help="New directory for coverage.json and param_map.txt",
-    )
-    parser.add_argument(
-        "--table_mapping_path",
-        type=Path,
-        help="JSON file with target-to-source embedding table mappings under 'tables'",
-    )
-    parser.add_argument(
-        "--audit",
-        action="store_true",
-        help="Report table and dense conflicts in coverage.json without writing a map",
+        help="New parameter map file. Omit to only log matches.",
     )
     args = parser.parse_args()
-    rules = (
-        json.loads(args.table_mapping_path.read_text())
-        if args.table_mapping_path
-        else {}
-    )
-    if set(rules) - {"tables"}:
-        raise ValueError("Only 'tables' mappings are supported")
-    report = generate_param_map(
+    generate_param_map(
         source_config_path=args.source_config_path,
         target_config_path=args.target_config_path,
         source_checkpoint_path=args.source_checkpoint_path,
-        output_dir=args.output_dir,
-        table_mapping=rules.get("tables"),
-        audit=args.audit,
-    )
-    logger.info(
-        "Matched %d/%d tables, including %d/%d dynamic tables. "
-        "Ready: %s. See %s/coverage.json",
-        report["matched"],
-        report["target_tables"],
-        report["matched_dynamic"],
-        report["target_dynamic"],
-        report["ready"],
-        args.output_dir,
+        output_path=args.output_path,
     )
 
 

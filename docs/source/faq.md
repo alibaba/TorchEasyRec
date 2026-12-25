@@ -697,34 +697,21 @@ OSError: [Errno 27] File too large
 
 动态表可读取 FP32、FP16 或 BF16 检查点。当前 TZRec 目标表支持 FP32 和 FP16，转为 FP16 可能损失精度。
 
-### 生成映射并检查覆盖率
+### 生成参数映射
 
-以 DLRM 迁移到 DlrmHSTU 为例，`--source_config_path` 使用保存原检查点时的配置，`--target_config_path` 使用目标模型配置。迁移到 PLE 时，将目标配置换成 PLE 配置即可。
-
-单进程运行以下命令。`--source_checkpoint_path` 指向已保存完成的模型检查点目录，使用 RocksDB 时也一样。`--output_dir` 指向检查点之外的新目录。
+以 DLRM 迁移到 DlrmHSTU 为例。单进程运行以下命令，使用保存原检查点时的配置和目标模型配置。迁移到 PLE 时，将目标配置换成 PLE 配置即可。使用 RocksDB 时，`--source_checkpoint_path` 仍指向模型检查点目录。
 
 ```bash
 python -m tzrec.tools.checkpoint.generate_param_map \
   --source_config_path configs/dlrm.config \
   --target_config_path configs/dlrm_hstu.config \
   --source_checkpoint_path experiments/base/model.ckpt-1000 \
-  --output_dir experiments/param_mapping
+  --output_path experiments/param_map.txt
 ```
 
-在 `coverage.json` 中看 `table_coverage`，并核对 `tables` 中历史表和候选表的来源。`ready=true` 也可能只匹配了部分参数。`fresh` 和 `fresh_dense` 中的参数保留初始值。
+日志会显示 Embedding 表和稠密参数的匹配数量。省略 `--output_path` 时只打印日志。要保存映射，请指定检查点目录之外的新文件路径。
 
-加 `--audit` 只生成报告。`blocked` 列出有歧义或不兼容的表，`blocked_dense` 列出同名稠密参数的冲突。存在冲突时，`ready=false`，普通模式会拒绝生成映射。稠密参数只按同名检查，请确认形状、类型和输入列顺序一致。
-
-如需指定 Embedding 表的来源，生成映射时加 `--table_mapping_path rules.json`。`tables` 中的键是目标表名，值是源表名。例如，以下配置用 `old_video` 同时初始化历史表和候选表。
-
-```json
-{
-  "tables": {
-    "uih_seq_video": "old_video",
-    "cand_seq_video": "old_video"
-  }
-}
-```
+映射文件只列出自动匹配成功且键名不同的表。若有多个候选来源，工具会在日志中列出候选键并跳过该表。确认来源后，可在文件中补充一行，依次填写目标键和源键，用空格分隔。请核对 ID 编码和输入列顺序。
 
 ### 从原检查点启动训练
 
@@ -732,7 +719,7 @@ python -m tzrec.tools.checkpoint.generate_param_map \
 
 ```text
 fine_tune_checkpoint: "experiments/base/model.ckpt-1000"
-fine_tune_ckpt_param_map: "experiments/param_mapping/param_map.txt"
+fine_tune_ckpt_param_map: "experiments/param_map.txt"
 ```
 
 首次训练使用新的模型目录。默认尝试恢复检查点中的优化器状态。

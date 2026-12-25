@@ -35,7 +35,7 @@ class GenerateParamMapTest(unittest.TestCase):
         self.root = Path(make_test_dir())
         self.addCleanup(shutil.rmtree, self.root)
         self.checkpoint = self.root / "base"
-        self.output_dir = self.root / "mapping"
+        self.output_path = self.root / "mapping" / "params.txt"
         self.source_config = self.root / "base.config"
         self.target_config = self.root / "target.config"
         self.cfg = config_util.load_pipeline_config(
@@ -73,18 +73,18 @@ class GenerateParamMapTest(unittest.TestCase):
         config_util.save_message(base, str(self.source_config))
         config_util.save_message(self.cfg, str(self.target_config))
 
-    def _generate(self, **kwargs):
+    def _generate(self):
         return param_map.generate_param_map(
             source_config_path=self.source_config,
             target_config_path=self.target_config,
             source_checkpoint_path=self.checkpoint,
-            output_dir=self.output_dir,
-            **kwargs,
+            output_path=self.output_path,
         )
 
     def _assert_table_restored(self, target_key, weight):
-        path = self.output_dir / "param_map.txt"
-        planner = checkpoint_util.PartialLoadPlanner(ckpt_param_map_path=str(path))
+        planner = checkpoint_util.PartialLoadPlanner(
+            ckpt_param_map_path=str(self.output_path)
+        )
         self.assertEqual(planner.ckpt_param_map[target_key], self.source_key)
         state = {target_key: torch.zeros_like(weight)}
         dcp.load(
@@ -104,16 +104,11 @@ class GenerateParamMapTest(unittest.TestCase):
             checkpoint_id=self.checkpoint / "model",
             no_dist=True,
         )
-        report = self._generate()
-        self.assertEqual((report["matched"], report["target_tables"]), (1, 7))
-        self.assertEqual(len(report["fresh"]), 6)
-        self.assertCountEqual(
-            [p.name for p in self.output_dir.iterdir()],
-            ["coverage.json", "param_map.txt"],
-        )
-        self._assert_table_restored(self.target_key, weight)
-        with self.assertRaisesRegex(ValueError, "new destination"):
+        with self.assertLogs(param_map.logger) as logs:
             self._generate()
+        self.assertIn("Matched 1/7 embedding tables", "\n".join(logs.output))
+        self.assertEqual(list(self.output_path.parent.iterdir()), [self.output_path])
+        self._assert_table_restored(self.target_key, weight)
         with (
             patch.object(
                 sys, "argv", ["list", "--checkpoint_path", str(self.checkpoint)]
@@ -148,11 +143,7 @@ class GenerateParamMapTest(unittest.TestCase):
             checkpoint_id=self.checkpoint / "model",
             no_dist=True,
         )
-        report = self._generate()
-        self.assertTrue(report["ready"])
-        self.assertEqual(report["table_coverage"], 1.0)
-        self.assertEqual(report["tables"]["ple_video"]["source"], self.source_key)
-        self.assertTrue(report["fresh_dense"])
+        self._generate()
         key = self.source_key.replace("video_id_emb", "ple_video")
         self._assert_table_restored(key, weight)
 
@@ -169,9 +160,9 @@ class GenerateParamMapTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "config and checkpoint disagree"):
             self._generate()
-        self.assertFalse(self.output_dir.exists())
+        self.assertFalse(self.output_path.exists())
 
-    def test_dense_conflict_audit(self):
+    def test_dense_conflicts(self):
         self._save_configs()
         bias = "model.output_mlp.bias"
         weight = "model.output_mlp.weight"
@@ -185,49 +176,56 @@ class GenerateParamMapTest(unittest.TestCase):
             no_dist=True,
         )
         self.target_config = self.source_config
-        with self.assertRaisesRegex(ValueError, "Incompatible transfer"):
+        with self.assertRaisesRegex(ValueError, "Incompatible transfer") as error:
             self._generate()
-        self.assertFalse(self.output_dir.exists())
-        report = self._generate(audit=True)
-        self.assertEqual(report["matched"], 1)
-        self.assertFalse(report["ready"])
-        self.assertIn("torch.float16", report["blocked_dense"][bias])
-        self.assertIn("[1, 8]", report["blocked_dense"][weight])
-        self.assertIn("[1, 16]", report["blocked_dense"][weight])
-        self.assertFalse(report["dense"])
-        self.assertTrue({bias, weight}.isdisjoint(report["fresh_dense"]))
-
-    def _run_cli(self, rules, audit=False):
-        path = self.root / "rules.json"
-        path.write_text(json.dumps(rules))
-        args = [
-            "generate_param_map",
-            f"--source_config_path={self.source_config}",
-            f"--target_config_path={self.target_config}",
-            f"--source_checkpoint_path={self.checkpoint}",
-            f"--output_dir={self.output_dir}",
-            f"--table_mapping_path={path}",
-        ]
-        if audit:
-            args.append("--audit")
-        with patch.object(sys, "argv", args):
-            param_map.main()
+        self.assertFalse(self.output_path.exists())
+        message = str(error.exception)
+        for detail in (bias, weight, "torch.float16", "[1, 8]", "[1, 16]"):
+            self.assertIn(detail, message)
 
     @parameterized.expand(
-        [("audit", True), ("generate", False)], name_func=parameterized_name_func
+        [("log_only", False), ("write_file", True)], name_func=parameterized_name_func
     )
-    def test_cli(self, _case, audit):
+    def test_cli(self, _case, write_file):
         self._save_configs()
         dcp.save(
             {self.source_key: torch.ones(8, 32, dtype=torch.float16)},
             checkpoint_id=self.checkpoint / "model",
             no_dist=True,
         )
-        self._run_cli({"tables": {"video_id_emb": "video_id_emb"}}, audit)
-        report = json.loads((self.output_dir / "coverage.json").read_text())
-        self.assertTrue(report["ready"])
-        self.assertEqual(report["audit_only"], audit)
-        self.assertEqual((self.output_dir / "param_map.txt").exists(), not audit)
+        args = [
+            "generate_param_map",
+            f"--source_config_path={self.source_config}",
+            f"--target_config_path={self.target_config}",
+            f"--source_checkpoint_path={self.checkpoint}",
+        ]
+        if write_file:
+            args.append(f"--output_path={self.output_path}")
+        with patch.object(sys, "argv", args), self.assertLogs(param_map.logger) as logs:
+            param_map.main()
+        messages = "\n".join(logs.output)
+        self.assertIn(f"{self.target_key} <- {self.source_key}", messages)
+        self.assertIn("Parameter mappings: 1", messages)
+        if write_file:
+            self.assertEqual(
+                self.output_path.read_text(), f"{self.target_key} {self.source_key}\n"
+            )
+        else:
+            self.assertFalse(self.output_path.parent.exists())
+
+    @parameterized.expand(
+        [("exists",), ("inside_checkpoint",)], name_func=parameterized_name_func
+    )
+    def test_invalid_output_path(self, case):
+        if case == "exists":
+            self.output_path = self.root / "existing.txt"
+            self.output_path.write_text("original")
+        else:
+            self.output_path = self.checkpoint / "map.txt"
+        with self.assertRaisesRegex(ValueError, "new file outside"):
+            self._generate()
+        if case == "exists":
+            self.assertEqual(self.output_path.read_text(), "original")
 
     def test_same_name_weights_use_default_lookup(self):
         self._save_configs()
@@ -240,13 +238,12 @@ class GenerateParamMapTest(unittest.TestCase):
             checkpoint_id=self.checkpoint / "model",
             no_dist=True,
         )
-        report = param_map.generate_param_map(
-            self.source_config, self.source_config, self.checkpoint, self.output_dir
-        )
-        self.assertEqual(report["dense"], {bias: bias})
-        self.assertNotIn(bias, report["fresh_dense"])
+        self.target_config = self.source_config
+        with self.assertLogs(param_map.logger) as logs:
+            self._generate()
+        self.assertNotIn(bias, "\n".join(logs.output))
         planner = checkpoint_util.PartialLoadPlanner(
-            ckpt_param_map_path=str(self.output_dir / "param_map.txt")
+            ckpt_param_map_path=str(self.output_path)
         )
         self.assertEqual(planner.ckpt_param_map, {})
         state = {bias: torch.zeros(1)}
@@ -262,18 +259,16 @@ class GenerateParamMapTest(unittest.TestCase):
         self._save_configs()
         bias = "model.output_mlp.bias"
         dcp.save({}, checkpoint_id=self.checkpoint / "model", no_dist=True)
-        with self.assertLogs(param_map.logger, level="WARNING") as logs:
-            report = param_map.generate_param_map(
-                self.source_config, self.source_config, self.checkpoint, self.output_dir
-            )
-        self.assertEqual(report["matched"], 0)
-        self.assertIn("video_id_emb", report["fresh"])
-        self.assertIn(bias, report["fresh_dense"])
-        self.assertIn(self.source_key, " ".join(logs.output))
-        self.assertFalse(report["blocked_dense"])
-        self.assertEqual((self.output_dir / "param_map.txt").read_text(), "")
+        self.target_config = self.source_config
+        with self.assertLogs(param_map.logger) as logs:
+            self._generate()
+        messages = "\n".join(logs.output)
+        self.assertIn("Matched 0/1 embedding tables", messages)
+        self.assertIn(bias, messages)
+        self.assertIn(self.source_key, messages)
+        self.assertEqual(self.output_path.read_text(), "")
 
-    def test_conflict_audit(self):
+    def test_incompatible_feature_identity(self):
         self._save_configs()
         self.video.expression = "item:other"
         self.cfg.feature_configs[1].sequence_feature.features[
@@ -287,40 +282,22 @@ class GenerateParamMapTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "feature identity"):
             self._generate()
-        self.assertFalse(self.output_dir.exists())
-        report = self._generate(audit=True)
-        self.assertFalse(report["ready"])
-        self.assertIn("video_id_emb", report["blocked"])
-        self.assertEqual(
-            list(self.output_dir.iterdir()), [self.output_dir / "coverage.json"]
-        )
+        self.assertFalse(self.output_path.exists())
 
-    def test_alias_and_ambiguity(self):
+    def test_ambiguous_table_keeps_other_mappings(self):
         self._save_configs()
-        src_tables, _ = param_map._collect_tables_and_state(self.source_config)
-        table = src_tables["video_id_emb"]
-        src_tables["second"] = replace(table, name="second")
-        dst_tables = {"new": replace(table, name="new")}
-        _, _, conflicts = param_map._match_tables(src_tables, dst_tables, {})
-        self.assertEqual(set(conflicts["new"]["ambiguous"]), set(src_tables))
-        table_mapping = {"new": "second"}
-        self.assertEqual(
-            param_map._match_tables(src_tables, dst_tables, table_mapping)[0],
-            table_mapping,
-        )
-
-    @parameterized.expand(
-        [
-            ("dense", {"dense": {"a": "b"}}, "Only 'tables'"),
-            ("target", {"tables": {"unknown": "video_id_emb"}}, "Unknown mapping"),
-            ("source", {"tables": {"video_id_emb": "unknown"}}, "Unknown mapping"),
-        ],
-        name_func=parameterized_name_func,
-    )
-    def test_invalid_mapping(self, _case, rules, error):
-        self._save_configs()
-        with self.assertRaisesRegex(ValueError, error):
-            self._run_cli(rules)
+        tables, _ = param_map._collect_tables_and_state(self.source_config)
+        first = tables[0]
+        second = replace(first, name="second", key="second.weight")
+        target = replace(first, name="new", key="new.weight")
+        with self.assertLogs(param_map.logger, level="WARNING") as logs:
+            matches, conflicts = param_map._match_tables(
+                [first, second], [target, first]
+            )
+        self.assertEqual(matches, [(first, first)])
+        self.assertFalse(conflicts)
+        for key in (target.key, first.key, second.key):
+            self.assertIn(key, logs.output[0])
 
     def test_id_encoding_signature(self):
         signature = param_map._get_id_encoding_signature
@@ -339,7 +316,7 @@ class GenerateParamMapTest(unittest.TestCase):
         feature.boundaries.reverse()
         self.assertNotEqual(signature, param_map._get_id_encoding_signature(feature))
 
-    def test_alias_preserves_id_encoding(self):
+    def test_reordered_vocab_is_incompatible(self):
         self.video.ClearField("num_buckets")
         self.video.vocab_list.extend(["a", "b"])
         self._save_configs()
@@ -347,9 +324,8 @@ class GenerateParamMapTest(unittest.TestCase):
         self.video.vocab_list.reverse()
         self._save_configs()
         dst_tables, _ = param_map._collect_tables_and_state(self.source_config)
-        name = "video_id_emb"
-        _, _, conflicts = param_map._match_tables(src_tables, dst_tables, {name: name})
-        self.assertIn("id_encodings", conflicts[name]["incompatible"][name])
+        _, conflicts = param_map._match_tables(src_tables, dst_tables)
+        self.assertIn("id_encodings", conflicts[self.source_key])
 
     def _dynamic_split(self, case, strategy="STEP", dtype="FP32", target_dtype="FP32"):
         if case == "rocksdb":
@@ -412,8 +388,8 @@ class GenerateParamMapTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("threshold", "FP16", "FP32", 4),
-            ("threshold", "FP32", "FP16", 4),
+            ("threshold", "FP16", "FP32", 2),
+            ("threshold", "FP32", "FP16", 2),
             ("drop", "BF16", "FP16", 0),
             ("new", "BF16", "FP32", 0),
             ("probability", "FP16", "FP16", 0),
@@ -423,10 +399,11 @@ class GenerateParamMapTest(unittest.TestCase):
     @unittest.skipUnless(has_dynamicemb, "dynamicemb is not installed; skipping.")
     def test_dynamic_transfer(self, case, dtype, target_dtype, counters):
         self._dynamic_split(case, dtype=dtype, target_dtype=target_dtype)
-        with self.assertLogs(param_map.logger, level="WARNING") as logs:
-            report = self._generate()
-        self.assertEqual(report["dynamic_rows"], 4)
-        self.assertEqual(report["counter_rows"], counters)
+        with self.assertLogs(param_map.logger) as logs:
+            self._generate()
+        self.assertEqual(
+            "\n".join(logs.output).count(f"2 rows, {counters} counters"), 2
+        )
         self.assertEqual(
             "may lose precision" in "\n".join(logs.output),
             target_dtype == "FP16" and dtype != "FP16",
@@ -465,12 +442,11 @@ class GenerateParamMapTest(unittest.TestCase):
                 )
             else:
                 shutil.rmtree(folder)
-            with self.assertLogs(param_map.logger, level="WARNING") as logs:
-                report = self._generate()
+            with self.assertLogs(param_map.logger) as logs:
+                self._generate()
             self.assertIn(self.source_key, " ".join(logs.output))
-            self.assertEqual(report["matched_dynamic"], 0)
-            self.assertEqual(report["dynamic_rows"], 0)
-            self.assertIn("uih_seq_video", report["fresh"])
+            self.assertIn("0/2 dynamic", " ".join(logs.output))
+            self.assertEqual(self.output_path.read_text(), "")
             return
         elif case == "missing_meta":
             (folder / "video_id_emb_opt_args.json").unlink()
@@ -494,19 +470,20 @@ class GenerateParamMapTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 self._generate()
         else:
-            report = self._generate()
-            self.assertEqual(report["matched_dynamic"], 2)
-            self.assertEqual((report["dynamic_rows"], report["counter_rows"]), (4, 4))
+            with self.assertLogs(param_map.logger) as logs:
+                self._generate()
+            self.assertIn("2/2 dynamic", " ".join(logs.output))
             planner = checkpoint_util.PartialLoadPlanner(
-                ckpt_param_map_path=str(self.output_dir / "param_map.txt")
+                ckpt_param_map_path=str(self.output_path)
             )
             for name in ("uih_seq_video", "cand_seq_video"):
                 key = self.target_key.replace("video_id_emb", name)
                 self.assertEqual(planner.ckpt_param_map[key], self.source_key)
-            self.assertEqual(report["source_dynamic_tables_used"], 1)
-            self.assertFalse((self.output_dir / "dynamicemb").exists())
+            self.assertEqual(
+                list(self.output_path.parent.iterdir()), [self.output_path]
+            )
             return
-        self.assertFalse(self.output_dir.exists())
+        self.assertFalse(self.output_path.exists())
 
 
 if __name__ == "__main__":
