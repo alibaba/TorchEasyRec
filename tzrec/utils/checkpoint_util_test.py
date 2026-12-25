@@ -744,6 +744,7 @@ class CheckpointUtilTest(unittest.TestCase):
 
         def fail(view, model, **kwargs):
             paths.append(Path(view))
+            self.assertEqual(os.readlink(paths[0] / twin), self.dest)
             self.assertTrue((paths[0] / twin / "history_opt_args.json").is_symlink())
             raise RuntimeError("test loader failure")
 

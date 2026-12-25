@@ -1021,7 +1021,7 @@ def _prepare_dynamicemb_load_dir(
     checkpoint_dir: str,
     load_dir: Path,
     param_mapping: Dict[str, str],
-    table_names: Optional[Dict[str, List[str]]],
+    table_names_by_collection: Optional[Dict[str, List[str]]],
 ) -> Optional[Dict[str, List[str]]]:
     """Link mapped tables and INPUT_TILE twins for DynamicEmbLoad.
 
@@ -1030,8 +1030,8 @@ def _prepare_dynamicemb_load_dir(
     """
     root = Path(checkpoint_dir).absolute()
     collection_dirs = {p.name: p for p in root.iterdir() if p.is_dir()}
-    table_names = table_names or {}
-    load_table_names = table_names.copy()
+    table_names_by_collection = table_names_by_collection or {}
+    load_table_names = table_names_by_collection.copy()
 
     @lru_cache(maxsize=None)
     def source_tables(collection: str) -> Dict[str, Dict[str, Path]]:
@@ -1039,28 +1039,28 @@ def _prepare_dynamicemb_load_dir(
         if collection not in collection_dirs:
             return {}
         return _index_dynamicemb_files(
-            collection_dirs[collection], table_names.get(collection)
+            collection_dirs[collection], table_names_by_collection.get(collection)
         )
 
     def has_source(key: str) -> bool:
         """Check a user-side source before falling back to its training table."""
-        collection, table = _parse_dynamicemb_key(key)
-        return table in source_tables(collection)
+        collection, table_name = _parse_dynamicemb_key(key)
+        return table_name in source_tables(collection)
 
     mapped_collections = {}
     for key in param_mapping:
-        collection, table = _parse_dynamicemb_key(key)
+        collection, table_name = _parse_dynamicemb_key(key)
         if not collection:
             continue
         source = _resolve_checkpoint_key(key, param_mapping, has_source)
-        src_collection, src_table = _parse_dynamicemb_key(source)
-        table_files = source_tables(src_collection).get(src_table, {})
+        src_collection, src_table_name = _parse_dynamicemb_key(source)
+        table_files = source_tables(src_collection).get(src_table_name, {})
         if table_files and not any(s.startswith("_emb_keys.") for s in table_files):
             raise RuntimeError(f"Incomplete DynamicEmb shards for {source}")
         if collection not in mapped_collections:
             mapped_collections[collection] = source_tables(collection).copy()
         # An absent explicit source must also hide any same-name table.
-        mapped_collections[collection][table] = table_files
+        mapped_collections[collection][table_name] = table_files
 
     if is_input_tile_emb():
         collections = collection_dirs.keys() | mapped_collections.keys()
@@ -1069,26 +1069,27 @@ def _prepare_dynamicemb_load_dir(
             if user == base:
                 continue
             if user not in collections:
-                (load_dir / user).symlink_to(base, target_is_directory=True)
-                if base in table_names and base not in mapped_collections:
-                    load_table_names[user] = table_names[base]
+                collection_dirs[user] = Path(base)
+                if base in table_names_by_collection and base not in mapped_collections:
+                    load_table_names[user] = table_names_by_collection[base]
             elif base in mapped_collections or user in mapped_collections:
                 base_tables = mapped_collections.get(base) or source_tables(base)
                 user_tables = mapped_collections.get(user) or source_tables(user)
                 mapped_collections[user] = {**base_tables, **user_tables}
 
-    for collection, path in collection_dirs.items():
-        if collection not in mapped_collections:
-            (load_dir / collection).symlink_to(path, target_is_directory=True)
-    for collection, tables in mapped_collections.items():
+    for collection in collection_dirs.keys() | mapped_collections.keys():
         dest = load_dir / collection
+        tables = mapped_collections.get(collection)
+        if tables is None:
+            dest.symlink_to(collection_dirs[collection], target_is_directory=True)
+            continue
         dest.mkdir()
         load_table_names.pop(collection, None)
-        for table, table_files in tables.items():
-            if "/" in table:
-                (dest / table).parent.mkdir(parents=True, exist_ok=True)
+        for table_name, table_files in tables.items():
+            if "/" in table_name:
+                (dest / table_name).parent.mkdir(parents=True, exist_ok=True)
             for suffix, path in table_files.items():
-                (dest / (table + suffix)).symlink_to(path)
+                (dest / (table_name + suffix)).symlink_to(path)
     return load_table_names or None
 
 
@@ -1276,7 +1277,7 @@ def restore_model(
                 if key != source
                 and re.search(r"\.(?:embeddings|embedding_bags)\.[^.]+\.weight$", key)
             }
-            table_names = meta.get("dynamicemb_load_table_names")
+            load_table_names = meta.get("dynamicemb_load_table_names")
             context = (
                 tempfile.TemporaryDirectory()
                 if param_mapping or is_input_tile_emb()
@@ -1284,8 +1285,11 @@ def restore_model(
             )
             with context as load_dir:
                 if load_dir is not None:
-                    table_names = _prepare_dynamicemb_load_dir(
-                        dynamicemb_path, Path(load_dir), param_mapping, table_names
+                    load_table_names = _prepare_dynamicemb_load_dir(
+                        dynamicemb_path,
+                        Path(load_dir),
+                        param_mapping,
+                        load_table_names,
                     )
                     dynamicemb_path = load_dir
                 logger.info(
@@ -1296,7 +1300,7 @@ def restore_model(
                 DynamicEmbLoad(
                     dynamicemb_path,
                     model,
-                    table_names=table_names,
+                    table_names=load_table_names,
                     optim=meta.get("dynamicemb_load_optim", optimizer is not None),
                     counter=True,
                 )
