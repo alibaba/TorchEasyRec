@@ -347,9 +347,8 @@ class GenRecIntegrationTest(unittest.TestCase):
         config1 = self._prepare_token_config(
             stage1, GenRecModelConfig.NEW_TOKENS_ONLY, num_epochs=3, assets=assets
         )
-        # one epoch of a three-epoch run leaves two to resume: the first resumed
-        # epoch is the pass-boundary epoch the optimizer peek drains, the second
-        # one trains against the refreshed snapshots
+        # one epoch of a three-epoch run leaves two epochs to resume while the
+        # frozen vocabulary rows stay fixed across the restored optimizer state
         self.success = utils.test_train_eval(
             config1, stage1, num_epochs=1, pythonpath=pythonpath
         )
@@ -360,8 +359,8 @@ class GenRecIntegrationTest(unittest.TestCase):
             :base_vocab_size
         ]
 
-        # restoring the optimizer must refresh the protected-row snapshots, or
-        # the next trained epoch would put the cold-start random rows back
+        # resuming with the optimizer must still keep the frozen vocabulary rows
+        # unchanged
         self.success = utils.test_train_eval(
             config1, stage1, args_str="--continue_train", pythonpath=pythonpath
         )

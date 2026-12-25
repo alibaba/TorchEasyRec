@@ -710,6 +710,21 @@ class CompilePromptTest(unittest.TestCase):
         self.assertEqual(len(compiled.projection_plan.feature_groups), 0)
         self.assertIsNone(compiled.sid_space.sentinel_token_id)
 
+    def test_feature_response_rejects_explicit_sid_codes(self) -> None:
+        features = [
+            _feature(_tokenize_named("title", self.tok_path)),
+            _feature(_ANSWER_SID),
+        ]
+        cfg = self._config(prompt="Title : {{title}}", response="{{answer_sid}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.response_type = "SID_CODES"
+        with self.assertRaisesRegex(ValueError, "always compile as TOKEN_IDS"):
+            self._compile(cfg, features)
+
+        cfg.response_type = "TOKEN_IDS"
+        compiled = self._compile(cfg, features)
+        self.assertIs(compiled.prompt_plan.response_type, ResponseType.TOKEN_IDS)
+
     def test_response_rejects_mixing_labels_and_features(self) -> None:
         cfg = self._config(
             prompt="History : {{hist}}",
@@ -833,6 +848,19 @@ class CompilePromptTest(unittest.TestCase):
         slot.input_type = "TOKEN_IDS"
         with self.assertRaisesRegex(ValueError, "tokenize_feature"):
             self._compile(cfg, [_feature(_tokenize(self.tok_path))])
+
+    def test_token_ids_slot_rejects_a_non_sequence_id_feature(self) -> None:
+        text = (
+            'id_feature { feature_name: "scalar_id" expression: "user:scalar_id" '
+            "value_dim: 1 }"
+        )
+        cfg = self._config(prompt="History : {{scalar_id}} . Predict :")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        slot = cfg.slots.add(name="scalar_id")
+        slot.feature_names.append("scalar_id")
+        slot.input_type = "TOKEN_IDS"
+        with self.assertRaisesRegex(ValueError, "must be a sequence_id_feature"):
+            self._compile(cfg, [_feature(text)])
 
     def test_explicit_input_type_on_a_response_slot_is_rejected(self) -> None:
         cfg = self._config(prompt="History : {{hist}}", response="{{answer}}")

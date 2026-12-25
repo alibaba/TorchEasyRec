@@ -128,7 +128,7 @@ model_config {
 | `sid_space.codebook`      | 必填，每层的码本大小，各项必须为正数；列表长度决定生成 SID 的层数                                                                                                          |
 | `sid_space.token_format`  | 可选，SID token 的文本格式，默认 `<\|sid_{i}\|>`，必须包含 `{i}`；`i` 是按层偏移后的编码                                                                                   |
 | `sid_space.manifest_path` | 可选，SID 冲突后处理产出的 manifest JSON 文件本地路径，其中的码本大小须与 `sid_space.codebook` 一致                                                                        |
-| `response_type`           | 可选，`response` 的语义，默认 `"SID_CODES"`（按层偏移的 SID 编码）；引用 INLINE 特征时自动按 token 序列监督，无需配置                                                      |
+| `response_type`           | 可选，`response` 的语义，默认 `"SID_CODES"`（按层偏移的 SID 编码）；引用 INLINE 特征时自动按 token 序列监督，无需配置，显式设为 `"SID_CODES"` 会报错                       |
 | `response_max_length`     | 仅当 `response` 引用 `data_config.label_fields` 且 `response_type` 为 `"TOKEN_IDS"` 时必填且须大于 `0`；引用特征的 response 长度上限由特征和静态文本自动求和               |
 | `max_length`              | 可选，配置校验时的总长度上限，默认 `0`。计算范围包含 Prompt 和 response；不用于自动截断输入                                                                                |
 
@@ -183,7 +183,7 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 #### 特征响应与五任务混训
 
-`response` 也可以直接引用 `feature_configs` 中的 INLINE 特征，例如 `response: "{{answer_sid}}{{answer_text}}"`。此时编译器自动推导为自回归 token 序列监督，无需配置 `response_type: "TOKEN_IDS"` 或 `response_max_length`，长度上限由各特征的 `value_dim`、`sequence_length` 与静态文本自动求和。框架不会自动追加 EOS，也不要求在模板中配置 EOS；如业务需要结束符，可在模板中显式写入静态文本，或在构造数据时为非空的 `answer_text` 追加 `<|im_end|>`。
+`response` 也可以直接引用 `feature_configs` 中的 INLINE 特征，例如 `response: "{{answer_sid}}{{answer_text}}"`。此时编译器自动推导为自回归 token 序列监督，无需配置 `response_type: "TOKEN_IDS"` 或 `response_max_length`（显式配置 `response_type: "SID_CODES"` 会报错），长度上限由各特征的 `value_dim`、`sequence_length` 与静态文本自动求和。框架不会自动追加 EOS，也不要求在模板中配置 EOS；如业务需要结束符，可在模板中显式写入静态文本，或在构造数据时为非空的 `answer_text` 追加 `<|im_end|>`。
 
 同一个 `response` 中不能混用 `data_config.label_fields` 与 `feature_configs`；响应槽位只能引用 INLINE 特征，不能使用 PROJECTED 特征或 `reverse_items`。SID 槽位（`id_shift > 0`）要求每行长度为 `0` 或码本层数的整数倍；所有 response token 须落在有效内容词表内。
 

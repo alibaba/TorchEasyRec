@@ -237,11 +237,11 @@ def _parse_fg_encoded_dense_feature_impl(
 def _trim_empty_sequence_placeholders(
     key_lengths: np.ndarray, seq_lengths: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Drop the zero-length placeholders pyfg emits for empty sequence rows.
+    """Drop the zero-length placeholder items pyfg emits for empty values.
 
-    With an empty default value pyfg writes one zero key length for every
-    empty row, and an empty item can carry a zero key length as well. The values
-    buffer already omits them, so key lengths and row lengths are realigned.
+    With an empty default value pyfg can emit one zero key length for an empty
+    row placeholder or for an empty item. The values buffer already omits them,
+    so key lengths and row lengths are realigned.
 
     Args:
         key_lengths: per-item value counts from pyfg.
@@ -252,22 +252,18 @@ def _trim_empty_sequence_placeholders(
     """
     if key_lengths.size == 0:
         return key_lengths, seq_lengths
-    kept_key_lengths = []
-    kept_seq_lengths = []
-    offset = 0
-    for length in seq_lengths:
-        count = max(int(length), 1)
-        row = key_lengths[offset : offset + count]
-        offset += count
-        positive = row[row > 0]
-        kept_key_lengths.append(positive)
-        kept_seq_lengths.append(positive.size)
-    trimmed_key_lengths = (
-        np.concatenate(kept_key_lengths).astype(key_lengths.dtype, copy=False)
-        if kept_key_lengths
-        else np.zeros(0, dtype=key_lengths.dtype)
-    )
-    return trimmed_key_lengths, np.asarray(kept_seq_lengths, dtype=seq_lengths.dtype)
+    positive = key_lengths > 0
+    if bool(np.all(positive)):
+        return key_lengths, seq_lengths
+    # newer pyfg stores one key length per item; older layouts pad empty rows
+    counts = np.maximum(seq_lengths, 1)
+    if key_lengths.size == int(seq_lengths.sum()):
+        counts = seq_lengths
+    row_ids = np.repeat(np.arange(seq_lengths.size), counts)
+    trimmed_seq_lengths = np.bincount(
+        row_ids[positive], minlength=seq_lengths.size
+    ).astype(seq_lengths.dtype, copy=False)
+    return key_lengths[positive], trimmed_seq_lengths
 
 
 def _parse_fg_encoded_sequence_sparse_feature_impl(

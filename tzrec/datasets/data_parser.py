@@ -503,8 +503,6 @@ class DataParser:
                         key_lengths, feat_lengths = _trim_empty_sequence_placeholders(
                             feat_data.np_key_lengths, feat_lengths
                         )
-                    elif feature.value_dim != 1:
-                        key_lengths = feat_data.np_key_lengths
                     output_data[f"{feat_name}.values"] = _to_tensor(feat_data.np_values)
                     if pad_to_max_bs:
                         feat_lengths = np.pad(
@@ -516,9 +514,10 @@ class DataParser:
                             feat_data.np_weights
                         )
                     if feature.value_dim != 1:
-                        assert key_lengths is not None
                         output_data[f"{feature.name}.key_lengths"] = _to_tensor(
-                            key_lengths
+                            feat_data.np_key_lengths
+                            if key_lengths is None
+                            else key_lengths
                         )
                 else:
                     output_data[f"{feat_name}.values"] = _to_tensor(

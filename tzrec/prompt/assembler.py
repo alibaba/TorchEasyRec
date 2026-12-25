@@ -109,14 +109,11 @@ def _validate_token_column(
     sid_space: ResolvedSidSpace,
     subject: str,
     limit_name: str,
-    feature: bool = False,
 ) -> None:
     """Reject one token-id column the model cannot score."""
     name = seg.feature_names[0]
     if name + ".values" not in batch or name + ".lengths" not in batch:
         raise ValueError(f"{subject} must be a list<int> column of LM token ids.")
-    # a body TOKEN_IDS slot is value_dim 1 and a token response is a jagged
-    # label, so the parser's multi-value key_lengths is never needed here
     lengths, values = batch[name + ".lengths"], batch[name + ".values"]
     if values.dtype not in (
         torch.uint8,
@@ -129,19 +126,16 @@ def _validate_token_column(
             f"{subject} carries {values.dtype} token ids; it must be an integer "
             f"list<int> column."
         )
-    row_counts = (
-        _inline_row_counts(batch, name, lengths, lengths.numel())
-        if feature
-        else lengths
-    )
+    row_counts = _inline_row_counts(batch, name, lengths, lengths.numel())
     max_length = int(row_counts.max()) if row_counts.numel() else 0
     limit = seg.width.num_positions
     if limit is not None and max_length > limit:
         raise ValueError(
             f"{subject} has a row of {max_length} tokens but {limit_name} is {limit}."
         )
-    shift = int(seg.id_shift) if feature else 0
-    if feature and shift > 0:
+    shift = int(seg.id_shift)
+    is_sid_codes = shift > 0
+    if is_sid_codes:
         num_levels = sid_space.num_levels
         invalid = row_counts[(row_counts > 0) & (row_counts % num_levels != 0)]
         if invalid.numel():
@@ -155,7 +149,7 @@ def _validate_token_column(
         lo = raw_lo if raw_lo < 0 else raw_lo + shift
         hi = raw_hi + shift
         content_vocab_size = sid_space.content_vocab_size
-        if raw_lo < 0 or lo < 0 or hi >= content_vocab_size:
+        if raw_lo < 0 or hi >= content_vocab_size:
             raise ValueError(
                 f"{subject} carries token ids in [{lo}, {hi}], outside the "
                 f"content vocabulary [0, {content_vocab_size}); a token id may "
@@ -190,12 +184,7 @@ def validate_response_tokens(
         name = seg.feature_names[0]
         if prompt_plan.response_from_features:
             _validate_token_column(
-                batch,
-                seg,
-                sid_space,
-                f"response [{name}]",
-                "response width",
-                feature=True,
+                batch, seg, sid_space, f"response [{name}]", "response width"
             )
         elif prompt_plan.response_type is ResponseType.TOKEN_IDS:
             _validate_token_column(
