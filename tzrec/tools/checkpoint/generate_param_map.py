@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Generate a parameter map and check DlrmHSTU warm-start coverage."""
+"""Generate a parameter map and check checkpoint coverage for a target model."""
 
 import argparse
 import json
@@ -162,21 +162,18 @@ def _collect_tables_and_state(
 def _match_tables(
     src_tables: Dict[str, _EmbeddingTable],
     dst_tables: Dict[str, _EmbeddingTable],
-    rules: Dict[str, Any],
+    table_mapping: Dict[str, str],
 ) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, Any]]:
     """Match by explicit alias, physical name, then unique feature identity."""
-    aliases = rules.get("tables", {})
-    if set(rules) - {"tables"}:
-        raise ValueError("Only 'tables' mappings are supported")
-    unknown_targets = aliases.keys() - dst_tables.keys()
-    unknown_sources = set(aliases.values()) - src_tables.keys()
+    unknown_targets = table_mapping.keys() - dst_tables.keys()
+    unknown_sources = set(table_mapping.values()) - src_tables.keys()
     if unknown_targets or unknown_sources:
         raise ValueError(f"Unknown mapping keys: {unknown_targets}, {unknown_sources}")
 
     matched_tables, unmatched_tables, conflicts = {}, {}, {}
     for dst_name, dst_table in dst_tables.items():
-        if dst_name in aliases:
-            candidates = [aliases[dst_name]]
+        if dst_name in table_mapping:
+            candidates = [table_mapping[dst_name]]
         else:
             candidates = [
                 name
@@ -199,7 +196,7 @@ def _match_tables(
             src_table = src_tables[src_name]
             mismatches = dst_table.get_incompatibilities(src_table)
             if (
-                dst_name not in aliases
+                dst_name not in table_mapping
                 and dst_table.feature_identities != src_table.feature_identities
             ):
                 mismatches.append("feature identity")
@@ -215,13 +212,15 @@ def _match_tables(
 
 
 def _validate_dynamicemb_shards(
-    source: Path, src_table: _EmbeddingTable, dst_table: _EmbeddingTable
+    source_checkpoint_path: Path,
+    src_table: _EmbeddingTable,
+    dst_table: _EmbeddingTable,
 ) -> Optional[Tuple[int, int]]:
     """Count restorable rows and counters, or return None for a missing table."""
     src_config = src_table.dynamicemb_config
     dst_config = dst_table.dynamicemb_config
     assert src_config is not None and dst_config is not None
-    prefix = source / "dynamicemb" / src_table.module / src_table.name
+    prefix = source_checkpoint_path / "dynamicemb" / src_table.module / src_table.name
     meta_path = Path(f"{prefix}_opt_args.json")
     if not meta_path.exists() and not any(
         next(prefix.parent.glob(f"{src_table.name}_{kind}_*.rank_*"), None)
@@ -278,41 +277,44 @@ def _validate_dynamicemb_shards(
     return rows, counters
 
 
-def generate_param_mapping(
-    base_config: Path,
-    hstu_config: Path,
-    source: Path,
-    output: Path,
-    rules: Optional[Dict[str, Any]] = None,
+def generate_param_map(
+    source_config_path: Path,
+    target_config_path: Path,
+    source_checkpoint_path: Path,
+    output_dir: Path,
+    table_mapping: Optional[Dict[str, str]] = None,
     audit: bool = False,
 ) -> Dict[str, Any]:
     """Inspect source metadata and generate a target-to-source parameter map.
 
     Args:
-        base_config: Pipeline config used to produce the source checkpoint.
-        hstu_config: Pipeline config for the destination model.
-        source: A completed TZRec checkpoint directory.
-        output: New local or mounted directory outside the source.
-        rules: Optional target-to-source embedding table mappings.
+        source_config_path: Pipeline config used to produce the source checkpoint.
+        target_config_path: Pipeline config for the destination model.
+        source_checkpoint_path: A completed TZRec checkpoint directory.
+        output_dir: New directory outside the source checkpoint.
+        table_mapping: Optional mapping from target to source embedding table names.
         audit: Only check layouts and write coverage.json.
 
     Returns:
         Coverage details, including rejected matches in audit mode.
     """
-    rules = rules or {}
-    output = output.resolve()
-    if output.exists() or source.resolve() in output.parents:
+    output_dir = output_dir.resolve()
+    if output_dir.exists() or source_checkpoint_path.resolve() in output_dir.parents:
         raise ValueError("Choose a new destination outside the source checkpoint")
-    src_tables, src_state = _collect_tables_and_state(base_config, is_source=True)
-    dst_tables, dst_state = _collect_tables_and_state(hstu_config)
-    matched_tables, unmatched_tables, conflicts = _match_tables(
-        src_tables, dst_tables, rules
+    src_tables, src_state = _collect_tables_and_state(
+        source_config_path, is_source=True
     )
-    meta_path = source / checkpoint_util.CKPT_META_FILENAME
+    dst_tables, dst_state = _collect_tables_and_state(target_config_path)
+    matched_tables, unmatched_tables, conflicts = _match_tables(
+        src_tables, dst_tables, table_mapping or {}
+    )
+    meta_path = source_checkpoint_path / checkpoint_util.CKPT_META_FILENAME
     meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
     allowed_tables = meta.get("dynamicemb_load_table_names") or {}
     metadata = (
-        dcp.FileSystemReader(source / "model").read_metadata().state_dict_metadata
+        dcp.FileSystemReader(source_checkpoint_path / "model")
+        .read_metadata()
+        .state_dict_metadata
         if meta.get("load_model", True)
         else {}
     )
@@ -336,7 +338,9 @@ def generate_param_mapping(
             param_mapping[dst_table.key] = src_table.key
         if dst_table.dynamicemb_config is not None:
             row_counts = (
-                _validate_dynamicemb_shards(source, src_table, dst_table)
+                _validate_dynamicemb_shards(
+                    source_checkpoint_path, src_table, dst_table
+                )
                 if src_table.module not in allowed_tables
                 or src_table.name in allowed_tables[src_table.module]
                 else None
@@ -356,7 +360,7 @@ def generate_param_mapping(
                 or info.properties.dtype != dst_table.dtype
             ):
                 raise ValueError(
-                    f"Base config and checkpoint disagree: {src_table.key}"
+                    f"Source config and checkpoint disagree: {src_table.key}"
                 )
             row.update(rows=dst_table.shape[0])
         if "rows" not in row:
@@ -376,15 +380,15 @@ def generate_param_mapping(
             continue
         info = metadata[key]
         if key not in src_state or not isinstance(info, dcp.TensorStorageMetadata):
-            blocked_dense[key] = "Expected a tensor in both base config and checkpoint"
+            blocked_dense[key] = "Expected a tensor in source config and checkpoint"
             continue
-        base = src_state[key]
+        source = src_state[key]
         if not (
-            base.shape == info.size == target.shape
-            and base.dtype == info.properties.dtype == target.dtype
+            source.shape == info.size == target.shape
+            and source.dtype == info.properties.dtype == target.dtype
         ):
             blocked_dense[key] = (
-                f"base {list(base.shape)} {base.dtype}, "
+                f"source {list(source.shape)} {source.dtype}, "
                 f"checkpoint {list(info.size)} {info.properties.dtype}, "
                 f"target {list(target.shape)} {target.dtype}"
             )
@@ -438,10 +442,10 @@ def generate_param_mapping(
         for key in (*param_mapping, *param_mapping.values())
     ):
         raise ValueError("Parameter names in the map cannot contain whitespace")
-    output.mkdir(parents=True)
-    (output / "coverage.json").write_text(json.dumps(report, indent=2))
+    output_dir.mkdir(parents=True)
+    (output_dir / "coverage.json").write_text(json.dumps(report, indent=2))
     if not audit:
-        (output / "param_map.txt").write_text(
+        (output_dir / "param_map.txt").write_text(
             "".join(f"{key} {param_mapping[key]}\n" for key in sorted(param_mapping))
         )
     return report
@@ -450,16 +454,24 @@ def generate_param_mapping(
 def main() -> None:
     """Audit coverage or write param_map.txt alongside coverage.json."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-config", type=Path, required=True)
-    parser.add_argument("--hstu-config", type=Path, required=True)
+    parser.add_argument("--source_config_path", type=Path, required=True)
+    parser.add_argument("--target_config_path", type=Path, required=True)
     parser.add_argument(
-        "--source", type=Path, required=True, help="Source checkpoint directory"
+        "--source_checkpoint_path",
+        type=Path,
+        required=True,
+        help="Source checkpoint directory (model.ckpt-N)",
     )
     parser.add_argument(
-        "--output", type=Path, required=True, help="New output directory"
+        "--output_dir",
+        type=Path,
+        required=True,
+        help="New directory for coverage.json and param_map.txt",
     )
     parser.add_argument(
-        "--mapping", type=Path, help="JSON target-to-source embedding table mappings"
+        "--table_mapping_path",
+        type=Path,
+        help="JSON file with target-to-source embedding table mappings under 'tables'",
     )
     parser.add_argument(
         "--audit",
@@ -467,9 +479,20 @@ def main() -> None:
         help="Report table and dense conflicts in coverage.json without writing a map",
     )
     args = parser.parse_args()
-    rules = json.loads(args.mapping.read_text()) if args.mapping else {}
-    report = generate_param_mapping(
-        args.base_config, args.hstu_config, args.source, args.output, rules, args.audit
+    rules = (
+        json.loads(args.table_mapping_path.read_text())
+        if args.table_mapping_path
+        else {}
+    )
+    if set(rules) - {"tables"}:
+        raise ValueError("Only 'tables' mappings are supported")
+    report = generate_param_map(
+        source_config_path=args.source_config_path,
+        target_config_path=args.target_config_path,
+        source_checkpoint_path=args.source_checkpoint_path,
+        output_dir=args.output_dir,
+        table_mapping=rules.get("tables"),
+        audit=args.audit,
     )
     logger.info(
         "Matched %d/%d tables, including %d/%d dynamic tables. "
@@ -479,7 +502,7 @@ def main() -> None:
         report["matched_dynamic"],
         report["target_dynamic"],
         report["ready"],
-        args.output,
+        args.output_dir,
     )
 
 

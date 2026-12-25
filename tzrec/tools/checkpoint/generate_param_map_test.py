@@ -23,21 +23,21 @@ from parameterized import parameterized
 from torch.distributed import checkpoint as dcp
 
 from tzrec.protos import feature_pb2, model_pb2
-from tzrec.tools.checkpoint import dlrm_to_hstu as converter
+from tzrec.tools.checkpoint import generate_param_map as param_map
 from tzrec.utils import checkpoint_util, config_util
 from tzrec.utils.dynamicemb_util import has_dynamicemb
 from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
 
 
 @mark_ci_scope("gpu")
-class DlrmToHstuTest(unittest.TestCase):
+class GenerateParamMapTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(make_test_dir())
         self.addCleanup(shutil.rmtree, self.root)
-        self.source = self.root / "base"
-        self.output = self.root / "mapping"
-        self.base = self.root / "base.config"
-        self.target = self.root / "target.config"
+        self.checkpoint = self.root / "base"
+        self.output_dir = self.root / "mapping"
+        self.source_config = self.root / "base.config"
+        self.target_config = self.root / "target.config"
         self.cfg = config_util.load_pipeline_config(
             "tzrec/tests/configs/dlrm_hstu_kuairand_1k.config"
         )
@@ -70,13 +70,30 @@ class DlrmToHstuTest(unittest.TestCase):
         )
         model.dlrm.final.hidden_units.append(16)
         model.losses.add().binary_cross_entropy.SetInParent()
-        config_util.save_message(base, str(self.base))
-        config_util.save_message(self.cfg, str(self.target))
+        config_util.save_message(base, str(self.source_config))
+        config_util.save_message(self.cfg, str(self.target_config))
 
     def _generate(self, **kwargs):
-        return converter.generate_param_mapping(
-            self.base, self.target, self.source, self.output, **kwargs
+        return param_map.generate_param_map(
+            source_config_path=self.source_config,
+            target_config_path=self.target_config,
+            source_checkpoint_path=self.checkpoint,
+            output_dir=self.output_dir,
+            **kwargs,
         )
+
+    def _assert_table_restored(self, target_key, weight):
+        path = self.output_dir / "param_map.txt"
+        planner = checkpoint_util.PartialLoadPlanner(ckpt_param_map_path=str(path))
+        self.assertEqual(planner.ckpt_param_map[target_key], self.source_key)
+        state = {target_key: torch.zeros_like(weight)}
+        dcp.load(
+            state,
+            checkpoint_id=self.checkpoint / "model",
+            planner=planner,
+            no_dist=True,
+        )
+        torch.testing.assert_close(state[target_key], weight, rtol=0, atol=0)
 
     def test_static_round_trip(self):
         self._save_configs()
@@ -84,33 +101,60 @@ class DlrmToHstuTest(unittest.TestCase):
         bias = "model.output_mlp.bias"
         dcp.save(
             {self.source_key: weight, bias: torch.ones(1)},
-            checkpoint_id=self.source / "model",
+            checkpoint_id=self.checkpoint / "model",
             no_dist=True,
         )
         report = self._generate()
         self.assertEqual((report["matched"], report["target_tables"]), (1, 7))
         self.assertEqual(len(report["fresh"]), 6)
         self.assertCountEqual(
-            [p.name for p in self.output.iterdir()], ["coverage.json", "param_map.txt"]
+            [p.name for p in self.output_dir.iterdir()],
+            ["coverage.json", "param_map.txt"],
         )
-        path = self.output / "param_map.txt"
-        planner = checkpoint_util.PartialLoadPlanner(ckpt_param_map_path=str(path))
-        self.assertEqual(planner.ckpt_param_map[self.target_key], self.source_key)
-        state = {self.target_key: torch.zeros_like(weight)}
-        dcp.load(
-            state, checkpoint_id=self.source / "model", planner=planner, no_dist=True
-        )
-        torch.testing.assert_close(state[self.target_key], weight, rtol=0, atol=0)
+        self._assert_table_restored(self.target_key, weight)
         with self.assertRaisesRegex(ValueError, "new destination"):
             self._generate()
         with (
-            patch.object(sys, "argv", ["list", "--checkpoint_path", str(self.source)]),
+            patch.object(
+                sys, "argv", ["list", "--checkpoint_path", str(self.checkpoint)]
+            ),
             self.assertLogs(checkpoint_util.logger) as logs,
         ):
             runpy.run_module(
                 "tzrec.tools.checkpoint.list_distcp_param", run_name="__main__"
             )
         self.assertIn(self.source_key, "\n".join(logs.output))
+
+    def test_dlrm_to_ple(self):
+        self._save_configs()
+        target = config_util.load_pipeline_config(str(self.source_config))
+        target.feature_configs[0].id_feature.embedding_name = "ple_video"
+        target.data_config.label_fields.append("view")
+        model = target.model_config
+        del model.losses[:]
+        network = model.ple.extraction_networks.add(
+            network_name="shared", expert_num_per_task=1, share_num=1
+        )
+        network.task_expert_net.hidden_units.append(16)
+        network.share_expert_net.hidden_units.append(16)
+        for label in target.data_config.label_fields:
+            tower = model.ple.task_towers.add(tower_name=label, label_name=label)
+            tower.losses.add().binary_cross_entropy.SetInParent()
+            tower.mlp.hidden_units.append(8)
+        config_util.save_message(target, str(self.target_config))
+        weight = torch.arange(256, dtype=torch.float16).reshape(8, 32)
+        dcp.save(
+            {self.source_key: weight},
+            checkpoint_id=self.checkpoint / "model",
+            no_dist=True,
+        )
+        report = self._generate()
+        self.assertTrue(report["ready"])
+        self.assertEqual(report["table_coverage"], 1.0)
+        self.assertEqual(report["tables"]["ple_video"]["source"], self.source_key)
+        self.assertTrue(report["fresh_dense"])
+        key = self.source_key.replace("video_id_emb", "ple_video")
+        self._assert_table_restored(key, weight)
 
     @parameterized.expand(
         [("dtype", 8, torch.float32), ("rows", 7, torch.float16)],
@@ -120,12 +164,12 @@ class DlrmToHstuTest(unittest.TestCase):
         self._save_configs()
         dcp.save(
             {self.source_key: torch.zeros(rows, 32, dtype=dtype)},
-            checkpoint_id=self.source / "model",
+            checkpoint_id=self.checkpoint / "model",
             no_dist=True,
         )
         with self.assertRaisesRegex(ValueError, "config and checkpoint disagree"):
             self._generate()
-        self.assertFalse(self.output.exists())
+        self.assertFalse(self.output_dir.exists())
 
     def test_dense_conflict_audit(self):
         self._save_configs()
@@ -137,13 +181,13 @@ class DlrmToHstuTest(unittest.TestCase):
                 bias: torch.ones(1, dtype=torch.float16),
                 weight: torch.ones(1, 8),
             },
-            checkpoint_id=self.source / "model",
+            checkpoint_id=self.checkpoint / "model",
             no_dist=True,
         )
-        self.target = self.base
+        self.target_config = self.source_config
         with self.assertRaisesRegex(ValueError, "Incompatible transfer"):
             self._generate()
-        self.assertFalse(self.output.exists())
+        self.assertFalse(self.output_dir.exists())
         report = self._generate(audit=True)
         self.assertEqual(report["matched"], 1)
         self.assertFalse(report["ready"])
@@ -153,6 +197,22 @@ class DlrmToHstuTest(unittest.TestCase):
         self.assertFalse(report["dense"])
         self.assertTrue({bias, weight}.isdisjoint(report["fresh_dense"]))
 
+    def _run_cli(self, rules, audit=False):
+        path = self.root / "rules.json"
+        path.write_text(json.dumps(rules))
+        args = [
+            "generate_param_map",
+            f"--source_config_path={self.source_config}",
+            f"--target_config_path={self.target_config}",
+            f"--source_checkpoint_path={self.checkpoint}",
+            f"--output_dir={self.output_dir}",
+            f"--table_mapping_path={path}",
+        ]
+        if audit:
+            args.append("--audit")
+        with patch.object(sys, "argv", args):
+            param_map.main()
+
     @parameterized.expand(
         [("audit", True), ("generate", False)], name_func=parameterized_name_func
     )
@@ -160,24 +220,14 @@ class DlrmToHstuTest(unittest.TestCase):
         self._save_configs()
         dcp.save(
             {self.source_key: torch.ones(8, 32, dtype=torch.float16)},
-            checkpoint_id=self.source / "model",
+            checkpoint_id=self.checkpoint / "model",
             no_dist=True,
         )
-        args = [
-            "dlrm_to_hstu",
-            f"--base-config={self.base}",
-            f"--hstu-config={self.target}",
-            f"--source={self.source}",
-            f"--output={self.output}",
-        ]
-        if audit:
-            args.append("--audit")
-        with patch.object(sys, "argv", args):
-            converter.main()
-        report = json.loads((self.output / "coverage.json").read_text())
+        self._run_cli({"tables": {"video_id_emb": "video_id_emb"}}, audit)
+        report = json.loads((self.output_dir / "coverage.json").read_text())
         self.assertTrue(report["ready"])
         self.assertEqual(report["audit_only"], audit)
-        self.assertEqual((self.output / "param_map.txt").exists(), not audit)
+        self.assertEqual((self.output_dir / "param_map.txt").exists(), not audit)
 
     def test_same_name_weights_use_default_lookup(self):
         self._save_configs()
@@ -187,38 +237,41 @@ class DlrmToHstuTest(unittest.TestCase):
                 self.source_key: torch.ones(8, 32, dtype=torch.float16),
                 bias: torch.ones(1),
             },
-            checkpoint_id=self.source / "model",
+            checkpoint_id=self.checkpoint / "model",
             no_dist=True,
         )
-        report = converter.generate_param_mapping(
-            self.base, self.base, self.source, self.output
+        report = param_map.generate_param_map(
+            self.source_config, self.source_config, self.checkpoint, self.output_dir
         )
         self.assertEqual(report["dense"], {bias: bias})
         self.assertNotIn(bias, report["fresh_dense"])
         planner = checkpoint_util.PartialLoadPlanner(
-            ckpt_param_map_path=str(self.output / "param_map.txt")
+            ckpt_param_map_path=str(self.output_dir / "param_map.txt")
         )
         self.assertEqual(planner.ckpt_param_map, {})
         state = {bias: torch.zeros(1)}
         dcp.load(
-            state, checkpoint_id=self.source / "model", planner=planner, no_dist=True
+            state,
+            checkpoint_id=self.checkpoint / "model",
+            planner=planner,
+            no_dist=True,
         )
         torch.testing.assert_close(state[bias], torch.ones(1))
 
     def test_missing_table_and_dense_source(self):
         self._save_configs()
         bias = "model.output_mlp.bias"
-        dcp.save({}, checkpoint_id=self.source / "model", no_dist=True)
-        with self.assertLogs(converter.logger, level="WARNING") as logs:
-            report = converter.generate_param_mapping(
-                self.base, self.base, self.source, self.output
+        dcp.save({}, checkpoint_id=self.checkpoint / "model", no_dist=True)
+        with self.assertLogs(param_map.logger, level="WARNING") as logs:
+            report = param_map.generate_param_map(
+                self.source_config, self.source_config, self.checkpoint, self.output_dir
             )
         self.assertEqual(report["matched"], 0)
         self.assertIn("video_id_emb", report["fresh"])
         self.assertIn(bias, report["fresh_dense"])
         self.assertIn(self.source_key, " ".join(logs.output))
         self.assertFalse(report["blocked_dense"])
-        self.assertEqual((self.output / "param_map.txt").read_text(), "")
+        self.assertEqual((self.output_dir / "param_map.txt").read_text(), "")
 
     def test_conflict_audit(self):
         self._save_configs()
@@ -226,31 +279,34 @@ class DlrmToHstuTest(unittest.TestCase):
         self.cfg.feature_configs[1].sequence_feature.features[
             0
         ].id_feature.expression = "item:other"
-        config_util.save_message(self.cfg, str(self.target))
+        config_util.save_message(self.cfg, str(self.target_config))
         dcp.save(
             {self.source_key: torch.ones(8, 32, dtype=torch.float16)},
-            checkpoint_id=self.source / "model",
+            checkpoint_id=self.checkpoint / "model",
             no_dist=True,
         )
         with self.assertRaisesRegex(ValueError, "feature identity"):
             self._generate()
-        self.assertFalse(self.output.exists())
+        self.assertFalse(self.output_dir.exists())
         report = self._generate(audit=True)
         self.assertFalse(report["ready"])
         self.assertIn("video_id_emb", report["blocked"])
-        self.assertEqual(list(self.output.iterdir()), [self.output / "coverage.json"])
+        self.assertEqual(
+            list(self.output_dir.iterdir()), [self.output_dir / "coverage.json"]
+        )
 
     def test_alias_and_ambiguity(self):
         self._save_configs()
-        src_tables, _ = converter._collect_tables_and_state(self.base)
+        src_tables, _ = param_map._collect_tables_and_state(self.source_config)
         table = src_tables["video_id_emb"]
         src_tables["second"] = replace(table, name="second")
         dst_tables = {"new": replace(table, name="new")}
-        _, _, conflicts = converter._match_tables(src_tables, dst_tables, {})
+        _, _, conflicts = param_map._match_tables(src_tables, dst_tables, {})
         self.assertEqual(set(conflicts["new"]["ambiguous"]), set(src_tables))
-        rules = {"tables": {"new": "second"}}
+        table_mapping = {"new": "second"}
         self.assertEqual(
-            converter._match_tables(src_tables, dst_tables, rules)[0], rules["tables"]
+            param_map._match_tables(src_tables, dst_tables, table_mapping)[0],
+            table_mapping,
         )
 
     @parameterized.expand(
@@ -264,10 +320,10 @@ class DlrmToHstuTest(unittest.TestCase):
     def test_invalid_mapping(self, _case, rules, error):
         self._save_configs()
         with self.assertRaisesRegex(ValueError, error):
-            self._generate(rules=rules)
+            self._run_cli(rules)
 
     def test_id_encoding_signature(self):
-        signature = converter._get_id_encoding_signature
+        signature = param_map._get_id_encoding_signature
         first = feature_pb2.IdFeature(vocab_dict={"a": 1, "b": 2})
         second = feature_pb2.IdFeature(vocab_dict={"b": 2, "a": 1})
         self.assertEqual({signature(first)}, {signature(second)})
@@ -279,22 +335,20 @@ class DlrmToHstuTest(unittest.TestCase):
 
     def test_id_encoding_keeps_boundary_order(self):
         feature = feature_pb2.RawFeature(boundaries=[1.0, 2.0])
-        signature = converter._get_id_encoding_signature(feature)
+        signature = param_map._get_id_encoding_signature(feature)
         feature.boundaries.reverse()
-        self.assertNotEqual(signature, converter._get_id_encoding_signature(feature))
+        self.assertNotEqual(signature, param_map._get_id_encoding_signature(feature))
 
     def test_alias_preserves_id_encoding(self):
         self.video.ClearField("num_buckets")
         self.video.vocab_list.extend(["a", "b"])
         self._save_configs()
-        src_tables, _ = converter._collect_tables_and_state(self.base)
+        src_tables, _ = param_map._collect_tables_and_state(self.source_config)
         self.video.vocab_list.reverse()
         self._save_configs()
-        dst_tables, _ = converter._collect_tables_and_state(self.base)
+        dst_tables, _ = param_map._collect_tables_and_state(self.source_config)
         name = "video_id_emb"
-        _, _, conflicts = converter._match_tables(
-            src_tables, dst_tables, {"tables": {name: name}}
-        )
+        _, _, conflicts = param_map._match_tables(src_tables, dst_tables, {name: name})
         self.assertIn("id_encodings", conflicts[name]["incompatible"][name])
 
     def _dynamic_split(self, case, strategy="STEP", dtype="FP32", target_dtype="FP32"):
@@ -329,10 +383,10 @@ class DlrmToHstuTest(unittest.TestCase):
                 video.dynamicemb.cache_load_factor = 0.5
             if case == "score_mismatch":
                 video.dynamicemb.score_strategy = "LFU"
-        config_util.save_message(self.cfg, str(self.target))
-        dcp.save({}, checkpoint_id=self.source / "model", no_dist=True)
+        config_util.save_message(self.cfg, str(self.target_config))
+        dcp.save({}, checkpoint_id=self.checkpoint / "model", no_dist=True)
         folder = (
-            self.source
+            self.checkpoint
             / "dynamicemb"
             / "model.model.embedding_group.emb_impls.__BASE__.ebc"
         )
@@ -369,7 +423,7 @@ class DlrmToHstuTest(unittest.TestCase):
     @unittest.skipUnless(has_dynamicemb, "dynamicemb is not installed; skipping.")
     def test_dynamic_transfer(self, case, dtype, target_dtype, counters):
         self._dynamic_split(case, dtype=dtype, target_dtype=target_dtype)
-        with self.assertLogs(converter.logger, level="WARNING") as logs:
+        with self.assertLogs(param_map.logger, level="WARNING") as logs:
             report = self._generate()
         self.assertEqual(report["dynamic_rows"], 4)
         self.assertEqual(report["counter_rows"], counters)
@@ -406,12 +460,12 @@ class DlrmToHstuTest(unittest.TestCase):
                 self._generate()
         elif case in ("excluded", "absent"):
             if case == "excluded":
-                (self.source / checkpoint_util.CKPT_META_FILENAME).write_text(
+                (self.checkpoint / checkpoint_util.CKPT_META_FILENAME).write_text(
                     json.dumps({"dynamicemb_load_table_names": {folder.name: []}})
                 )
             else:
                 shutil.rmtree(folder)
-            with self.assertLogs(converter.logger, level="WARNING") as logs:
+            with self.assertLogs(param_map.logger, level="WARNING") as logs:
                 report = self._generate()
             self.assertIn(self.source_key, " ".join(logs.output))
             self.assertEqual(report["matched_dynamic"], 0)
@@ -444,15 +498,15 @@ class DlrmToHstuTest(unittest.TestCase):
             self.assertEqual(report["matched_dynamic"], 2)
             self.assertEqual((report["dynamic_rows"], report["counter_rows"]), (4, 4))
             planner = checkpoint_util.PartialLoadPlanner(
-                ckpt_param_map_path=str(self.output / "param_map.txt")
+                ckpt_param_map_path=str(self.output_dir / "param_map.txt")
             )
             for name in ("uih_seq_video", "cand_seq_video"):
                 key = self.target_key.replace("video_id_emb", name)
                 self.assertEqual(planner.ckpt_param_map[key], self.source_key)
             self.assertEqual(report["source_dynamic_tables_used"], 1)
-            self.assertFalse((self.output / "dynamicemb").exists())
+            self.assertFalse((self.output_dir / "dynamicemb").exists())
             return
-        self.assertFalse(self.output.exists())
+        self.assertFalse(self.output_dir.exists())
 
 
 if __name__ == "__main__":

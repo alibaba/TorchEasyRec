@@ -689,9 +689,9 @@ OSError: [Errno 27] File too large
 
 (q27)=
 
-## Q27. 如何将排序模型的检查点迁移到 DlrmHSTU？
+## Q27. 如何在不同模型间复用检查点参数？
 
-DlrmHSTU 可以直接加载原检查点，无需转换权重。同名参数自动恢复，表改名、跨模块迁移或一张表拆成多张表时，用 `dlrm_to_hstu` 生成映射。
+同名参数默认自动恢复。Embedding 表改名、跨模块迁移或一张表拆成多张表时，可用 `generate_param_map` 生成参数映射并检查覆盖率。训练时直接读取原检查点，无需转换权重。
 
 先确认两边的 ID 编码、词表顺序和向量维度一致。动态表的 `score_strategy` 须一致，目标容量须能容纳已有数据。准入策略可不同，只有两边都使用频次准入时才继承计数。
 
@@ -699,21 +699,23 @@ DlrmHSTU 可以直接加载原检查点，无需转换权重。同名参数自�
 
 ### 生成映射并检查覆盖率
 
-单进程运行以下命令，`--output` 指向检查点之外的新目录。使用 RocksDB 时，`--source` 仍指向模型检查点目录。
+以 DLRM 迁移到 DlrmHSTU 为例，`--source_config_path` 使用保存原检查点时的配置，`--target_config_path` 使用目标模型配置。迁移到 PLE 时，将目标配置换成 PLE 配置即可。
+
+单进程运行以下命令。`--source_checkpoint_path` 指向已保存完成的模型检查点目录，使用 RocksDB 时也一样。`--output_dir` 指向检查点之外的新目录。
 
 ```bash
-python -m tzrec.tools.checkpoint.dlrm_to_hstu \
-  --base-config configs/dlrm.config \
-  --hstu-config configs/dlrm_hstu.config \
-  --source experiments/base/model.ckpt-1000 \
-  --output experiments/hstu_mapping
+python -m tzrec.tools.checkpoint.generate_param_map \
+  --source_config_path configs/dlrm.config \
+  --target_config_path configs/dlrm_hstu.config \
+  --source_checkpoint_path experiments/base/model.ckpt-1000 \
+  --output_dir experiments/param_mapping
 ```
 
 在 `coverage.json` 中看 `table_coverage`，并核对 `tables` 中历史表和候选表的来源。`ready=true` 也可能只匹配了部分参数。`fresh` 和 `fresh_dense` 中的参数保留初始值。
 
 加 `--audit` 只生成报告。`blocked` 列出有歧义或不兼容的表，`blocked_dense` 列出同名稠密参数的冲突。存在冲突时，`ready=false`，普通模式会拒绝生成映射。稠密参数只按同名检查，请确认形状、类型和输入列顺序一致。
 
-`--mapping` 仅支持指定 Embedding 表的来源。例如，要用 `old_video` 同时初始化历史表和候选表，可将以下内容保存为 `rules.json`，生成映射时加 `--mapping rules.json`。
+如需指定 Embedding 表的来源，生成映射时加 `--table_mapping_path rules.json`。`tables` 中的键是目标表名，值是源表名。例如，以下配置用 `old_video` 同时初始化历史表和候选表。
 
 ```json
 {
@@ -730,7 +732,7 @@ python -m tzrec.tools.checkpoint.dlrm_to_hstu \
 
 ```text
 fine_tune_checkpoint: "experiments/base/model.ckpt-1000"
-fine_tune_ckpt_param_map: "experiments/hstu_mapping/param_map.txt"
+fine_tune_ckpt_param_map: "experiments/param_mapping/param_map.txt"
 ```
 
 首次训练使用新的模型目录，并重新初始化优化器。
@@ -742,4 +744,4 @@ torchrun --standalone --nproc_per_node=2 -m tzrec.train_eval \
   --ignore_restore_optimizer
 ```
 
-后续从 DlrmHSTU 自身的检查点续训时，移除上述两个配置和 `--ignore_restore_optimizer`，改用 `--continue_train`。
+后续从目标模型自身的检查点续训时，移除上述两个配置和 `--ignore_restore_optimizer`，改用 `--continue_train`。
