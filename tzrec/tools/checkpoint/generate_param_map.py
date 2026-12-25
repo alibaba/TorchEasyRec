@@ -26,6 +26,8 @@ from torchrec.modules.embedding_modules import (
 )
 
 from tzrec.main import _create_features, _create_model
+from tzrec.modules.embedding import build_embedding_bag_configs
+from tzrec.protos import model_pb2
 from tzrec.protos.feature_pb2 import DynamicEmbedding
 from tzrec.utils import checkpoint_util, config_util
 from tzrec.utils.logging_util import logger
@@ -43,10 +45,13 @@ class _EmbeddingTable:
     shape: Tuple[int, int]
     dtype: torch.dtype
     dynamicemb_config: Optional[DynamicEmbedding]
+    is_wide: bool
 
     def get_incompatibilities(self, other: "_EmbeddingTable") -> List[str]:
         """Return differences that prevent automatic table reuse."""
         mismatches = []
+        if self.is_wide != other.is_wide:
+            mismatches.append("wide group")
         if self.feature_identities != other.feature_identities:
             mismatches.append("feature identity")
         if self.id_encodings != other.id_encodings:
@@ -116,6 +121,15 @@ def _collect_tables_and_state(
         sample_weights=list(data.sample_weight_fields),
     )
     state = {f"model.{key}": tensor for key, tensor in model.state_dict().items()}
+    wide_groups = [
+        group
+        for group in cfg.model_config.feature_groups
+        if group.group_type == model_pb2.WIDE
+    ]
+    wide_names = set()
+    if wide_groups:
+        wide = build_embedding_bag_configs(features, wide_groups)
+        wide_names = set(wide.ebc) | set(wide.ebc_user)
     tables = []
     for module_path, collection in model.named_modules():
         if isinstance(collection, EmbeddingBagCollection):
@@ -150,6 +164,8 @@ def _collect_tables_and_state(
                     shape=(table.num_embeddings, table.embedding_dim),
                     dtype=state.pop(key).dtype,
                     dynamicemb_config=inputs[0].dynamicemb if use_dynamicemb else None,
+                    is_wide=isinstance(collection, EmbeddingBagCollection)
+                    and table.name in wide_names,
                 )
             )
     return tables, state
@@ -163,12 +179,12 @@ def _match_tables(
     conflicts = {}
     for dst in dst_tables:
         candidates = [src for src in src_tables if src.name == dst.name]
-        if not candidates:
+        # Wide weights are linear coefficients, even when their dimensions match.
+        if not candidates and not dst.is_wide:
             candidates = [
                 src
                 for src in src_tables
-                if src.feature_identities == dst.feature_identities
-                and not src.name.endswith("_wide")
+                if not src.is_wide and src.feature_identities == dst.feature_identities
             ]
         if not candidates:
             logger.warning("Unmatched embedding table: %s", dst.key)
@@ -207,6 +223,12 @@ def _validate_dynamicemb_shards(
     ):
         return None
     meta = json.loads(meta_path.read_text())
+    missing = {"num_shards", "embedding_dim", "embedding_dtype"} - meta.keys()
+    if missing:
+        raise ValueError(
+            f"Unsupported DynamicEmb checkpoint: {meta_path} is missing "
+            f"{', '.join(sorted(missing))}. Use a complete training checkpoint."
+        )
     num_shards = meta["num_shards"]
     dtype = meta["embedding_dtype"]
     element_size = {"float32": 4, "float16": 2, "bfloat16": 2}.get(dtype)

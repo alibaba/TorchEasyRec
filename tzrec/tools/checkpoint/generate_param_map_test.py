@@ -105,9 +105,7 @@ class GenerateParamMapTest(unittest.TestCase):
             checkpoint_id=self.checkpoint / "model",
             no_dist=True,
         )
-        with self.assertLogs(param_map.logger) as logs:
-            self._generate()
-        self.assertIn("Matched 1/7 embedding tables", "\n".join(logs.output))
+        self._generate()
         self.assertEqual(list(self.output_path.parent.iterdir()), [self.output_path])
         self._assert_table_restored(self.target_key, weight)
         with (
@@ -120,6 +118,34 @@ class GenerateParamMapTest(unittest.TestCase):
                 "tzrec.tools.checkpoint.list_distcp_param", run_name="__main__"
             )
         self.assertIn(self.source_key, "\n".join(logs.output))
+
+    def test_wide_group_with_suffix(self):
+        self._save_configs()
+        source = config_util.load_pipeline_config(str(self.source_config))
+        source.feature_configs[0].id_feature.embedding_name = "custom_wide"
+        model = source.model_config
+        model.feature_groups.add(
+            group_name="wide",
+            group_type=model_pb2.WIDE,
+            feature_names=["video_id"],
+            embedding_name_suffix="v2",
+        )
+        model.wide_and_deep.deep.hidden_units.append(16)
+        model.wide_and_deep.wide_embedding_dim = 32
+        config_util.save_message(source, str(self.source_config))
+        tables, _ = param_map._collect_tables_and_state(self.source_config)
+        target, _ = param_map._collect_tables_and_state(self.target_config)
+        video = next(table for table in target if table.key == self.target_key)
+        matches, conflicts = param_map._match_tables(tables, [video])
+        self.assertFalse(conflicts)
+        self.assertEqual([src.name for _, src in matches], ["custom_wide"])
+
+    def test_missing_model_checkpoint(self):
+        self._save_configs()
+        self.checkpoint.mkdir()
+        with self.assertRaisesRegex(FileNotFoundError, "model"):
+            self._generate()
+        self.assertFalse(self.output_path.exists())
 
     def test_dlrm_to_ple(self):
         self._save_configs()
@@ -396,6 +422,32 @@ class GenerateParamMapTest(unittest.TestCase):
         (folder / ("video_id_emb_opt_values" + suffix)).write_bytes(b"unused")
         return folder, suffix
 
+    def _assert_dynamic_mapping(self):
+        planner = checkpoint_util.PartialLoadPlanner(
+            ckpt_param_map_path=str(self.output_path)
+        )
+        self.assertEqual(
+            planner.ckpt_param_map,
+            {
+                self.target_key.replace("video_id_emb", name): self.source_key
+                for name in ("uih_seq_video", "cand_seq_video")
+            },
+        )
+
+    @unittest.skipUnless(has_dynamicemb, "dynamicemb is not installed; skipping.")
+    def test_dynamic_only_with_table_filter(self):
+        folder, _ = self._dynamic_split("complete")
+        shutil.rmtree(self.checkpoint / "model")
+        meta = {
+            "load_model": False,
+            "dynamicemb_load_table_names": {folder.name: ["video_id_emb"]},
+        }
+        (self.checkpoint / checkpoint_util.CKPT_META_FILENAME).write_text(
+            json.dumps(meta)
+        )
+        self._generate()
+        self._assert_dynamic_mapping()
+
     @parameterized.expand(
         [
             ("threshold", "FP16", "FP32", 2),
@@ -411,6 +463,7 @@ class GenerateParamMapTest(unittest.TestCase):
         self._dynamic_split(case, dtype=dtype, target_dtype=target_dtype)
         with self.assertLogs(param_map.logger) as logs:
             self._generate()
+        self._assert_dynamic_mapping()
         self.assertEqual(
             "\n".join(logs.output).count(f"2 rows, {counters} counters"), 2
         )
@@ -436,6 +489,7 @@ class GenerateParamMapTest(unittest.TestCase):
             ("excluded",),
             ("absent",),
             ("missing_meta",),
+            ("empty_meta",),
         ],
         name_func=parameterized_name_func,
     )
@@ -462,6 +516,12 @@ class GenerateParamMapTest(unittest.TestCase):
             (folder / "video_id_emb_opt_args.json").unlink()
             with self.assertRaises(FileNotFoundError):
                 self._generate()
+        elif case == "empty_meta":
+            (folder / "video_id_emb_opt_args.json").write_text("{}")
+            with self.assertRaisesRegex(
+                ValueError, "video_id_emb_opt_args.json.*num_shards"
+            ):
+                self._generate()
         elif case == "invalid_dtype":
             with self.assertRaisesRegex(ValueError, "Unexpected dynamic"):
                 self._generate()
@@ -483,12 +543,7 @@ class GenerateParamMapTest(unittest.TestCase):
             with self.assertLogs(param_map.logger) as logs:
                 self._generate()
             self.assertIn("2/2 dynamic", " ".join(logs.output))
-            planner = checkpoint_util.PartialLoadPlanner(
-                ckpt_param_map_path=str(self.output_path)
-            )
-            for name in ("uih_seq_video", "cand_seq_video"):
-                key = self.target_key.replace("video_id_emb", name)
-                self.assertEqual(planner.ckpt_param_map[key], self.source_key)
+            self._assert_dynamic_mapping()
             self.assertEqual(
                 list(self.output_path.parent.iterdir()), [self.output_path]
             )

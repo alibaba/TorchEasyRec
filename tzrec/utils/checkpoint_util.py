@@ -1006,13 +1006,14 @@ def _index_dynamicemb_files(
     collection_dir: Path, table_names: Optional[List[str]]
 ) -> Dict[str, Dict[str, Path]]:
     """Group selected checkpoint files by table name and file suffix."""
+    allowed_tables = frozenset(table_names) if table_names is not None else None
     tables: Dict[str, Dict[str, Path]] = {}
     for path in collection_dir.rglob("*"):
         match = re.fullmatch(
             r"(.+)(_opt_args\.json|_(?:emb|counter)_\w+\.rank_.*)",
             str(path.relative_to(collection_dir)),
         )
-        if match and (table_names is None or match[1] in table_names):
+        if match and (allowed_tables is None or match[1] in allowed_tables):
             tables.setdefault(match[1], {})[match[2]] = path
     return tables
 

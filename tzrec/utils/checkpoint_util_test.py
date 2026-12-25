@@ -652,9 +652,21 @@ class CheckpointUtilTest(unittest.TestCase):
         )
 
         def inspect(load_dir, model, **kwargs):
+            from dynamicemb.checkpoint.files import get_loading_files
+
+            folder = Path(load_dir) / self.dest
             for table in ("history", "scope/candidate"):
+                files = get_loading_files(
+                    str(folder), table, rank=0, world_size=1, read_all=True
+                )
+                self.assertEqual(
+                    files,
+                    tuple(
+                        [str(folder / (table + suffix))] for suffix in self.files[1:]
+                    ),
+                )
                 for suffix in self.files:
-                    link = Path(load_dir) / self.dest / (table + suffix)
+                    link = folder / (table + suffix)
                     self.assertTrue(link.samefile(self.source / ("scope/old" + suffix)))
 
         with mock.patch.object(
