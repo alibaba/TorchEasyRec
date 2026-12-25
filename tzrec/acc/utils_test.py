@@ -94,6 +94,9 @@ class AccUtilsTest(unittest.TestCase):
                     self.assertEqual(utils.get_input_tile(), "3")
                     self.assertTrue(utils.is_input_tile())
                     self.assertTrue(utils.is_input_tile_3_online())
+                    with utils.export_env_scope(input_tile="0"):
+                        self.assertFalse(utils.is_input_tile_3_online())
+                    self.assertTrue(utils.is_input_tile_3_online())
                     self.assertEqual(utils.get_world_size(), 1)
                     self.assertEqual(utils.get_rank(), 0)
                     # Nested scope with None inherits outer scope; explicit

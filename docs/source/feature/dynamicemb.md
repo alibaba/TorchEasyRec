@@ -11,7 +11,7 @@ dynamicemb安装方式:
 
 注：同一个 FeatureGroup 中若存在多个配置了 DynamicEmbedding 的特征，底层 dynamicemb 会自动将这些表融合到同一份存储里（table fusion），共享 cache/admission counter，降低显存占用并减少内存碎片，无需额外配置。
 
-注：配置了 DynamicEmbedding 的模型在非 RTP 导出时会自动启用分布式 embedding 导出模式（`USE_DISTRIBUTED_EMBEDDING=1`；默认使用 `INPUT_TILE=3`，GenRec 模型或无候选非 user 特征的纯 user 塔会使用 `INPUT_TILE=0`），详见[模型导出](../usage/export.md)的环境变量章节。
+注：配置了 DynamicEmbedding 的模型在非 RTP 导出时会自动启用分布式 embedding 导出模式（`USE_DISTRIBUTED_EMBEDDING=1`；默认使用 `INPUT_TILE=3`，DLRM-HSTU 系列、配置了 `cand_seq_pk` 的模型、GenRec 模型和纯 user 塔会使用 `INPUT_TILE=0`），详见[模型导出](../usage/export.md)的环境变量章节。
 
 以id_feature的配置为例，DynamicEmbedding 只需在id_feature新增一个dynamicemb的配置字段
 
@@ -152,6 +152,7 @@ train_config {
 - `enable_row_cache`：默认开启（`true`）。启用后，利用主机剩余 DDR 为卸载到 RocksDB 的表缓存热点行并合并热键写回，以降低磁盘读 I/O 与写放大；`export` 模式会自动关闭。设为 `false` 可关闭。
 - `row_cache_admit_prob`：训练写回时，复访冷 key 遇到满桶的概率准入率，取值范围 `[0, 1]`，默认 `0.0625`（1/16）。
 - `enable_prefetch`：默认开启（`true`）。在 GPU 训练、`eval` 与 `predict_checkpoint` 阶段，基于下一个 batch 已分发的稀疏输入执行只读 GPU 缓存探测，并在后台并发预读 RocksDB 冷行，与当前步的计算重叠。设为 `false` 可关闭后台预取。
+- `enable_parallel_checkpoint`：默认开启（`true`）。并行保存和恢复 RocksDB 表。多进程运行时，各进程并行读写各自的分片。设为 `false` 可关闭。
 
 ## 从ZCH训练好的模型迁移
 

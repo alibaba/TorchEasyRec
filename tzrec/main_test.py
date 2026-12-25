@@ -38,6 +38,7 @@ from tzrec.main import (
     predict_checkpoint,
     train_and_evaluate,
 )
+from tzrec.models.match_model import MatchModel, MatchTower
 from tzrec.models.model import BaseModel
 from tzrec.optim.ema import DenseEMA
 from tzrec.optim.lr_scheduler import ExponentialDecayLR, LinearDecayLR
@@ -118,8 +119,12 @@ class MainTest(unittest.TestCase):
         mock_export.assert_called_once()
         self.assertEqual(mock_export.call_args.kwargs["edit_config_json"], edit)
 
+    @parameterized.expand(
+        [("default", "3"), ("configured", "0"), ("legacy", "0"), ("both", "0")],
+        name_func=parameterized_name_func,
+    )
     def test_export_edit_config_dynamicemb_enables_dist_emb_before_features(
-        self,
+        self, source, expected_tile
     ) -> None:
         """edit_config_json dynamicemb enables dist embedding before feature build."""
         config = EasyRecConfig(
@@ -135,6 +140,13 @@ class MainTest(unittest.TestCase):
                 )
             ],
         )
+        extra = None
+        if source != "default":
+            config.model_config.custom_model.class_path = "tzrec.models.model.BaseModel"
+            if source in ("configured", "both"):
+                config.export_config.cand_seq_pk = "candidates"
+            if source in ("legacy", "both"):
+                extra = {"cand_seq_pk": "candidates"}
         ckpt_manager = mock.Mock()
         ckpt_manager.latest_checkpoint.return_value = ("ckpt", 0)
         env_at_calls = []
@@ -180,19 +192,63 @@ class MainTest(unittest.TestCase):
             mock.patch("tzrec.main._create_features", side_effect=check_features),
             mock.patch("tzrec.main._create_model", side_effect=check_model),
             mock.patch("tzrec.main.ScriptWrapper", return_value=mock.Mock()),
+            mock.patch("tzrec.main.logger") as log,
             mock.patch("tzrec.main.export_model") as mock_export_model,
         ):
             export(
                 pipeline_config_path="pipeline.config",
                 export_dir=os.path.join(self.test_dir, "export"),
+                additional_export_config=extra,
                 edit_config_json='{"feature_configs[0].id_feature.dynamicemb.max_capacity":1024}',
             )
 
         self.assertEqual(
             env_at_calls,
-            [("features", "1", "3"), ("model", "1", "3")],
+            [("features", "1", expected_tile), ("model", "1", expected_tile)],
         )
         mock_export_model.assert_called_once()
+        self.assertEqual(
+            mock_export_model.call_args.kwargs["input_tile"], expected_tile
+        )
+        if source == "legacy":
+            log.warning.assert_called_once()
+            self.assertIn(
+                "Set export_config.cand_seq_pk", log.warning.call_args.args[0]
+            )
+        else:
+            log.warning.assert_not_called()
+
+    def test_match_tower_uses_legacy_candidate_sequence_layout(self):
+        config = EasyRecConfig(model_dir=self.test_dir)
+        config.model_config.dssm.SetInParent()
+        tower = mock.Mock(spec=MatchTower)
+        tower.features = [SimpleNamespace(is_user_feat=False)]
+        model = mock.Mock(spec=MatchModel)
+        model.named_children.return_value = [("item_tower", tower)]
+        extra = {"cand_seq_pk": "candidates"}
+        with (
+            mock.patch.dict(os.environ, USE_DISTRIBUTED_EMBEDDING="1", INPUT_TILE="3"),
+            mock.patch(
+                "tzrec.main.config_util.load_pipeline_config", return_value=config
+            ),
+            mock.patch("tzrec.main._create_model", return_value=model),
+            mock.patch(
+                "tzrec.main.ScriptWrapper",
+                side_effect=lambda m: SimpleNamespace(model=m),
+            ),
+            mock.patch("tzrec.main.export_model") as export_model,
+        ):
+            export(
+                pipeline_config_path="pipeline.config",
+                export_dir=os.path.join(self.test_dir, "export"),
+                checkpoint_path="checkpoint",
+                additional_export_config=extra,
+            )
+        export_model.assert_called_once()
+        self.assertEqual(export_model.call_args.kwargs["input_tile"], "0")
+        self.assertEqual(
+            export_model.call_args.kwargs["additional_export_config"], extra
+        )
 
     def test_create_custom_model(self) -> None:
         """A custom model receives its unpacked protobuf configuration."""

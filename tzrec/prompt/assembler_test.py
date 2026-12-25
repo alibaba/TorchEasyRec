@@ -71,6 +71,7 @@ def _slot(
     group_type=FeatureGroupType.JAGGED_SEQUENCE,
     slot_id=0,
     id_shift=None,
+    reverse_items=False,
 ) -> SlotSeg:
     if id_shift is None:
         id_shift = _BASE_VOCAB_SIZE if fill is FillMode.INLINE else 0
@@ -87,6 +88,7 @@ def _slot(
         if width_n
         else Width(WidthKind.STATIC, _NUM_LEVELS),
         id_shift=id_shift,
+        reverse_items=reverse_items,
     )
 
 
@@ -282,6 +284,25 @@ class PromptAssemblerTest(unittest.TestCase):
         )
         for key in (INPUT_IDS, CU_SEQLENS, HOLE_POSITIONS, MAX_SEQLEN):
             self.assertTrue(torch.equal(flat[key], items[key]), key)
+
+    def test_reverse_sids_and_variable_width_item_text(self) -> None:
+        sid = _slot("sid", FillMode.INLINE, reverse_items=True)
+        text = _slot("text", FillMode.INLINE, id_shift=0, reverse_items=True)
+        asm = _asm((sid, text))
+        out = asm(
+            {
+                "sid.values": torch.tensor([3, 4, 9, 0, 5, 10, 1, 6, 11]),
+                "sid.lengths": torch.tensor([2, 1]),
+                "sid.key_lengths": torch.tensor([3, 3, 3]),
+                "text.values": torch.tensor([7, 8, 9, 5, 6]),
+                "text.lengths": torch.tensor([2, 1]),
+                "text.key_lengths": torch.tensor([2, 1, 2]),
+            }
+        )
+        self.assertEqual(
+            out[INPUT_IDS].tolist(),
+            [1000, 1005, 1010, 1003, 1004, 1009, 9, 7, 8, 1001, 1006, 1011, 5, 6],
+        )
 
     def test_column_shaped_values_are_flattened(self) -> None:
         # the data parser emits (total, value_dim) for a dense sequence feature

@@ -74,7 +74,9 @@ def _normalize_weight(weight: torch.Tensor, lengths: torch.Tensor) -> torch.Tens
     """
     weight_sum = torch.segment_reduce(weight, "sum", lengths=lengths)
     weight_sum = torch.where(weight_sum == 0, torch.ones_like(weight_sum), weight_sum)
-    return weight / torch.repeat_interleave(weight_sum, lengths.long())
+    return weight / torch.repeat_interleave(
+        weight_sum, lengths.long(), output_size=weight.numel()
+    )
 
 
 @torch.fx.wrap
@@ -174,12 +176,13 @@ class DataParser:
         self.dense_length_per_key = defaultdict(list)
         self.sparse_keys = defaultdict(list)
         self._passthrough_groups: Dict[str, str] = {}
-        self.sequence_mulval_sparse_keys = defaultdict(list)
+        self.sequence_mulval_sparse_keys = defaultdict(set)
         self.sequence_dense_keys = []
-        self.has_weight_keys = defaultdict(list)
-        self.mean_pooling_keys = defaultdict(list)
+        self.has_weight_keys = defaultdict(set)
+        self.mean_pooling_keys = defaultdict(set)
 
         self.sampler_type = sampler_type
+        sequence_keys = set()
 
         for feature in self._features:
             if feature.stub_type:
@@ -190,8 +193,10 @@ class DataParser:
                     dg += "_passthrough"
                     self._passthrough_groups[dg] = feature.data_group
                 self.sparse_keys[dg].append(feature.name)
+                if feature.is_sequence:
+                    sequence_keys.add(feature.name)
                 if feature.is_sequence and feature.value_dim != 1:
-                    self.sequence_mulval_sparse_keys[dg].append(feature.name)
+                    self.sequence_mulval_sparse_keys[dg].add(feature.name)
                 if feature.is_passthrough:
                     continue
             elif feature.is_sequence:
@@ -200,13 +205,24 @@ class DataParser:
                 self.dense_keys[feature.data_group].append(feature.name)
                 self.dense_length_per_key[feature.data_group].append(feature.value_dim)
             if feature.use_weight:
-                self.has_weight_keys[feature.data_group].append(feature.name)
+                self.has_weight_keys[feature.data_group].add(feature.name)
             if (
                 feature.is_sparse
-                and not feature.is_sequence
+                and (not feature.is_sequence or feature.use_weight)
                 and feature.pooling_type == PoolingType.MEAN
             ):
-                self.mean_pooling_keys[feature.data_group].append(feature.name)
+                self.mean_pooling_keys[feature.data_group].add(feature.name)
+
+        self._sequence_keys = sequence_keys
+        self._weighted_sequence_groups = set()
+        for dg, keys in self.sparse_keys.items():
+            dg_has_weight_keys = self.has_weight_keys[dg]
+            if not dg_has_weight_keys.isdisjoint(sequence_keys):
+                self._weighted_sequence_groups.add(dg)
+                # EBC slices the non-sequence features from the start of each KJT.
+                keys.sort(
+                    key=lambda key: (key in dg_has_weight_keys, key in sequence_keys)
+                )
 
         if self._fg_mode in [FgMode.FG_DAG, FgMode.FG_BUCKETIZE]:
             self._init_fg_hander()
@@ -344,6 +360,22 @@ class DataParser:
 
         for weight_name in self._sample_weights:
             weight = input_data[weight_name]
+            if pa.types.is_list(weight.type) and pa.types.is_floating(
+                weight.type.value_type
+            ):
+                # A multi-task parser does not know which weight belongs to which label.
+                if len(self._labels) == 1 and len(self._sample_weights) == 1:
+                    label = self._labels[0]
+                    label_lengths = output_data.get(f"{label}.lengths")
+                    if label_lengths is not None and not np.array_equal(
+                        pc.list_value_length(weight).fill_null(0).to_numpy(),
+                        label_lengths.numpy(),
+                    ):
+                        raise ValueError(
+                            f"sample weight [{weight_name}] and label [{label}] "
+                            "lengths differ"
+                        )
+                weight = pc.list_flatten(weight)
             if pa.types.is_floating(weight.type):
                 output_data[weight_name] = _to_tensor(
                     weight.cast(pa.float32(), safe=False).to_numpy()
@@ -403,6 +435,10 @@ class DataParser:
                 output_data[f"{feature.name}.lengths"] = _to_tensor(
                     feat_data.seq_lengths
                 )
+                if feat_data.weights is not None:
+                    output_data[f"{feature.name}.weights"] = _to_tensor(
+                        feat_data.weights
+                    )
                 if feature.value_dim != 1:
                     output_data[f"{feature.name}.key_lengths"] = _to_tensor(
                         feat_data.key_lengths
@@ -467,6 +503,10 @@ class DataParser:
                             feat_lengths, (0, max_batch_size - len(feat_lengths))
                         )
                     output_data[f"{feat_name}.lengths"] = _to_tensor(feat_lengths)
+                    if feature.use_weight:
+                        output_data[f"{feat_name}.weights"] = _to_tensor(
+                            feat_data.np_weights
+                        )
                     if feature.value_dim != 1:
                         output_data[f"{feature.name}.key_lengths"] = _to_tensor(
                             feat_data.np_key_lengths
@@ -701,6 +741,59 @@ class DataParser:
             dense_features[dg] = dense_feature
         return dense_features
 
+    def _get_sparse_weight(
+        self, input_data: Dict[str, torch.Tensor], dg: str, key: str
+    ) -> Optional[torch.Tensor]:
+        """Normalize each bag before tiling and keep ordinary weighted KJTs intact."""
+        if key in self.has_weight_keys[dg]:
+            weight = input_data[f"{key}.weights"]
+        elif dg in self._weighted_sequence_groups:
+            return None
+        else:
+            weight = torch.ones_like(input_data[f"{key}.values"], dtype=torch.float32)
+        if key not in self.mean_pooling_keys[dg]:
+            return weight
+        if key in self.sequence_mulval_sparse_keys[dg]:
+            lengths = input_data[f"{key}.key_lengths"]
+        elif key in self._sequence_keys:
+            lengths = torch.ones_like(weight, dtype=torch.int32)
+        else:
+            return _normalize_weight(weight, input_data[f"{key}.lengths"])
+        # A trailing empty bag keeps segment_reduce valid for zero-step batches.
+        return _normalize_weight(weight, torch.nn.functional.pad(lengths, (0, 1)))
+
+    def _pack_sparse_features(
+        self,
+        dg: str,
+        keys: List[str],
+        values: List[torch.Tensor],
+        lengths: List[torch.Tensor],
+        weights: List[torch.Tensor],
+        suffix: str = "",
+    ) -> Dict[str, KeyedJaggedTensor]:
+        """Split weighted IDs only for groups with weighted sequence features."""
+        result = {}
+        split = len(keys) - len(weights)
+        if split:
+            result[dg + suffix] = KeyedJaggedTensor(
+                keys=keys[:split],
+                values=torch.cat(values[:split]),
+                lengths=torch.cat(lengths[:split]),
+                stride=lengths[0].size(0),
+                length_per_key=[x.numel() for x in values[:split]],
+            )
+        if weights:
+            name = dg + "_weighted" if dg in self._weighted_sequence_groups else dg
+            result[name + suffix] = KeyedJaggedTensor(
+                keys=keys[split:],
+                values=torch.cat(values[split:]),
+                lengths=torch.cat(lengths[split:]),
+                weights=torch.cat(weights),
+                stride=lengths[split].size(0),
+                length_per_key=[x.numel() for x in values[split:]],
+            )
+        return result
+
     def _to_sparse_features(
         self, input_data: Dict[str, torch.Tensor]
     ) -> Tuple[Dict[str, KeyedJaggedTensor], Dict[str, KeyedJaggedTensor]]:
@@ -725,7 +818,6 @@ class DataParser:
             mulval_key_lengths = []
 
             dg_has_weight_keys = self.has_weight_keys[dg]
-            dg_mean_pooling_keys = self.mean_pooling_keys[dg]
             dg_sequence_mulval_sparse_keys = self.sequence_mulval_sparse_keys[dg]
             for key in keys:
                 values.append(input_data[f"{key}.values"])
@@ -747,28 +839,15 @@ class DataParser:
                     mulval_seq_lengths.append(seq_length)
                     mulval_key_lengths.append(key_length)
                 lengths.append(length)
-                if len(dg_has_weight_keys) > 0:
-                    if key in dg_has_weight_keys:
-                        weight = input_data[f"{key}.weights"]
-                    else:
-                        weight = torch.ones_like(
-                            input_data[f"{key}.values"], dtype=torch.float32
-                        )
-                    if key in dg_mean_pooling_keys:
-                        weight = _normalize_weight(weight, input_data[f"{key}.lengths"])
+                if dg_has_weight_keys:
+                    weight = self._get_sparse_weight(input_data, dg, key)
+                    if weight is None:
+                        continue
                     weights.append(weight)
 
-            sparse_feature = KeyedJaggedTensor(
-                keys=keys,
-                values=torch.cat(values, dim=-1),
-                lengths=torch.cat(lengths, dim=-1),
-                weights=torch.cat(weights, dim=-1)
-                if len(dg_has_weight_keys) > 0
-                else None,
-                stride=lengths[0].size(0),  # input_data['input_batch_size']
-                length_per_key=[x.numel() for x in values],
+            sparse_features.update(
+                self._pack_sparse_features(dg, keys, values, lengths, weights)
             )
-            sparse_features[dg] = sparse_feature
             if len(mulval_keys) > 0:
                 sequence_mulval_length = KeyedJaggedTensor(
                     keys=mulval_keys,
@@ -867,7 +946,6 @@ class DataParser:
             mulval_key_lengths = []
 
             dg_has_weight_keys = self.has_weight_keys[dg]
-            dg_mean_pooling_keys = self.mean_pooling_keys[dg]
             dg_sequence_mulval_sparse_keys = self.sequence_mulval_sparse_keys[dg]
 
             for key in keys:
@@ -898,30 +976,17 @@ class DataParser:
                 values.append(value)
                 lengths.append(length)
 
-                if len(dg_has_weight_keys) > 0:
-                    if key in dg_has_weight_keys:
-                        weight = input_data[f"{key}.weights"]
-                    else:
-                        weight = torch.ones_like(
-                            input_data[f"{key}.values"], dtype=torch.float32
-                        )
-                    if key in dg_mean_pooling_keys:
-                        weight = _normalize_weight(weight, input_data[f"{key}.lengths"])
+                if dg_has_weight_keys:
+                    weight = self._get_sparse_weight(input_data, dg, key)
+                    if weight is None:
+                        continue
                     if key in self.user_feats:
                         weight = weight.tile(tile_size)
                     weights.append(weight)
 
-            sparse_feature = KeyedJaggedTensor(
-                keys=keys,
-                values=torch.cat(values, dim=-1),
-                lengths=torch.cat(lengths, dim=-1),
-                weights=torch.cat(weights, dim=-1)
-                if len(dg_has_weight_keys) > 0
-                else None,
-                stride=lengths[0].size(0),  # input_data['input_batch_size']
-                length_per_key=[x.numel() for x in values],
+            sparse_features.update(
+                self._pack_sparse_features(dg, keys, values, lengths, weights)
             )
-            sparse_features[dg] = sparse_feature
             if len(mulval_keys) > 0:
                 sequence_mulval_length = KeyedJaggedTensor(
                     keys=mulval_keys,
@@ -972,7 +1037,6 @@ class DataParser:
             mulval_key_lengths_user = []
 
             dg_has_weight_keys = self.has_weight_keys[dg]
-            dg_mean_pooling_keys = self.mean_pooling_keys[dg]
             dg_sequence_mulval_sparse_keys = self.sequence_mulval_sparse_keys[dg]
             for key in keys:
                 value = input_data[f"{key}.values"]
@@ -1011,44 +1075,27 @@ class DataParser:
                         # pyre-ignore [61]
                         mulval_key_lengths_item.append(key_length)
 
-                if len(dg_has_weight_keys) > 0:
-                    if key in dg_has_weight_keys:
-                        weight = input_data[f"{key}.weights"]
-                    else:
-                        weight = torch.ones_like(
-                            input_data[f"{key}.values"], dtype=torch.float32
-                        )
-                    if key in dg_mean_pooling_keys:
-                        weight = _normalize_weight(weight, input_data[f"{key}.lengths"])
+                if dg_has_weight_keys:
+                    weight = self._get_sparse_weight(input_data, dg, key)
+                    if weight is None:
+                        continue
                     if key in self.user_feats:
                         weights_user.append(weight)
                     else:
                         weights_item.append(weight)
 
             if len(keys_user) > 0:
-                sparse_feature_user = KeyedJaggedTensor(
-                    keys=keys_user,
-                    values=torch.cat(values_user, dim=-1),
-                    lengths=torch.cat(lengths_user, dim=-1),
-                    weights=torch.cat(weights_user, dim=-1)
-                    if len(dg_has_weight_keys) > 0
-                    else None,
-                    stride=lengths_user[0].size(0),  # input_data['input_batch_size']
-                    length_per_key=[x.numel() for x in values_user],
+                sparse_features.update(
+                    self._pack_sparse_features(
+                        dg, keys_user, values_user, lengths_user, weights_user, "_user"
+                    )
                 )
-                sparse_features[dg + "_user"] = sparse_feature_user
             if len(keys_item) > 0:
-                sparse_feature_item = KeyedJaggedTensor(
-                    keys=keys_item,
-                    values=torch.cat(values_item, dim=-1),
-                    lengths=torch.cat(lengths_item, dim=-1),
-                    weights=torch.cat(weights_item, dim=-1)
-                    if len(dg_has_weight_keys) > 0
-                    else None,
-                    stride=lengths_item[0].size(0),  # input_data['input_batch_size']
-                    length_per_key=[x.numel() for x in values_item],
+                sparse_features.update(
+                    self._pack_sparse_features(
+                        dg, keys_item, values_item, lengths_item, weights_item
+                    )
                 )
-                sparse_features[dg] = sparse_feature_item
             if len(mulval_keys_user) > 0:
                 sequence_mulval_length_user = KeyedJaggedTensor(
                     keys=mulval_keys_user,
@@ -1080,6 +1127,11 @@ class DataParser:
                 if f.is_sequence:
                     lengths = input_data[f"{f.name}.lengths"]
                     values = input_data[f"{f.name}.values"].cpu().numpy().astype(str)
+                    if f.use_weight:
+                        weights = (
+                            input_data[f"{f.name}.weights"].cpu().numpy().astype(str)
+                        )
+                        values = np.char.add(np.char.add(values, ":"), weights)
                     if f.value_dim != 1:
                         key_lengths = input_data[f"{f.name}.key_lengths"].cpu().numpy()
                     else:

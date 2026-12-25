@@ -49,6 +49,7 @@ from tzrec.features.feature import BaseFeature, create_features
 from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
 from tzrec.tests.utils import stop_sample
+from tzrec.utils import checkpoint_util
 from tzrec.utils.config_util import load_pipeline_config
 from tzrec.utils.test_util import (
     ci_resources,
@@ -121,6 +122,8 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.assertEqual(loader.dataset._selected_input_names, {"value"})
         seen = []
         for batch in batches:
+            if mode == Mode.TRAIN:
+                self.assertIn(f"{self.dataset_args[2]}:0", batch.checkpoint_info)
             weights = batch.sample_weights["weight"].tolist()
             labels = batch.labels["label"].tolist()
             items = batch.to_dict()["item.values"].flatten().tolist()
@@ -163,6 +166,51 @@ class DatasetPreprocessorTest(unittest.TestCase):
             weights = [b.sample_weights["weight"].tolist() for b in batches]
             self.assertCountEqual([len(w) for w in weights], [2, 2, 1])
             self.assertCountEqual(sum(weights, []), [1, 3, 3, 3, 1])
+
+    def test_resume_preserving_preprocessor(self):
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        first = next(iter(dataset))
+        self.assertEqual(first.checkpoint_info, {f"{self.dataset_args[2]}:0": 1})
+        loader = create_dataloader(
+            *self.dataset_args, mode=Mode.TRAIN, checkpoint_state=first.checkpoint_info
+        )
+        (remaining,) = loader.get_iterator()
+        self.assertEqual(remaining.sample_weights["weight"].tolist(), [3, 4])
+
+    @parameterized.expand(
+        [
+            ([1, 0, 1, 0, 1, 1], [1, 1], 3),
+            ([2, 1, 1, 1], [2, 2], 1),
+            ([0, 0, 1, 1, 1, 1], [1, 1], 3),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_resume_after_filter_or_expansion(self, values, weights, last_row):
+        self.plugin.class_path = f"{__name__}._RepeatRows"
+        parquet.write_table(pa.table({"value": values}), self.dataset_args[2])
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        first = next(iter(dataset))
+        self.assertEqual(first.sample_weights["weight"].tolist(), weights)
+        self.assertEqual(first.checkpoint_info, {f"{self.dataset_args[2]}:0": last_row})
+        checkpoint_util.save_dataloader_state(str(self.root), first.checkpoint_info)
+        state = checkpoint_util.restore_dataloader_state(str(self.root))
+        loader = create_dataloader(
+            *self.dataset_args, mode=Mode.TRAIN, checkpoint_state=state
+        )
+        (remaining,) = loader.get_iterator()
+        self.assertEqual(remaining.sample_weights["weight"].tolist(), [1, 1])
+
+    def test_same_length_reordering_keeps_source_positions(self):
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        result = {
+            "item": pa.array([4, 2]),
+            "label": pa.array([1, 0]),
+            "weight": pa.array([2, 1], pa.float32()),
+        }
+        with mock.patch.object(_DeriveColumns, "transform", return_value=result):
+            first = next(iter(dataset))
+        self.assertEqual(first.sample_weights["weight"].tolist(), [2, 1])
+        self.assertEqual(first.checkpoint_info, {f"{self.dataset_args[2]}:0": 1})
 
     def test_drop_remainder_after_transform(self):
         self.data.batch_size = 4
@@ -368,8 +416,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
             result = next(iter(dataset))
         self.assertNotIn(CKPT_SOURCE_ID, dataset._reader._preprocessor._plugin.inputs)
         self.assertNotIn(CKPT_ROW_IDX, dataset._reader._preprocessor._plugin.inputs)
-        with self.assertRaisesRegex(ValueError, "epoch-end"):
-            dataset.load_state_dict(result.checkpoint_info)
+        self.assertEqual(result.checkpoint_info, {f"{self.dataset_args[2]}:0": 1})
         self.assertEqual(dataset._sampler._attr_types[1], pa.int64())
         items = result.to_dict()["item.values"].flatten().tolist()
         self.assertEqual(items, [2, 4, 3, 5, 7, 9])

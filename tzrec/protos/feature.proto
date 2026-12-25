@@ -198,6 +198,8 @@ message IdFeature {
     // weight input aligned by position with expression, e.g. item:tag_weights,
     // implies weighted = true
     optional string weight_expression = 37;
+    // weight assigned to each default ID filled for a weighted feature
+    optional float default_weight = 38 [default = 0.0];
 
     // embedding param constraints
     optional ParameterConstraints embedding_constraints = 50;

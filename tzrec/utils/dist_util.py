@@ -66,6 +66,7 @@ from torchrec.distributed.types import (
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 from tzrec.acc import utils as acc_utils
+from tzrec.modules.sparse_input import has_sparse_input_postproc
 from tzrec.utils.logging_util import logger
 
 if TYPE_CHECKING:
@@ -285,8 +286,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         execute_all_batches: bool = True,
         apply_jit: bool = False,
         context_type: Type[TrainPipelineContext] = TrainPipelineContext,
-        # keep for backward compatibility
-        pipeline_postproc: bool = False,
+        pipeline_postproc: Optional[bool] = None,
         custom_model_fwd: Optional[
             Callable[[Optional[In]], Tuple[torch.Tensor, Out]]
         ] = None,
@@ -295,6 +295,10 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         check_all_workers_data_status: bool = False,
         rocksdb: Optional["RocksDBRuntime"] = None,
     ) -> None:
+        if pipeline_postproc is None:
+            pipeline_postproc = isinstance(
+                model, _DistributedModelParallel
+            ) and has_sparse_input_postproc(model.module)
         # All ranks must agree on enabling prefetch because it shifts
         # wait_sparse_data_dist ahead of forward.
         prefetch_rocksdb = (
@@ -339,6 +343,14 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
                 "enabling per-iter dist.barrier() at progress() entry",
                 device,
             )
+
+    def attach(
+        self, model: Optional[torch.nn.Module] = None, sparse_dist: bool = True
+    ) -> None:
+        """Finish the pending second phase of sparse distribution on resume."""
+        super().attach(model, sparse_dist)
+        if sparse_dist and self.contexts:
+            self.wait_sparse_data_dist(self.contexts[0])
 
     def progress(self, dataloader_iter: Iterator[In]) -> Out:
         """Run one training iter, with optional pre-iter barrier on cc<7.0."""

@@ -82,12 +82,23 @@ class PreprocessorRunner:
     ) -> Optional[pa.RecordBatch]:
         """Transform business columns before buffering or sample shuffle."""
         columns = dict(zip(batch.schema.names, batch.columns))
-        # Raw positions do not track rows after filtering, expansion or shuffling.
-        columns.pop(CKPT_SOURCE_ID, None)
-        columns.pop(CKPT_ROW_IDX, None)
+        source_ids = columns.pop(CKPT_SOURCE_ID, None)
+        row_indices = columns.pop(CKPT_ROW_IDX, None)
         data = self.apply(columns, worker_id)
         if data is None:
             return None
+        if (
+            self._mode == Mode.TRAIN
+            and source_ids is not None
+            and row_indices is not None
+        ):
+            num_rows = len(next(iter(data.values())))
+            if num_rows != batch.num_rows:
+                # Each chunk comes from one source before batching or shuffle.
+                source_ids = pa.repeat(source_ids[-1], num_rows)
+                row_indices = pa.repeat(row_indices[-1], num_rows)
+            data[CKPT_SOURCE_ID] = source_ids
+            data[CKPT_ROW_IDX] = row_indices
         # A stable order lets readers share one IPC schema.
         return pa.record_batch({name: data[name] for name in sorted(data)})
 

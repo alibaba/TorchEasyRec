@@ -13,12 +13,15 @@ import builtins
 import dataclasses
 import os
 import unittest
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
 import torch
 from parameterized import parameterized
+from torch import distributed as dist
 from torch import nn
 from torch.distributed.checkpoint import save
 
@@ -31,6 +34,38 @@ def _backend_config():
     from tzrec_ext.rocksdb import BackendConfig
 
     return BackendConfig(32 << 20, 32 << 20, 1 << 20, 64 << 20, io_threads=2)
+
+
+def _save_distributed_checkpoint(rank, root):
+    os.environ["RANK"] = str(rank)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{root}/init", rank=rank, world_size=2
+    )
+    runtime = rocksdb_util.RocksDBRuntime(
+        train_pb2.RocksDBConfig(root_dir=root), root, "train"
+    )
+    # Only rank 1 owns a RocksDB table.
+    if rank:
+        runtime.groups = [mock.Mock()]
+        runtime.session = mock.Mock()
+        runtime.session.io_phase.return_value = nullcontext()
+        runtime.session.parallel_checkpoint_export.return_value = nullcontext()
+    manager = checkpoint_util.CheckpointManager(root, rocksdb=runtime)
+    model = nn.Linear(1, 1)
+    case = unittest.TestCase()
+    try:
+        with mock.patch.object(checkpoint_util, "has_dynamicemb", False):
+            manager.save(1, model)
+            with case.assertRaisesRegex(RuntimeError, "model.ckpt-1"):
+                manager.save(1, model)
+        target = Path(root) / "model.ckpt-2"
+        with case.assertRaisesRegex(RuntimeError, "write failed"):
+            with runtime.checkpoint_save_scope(str(target)):
+                (target / str(rank)).touch()
+                raise RuntimeError("write failed")
+    finally:
+        manager.close()
+        dist.destroy_process_group()
 
 
 class RocksDBRuntimeTest(unittest.TestCase):
@@ -147,7 +182,134 @@ class RocksDBRuntimeTest(unittest.TestCase):
         self.assertFalse(os.path.exists(work))
         self.assertEqual(sorted(os.listdir(rt.rank_dir)), existing)
 
-    def test_checkpoint_save_uses_the_bound_background_io_rate(self):
+    @parameterized.expand(
+        [("train",), ("eval",), ("predict_checkpoint",), ("export",)],
+        name_func=parameterized_name_func,
+    )
+    def test_parallel_checkpoint_without_optimizer(self, mode):
+        config = self.train_config.rocksdb_config
+        runtime = rocksdb_util.RocksDBRuntime(config, self.test_dir, mode)
+        self.assertFalse(runtime.use_parallel_checkpoint())
+        runtime.groups = [mock.Mock()]
+        runtime.session = mock.Mock()
+        runtime.session.parallel_checkpoint_load.return_value = nullcontext()
+        manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=runtime)
+        self.addCleanup(manager.close)
+        with mock.patch.object(checkpoint_util, "restore_model"):
+            manager.restore("model.ckpt-1", nn.Linear(1, 1))
+            config.enable_parallel_checkpoint = False
+            manager.restore("model.ckpt-2", nn.Linear(1, 1))
+        runtime.session.parallel_checkpoint_load.assert_called_once_with()
+
+    def test_distributed_checkpoint_directory(self):
+        torch.multiprocessing.spawn(
+            _save_distributed_checkpoint,
+            args=(os.path.abspath(self.test_dir),),
+            nprocs=2,
+        )
+        root = Path(self.test_dir)
+        self.assertTrue((root / "model.ckpt-1" / "_SUCCESS").exists())
+        self.assertCountEqual(os.listdir(root / "model.ckpt-2"), ["0", "1"])
+
+    def test_parallel_checkpoint_publication_and_restore(self):
+        config = self.train_config.rocksdb_config
+        runtime = rocksdb_util.RocksDBRuntime(config, self.test_dir, "train")
+        os.makedirs(runtime.rank_dir)
+        runtime.session = mock.Mock()
+        runtime.session.io_phase.return_value = nullcontext()
+        runtime.session.parallel_checkpoint_export.return_value = nullcontext()
+        runtime.groups = [mock.Mock(spec=["flush"])]
+        events = []
+
+        @contextmanager
+        def load_scope():
+            events.append("enter")
+            yield
+            events.append("exit")
+
+        runtime.session.parallel_checkpoint_load.side_effect = load_scope
+        manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=runtime)
+        self.addCleanup(manager.close)
+        model = nn.Linear(1, 1)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        target = Path(self.test_dir) / "model.ckpt-7"
+        with mock.patch.object(checkpoint_util, "has_dynamicemb", False):
+            path = manager.save(7, model, optimizer)
+            self.assertEqual(Path(path), target)
+            self.assertTrue((target / "_SUCCESS").is_file())
+            self.assertTrue((target / "model" / ".metadata").is_file())
+            expected = model.weight.detach().clone()
+            with torch.no_grad():
+                model.weight.zero_()
+            model.register_load_state_dict_post_hook(lambda *_: events.append("load"))
+            manager.restore(path, model, optimizer)
+            self.assertEqual(events, ["enter", "load", "exit"])
+            torch.testing.assert_close(model.weight, expected)
+        runtime.session.parallel_checkpoint_export.assert_called_once_with()
+        runtime.session.parallel_checkpoint_load.assert_called_once()
+        self.assertEqual(os.listdir(runtime.rank_dir), [])
+        failed = target.parent / "model.ckpt-8"
+        with mock.patch.object(
+            checkpoint_util, "save_model", side_effect=OSError("write failed")
+        ) as save:
+            with self.assertRaisesRegex(OSError, "write failed"):
+                manager.save(8, model, optimizer)
+            self.assertEqual(Path(save.call_args.args[0]), failed)
+        self.assertFalse(failed.exists())
+        writer = mock.MagicMock()
+        writer.__exit__.side_effect = RuntimeError("worker failed")
+        runtime.session.parallel_checkpoint_export.return_value = writer
+        with (
+            mock.patch.object(checkpoint_util, "save_model"),
+            self.assertRaisesRegex(RuntimeError, "worker failed"),
+        ):
+            manager.save(8, model, optimizer)
+        self.assertFalse(failed.exists())
+        runtime.groups[0].flush()
+        runtime.groups[0].flush.assert_called_once()
+        with self.assertRaises(FileExistsError):
+            manager.save(7, model, optimizer)
+        self.assertTrue((target / "_SUCCESS").exists())
+        self.assertEqual(os.listdir(runtime.rank_dir), [])
+
+    def test_parallel_checkpoint_skips_only_managed_flushes(self):
+        config = self.train_config.rocksdb_config
+        runtime = rocksdb_util.RocksDBRuntime(config, self.test_dir, "train")
+        managed, other = mock.Mock(), mock.Mock()
+        runtime.groups = [managed]
+        runtime.session = mock.Mock()
+        runtime.session.io_phase.return_value = nullcontext()
+        runtime.session.parallel_checkpoint_export.return_value = nullcontext()
+        manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=runtime)
+        self.addCleanup(manager.close)
+
+        def flush(*_, **kwargs):
+            managed.flush()
+            other.flush()
+
+        model = nn.Linear(1, 1)
+        model.register_state_dict_pre_hook(flush)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        with (
+            mock.patch.object(checkpoint_util, "_save_dcp"),
+            mock.patch.object(checkpoint_util, "has_dynamicemb", True),
+            mock.patch.dict(
+                "sys.modules",
+                {"dynamicemb.dump_load": SimpleNamespace(DynamicEmbDump=flush)},
+            ),
+        ):
+            config.enable_parallel_checkpoint = False
+            manager.save(1, model, optimizer)
+            self.assertEqual(managed.flush.call_count, 2)
+            config.ClearField("enable_parallel_checkpoint")
+            manager.save(2, model)
+            manager.save(3, model, optimizer)
+            self.assertEqual(managed.flush.call_count, 2)
+            self.assertEqual(other.flush.call_count, 6)
+            managed.flush()
+            self.assertEqual(managed.flush.call_count, 3)
+
+    def test_checkpoint_save_scope_uses_the_bound_background_io_rate(self):
         from tzrec_ext.rocksdb import RocksDBSession
 
         rt = rocksdb_util.RocksDBRuntime(
@@ -186,7 +348,7 @@ class RocksDBRuntimeTest(unittest.TestCase):
 
     @mark_ci_scope("gpu")
     @unittest.skipUnless(checkpoint_util.has_dynamicemb, "DynamicEmb is required.")
-    def test_checkpoint_restore_replaces_the_db_only_for_dynamicemb(self):
+    def test_checkpoint_restore_scope_replaces_the_db_only_for_dynamicemb(self):
         from tzrec_ext.rocksdb import RocksDBSession
 
         rt = rocksdb_util.RocksDBRuntime(
@@ -197,6 +359,8 @@ class RocksDBRuntimeTest(unittest.TestCase):
             _backend_config(), os.path.join(self.test_dir, "warmup")
         )
         rt.session = session
+        group = mock.Mock()
+        rt.groups = [group]
         warmup_namespaces = session.get_or_create_namespace_ids(["warmup"])
         old_db = session.db
         manager = checkpoint_util.CheckpointManager(self.test_dir, rocksdb=rt)
@@ -207,19 +371,17 @@ class RocksDBRuntimeTest(unittest.TestCase):
         save(model.state_dict(), checkpoint_id=os.path.join(checkpoint_dir, "model"))
 
         def load_dynamicemb(*_, **__):
+            group.reset_cache_states.assert_called_once_with()
+            group.tables.reset_for_new_working_db.assert_called_once_with()
             self.assertEqual(session.all_namespaces(), {})
             self.assertTrue(old_db.closed)
 
-        with (
-            mock.patch.object(
-                rocksdb_util, "rocksdb_modules", return_value=[mock.Mock()]
-            ),
-            mock.patch(
-                "dynamicemb.dump_load.DynamicEmbLoad", side_effect=load_dynamicemb
-            ) as load_embeddings,
-        ):
+        with mock.patch(
+            "dynamicemb.dump_load.DynamicEmbLoad", side_effect=load_dynamicemb
+        ) as load_embeddings:
             manager.restore(checkpoint_dir, model)
             self.assertEqual(session.all_namespaces(), warmup_namespaces)
+            group.reset_cache_states.assert_not_called()
             load_embeddings.assert_not_called()
 
             os.makedirs(os.path.join(checkpoint_dir, "dynamicemb"))

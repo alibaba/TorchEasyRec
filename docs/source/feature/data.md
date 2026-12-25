@@ -276,11 +276,11 @@ pipeline.global-job-parameters: |
     - --ODPS_CONFIG_FILE_PATH: 该环境变量指向的是odpscmd的配置文件
   - 在[DataWorks](https://workbench.data.aliyun.com/)的独享资源组中安装pyfg，「资源组列表」- 在一个调度资源组的「操作」栏 点「运维助手」-「创建命令」（选手动输入）-「运行命令」
     ```shell
-    /home/tops/bin/pip3 install http://tzrec.oss-accelerate.aliyuncs.com/third_party/pyfg111-1.1.1-cp37-cp37m-linux_x86_64.whl --index-url=https://mirrors.aliyun.com/pypi/simple/ --trusted-host=mirrors.cloud.aliyuncs.com
+    /home/tops/bin/pip3 install http://tzrec.oss-accelerate.aliyuncs.com/third_party/pyfg112-1.1.2-cp37-cp37m-linux_x86_64.whl --index-url=https://mirrors.aliyun.com/pypi/simple/ --trusted-host=mirrors.cloud.aliyuncs.com
     ```
   - 在DataWorks中建立`PyODPS 3`节点运行FG，节点调度参数中配置好bizdate参数
     ```
-    from pyfg111 import offline_pyfg
+    from pyfg112 import offline_pyfg
     offline_pyfg.run(
       o,
       input_table="YOU_PROJECT.TABLE_NAME",
@@ -507,7 +507,20 @@ Python 插件和 C++ 封装类均继承 `tzrec.datasets.preprocessor.sample_prep
 
 分布式训练按固定行数组批时，请确保过滤或扩行后各 rank 的训练步数一致。
 
-- Parquet、ODPS 和 CSV 启用预处理后，仅支持从完整 epoch 结束时的检查点续训。
+#### 断点续训
+
+使用 Parquet 或 ODPS 训练时，启用预处理后仍可用 `--continue_train` 从 epoch 中途续训，无需额外配置。框架按每个数据源已消费的最大行号保存进度。预处理只新增或改写列且保持行序时，源行号与输出样本一一对应。
+
+以下情况只能近似恢复，可能跳过或重复部分样本。
+
+- 如果一个输入块经过过滤或扩行后行数发生变化，所有输出样本都使用该块最后一行的行号。若输出分成多个训练批次，保存检查点时只训练了第一个批次，续训会跳过该块剩余的样本。
+- 如果整块数据都被过滤，该块不会单独推进进度，续训时可能重新读取。
+- 如果输入和输出行数相同，框架按位置沿用源行号。插件重排行序或同时过滤和扩行时，行号可能与实际样本不匹配。
+- 启用 shuffle 后，缓冲区中行号小于已保存进度的样本可能还未参与训练，续训时会被跳过。
+
+其他数据源沿用各自的恢复方式。
+
+- CSV 不提供源行号，从 epoch 中途续训时会重新读取当前 epoch 的数据。
 - Kafka 按分区 offset 续训，不保证精确恢复。整条消息被过滤时不会单独更新位点。消息跨批或样本打散后，恢复时可能跳过尚未训练的样本。
 
 #### C++ 扩展接口

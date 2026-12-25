@@ -18,6 +18,7 @@ import shutil
 import tempfile
 import unittest
 import weakref
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -53,7 +54,7 @@ from tzrec.optim.lr_scheduler import (
 )
 from tzrec.protos.export_pb2 import ExportConfig
 from tzrec.utils import checkpoint_util, filesystem_util, misc_util
-from tzrec.utils.test_util import make_test_dir, mark_ci_scope
+from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
 
 
 def _create_test_model(large_table_cnt=2, small_table_cnt=2):
@@ -453,6 +454,324 @@ class CheckpointUtilTest(unittest.TestCase):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
 
+    def _prepare_dynamicemb_checkpoint(self):
+        if not checkpoint_util.has_dynamicemb:
+            self.skipTest("requires dynamicemb")
+        root = Path(self.test_dir)
+        self.source = root / "dynamicemb" / "model.model.ebc"
+        self.dest = "model.model.ec_dict.32"
+        self.source.mkdir(parents=True)
+        self.files = ["_opt_args.json"] + [
+            f"_{field}.rank_0.world_size_1"
+            for field in (
+                "emb_keys",
+                "emb_values",
+                "emb_scores",
+                "emb_opt_values",
+                "counter_keys",
+                "counter_frequencies",
+            )
+        ]
+        for name in ["old", "old_extra"]:
+            for suffix in self.files:
+                (self.source / (name + suffix)).write_bytes(b"data")
+        self.meta = root / checkpoint_util.CKPT_META_FILENAME
+        self.meta.write_text(json.dumps({"load_model": False}))
+        self.mapping = root / "param_map.txt"
+        self.src = "model.ebc.embedding_bags.old.weight"
+        self.dst = "model.ec_dict.32.embeddings.history.weight"
+        self.mapping.write_text(f"{self.dst} {self.src}\n")
+
+    def _restore_dynamicemb(self, load_fn):
+        with mock.patch(
+            "dynamicemb.dump_load.DynamicEmbLoad", side_effect=load_fn
+        ) as loader:
+            checkpoint_util.restore_model(
+                self.test_dir,
+                nn.Module(),
+                ckpt_param_map_path=str(self.mapping)
+                if self.mapping.exists()
+                else None,
+            )
+        return loader
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_split_and_filter(self):
+        self._prepare_dynamicemb_checkpoint()
+        self.meta.write_text(
+            json.dumps(
+                {
+                    "load_model": False,
+                    "dynamicemb_load_table_names": {"model.model.ebc": ["old"]},
+                }
+            )
+        )
+        self.mapping.write_text(
+            f"{self.dst} {self.src}\n"
+            f"model.ec_dict.32.embeddings.candidate.weight {self.src}\n"
+        )
+
+        def inspect(view, model, table_names, optim, counter):
+            self.assertEqual(table_names, {"model.model.ebc": ["old"]})
+            self.assertTrue((Path(view) / self.source.name).is_symlink())
+            self.assertFalse(optim)
+            self.assertTrue(counter)
+            folder = Path(view) / self.dest
+            names = ["history", "candidate"]
+            self.assertCountEqual(
+                [f.name for f in folder.iterdir()],
+                [name + suffix for name in names for suffix in self.files],
+            )
+            for name in names:
+                for suffix in self.files:
+                    link = folder / (name + suffix)
+                    self.assertTrue(link.is_symlink())
+                    self.assertTrue(link.samefile(self.source / ("old" + suffix)))
+
+        loader = self._restore_dynamicemb(inspect)
+        self.assertFalse(Path(loader.call_args.args[0]).exists())
+        self.assertEqual(len(list(self.source.iterdir())), 2 * len(self.files))
+
+    @parameterized.expand(
+        [("explicit", "absent"), ("excluded", "old_extra"), ("unknown", None)],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_missing_source_hides_same_name(self, case, table):
+        self._prepare_dynamicemb_checkpoint()
+        source = self.src.replace(".old.", f".{table}.") if table else "unknown"
+        self.mapping.write_text(f"{self.src} {source}\n")
+        if case == "excluded":
+            self.meta.write_text(
+                json.dumps(
+                    {
+                        "load_model": False,
+                        "dynamicemb_load_table_names": {self.source.name: ["old"]},
+                    }
+                )
+            )
+
+        def inspect(view, model, **kwargs):
+            folder = Path(view) / self.source.name
+            self.assertTrue(folder.is_dir())
+            self.assertFalse((folder / "old_opt_args.json").exists())
+            self.assertEqual(
+                (folder / "old_extra_opt_args.json").exists(), case != "excluded"
+            )
+
+        self._restore_dynamicemb(inspect).assert_called_once()
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_missing_directory(self):
+        self._prepare_dynamicemb_checkpoint()
+        shutil.rmtree(self.source.parent)
+        self.mapping.unlink()
+        self._restore_dynamicemb(None).assert_not_called()
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_swap_uses_original_tables(self):
+        self._prepare_dynamicemb_checkpoint()
+        other = self.src.replace(".old.", ".old_extra.")
+        self.mapping.write_text(f"{self.src} {other}\n{other} {self.src}\n")
+
+        def inspect(view, model, **kwargs):
+            folder = Path(view) / self.source.name
+            for suffix in self.files:
+                for dst, src in [("old", "old_extra"), ("old_extra", "old")]:
+                    self.assertTrue(
+                        (folder / (dst + suffix)).samefile(self.source / (src + suffix))
+                    )
+
+        self._restore_dynamicemb(inspect).assert_called_once()
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_metadata_without_shards_is_corrupt(self):
+        self._prepare_dynamicemb_checkpoint()
+        for path in self.source.glob("old_*.rank_*"):
+            path.unlink()
+        with self.assertRaisesRegex(RuntimeError, "Incomplete DynamicEmb"):
+            self._restore_dynamicemb(None)
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_incomplete_shard_set(self):
+        self._prepare_dynamicemb_checkpoint()
+        for path in self.source.glob("old_emb_keys.*"):
+            path.rename(
+                path.with_name(path.name.replace("world_size_1", "world_size_2"))
+            )
+
+        def load_shards(view, model, **kwargs):
+            from dynamicemb.checkpoint.files import get_loading_files
+
+            get_loading_files(
+                str(Path(view) / self.dest), "history", rank=0, world_size=1
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "corrupted"):
+            self._restore_dynamicemb(load_shards)
+
+    @parameterized.expand(
+        [("no_map", None), ("dense", "model.static.weight model.other.weight\n")],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_native_load_unchanged(self, _case, mapping):
+        self._prepare_dynamicemb_checkpoint()
+        if mapping:
+            self.mapping.write_text(mapping)
+        else:
+            self.mapping.unlink()
+        filters = {self.source.name: ["old"]}
+        self.meta.write_text(
+            json.dumps({"load_model": False, "dynamicemb_load_table_names": filters})
+        )
+        with mock.patch.object(
+            checkpoint_util, "_prepare_dynamicemb_load_dir"
+        ) as prepare_load_dir:
+            loader = self._restore_dynamicemb(None)
+            prepare_load_dir.assert_not_called()
+        loader.assert_called_once_with(
+            os.path.join(self.test_dir, "dynamicemb"),
+            mock.ANY,
+            table_names=filters,
+            optim=False,
+            counter=True,
+        )
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_scoped_tables_share_source_index(self):
+        self._prepare_dynamicemb_checkpoint()
+        (self.source / "scope").mkdir()
+        for suffix in self.files:
+            path = self.source / ("old" + suffix)
+            path.rename(self.source / "scope" / path.name)
+        source = self.src.replace(".old.", ".scope/old.")
+        self.mapping.write_text(
+            f"{self.dst} {source}\n"
+            f"model.ec_dict.32.embeddings.scope/candidate.weight {source}\n"
+        )
+
+        def inspect(load_dir, model, **kwargs):
+            from dynamicemb.checkpoint.files import get_loading_files
+
+            folder = Path(load_dir) / self.dest
+            for table in ("history", "scope/candidate"):
+                files = get_loading_files(
+                    str(folder), table, rank=0, world_size=1, read_all=True
+                )
+                self.assertEqual(
+                    files,
+                    tuple(
+                        [str(folder / (table + suffix))] for suffix in self.files[1:]
+                    ),
+                )
+                for suffix in self.files:
+                    link = folder / (table + suffix)
+                    self.assertTrue(link.samefile(self.source / ("scope/old" + suffix)))
+
+        with mock.patch.object(
+            checkpoint_util,
+            "_index_dynamicemb_files",
+            wraps=checkpoint_util._index_dynamicemb_files,
+        ) as index_files:
+            self._restore_dynamicemb(inspect)
+        index_files.assert_called_once_with(self.source.absolute(), None)
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_tile_inherits_table_filter(self):
+        self._prepare_dynamicemb_checkpoint()
+        self.mapping.unlink()
+        filters = {self.source.name: ["old"]}
+        self.meta.write_text(
+            json.dumps({"load_model": False, "dynamicemb_load_table_names": filters})
+        )
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            loader = self._restore_dynamicemb(None)
+        self.assertEqual(
+            loader.call_args.kwargs["table_names"],
+            {self.source.name: ["old"], "model.model.ebc_user": ["old"]},
+        )
+
+    @parameterized.expand(
+        [
+            ("implicit", False, None, None, "old"),
+            ("inherited", False, "old_extra", None, "old_extra"),
+            ("existing", True, "old_extra", None, "user"),
+            ("explicit", True, "old_extra", "old", "old"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_user_table_resolution(
+        self, _case, existing, base, override, expected
+    ):
+        self._prepare_dynamicemb_checkpoint()
+        user_key = self.src.replace(".ebc.", ".ebc_user.")
+        user = self.source.with_name("model.model.ebc_user")
+        if existing:
+            shutil.copytree(self.source, user)
+        elif base:
+            user.mkdir()
+            for suffix in self.files:
+                (user / ("other" + suffix)).write_bytes(b"other")
+        lines = []
+        for key, alias in [(self.src, base), (user_key, override)]:
+            if alias:
+                source = self.src.replace(".old.", f".{alias}.")
+                lines.append(f"{key} {source}\n")
+        if lines:
+            self.mapping.write_text("".join(lines))
+        else:
+            self.mapping.unlink()
+
+        def inspect(view, model, **kwargs):
+            source = user / "old" if expected == "user" else self.source / expected
+            for suffix in self.files:
+                alias = Path(view) / user.name / ("old" + suffix)
+                self.assertTrue(alias.samefile(str(source) + suffix))
+
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            loader = self._restore_dynamicemb(inspect)
+        loader.assert_called_once()
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_missing_inherited_source(self):
+        self._prepare_dynamicemb_checkpoint()
+        self.mapping.write_text(f"{self.src} {self.dst}\n")
+
+        def inspect(view, model, **kwargs):
+            user = Path(view) / "model.model.ebc_user"
+            self.assertTrue(user.is_dir())
+            self.assertFalse((user / "old_opt_args.json").exists())
+            self.assertTrue((user / "old_extra_opt_args.json").exists())
+
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            self._restore_dynamicemb(inspect).assert_called_once()
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_tile_twin_and_cleanup_on_failure(self):
+        self._prepare_dynamicemb_checkpoint()
+        twin = self.dest.replace("ec_dict", "ec_dict_user")
+        paths = []
+
+        def fail(view, model, **kwargs):
+            paths.append(Path(view))
+            self.assertEqual(os.readlink(paths[0] / twin), self.dest)
+            self.assertTrue((paths[0] / twin / "history_opt_args.json").is_symlink())
+            raise RuntimeError("test loader failure")
+
+        with mock.patch.object(checkpoint_util, "is_input_tile_emb", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "test loader failure"):
+                self._restore_dynamicemb(fail)
+        self.assertFalse(paths[0].exists())
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_invalid_source_path(self):
+        self._prepare_dynamicemb_checkpoint()
+        self.mapping.write_text(f"{self.dst} model.ebc.embedding_bags.../old.weight\n")
+        with self.assertRaisesRegex(ValueError, "Invalid DynamicEmb"):
+            self._restore_dynamicemb(None)
+
     def test_latest_checkpoint_with_model_dir(self):
         os.makedirs(os.path.join(self.test_dir, "model.ckpt-0"))
         os.makedirs(os.path.join(self.test_dir, "model.ckpt-10"))
@@ -817,6 +1136,62 @@ class CheckpointUtilTest(unittest.TestCase):
                     target.state_dict()[".".join(target_path) + ".weight"],
                     source.state_dict()[".".join(source_path) + ".weight"],
                 )
+
+    @parameterized.expand(
+        [
+            ("inherited", False, None, 1.0),
+            ("existing", True, None, 2.0),
+            ("override", True, "explicit", 3.0),
+            ("missing", True, "absent", 0.0),
+        ],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_input_tile_mapping_priority(self, _case, existing, override, value):
+        path = ("group", "ec_dict_user", "4", "embeddings", "video")
+        key = ".".join(path) + ".weight"
+        twin = key.replace("ec_dict_user", "ec_dict")
+        state = {"original": torch.ones(2, 4), "explicit": torch.full((2, 4), 3.0)}
+        if existing:
+            state[key] = torch.full((2, 4), 2.0)
+        save(state, checkpoint_id=os.path.join(self.test_dir, "model"), no_dist=True)
+        mapping = Path(self.test_dir) / "param_map.txt"
+        lines = [f"{twin} original\n", "original explicit\n"]
+        if override:
+            lines.append(f"{key} {override}\n")
+        mapping.write_text("".join(lines))
+        target = _create_nested_embedding_model(path, 0.0)
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            checkpoint_util.restore_model(
+                self.test_dir, target, ckpt_param_map_path=str(mapping)
+            )
+        torch.testing.assert_close(target.state_dict()[key], torch.full((2, 4), value))
+
+    @parameterized.expand(
+        [("explicit", "missing"), ("same_name", None)],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_missing_source_warns_and_keeps_target(self, _case, alias):
+        state = {"bias": torch.ones(1)}
+        if alias:
+            state["weight"] = torch.ones(1, 1)
+        save(state, checkpoint_id=os.path.join(self.test_dir, "model"), no_dist=True)
+        mapping = Path(self.test_dir) / "param_map.txt"
+        if alias:
+            mapping.write_text(f"weight {alias}\n")
+        target = nn.Linear(1, 1)
+        initial = target.weight.detach().clone()
+        with self.assertLogs(checkpoint_util.logger, level="WARNING") as logs:
+            checkpoint_util.restore_model(
+                self.test_dir,
+                target,
+                ckpt_param_map_path=str(mapping) if alias else None,
+            )
+        self.assertIn("weight", logs.output[0])
+        self.assertIn(alias or "weight", logs.output[0])
+        torch.testing.assert_close(target.weight, initial)
+        torch.testing.assert_close(target.bias, state["bias"])
 
     def test_restore_model_error_on_missing_keys(self):
         class SmallModel(nn.Module):
@@ -1496,11 +1871,68 @@ class DataloaderCheckpointTest(unittest.TestCase):
                 10, model=None, dataloader_state=state, data_timestamp=3600.0
             )
         )
-        # the trigger is off, so no resume watermark is stamped
         saved_state = mgr.save.call_args.args[3]
-        self.assertNotIn(checkpoint_util.DATA_TS_WATERMARK, saved_state)
-        # but the checkpoint still reports which data it covers
+        self.assertEqual(saved_state[checkpoint_util.DATA_TS_WATERMARK], 3600.0)
         self.assertEqual(mgr.save.call_args.args[5], 3600.0)
+        self.assertNotIn(checkpoint_util.DATA_TS_WATERMARK, state)
+
+    @parameterized.expand([(0,), (3600,)], name_func=parameterized_name_func)
+    def test_step_save_updates_restored_watermark(self, ts_interval_s):
+        mgr = checkpoint_util.CheckpointManager(self.test_dir)
+        key = checkpoint_util.DATA_TS_WATERMARK
+        checkpoint_util.save_dataloader_state(
+            self.test_dir, {"topic:0": 5, key: 3600.0}
+        )
+        state = mgr.restore_dataloader_state(self.test_dir)
+        mgr.set_save_policy(
+            save_steps=10,
+            save_epochs=0,
+            ts_interval_s=ts_interval_s,
+            ts_targets=[],
+            ts_quorum=0.5,
+        )
+        state["topic:0"] = 15
+        with mock.patch.object(checkpoint_util, "save_model"):
+            self.assertTrue(
+                mgr.maybe_save(
+                    10, model=None, dataloader_state=state, data_timestamp=7200.0
+                )
+            )
+        ckpt_dir = os.path.join(self.test_dir, "model.ckpt-10")
+        self.assertEqual(self._read_meta(ckpt_dir)["data_ts"], 7200.0)
+        self.assertEqual(mgr._last_data_ts, 7200.0)
+        self.assertEqual(state[key], 3600.0)
+        saved = checkpoint_util.restore_dataloader_state(ckpt_dir)
+        self.assertEqual(saved, {"topic:0": 15, key: 7200.0})
+        state["topic:0"] = 20
+        self.assertFalse(
+            mgr.maybe_save(
+                10,
+                model=None,
+                dataloader_state=state,
+                data_timestamp=10800.0,
+                final=True,
+            )
+        )
+        refreshed = checkpoint_util.restore_dataloader_state(ckpt_dir)
+        self.assertEqual(refreshed, {"topic:0": 20, key: 7200.0})
+        self.assertEqual(self._read_meta(ckpt_dir)["data_ts"], 7200.0)
+
+    @parameterized.expand([(0,), (3600,)], name_func=parameterized_name_func)
+    def test_missing_event_time_preserves_last_valid_watermark(self, ts_interval_s):
+        mgr = self._policy_manager(save_steps=10, ts_interval_s=ts_interval_s)
+        key = checkpoint_util.DATA_TS_WATERMARK
+        checkpoint_util.save_dataloader_state(
+            self.test_dir, {"topic:0": 5, key: 3600.0}
+        )
+        state = mgr.restore_dataloader_state(self.test_dir)
+        mgr.maybe_save(10, model=None, dataloader_state=state, data_timestamp=7200.0)
+        self.assertTrue(
+            mgr.maybe_save(20, model=None, dataloader_state=state, data_timestamp=-1.0)
+        )
+        self.assertIsNone(mgr.save.call_args.args[5])
+        self.assertEqual(mgr.save.call_args.args[3][key], 7200.0)
+        self.assertEqual(state[key], 3600.0)
 
     def test_maybe_save_no_event_time_reports_none(self):
         """A source without event-times reports nothing to the marker."""

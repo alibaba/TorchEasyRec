@@ -241,6 +241,8 @@ message RocksDBConfig {
     // Unset defaults to max(4 * num_db_shards_per_rank, cpus_per_rank // 4),
     // where cpus_per_rank is the process CPU affinity floor-divided by local ranks.
     optional uint32 max_background_jobs_per_rank = 20;
+    // Save and restore RocksDB tables in parallel on each rank.
+    optional bool enable_parallel_checkpoint = 21 [default = true];
 }
 
 message TrainConfig {
@@ -306,5 +308,9 @@ message TrainConfig {
     // enabling this reserves shared resources even if no table is offloaded.
     // Planning fails if the shared reserve exceeds the available capacity.
     optional RocksDBConfig rocksdb_config = 26;
+    // Deduplicate embedding collection indices before distributed lookup.
+    optional bool use_ec_index_dedup = 27 [default = false];
+    // Use sorted selection when restoring the original EC index order.
+    optional bool use_ec_sorted_select = 28 [default = false];
     // TBD: qcomm config
 }

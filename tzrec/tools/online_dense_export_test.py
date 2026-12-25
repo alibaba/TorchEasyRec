@@ -19,7 +19,9 @@ import unittest
 from unittest import mock
 
 import torch
+from parameterized import parameterized
 
+from tzrec.acc import utils as acc_utils
 from tzrec.protos.model_pb2 import ModelConfig
 from tzrec.protos.models.match_model_pb2 import DSSM, TDM
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
@@ -29,10 +31,17 @@ from tzrec.tools.online_dense_export import (
     export_online_dense_model,
 )
 from tzrec.utils.online_learning.dense_export import _max_kept_versions
+from tzrec.utils.test_util import parameterized_name_func
 
 
 class OnlineDenseExportTest(unittest.TestCase):
-    def test_export_online_dense_model_publishes_ready_version(self) -> None:
+    @parameterized.expand(
+        [("default", None, "3"), ("candidate", "candidates", "0")],
+        name_func=parameterized_name_func,
+    )
+    def test_export_online_dense_model_publishes_ready_version(
+        self, _name, cand_seq_pk, expected_tile
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             checkpoint_path = os.path.join(tmp_dir, "model.ckpt-10")
             os.makedirs(checkpoint_path)
@@ -40,6 +49,7 @@ class OnlineDenseExportTest(unittest.TestCase):
             open(pipeline_config_path, "w").close()
 
             def fake_export_dense_model(**kwargs):
+                self.assertEqual(acc_utils.get_input_tile(), expected_tile)
                 self.assertEqual(kwargs["device"], torch.device("cpu"))
                 self.assertNotIn("dense_only", kwargs)
                 save_dir = kwargs["save_dir"]
@@ -50,6 +60,8 @@ class OnlineDenseExportTest(unittest.TestCase):
                     json.dump({"group": ["feature__ebc"]}, f)
 
             dummy_config = EasyRecConfig()
+            if cand_seq_pk:
+                dummy_config.export_config.cand_seq_pk = cand_seq_pk
             dummy_model = mock.Mock()
 
             with (
@@ -63,7 +75,7 @@ class OnlineDenseExportTest(unittest.TestCase):
                     return_value=dummy_config,
                 ),
                 mock.patch(
-                    "tzrec.tools.online_dense_export._create_features",
+                    "tzrec.main._create_features",
                     return_value=[],
                 ),
                 mock.patch(
@@ -186,7 +198,7 @@ class OnlineDenseExportTest(unittest.TestCase):
                     return_value=dummy_config,
                 ),
                 mock.patch(
-                    "tzrec.tools.online_dense_export._create_features",
+                    "tzrec.main._create_features",
                     return_value=[],
                 ),
                 mock.patch(
@@ -370,7 +382,7 @@ class OnlineDenseExportTest(unittest.TestCase):
                     return_value=dummy_config,
                 ),
                 mock.patch(
-                    "tzrec.tools.online_dense_export._create_features",
+                    "tzrec.main._create_features",
                     return_value=[],
                 ),
                 mock.patch(
