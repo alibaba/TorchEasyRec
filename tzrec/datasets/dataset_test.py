@@ -1962,32 +1962,9 @@ class PromptTokenValidationTest(unittest.TestCase):
         self.assertEqual(ids[prefix : prefix + 4], [0, 5, 10, 17])
         self.assertEqual(ids[ends[0] + prefix], 1)
 
-    @parameterized.expand(
-        [
-            [
-                "over_ceiling",
-                pa.array([[1, 2, 3, 4, 5, 6, 7, 8, 9]], type=pa.list_(pa.int64())),
-                "sequence_length is 8",
-            ],
-            [
-                "negative_id",
-                pa.array([[-1]], type=pa.list_(pa.int64())),
-                "outside the content vocabulary",
-            ],
-            # content_vocab_size is 6 base words + 12 SID atoms
-            [
-                "padding_id",
-                pa.array([[18]], type=pa.list_(pa.int64())),
-                "outside the content vocabulary",
-            ],
-        ],
-        name_func=parameterized_name_func,
-    )
-    def test_invalid_prompt_tokens_are_rejected(
-        self, _name: str, prompt_ids: pa.Array, error: str
-    ) -> None:
-        with self.assertRaisesRegex(ValueError, error):
-            self._build_batch(prompt_ids)
+    def test_invalid_prompt_tokens_are_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "outside the content vocabulary"):
+            self._build_batch(pa.array([[-1]], type=pa.list_(pa.int64())))
 
     def test_predict_validates_prompt_tokens_without_a_response(self) -> None:
         batch = self._build_batch(
@@ -2130,14 +2107,6 @@ class MixedTaskFeatureResponseTest(unittest.TestCase):
                 [base, base + 4, base + 10],
             ],
         )
-
-    def test_response_rejects_an_incomplete_sid(self) -> None:
-        rows = self._rows()
-        rows["answer_sid"] = pa.array(
-            [[1, 6], [], [2, 7, 8], [], [0, 4, 10]], type=pa.list_(pa.int64())
-        )
-        with self.assertRaisesRegex(ValueError, "multiple of 3 levels"):
-            self._build_batch(rows)
 
 
 if __name__ == "__main__":

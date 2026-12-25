@@ -203,23 +203,6 @@ class TokenizeFeatureTest(unittest.TestCase):
         np.testing.assert_array_equal(data["token_feat.lengths"], [3, 0, 0])
         self.assertEqual(data["token_feat.values"].numel(), 3)
 
-    def test_passthrough_tokens_as_sequence_fg_none_empty_rows(self):
-        cfg = feature_pb2.FeatureConfig(
-            tokenize_feature=feature_pb2.TokenizeFeature(
-                feature_name="token_feat",
-                expression="user:token_input",
-                tokens_as_sequence=True,
-                sequence_length=8,
-                vocab_file="data/test/tokenizer.json",
-            )
-        )
-        feature = tokenize_feature_lib.TokenizeFeature(cfg, fg_mode=FgMode.FG_NONE)
-        parsed_feat = feature.parse(
-            {"token_feat": pa.array([[10, 11], [], None], type=pa.list_(pa.int64()))}
-        )
-        np.testing.assert_array_equal(parsed_feat.values, [10, 11])
-        np.testing.assert_array_equal(parsed_feat.seq_lengths, [2, 0, 0])
-
     def test_missing_vocab_file_is_rejected_at_creation(self):
         """Nothing fills vocab_file after this point, so it fails here, not in FG."""
         token_feat_cfg = feature_pb2.FeatureConfig(

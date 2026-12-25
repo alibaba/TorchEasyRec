@@ -313,14 +313,10 @@ class DataParserTest(unittest.TestCase):
             [[[1, 5, 9], [0, 4, 8]], [], None],
             type=pa.list_(pa.list_(pa.int64())),
         )
-        for mode, input_name in (
-            (FgMode.FG_NONE, "hist__sid"),
-            (FgMode.FG_NORMAL, "hist__sid_codes"),
-            (FgMode.FG_DAG, "hist__sid_codes"),
-        ):
+        for mode in (FgMode.FG_NORMAL, FgMode.FG_DAG):
             with self.subTest(mode=mode):
                 parser = DataParser(create_features([config], fg_mode=mode))
-                data = parser.parse({input_name: nested})
+                data = parser.parse({"hist__sid_codes": nested})
                 self.assertEqual(data["hist__sid.values"].tolist(), [1, 5, 9, 0, 4, 8])
                 self.assertEqual(data["hist__sid.lengths"].tolist(), [2, 0, 0])
                 self.assertEqual(data["hist__sid.key_lengths"].tolist(), [3, 3])

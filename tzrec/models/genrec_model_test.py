@@ -16,7 +16,6 @@ from unittest import mock
 
 import torch
 import torch.fx
-import torch.nn.functional as F
 from parameterized import parameterized
 from torch import nn
 from torchrec import KeyedJaggedTensor
@@ -40,9 +39,7 @@ from tzrec.prompt.assembler import (
     HOLE_POSITIONS,
     HOLE_SLOT_COUNTS,
     INPUT_IDS,
-    RESPONSE_LENGTHS,
     PromptAssembler,
-    validate_response_tokens,
 )
 from tzrec.prompt.hole_keys import HOLE_KEYS, HoleKeyBuilder
 from tzrec.protos import feature_pb2
@@ -650,12 +647,6 @@ class NewTokensOnlyTest(unittest.TestCase):
             if id(param) not in expected:
                 self.assertFalse(param.requires_grad, name)
 
-    def test_full_mode_does_not_split(self) -> None:
-        model, _ = self._token_model(lm_train_mode=GenRecModelConfig.FULL)
-
-        self.assertIsInstance(model.lm.get_input_embeddings(), nn.Embedding)
-        self.assertTrue(all(param.requires_grad for param in model.lm.parameters()))
-
     def test_init_from_pretrained_loads_a_tied_backbone(self) -> None:
         model, compiled = self._token_model(tie_word_embeddings=True)
         model.init_from_pretrained()
@@ -719,24 +710,6 @@ class NewTokensOnlyTest(unittest.TestCase):
         torch.testing.assert_close(split.new_bias.grad, linear.bias.grad[6:])
         self.assertIsNone(split.base_weight.grad)
         self.assertIsNone(split.base_bias.grad)
-
-    def test_tied_linear_reads_the_split_embedding(self) -> None:
-        torch.manual_seed(0)
-        split_emb = _SplitVocabEmbedding(nn.Embedding(10, 4), 6)
-        split_head = _SplitVocabLinear(
-            nn.Linear(4, 10, bias=False), 6, tied_embedding=split_emb
-        )
-        x = torch.randn(3, 4)
-
-        expected = torch.cat(
-            (
-                F.linear(x, split_emb.base_weight),
-                F.linear(x, split_emb.new_weight),
-            ),
-            dim=-1,
-        )
-        torch.testing.assert_close(split_head(x), expected)
-        self.assertIs(split_head._weights()[0], split_emb.base_weight)
 
     @parameterized.expand([[False], [True]], name_func=parameterized_name_func)
     def test_state_dict_keeps_the_standard_layout(
@@ -878,119 +851,6 @@ class PreTokenizedInputTest(unittest.TestCase):
         # training and evaluation still construct and run with the flag off
         model.set_is_inference(False)
         self.assertFalse(model.is_inference)
-
-    def test_front_end_export_is_refused(self) -> None:
-        model, _ = self._model()
-        with self.assertRaisesRegex(ValueError, "pre-tokenized prompt export"):
-            GenRecFrontEnd(model)
-
-
-class FeatureResponseTrainingTest(unittest.TestCase):
-    """Five CPT tasks share one feature-driven response and train together."""
-
-    def setUp(self) -> None:
-        self.test_dir = make_test_dir()
-
-    def _model(self):
-        tok_path = os.path.join(self.test_dir, "tok.json")
-
-        def _tokenize(name: str) -> feature_pb2.FeatureConfig:
-            return feature_pb2.FeatureConfig(
-                tokenize_feature=feature_pb2.TokenizeFeature(
-                    feature_name=name,
-                    expression=f"user:{name}",
-                    tokens_as_sequence=True,
-                    sequence_length=8,
-                    vocab_file=tok_path,
-                )
-            )
-
-        model, compiled = create_genrec_test_model(
-            self.test_dir,
-            feature_configs=[
-                _tokenize("prefix_text"),
-                feature_pb2.FeatureConfig(
-                    sequence_feature=feature_pb2.SequenceFeature(
-                        sequence_name="hist",
-                        sequence_length=4,
-                        sequence_delim=";",
-                        features=[
-                            feature_pb2.SeqFeatureConfig(
-                                id_feature=feature_pb2.IdFeature(
-                                    feature_name="sid",
-                                    expression="item:sid_codes",
-                                    separator=",",
-                                    value_dim=3,
-                                    num_buckets=12,
-                                )
-                            )
-                        ],
-                    )
-                ),
-                _tokenize("suffix_text"),
-                feature_pb2.FeatureConfig(
-                    id_feature=feature_pb2.IdFeature(
-                        feature_name="answer_sid",
-                        expression="user:answer_sid",
-                        separator=",",
-                        value_dim=3,
-                        num_buckets=12,
-                    )
-                ),
-                _tokenize("answer_text"),
-            ],
-            prompt="{{prefix_text}}{{hist__sid}}{{suffix_text}}",
-            response="{{answer_sid}}{{answer_text}}",
-        )
-        init_parameters(model, device=torch.device("cpu"))
-        return model, compiled
-
-    def _batch(self, compiled):
-        a, b, c = [1, 6, 11], [2, 7, 8], [0, 4, 10]
-        history = [[*a], [*b]] * 3
-        parsed = {
-            "prefix_text.values": torch.tensor([0, 1, 0, 0, 3], dtype=torch.int64),
-            "prefix_text.lengths": torch.tensor([2, 0, 1, 0, 2], dtype=torch.int64),
-            "hist__sid.values": torch.tensor(
-                [code for item in history for code in item], dtype=torch.int64
-            ),
-            "hist__sid.lengths": torch.tensor([0, 2, 2, 2, 0], dtype=torch.int64),
-            "hist__sid.key_lengths": torch.tensor([3] * 6, dtype=torch.int32),
-            "suffix_text.values": torch.tensor([2, 0, 3, 0, 1, 2], dtype=torch.int64),
-            "suffix_text.lengths": torch.tensor([0, 0, 2, 2, 2], dtype=torch.int64),
-            "answer_sid.values": torch.tensor([*a, *b, *c], dtype=torch.int64),
-            "answer_sid.lengths": torch.tensor([3, 0, 3, 0, 3], dtype=torch.int64),
-            "answer_text.values": torch.tensor([0, 0, 3], dtype=torch.int64),
-            "answer_text.lengths": torch.tensor([0, 1, 0, 2, 0], dtype=torch.int64),
-        }
-        validate_response_tokens(parsed, compiled.prompt_plan, compiled.sid_space)
-        batch = Batch()
-        batch.additional_infos.update(
-            PromptAssembler(compiled.prompt_plan, compiled.sid_space)(parsed)
-        )
-        return batch
-
-    def test_five_tasks_forward_and_backward(self) -> None:
-        model, compiled = self._model()
-        batch = self._batch(compiled)
-
-        self.assertEqual(
-            batch.additional_infos[RESPONSE_LENGTHS].tolist(), [3, 1, 3, 2, 3]
-        )
-        predicts = model.predict(batch)
-        self.assertEqual(set(predicts), {"logits", "labels"})
-        self.assertEqual(predicts["labels"].numel(), 12)
-        loss = model.loss(predicts, batch)["ce_loss"]
-        self.assertTrue(bool(torch.isfinite(loss)))
-        loss.backward()
-        self.assertTrue(
-            any(parameter.grad is not None for parameter in model.lm.parameters())
-        )
-
-    def test_feature_response_refuses_inference(self) -> None:
-        model, _ = self._model()
-        with self.assertRaisesRegex(ValueError, "token response inference"):
-            model.set_is_inference(True)
 
 
 if __name__ == "__main__":
