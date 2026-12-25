@@ -983,98 +983,106 @@ def _redistribute_mch_state(model: nn.Module) -> None:
             m._buffers[name].copy_(new_meta)
 
 
-def _make_dynamicemb_mapping_view(
-    root: str,
-    view: str,
-    mapping: Dict[str, str],
+def _parse_dynamicemb_key(key: str) -> Tuple[str, str]:
+    """Return the native collection and table, or empty names for other keys."""
+    match = re.fullmatch(
+        r"([^/]+)\.(?:embeddings|embedding_bags)\.([^.*?\[\]]+)\.weight", key
+    )
+    if not match and "/" not in key:
+        return "", ""
+    if not match or os.path.isabs(match[2]):
+        raise ValueError(f"Invalid DynamicEmb key: {key}")
+    return "model." + match[1], match[2]
+
+
+def _index_dynamicemb_files(
+    collection_dir: Path, table_names: Optional[List[str]]
+) -> Dict[str, Dict[str, Path]]:
+    """Group selected checkpoint files by table name and file suffix."""
+    tables: Dict[str, Dict[str, Path]] = {}
+    for path in collection_dir.rglob("*"):
+        match = re.fullmatch(
+            r"(.+)(_opt_args\.json|_(?:emb|counter)_\w+\.rank_.*)",
+            str(path.relative_to(collection_dir)),
+        )
+        if match and (table_names is None or match[1] in table_names):
+            tables.setdefault(match[1], {})[match[2]] = path
+    return tables
+
+
+def _prepare_dynamicemb_load_dir(
+    checkpoint_dir: str,
+    load_dir: Path,
+    param_mapping: Dict[str, str],
     table_names: Optional[Dict[str, List[str]]],
 ) -> Optional[Dict[str, List[str]]]:
-    """Alias native tables in a private directory without traversing the model.
+    """Link mapped tables and INPUT_TILE twins for DynamicEmbLoad.
 
-    Unchanged collections are directory links. Only collections with table
-    overrides need file links. Resolve every source in the original checkpoint
-    so swaps and one-to-many mappings remain independent of iteration order.
+    Return the remaining collection filters. Mapped collections already
+    apply their source filters when indexing the original checkpoint.
     """
-    modules = {p.name: p for p in Path(root).absolute().iterdir() if p.is_dir()}
-    filters = dict(table_names or {})
+    root = Path(checkpoint_dir).absolute()
+    collection_dirs = {p.name: p for p in root.iterdir() if p.is_dir()}
+    table_names = table_names or {}
+    load_table_names = table_names.copy()
 
     @lru_cache(maxsize=None)
-    def files(module: str) -> Dict[str, Dict[str, Path]]:
-        """Index original files by table and suffix for affected collections."""
-        groups: Dict[str, Dict[str, Path]] = {}
-        if module not in modules:
-            return groups
-        allowed = (table_names or {}).get(module)
-        for path in modules[module].rglob("*"):
-            match = re.fullmatch(
-                r"(.+)(_opt_args\.json|_(?:emb|counter)_\w+\.rank_.*)",
-                str(path.relative_to(modules[module])),
-            )
-            if match and (allowed is None or match[1] in allowed):
-                groups.setdefault(match[1], {})[match[2]] = path
-        return groups
-
-    def table_key(key: str) -> Tuple[str, str]:
-        """Translate a DCP weight key to the native dump directory and table."""
-        match = re.fullmatch(
-            r"([^/]+)\.(?:embeddings|embedding_bags)\.([^.*?\[\]]+)\.weight", key
+    def source_tables(collection: str) -> Dict[str, Dict[str, Path]]:
+        """Read each original collection at most once, even for swaps."""
+        if collection not in collection_dirs:
+            return {}
+        return _index_dynamicemb_files(
+            collection_dirs[collection], table_names.get(collection)
         )
-        if not match and "/" not in key:
-            return "", ""
-        if not match or os.path.isabs(match[2]):
-            raise ValueError(f"Invalid DynamicEmb key: {key}")
-        return "model." + match[1], match[2]
 
-    def present(key: str) -> bool:
+    def has_source(key: str) -> bool:
         """Check a user-side source before falling back to its training table."""
-        module, name = table_key(key)
-        return name in files(module)
+        collection, table = _parse_dynamicemb_key(key)
+        return table in source_tables(collection)
 
-    overrides = {}
-    for key in mapping:
-        module, name = table_key(key)
-        if not module:
+    mapped_collections = {}
+    for key in param_mapping:
+        collection, table = _parse_dynamicemb_key(key)
+        if not collection:
             continue
-        source = _resolve_checkpoint_key(key, mapping, present)
-        src_module, old = table_key(source)
-        parts = files(src_module).get(old, {})
-        if parts and not any(s.startswith("_emb_keys.") for s in parts):
+        source = _resolve_checkpoint_key(key, param_mapping, has_source)
+        src_collection, src_table = _parse_dynamicemb_key(source)
+        table_files = source_tables(src_collection).get(src_table, {})
+        if table_files and not any(s.startswith("_emb_keys.") for s in table_files):
             raise RuntimeError(f"Incomplete DynamicEmb shards for {source}")
-        if module not in overrides:
-            overrides[module] = files(module).copy()
+        if collection not in mapped_collections:
+            mapped_collections[collection] = source_tables(collection).copy()
         # An absent explicit source must also hide any same-name table.
-        overrides[module][name] = parts
+        mapped_collections[collection][table] = table_files
 
-    view_path = Path(view).absolute()
     if is_input_tile_emb():
-        for module in modules.keys() | overrides.keys():
-            user = re.sub(r"\.(?:mc_)?(?:ebc|ec_dict)(?=\.|$)", r"\g<0>_user", module)
-            if user == module:
+        collections = collection_dirs.keys() | mapped_collections.keys()
+        for base in collections:
+            user = re.sub(r"\.(?:mc_)?(?:ebc|ec_dict)(?=\.|$)", r"\g<0>_user", base)
+            if user == base:
                 continue
-            if user not in modules and user not in overrides:
-                (view_path / user).symlink_to(
-                    view_path / module, target_is_directory=True
-                )
-                if module in filters and module not in overrides:
-                    filters[user] = filters[module]
-            elif module in overrides or user in overrides:
-                base = overrides[module] if module in overrides else files(module)
-                own = overrides[user] if user in overrides else files(user)
-                overrides[user] = {**base, **own}
+            if user not in collections:
+                (load_dir / user).symlink_to(base, target_is_directory=True)
+                if base in table_names and base not in mapped_collections:
+                    load_table_names[user] = table_names[base]
+            elif base in mapped_collections or user in mapped_collections:
+                base_tables = mapped_collections.get(base) or source_tables(base)
+                user_tables = mapped_collections.get(user) or source_tables(user)
+                mapped_collections[user] = {**base_tables, **user_tables}
 
-    for module, path in modules.items():
-        if module not in overrides:
-            (view_path / module).symlink_to(path, target_is_directory=True)
-    for module, entries in overrides.items():
-        dest = view_path / module
+    for collection, path in collection_dirs.items():
+        if collection not in mapped_collections:
+            (load_dir / collection).symlink_to(path, target_is_directory=True)
+    for collection, tables in mapped_collections.items():
+        dest = load_dir / collection
         dest.mkdir()
-        filters.pop(module, None)
-        for name, parts in entries.items():
-            if "/" in name:
-                (dest / name).parent.mkdir(parents=True, exist_ok=True)
-            for suffix, path in parts.items():
-                (dest / (name + suffix)).symlink_to(path)
-    return filters or None
+        load_table_names.pop(collection, None)
+        for table, table_files in tables.items():
+            if "/" in table:
+                (dest / table).parent.mkdir(parents=True, exist_ok=True)
+            for suffix, path in table_files.items():
+                (dest / (table + suffix)).symlink_to(path)
+    return load_table_names or None
 
 
 def restore_model(
@@ -1255,7 +1263,7 @@ def restore_model(
 
         dynamicemb_path = os.path.join(checkpoint_dir, "dynamicemb")
         if os.path.exists(dynamicemb_path):
-            mapping = {
+            param_mapping = {
                 key: source
                 for key, source in planner.ckpt_param_map.items()
                 if key != source
@@ -1264,15 +1272,15 @@ def restore_model(
             table_names = meta.get("dynamicemb_load_table_names")
             context = (
                 tempfile.TemporaryDirectory()
-                if mapping or is_input_tile_emb()
+                if param_mapping or is_input_tile_emb()
                 else nullcontext()
             )
-            with context as view:
-                if view is not None:
-                    table_names = _make_dynamicemb_mapping_view(
-                        dynamicemb_path, view, mapping, table_names
+            with context as load_dir:
+                if load_dir is not None:
+                    table_names = _prepare_dynamicemb_load_dir(
+                        dynamicemb_path, Path(load_dir), param_mapping, table_names
                     )
-                    dynamicemb_path = view
+                    dynamicemb_path = load_dir
                 logger.info(
                     f"RANK[{os.environ.get('RANK', 0)}] restoring dynamic embedding..."
                 )

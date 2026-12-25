@@ -626,10 +626,10 @@ class CheckpointUtilTest(unittest.TestCase):
             json.dumps({"load_model": False, "dynamicemb_load_table_names": filters})
         )
         with mock.patch.object(
-            checkpoint_util, "_make_dynamicemb_mapping_view"
-        ) as make_view:
+            checkpoint_util, "_prepare_dynamicemb_load_dir"
+        ) as prepare_load_dir:
             loader = self._restore_dynamicemb(None)
-            make_view.assert_not_called()
+            prepare_load_dir.assert_not_called()
         loader.assert_called_once_with(
             os.path.join(self.test_dir, "dynamicemb"),
             mock.ANY,
@@ -637,6 +637,33 @@ class CheckpointUtilTest(unittest.TestCase):
             optim=False,
             counter=True,
         )
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_scoped_tables_share_source_index(self):
+        self._prepare_dynamicemb_checkpoint()
+        (self.source / "scope").mkdir()
+        for suffix in self.files:
+            path = self.source / ("old" + suffix)
+            path.rename(self.source / "scope" / path.name)
+        source = self.src.replace(".old.", ".scope/old.")
+        self.mapping.write_text(
+            f"{self.dst} {source}\n"
+            f"model.ec_dict.32.embeddings.scope/candidate.weight {source}\n"
+        )
+
+        def inspect(load_dir, model, **kwargs):
+            for table in ("history", "scope/candidate"):
+                for suffix in self.files:
+                    link = Path(load_dir) / self.dest / (table + suffix)
+                    self.assertTrue(link.samefile(self.source / ("scope/old" + suffix)))
+
+        with mock.patch.object(
+            checkpoint_util,
+            "_index_dynamicemb_files",
+            wraps=checkpoint_util._index_dynamicemb_files,
+        ) as index_files:
+            self._restore_dynamicemb(inspect)
+        index_files.assert_called_once_with(self.source.absolute(), None)
 
     @mark_ci_scope("gpu")
     def test_dynamicemb_tile_inherits_table_filter(self):
