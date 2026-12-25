@@ -260,17 +260,17 @@ def generate_param_map(
     source_config_path: Path,
     target_config_path: Path,
     source_checkpoint_path: Path,
-    output_path: Optional[Path] = None,
+    output_path: Path,
 ) -> None:
-    """Log checkpoint matches and optionally write a target-to-source parameter map.
+    """Log checkpoint matches and write a target-to-source parameter map.
 
     Args:
         source_config_path: Pipeline config used to produce the source checkpoint.
         target_config_path: Pipeline config for the destination model.
         source_checkpoint_path: A completed TZRec checkpoint directory.
-        output_path: New mapping file outside the checkpoint. Omit to only log matches.
+        output_path: New mapping file outside the source checkpoint.
     """
-    if output_path is not None and (
+    if (
         output_path.exists()
         or source_checkpoint_path.resolve() in output_path.resolve().parents
     ):
@@ -357,16 +357,15 @@ def generate_param_map(
         raise ValueError(f"Incompatible transfer:\n{details}")
     if any(any(c.isspace() for c in key) for key in (*param_map, *param_map.values())):
         raise ValueError("Parameter names in the map cannot contain whitespace")
-    if output_path is not None:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_path.open("x") as f:
-            for target_key, source_key in sorted(param_map.items()):
-                f.write(f"{target_key} {source_key}\n")
-        logger.info("Parameter map saved to %s", output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("x") as f:
+        for target_key, source_key in sorted(param_map.items()):
+            f.write(f"{target_key} {source_key}\n")
+    logger.info("Parameter map saved to %s", output_path)
 
 
 def main() -> None:
-    """Check parameter matches and write a map if requested."""
+    """Check parameter matches and write the mapping file."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source_config_path", type=Path, required=True)
     parser.add_argument("--target_config_path", type=Path, required=True)
@@ -379,7 +378,8 @@ def main() -> None:
     parser.add_argument(
         "--output_path",
         type=Path,
-        help="New parameter map file. Omit to only log matches.",
+        required=True,
+        help="New parameter map file outside the source checkpoint",
     )
     args = parser.parse_args()
     generate_param_map(

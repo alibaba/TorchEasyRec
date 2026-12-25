@@ -709,7 +709,7 @@ python -m tzrec.tools.checkpoint.generate_param_map \
   --output_path experiments/param_map.txt
 ```
 
-日志会显示 Embedding 表和稠密参数的匹配数量。省略 `--output_path` 时只打印日志。要保存映射，请指定检查点目录之外的新文件路径。
+`--output_path` 必填，须指向检查点目录之外的新文件。日志会显示 Embedding 表和稠密参数的匹配数量。
 
 映射文件只列出自动匹配成功且键名不同的表。若有多个候选来源，工具会在日志中列出候选键并跳过该表。确认来源后，可在文件中补充一行，依次填写目标键和源键，用空格分隔。请核对 ID 编码和输入列顺序。
 

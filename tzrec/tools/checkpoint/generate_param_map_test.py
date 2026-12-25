@@ -9,6 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import io
 import json
 import runpy
 import shutil
@@ -183,10 +184,23 @@ class GenerateParamMapTest(unittest.TestCase):
         for detail in (bias, weight, "torch.float16", "[1, 8]", "[1, 16]"):
             self.assertIn(detail, message)
 
-    @parameterized.expand(
-        [("log_only", False), ("write_file", True)], name_func=parameterized_name_func
-    )
-    def test_cli(self, _case, write_file):
+    def test_cli_requires_output_path(self):
+        args = [
+            "generate_param_map",
+            f"--source_config_path={self.source_config}",
+            f"--target_config_path={self.target_config}",
+            f"--source_checkpoint_path={self.checkpoint}",
+        ]
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+            self.assertRaises(SystemExit) as error,
+        ):
+            param_map.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--output_path", stderr.getvalue().splitlines()[-1])
+
+    def test_cli(self):
         self._save_configs()
         dcp.save(
             {self.source_key: torch.ones(8, 32, dtype=torch.float16)},
@@ -198,20 +212,16 @@ class GenerateParamMapTest(unittest.TestCase):
             f"--source_config_path={self.source_config}",
             f"--target_config_path={self.target_config}",
             f"--source_checkpoint_path={self.checkpoint}",
+            f"--output_path={self.output_path}",
         ]
-        if write_file:
-            args.append(f"--output_path={self.output_path}")
         with patch.object(sys, "argv", args), self.assertLogs(param_map.logger) as logs:
             param_map.main()
         messages = "\n".join(logs.output)
         self.assertIn(f"{self.target_key} <- {self.source_key}", messages)
         self.assertIn("Parameter mappings: 1", messages)
-        if write_file:
-            self.assertEqual(
-                self.output_path.read_text(), f"{self.target_key} {self.source_key}\n"
-            )
-        else:
-            self.assertFalse(self.output_path.parent.exists())
+        self.assertEqual(
+            self.output_path.read_text(), f"{self.target_key} {self.source_key}\n"
+        )
 
     @parameterized.expand(
         [("exists",), ("inside_checkpoint",)], name_func=parameterized_name_func
