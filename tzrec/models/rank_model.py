@@ -27,6 +27,7 @@ from tzrec.metrics.grouped_auc import GroupedAUC
 from tzrec.metrics.grouped_xauc import GroupedXAUC
 from tzrec.metrics.normalized_entropy import NormalizedEntropy
 from tzrec.metrics.train_metric_wrapper import TrainMetricWrapper
+from tzrec.metrics.weighted_gauc import WeightedGAUC
 from tzrec.metrics.xauc import XAUC
 from tzrec.models.model import BaseModel
 from tzrec.modules.embedding import EmbeddingGroup
@@ -424,11 +425,13 @@ class RankModel(BaseModel):
                 num_classes=num_class,
                 **metric_kwargs,
             )
-        elif metric_type == "grouped_auc":
+        elif metric_type in ("grouped_auc", "weighted_gauc"):
             assert num_class <= 2, (
                 f"num_class must less than 2 when metric type is {metric_type}"
             )
-            self._metric_modules[metric_name] = GroupedAUC()
+            self._metric_modules[metric_name] = (
+                GroupedAUC() if metric_type == "grouped_auc" else WeightedGAUC()
+            )
         elif metric_type == "xauc":
             self._metric_modules[metric_name] = XAUC(**metric_kwargs)
         elif metric_type == "grouped_xauc":
@@ -450,6 +453,15 @@ class RankModel(BaseModel):
         oneof_metric_cfg = getattr(metric_cfg, metric_type)
         metric_kwargs = config_to_kwargs(oneof_metric_cfg)
         metric_name = metric_type + suffix
+        if metric_type == "weighted_gauc":
+            if num_class > 2:
+                raise ValueError("weighted_gauc requires binary classification")
+            if metric_cfg.HasField("decay_rate") or metric_cfg.HasField("decay_step"):
+                raise ValueError(
+                    "weighted_gauc is epoch based; do not set decay fields"
+                )
+            self._epoch_train_metric_modules[metric_name] = WeightedGAUC()
+            return
         if metric_type == "auc":
             assert num_class <= 2, (
                 f"num_class must less than 2 when metric type is {metric_type}"
@@ -514,7 +526,7 @@ class RankModel(BaseModel):
         elif metric_type == "accuracy":
             pred = predictions["probs" + suffix]
             self._metric_modules[metric_name].update(pred, label)
-        elif metric_type == "grouped_auc":
+        elif metric_type in ("grouped_auc", "weighted_gauc"):
             pred = (
                 predictions["probs" + suffix]
                 if num_class == 1
@@ -550,7 +562,19 @@ class RankModel(BaseModel):
     ) -> None:
         metric_type = metric_cfg.WhichOneof("metric")
         metric_name = metric_type + suffix
-        if metric_type == "auc":
+        if metric_type == "weighted_gauc":
+            pred = (
+                predictions["probs" + suffix]
+                if num_class == 1
+                else predictions["probs1" + suffix]
+            )
+            grouping_key = _group_ids(
+                predictions, batch, metric_cfg.weighted_gauc.grouping_key, label.size(0)
+            )
+            self._epoch_train_metric_modules[metric_name].update(
+                pred, label, grouping_key
+            )
+        elif metric_type == "auc":
             pred = (
                 predictions["probs" + suffix]
                 if num_class == 1

@@ -33,6 +33,10 @@ message GroupedAUC {
     required string grouping_key = 1;
 }
 
+message WeightedGAUC {
+    required string grouping_key = 1;
+}
+
 message XAUC {
     optional float sample_ratio = 1 [default = 1e-3];
     optional uint64 max_pairs = 2;
@@ -62,6 +66,7 @@ message MetricConfig {
         XAUC xauc = 8;
         GroupedXAUC grouped_xauc = 9;
         NormalizedEntropy normalized_entropy = 10;
+        WeightedGAUC weighted_gauc = 11;
     }
 }
 
@@ -74,6 +79,7 @@ message TrainMetricConfig {
         MeanSquaredError mean_squared_error = 5;
         Accuracy accuracy = 6;
         XAUC xauc = 8;
+        WeightedGAUC weighted_gauc = 11;
     }
     // metric decay rate
     optional float decay_rate = 20 [default=0.90];

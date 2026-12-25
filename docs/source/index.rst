@@ -39,6 +39,7 @@ Welcome to TorchEasyRec's documentation!
 
    usage/train
    usage/eval
+   usage/weighted_gauc
    usage/export
    usage/predict
    usage/sid_collision
