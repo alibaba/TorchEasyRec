@@ -20,7 +20,7 @@ import hashlib
 import json
 import os
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Collection, Dict, List, Optional, Sequence, Tuple
 
 from tokenizers import Tokenizer
 
@@ -419,8 +419,8 @@ def _special_id(tok: Tokenizer, candidates: Sequence[str]) -> int:
     )
 
 
-def _resolve_response_source(
-    response_slot_names: Sequence[str],
+def _response_uses_features(
+    response_slot_names: Collection[str],
     resolved_slots_by_name: Dict[str, PromptSlot],
     features_by_name: Dict[str, BaseFeature],
     label_fields: Sequence[str],
@@ -551,7 +551,7 @@ def compile_prompt(
         )
 
     response_slot_names = set(resp_names)
-    response_from_features = _resolve_response_source(
+    response_from_features = _response_uses_features(
         response_slot_names, resolved_slots_by_name, features_by_name, label_fields
     )
     label_response_slots = set() if response_from_features else response_slot_names

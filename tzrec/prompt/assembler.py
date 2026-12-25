@@ -145,14 +145,12 @@ def _validate_token_column(
                 f"must be empty or a multiple of {num_levels} levels."
             )
     if values.numel():
-        raw_lo, raw_hi = int(values.min()), int(values.max())
-        lo = raw_lo if raw_lo < 0 else raw_lo + shift
-        hi = raw_hi + shift
-        content_vocab_size = sid_space.content_vocab_size
-        if raw_lo < 0 or hi >= content_vocab_size:
+        lo, hi = int(values.min()), int(values.max())
+        upper = sid_space.content_vocab_size - shift
+        if lo < 0 or hi >= upper:
             raise ValueError(
                 f"{subject} carries token ids in [{lo}, {hi}], outside the "
-                f"content vocabulary [0, {content_vocab_size}); a token id may "
+                f"content vocabulary [0, {upper}); a token id may "
                 f"name a base word or a SID atom, not vocab padding "
                 f"rows or the projected-position sentinel."
             )
