@@ -178,6 +178,31 @@ class TokenizeFeatureTest(unittest.TestCase):
         np.testing.assert_equal(parsed_feat.values, np.array([1, 2, 3]))
         np.testing.assert_equal(parsed_feat.seq_lengths, np.array([2, 1]))
 
+    @parameterized.expand(
+        [[FgMode.FG_NORMAL], [FgMode.FG_DAG]],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_passthrough_tokens_as_sequence_empty_rows_have_zero_length(self, fg_mode):
+        from tzrec.datasets.data_parser import DataParser
+
+        cfg = feature_pb2.FeatureConfig(
+            tokenize_feature=feature_pb2.TokenizeFeature(
+                feature_name="token_feat",
+                expression="user:token_input",
+                tokens_as_sequence=True,
+                sequence_length=8,
+                vocab_file="data/test/tokenizer.json",
+            )
+        )
+        feature = tokenize_feature_lib.TokenizeFeature(cfg, fg_mode=fg_mode)
+        self.assertTrue(feature.is_passthrough)
+        self.assertEqual(feature.default_value, "")
+        data = DataParser([feature]).parse(
+            {"token_input": pa.array(["abc efg", "", None])}
+        )
+        np.testing.assert_array_equal(data["token_feat.lengths"], [3, 0, 0])
+        self.assertEqual(data["token_feat.values"].numel(), 3)
+
     def test_missing_vocab_file_is_rejected_at_creation(self):
         """Nothing fills vocab_file after this point, so it fails here, not in FG."""
         token_feat_cfg = feature_pb2.FeatureConfig(

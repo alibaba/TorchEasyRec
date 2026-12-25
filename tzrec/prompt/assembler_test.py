@@ -22,11 +22,13 @@ from tzrec.prompt.assembler import (
     MAX_SEQLEN,
     RESPONSE_LENGTHS,
     PromptAssembler,
+    validate_response_tokens,
 )
 from tzrec.prompt.types import (
     FillMode,
     PromptPlan,
     ResolvedSidSpace,
+    ResponseType,
     SlotSeg,
     Static,
     Width,
@@ -92,7 +94,12 @@ def _slot(
     )
 
 
-def _plan(segments, response=()) -> PromptPlan:
+def _plan(
+    segments,
+    response=(),
+    response_type=ResponseType.SID_CODES,
+    response_from_features=False,
+) -> PromptPlan:
     projected = tuple(
         s
         for s in segments + tuple(response)
@@ -106,6 +113,8 @@ def _plan(segments, response=()) -> PromptPlan:
         max_holes=0,
         static_prefix_len=0,
         projected_slots=projected,
+        response_type=response_type,
+        response_from_features=response_from_features,
     )
 
 
@@ -426,6 +435,82 @@ class PromptAssemblerTest(unittest.TestCase):
         scripted = torch.jit.script(module)
         for key, value in scripted(batch).items():
             self.assertTrue(torch.equal(eager[key], value), key)
+
+
+class FeatureResponseValidationTest(unittest.TestCase):
+    """Feature responses are validated with their id shift and SID width."""
+
+    def _plan(self, sid_width: int = 3) -> PromptPlan:
+        return _plan(
+            (Static((7,)), _slot("hist", FillMode.INLINE)),
+            response=(
+                _slot(
+                    "answer_sid",
+                    FillMode.INLINE,
+                    sid_width,
+                    group_type=FeatureGroupType.DEEP,
+                ),
+                _slot("answer_text", FillMode.INLINE, 8, id_shift=0),
+            ),
+            response_type=ResponseType.TOKEN_IDS,
+            response_from_features=True,
+        )
+
+    def _batch(self, **overrides) -> dict:
+        batch = {
+            "answer_sid.values": torch.tensor([1, 6, 11], dtype=torch.int64),
+            "answer_sid.lengths": torch.tensor([3], dtype=torch.int64),
+            "answer_text.values": torch.tensor([2, 0], dtype=torch.int64),
+            "answer_text.lengths": torch.tensor([2], dtype=torch.int64),
+        }
+        batch.update(overrides)
+        return batch
+
+    def test_valid_feature_response_passes(self) -> None:
+        validate_response_tokens(self._batch(), self._plan(), _sid_space())
+
+    def test_feature_response_over_slot_width_is_rejected(self) -> None:
+        batch = self._batch(
+            **{"answer_sid.lengths": torch.tensor([3], dtype=torch.int64)}
+        )
+        with self.assertRaisesRegex(ValueError, "response width is 2"):
+            validate_response_tokens(batch, self._plan(sid_width=2), _sid_space())
+
+    def test_feature_response_sid_length_must_be_multiple_of_levels(self) -> None:
+        batch = self._batch(
+            **{
+                "answer_sid.values": torch.tensor([1, 6], dtype=torch.int64),
+                "answer_sid.lengths": torch.tensor([2], dtype=torch.int64),
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "multiple of 3 levels"):
+            validate_response_tokens(batch, self._plan(sid_width=6), _sid_space())
+
+    def test_feature_response_sid_uses_key_lengths_for_row_lengths(self) -> None:
+        plan = _plan(
+            (Static((7,)), _slot("hist", FillMode.INLINE)),
+            response=(_slot("answer_hist", FillMode.INLINE, 12),),
+            response_type=ResponseType.TOKEN_IDS,
+            response_from_features=True,
+        )
+        batch = {
+            "answer_hist.values": torch.tensor([1, 6, 11, 0, 4], dtype=torch.int64),
+            "answer_hist.lengths": torch.tensor([2], dtype=torch.int64),
+            "answer_hist.key_lengths": torch.tensor([3, 2], dtype=torch.int32),
+        }
+        with self.assertRaisesRegex(ValueError, "multiple of 3 levels"):
+            validate_response_tokens(batch, plan, _sid_space())
+
+    def test_feature_response_out_of_content_vocab_is_rejected(self) -> None:
+        for values in ([12, 1, 6], [-1, 1, 6]):
+            with self.subTest(values=values):
+                batch = self._batch(
+                    **{"answer_sid.values": torch.tensor(values, dtype=torch.int64)}
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "outside the content vocabulary"
+                ):
+                    validate_response_tokens(batch, self._plan(), _sid_space())
 
 
 if __name__ == "__main__":

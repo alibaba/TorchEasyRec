@@ -182,8 +182,10 @@ class TokenizeFeature(IdFeature):
             return super().fg_json()
         fg_cfgs = self._fg_json()
         for fg_cfg in fg_cfgs:
-            if fg_cfg.get("feature_type") == "tokenize_feature" and not fg_cfg.get(
-                "default_value"
+            if (
+                fg_cfg.get("feature_type") == "tokenize_feature"
+                and not fg_cfg.get("default_value")
+                and not self.is_passthrough
             ):
                 fg_cfg["default_value"] = "0"
         return fg_cfgs

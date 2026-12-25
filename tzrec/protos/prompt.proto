@@ -14,6 +14,11 @@ message PromptConfig {
     // the surrounding slots; there are no per-slot text fields.
     required string prompt = 2;
     // Supervised answer. Must be declared in every mode; inference assembly omits it.
+    // Placeholders either name data_config.label_fields or INLINE features from
+    // feature_configs. Static text is tokenized literally; no EOS is added
+    // automatically. A response naming INLINE features is supervised as an
+    // autoregressive token sequence and derives its width from those features
+    // plus the static text.
     optional string response = 3;
 
     // A placeholder resolves to a slot with that name, else to an implicit
@@ -37,12 +42,15 @@ message PromptConfig {
 
     // Response token semantics: "SID_CODES" or "TOKEN_IDS". SID_CODES trains
     // one offset-SID answer item; TOKEN_IDS trains an arbitrary-length
-    // autoregressive token sequence.
+    // autoregressive token sequence. A response that names INLINE features is
+    // always compiled as TOKEN_IDS; an explicit non-TOKEN_IDS type is rejected.
     optional string response_type = 8 [default = "SID_CODES"];
 
-    // Required when response_type == TOKEN_IDS (must be > 0); illegal when
-    // response_type == SID_CODES. Checked at compile time against max_length
-    // and again at collation time against each row.
+    // Required when a label response uses response_type == TOKEN_IDS (must be
+    // > 0); illegal when response_type == SID_CODES or the response names
+    // INLINE features, whose ceiling is derived from those features and the
+    // static text. Checked at compile time against max_length and again at
+    // collation time against each row.
     optional uint32 response_max_length = 9 [default = 0];
 }
 
@@ -62,6 +70,10 @@ message PromptSlot {
     // Reverse the items of this input sequence within each sample. Tokens
     // within an item keep their order. Slots of one sequence must agree.
     optional bool reverse_items = 5 [default = false];
+    // Input token semantics for an INLINE sequence_id_feature slot: "SID_CODES"
+    // (offset SID codes, shifted by the base vocabulary) or "TOKEN_IDS"
+    // (pre-tokenized final LM token ids, used as they are).
+    optional string input_type = 6 [default = "SID_CODES"];
 }
 
 // An optional body plus a final bare Linear to the LM hidden size. The final

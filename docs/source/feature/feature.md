@@ -14,7 +14,7 @@ TorchEasyRec多种类型的特征，包括IdFeature、RawFeature、ComboFeature�
 
 - **init_fn**: 特征嵌入初始化方式，默认不需要设置，如需自定义，可以设置任意的torch内置初始化函数，如`nn.init.uniform_,a=-0.01,b=0.01`
 
-- **default_value**: 特征默认值。如果默认值为""，则没有默认值，后续模型中对于空特征的嵌入为零向量。注意: 该默认值为`bucketize`前的默认值。`bucketize`的配置包括`num_buckets`/`hash_bucket_size`/`vocab_list`/`vocab_dict`/`vocab_file`/`boundaries`
+- **default_value**: 特征默认值。如果默认值为""，则没有默认值，后续模型中对于空特征的嵌入为零向量。注意: 该默认值为`bucketize`前的默认值。`bucketize`的配置包括`num_buckets`/`hash_bucket_size`/`vocab_list`/`vocab_dict`/`vocab_file`/`boundaries`。序列特征中，带 `embedding_dim` 的特征不支持空默认值，未配置时会被重置为`"0"`；省略 `embedding_dim` 的透传 `id_feature`/`tokenize_feature` 保持空默认值，空输入长度为 `0`，不产出任何 ID
 
 - **separator**: FG在输入为string类型时的多值分隔符，默认为`\x1d`。注意配置后会同时按`\x1d`和配置的符号切分。更建议用数组（ARRAY）类型来表示多值，训练和推理性能更好
 
@@ -149,6 +149,7 @@ feature_configs {
   - 透传序列只能加入 `SEQUENCE` 或 `JAGGED_SEQUENCE` 组。非序列透传 ID 还可以加入不带序列编码器的 `DEEP` 组。`WIDE` 组不支持透传。
   - 同一个输出张量可以拼接多个透传 ID。将浮点特征与透传 ID 拼入同一张量会在构建模型时触发 `ValueError`。序列组的 query 和 sequence 分别输出，可以使用不同的数据类型。
   - 仅用于会话分组或 prompt 内联输入时，可以不加入特征组。对于 prompt 中的内联 SID，`value_dim` 需等于 `sid_space.codebook` 的层数，每个序列元素携带每层一个 offset SID 编码。不能设置 `hash_bucket_size` 或 `vocab_*`。无论是否使用 FG，配置的 `num_buckets` 都必须等于各层编码总数。使用 FG 时必须配置该字段。
+  - 透传 `id_feature` 在序列场景下未配置 `default_value` 时保持空默认值：遇到空字符串或空列表产出长度 `0`，不会注入占位 ID；`FG_DAG`、`FG_NORMAL`、`FG_NONE` 三种模式下行为一致。
 
 - **default_bucketize_value**: （可选）指定超出词表的词的编码。当配置了default_bucketize_value时，vocab_list和vocab_dict将不会预留编码给默认值和超出词表的词，用户可完全自主控制vocab_list或vocab_dict
 
@@ -624,12 +625,12 @@ feature_configs {
 
 - **vocab_file**: 分词字典，完全兼容 https://github.com/mlc-ai/tokenizers-cpp 库的分词文件。未配置时自动取 `prompt_config.tokenizer_path`（未声明 `prompt_config` 时必须配置，否则创建特征时报错）；作为 inline slot 使用时，内容与之不一致会在 prompt 编译时报错
 
-- **embedding_dim** 可省略：省略时透传 int64 分词 ID，不建 embedding 表。设置 `tokens_as_sequence: true` 后可按单值序列加入特征组，也可用作 prompt_config 中 inline slot 的 token 输入；仅序列形态可 inline，即 `tokens_as_sequence: true`、`sequence_tokenize_feature` 或 `sequence_feature` 的子特征
+- **embedding_dim** 可省略：省略时透传 int64 分词 ID，不建 embedding 表，可直接作为 prompt_config 中的 inline slot；非序列形态的宽度上限取 `sequence_length`，`tokens_as_sequence: true` 等序列形态按序列长度与单值宽度计算上限
 
 - **tokenizer_type**: 分词类型，默认为`bpe`。`bpe`表示用huggingface tokenizers的json词典，具体是BPE还是WordPiece等由`tokenizer.json`的内容决定；`sentencepiece`表示用sentencepiece模型
 
 - **default_value**: 输入为空时的默认值。注意该默认值是**文本**，会跟正常输入一样被分词。
-  序列特征（包括`tokens_as_sequence: true`）不支持空默认值，未配置时会被重置为`"0"`
+  省略 `embedding_dim` 的透传特征未配置 `default_value` 时保持空值，空文本产出 `0` 个 token；带 `embedding_dim` 的序列特征（包括 `tokens_as_sequence: true`）不支持空默认值，未配置时会被重置为`"0"`
 
 - **text_normalizer**: 可选，是否对文本进行归一化
 

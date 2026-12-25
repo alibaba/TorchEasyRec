@@ -20,11 +20,11 @@ import hashlib
 import json
 import os
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Collection, Dict, List, Optional, Sequence, Tuple
 
 from tokenizers import Tokenizer
 
-from tzrec.features.feature import BaseFeature
+from tzrec.features.feature import BaseFeature, FgMode
 from tzrec.prompt.types import (
     CompiledPrompt,
     FillMode,
@@ -87,14 +87,25 @@ def _slot_width(
 ) -> Width:
     """Derive a slot's position count from its members.
 
-    A DEEP slot pools to exactly one position. A PROJECTED sequence slot holds
-    one per item, bounded by its members' sequence_length. An INLINE slot emits
-    every value of every item, so its bound is that cap times the values an
-    item carries; unbounded when no member declares a cap, or when an item may
-    carry any number of values.
+    A PROJECTED DEEP slot pools to exactly one position. A DEEP INLINE slot
+    emits the values of a scalar passthrough feature, bounded by its
+    ``value_dim`` or, for tokenizers, its ``sequence_length``. An INLINE
+    sequence slot emits every value of every item, so its bound is that cap
+    times the values an item carries; unbounded when no member declares a cap,
+    or when an item may carry any number of values.
     """
     if group_type == FeatureGroupType.DEEP:
-        return Width(WidthKind.STATIC, 1)
+        if fill_mode is not FillMode.INLINE:
+            return Width(WidthKind.STATIC, 1)
+        member = members[0]
+        per_item = member.value_dim
+        if per_item:
+            return Width(WidthKind.BOUNDED, per_item)
+        if isinstance(member.config, feature_pb2.TokenizeFeature):
+            cap = member.config.sequence_length
+            if cap:
+                return Width(WidthKind.BOUNDED, cap)
+        return Width(WidthKind.UNBOUNDED)
     # BaseFeature.sequence_length, not config: a member of a SequenceFeature
     # group inherits the group's cap and never sets its own field.
     caps = [f.sequence_length for f in members if f.sequence_length]
@@ -121,7 +132,9 @@ def _derive_slot_layout(
     )
     fill_mode = (
         FillMode.INLINE
-        if is_sequence and len(members) == 1 and not members[0].has_embedding
+        if len(members) == 1
+        and not members[0].has_embedding
+        and (is_sequence or members[0].is_passthrough)
         else FillMode.PROJECTED
     )
     return group_type, fill_mode
@@ -142,6 +155,33 @@ def _file_md5(path: str) -> str:
     """Content hash of one file."""
     with open(path, "rb") as f:
         return hashlib.md5(f.read()).hexdigest()
+
+
+def _configured_id_spaces(
+    member: BaseFeature, allow_num_buckets: Optional[int] = None
+) -> List[str]:
+    """Return the id-space config fields declared by a member.
+
+    Args:
+        member: the feature member to inspect.
+        allow_num_buckets: if set, a ``num_buckets`` equal to this value does
+            not count as an id-space declaration.
+
+    Returns:
+        Configured field names that restrict values to an id space.
+    """
+    return [
+        name
+        for name in ("hash_bucket_size", "num_buckets", "zch", "dynamicemb")
+        if member.config.HasField(name)
+        and not (
+            name == "num_buckets" and member.config.num_buckets == allow_num_buckets
+        )
+    ] + [
+        name
+        for name in ("vocab_list", "vocab_dict", "vocab_file")
+        if len(getattr(member.config, name)) > 0
+    ]
 
 
 def _check_inline_member(
@@ -176,16 +216,7 @@ def _check_inline_member(
         # FG will not run a sequence id feature without a bucketize config, and
         # num_buckets over exactly the offset-code space maps every code to itself
         num_codes = sum(sid_space.codebook)
-        id_space = [
-            name
-            for name in ("hash_bucket_size", "num_buckets", "zch", "dynamicemb")
-            if member.config.HasField(name)
-            and not (name == "num_buckets" and member.config.num_buckets == num_codes)
-        ] + [
-            name
-            for name in ("vocab_list", "vocab_dict", "vocab_file")
-            if len(getattr(member.config, name)) > 0
-        ]
+        id_space = _configured_id_spaces(member, allow_num_buckets=num_codes)
         if id_space:
             raise ValueError(
                 f"prompt slot member [{member.name}] declares an id space "
@@ -194,6 +225,40 @@ def _check_inline_member(
                 "FG needs and which leaves every code as it is. Drop it, or give "
                 "the feature an embedding_dim to project it instead."
             )
+
+
+def _check_token_ids_member(member: BaseFeature) -> None:
+    """Reject a member whose values cannot be pre-tokenized LM token ids."""
+    if not isinstance(member.config, feature_pb2.IdFeature) or not member.is_sequence:
+        raise ValueError(
+            f"prompt slot member [{member.name}] must be a sequence_id_feature for "
+            f"input_type TOKEN_IDS; a pre-tokenized slot carries a list<int> "
+            f"sequence, not text."
+        )
+    if member.fg_mode != FgMode.FG_NONE:
+        raise ValueError(
+            f"prompt slot member [{member.name}] runs in fg_mode "
+            f"{member.fg_mode}; input_type TOKEN_IDS is supported only with "
+            f"FG_NONE, where the input column is already the token id sequence."
+        )
+    if member.value_dim != 1:
+        raise ValueError(
+            f"prompt slot member [{member.name}] declares value_dim "
+            f"{member.value_dim}; an input_type TOKEN_IDS sequence carries one "
+            f"token id per item, so its value_dim must be 1."
+        )
+    if not member.sequence_length:
+        raise ValueError(
+            f"prompt slot member [{member.name}] has no positive sequence_length; "
+            f"input_type TOKEN_IDS needs it as the per-row token ceiling."
+        )
+    id_space = _configured_id_spaces(member)
+    if id_space:
+        raise ValueError(
+            f"prompt slot member [{member.name}] declares an id space "
+            f"({', '.join(id_space)}); input_type TOKEN_IDS values are final LM "
+            f"token ids and take no bucketize or vocabulary config."
+        )
 
 
 def _render_sid_tokens(sid_space: SidSpace) -> List[str]:
@@ -354,13 +419,85 @@ def _special_id(tok: Tokenizer, candidates: Sequence[str]) -> int:
     )
 
 
-def _resolve_response_type(cfg: PromptConfig) -> ResponseType:
+def _response_uses_features(
+    response_slot_names: Collection[str],
+    resolved_slots_by_name: Dict[str, PromptSlot],
+    features_by_name: Dict[str, BaseFeature],
+    label_fields: Sequence[str],
+) -> bool:
+    """Classify the response source and reject invalid or mixed references.
+
+    Args:
+        response_slot_names: slot names referenced by ``prompt_config.response``.
+        resolved_slots_by_name: all declared or implicit slots by name.
+        features_by_name: created features by name.
+        label_fields: ``data_config.label_fields``.
+
+    Returns:
+        True when the response reads INLINE features, False when it reads label
+        fields.
+
+    Raises:
+        ValueError: a response slot names multiple or unknown sources, or mixes
+            label fields with features.
+    """
+    response_from_labels = False
+    response_from_features = False
+    for name in sorted(response_slot_names):
+        slot = resolved_slots_by_name[name]
+        if len(slot.feature_names) != 1:
+            raise ValueError(
+                f"response slot [{name}] names {list(slot.feature_names)}; a "
+                "response is one label field or one feature, because it "
+                "compiles to one supervised span."
+            )
+        member_name = slot.feature_names[0]
+        if member_name in label_fields:
+            response_from_labels = True
+        elif member_name in features_by_name:
+            response_from_features = True
+        else:
+            raise ValueError(
+                f"prompt slot [{name}] names {[member_name]}, which are not in "
+                "data_config.label_fields or feature_configs."
+            )
+    if response_from_labels and response_from_features:
+        raise ValueError(
+            "prompt_config.response cannot mix data_config.label_fields and "
+            "feature_configs placeholders; use one source for the whole response."
+        )
+    return response_from_features
+
+
+def _resolve_response_type(
+    cfg: PromptConfig, response_from_features: bool
+) -> ResponseType:
     """Resolve and validate the response token semantics.
 
-    ``response_max_length`` is the only ceiling a token response has, so it is
-    required under TOKEN_IDS and meaningless under SID_CODES, whose width the
-    codebook fixes.
+    A response built from INLINE features is always a token sequence whose
+    ceiling comes from those features and the static text, so
+    ``response_max_length`` is illegal for it. For a label response,
+    ``response_max_length`` is the only ceiling a TOKEN_IDS span has and is
+    meaningless under SID_CODES, whose width the codebook fixes.
     """
+    if cfg.response_type not in ("SID_CODES", "TOKEN_IDS"):
+        raise ValueError(
+            "prompt_config.response_type must be SID_CODES or TOKEN_IDS, got "
+            f"{cfg.response_type!r}."
+        )
+    if response_from_features:
+        if cfg.HasField("response_type") and cfg.response_type != "TOKEN_IDS":
+            raise ValueError(
+                "prompt_config.response names inline features, which always "
+                "compile as TOKEN_IDS; drop response_type or set it to TOKEN_IDS."
+            )
+        if cfg.response_max_length > 0:
+            raise ValueError(
+                "prompt_config.response_max_length applies only to a response "
+                "that names data_config.label_fields; a response built from "
+                "inline features derives its ceiling from those features."
+            )
+        return ResponseType.TOKEN_IDS
     if cfg.response_type == "TOKEN_IDS":
         if cfg.response_max_length <= 0:
             raise ValueError(
@@ -369,11 +506,6 @@ def _resolve_response_type(cfg: PromptConfig) -> ResponseType:
                 "the only ceiling a token response has."
             )
         return ResponseType.TOKEN_IDS
-    if cfg.response_type != "SID_CODES":
-        raise ValueError(
-            "prompt_config.response_type must be SID_CODES or TOKEN_IDS, got "
-            f"{cfg.response_type!r}."
-        )
     if cfg.response_max_length > 0:
         raise ValueError(
             "prompt_config.response_max_length is only meaningful when "
@@ -404,8 +536,6 @@ def compile_prompt(
     features_by_name = {feature.name: feature for feature in features}
     declared_slots_by_name = {slot.name: slot for slot in cfg.slots}
 
-    response_type = _resolve_response_type(cfg)
-
     body_runs, body_names = _split_template(cfg.prompt)
     resp_runs, resp_names = _split_template(cfg.response or "")
     resolved_slots_by_name = {
@@ -421,44 +551,44 @@ def compile_prompt(
         )
 
     response_slot_names = set(resp_names)
-    label_field_names = set(label_fields)
+    response_from_features = _response_uses_features(
+        response_slot_names, resolved_slots_by_name, features_by_name, label_fields
+    )
+    label_response_slots = set() if response_from_features else response_slot_names
+    response_type = _resolve_response_type(cfg, response_from_features)
 
     members: Dict[str, List[BaseFeature]] = {}
     for name, slot in resolved_slots_by_name.items():
-        source = label_field_names if name in response_slot_names else features_by_name
+        if name in label_response_slots:
+            members[name] = []
+            continue
         missing = [
             source_name
             for source_name in slot.feature_names
-            if source_name not in source
+            if source_name not in features_by_name
         ]
         if missing:
-            declared_in = (
-                "data_config.label_fields"
-                if name in response_slot_names
-                else "feature_configs"
-            )
             raise ValueError(
-                f"prompt slot [{name}] names {missing}, which are not in {declared_in}."
+                f"prompt slot [{name}] names {missing}, which are not in "
+                "feature_configs."
             )
-        if name in response_slot_names and len(slot.feature_names) != 1:
-            raise ValueError(
-                f"response slot [{name}] names {list(slot.feature_names)}; a "
-                f"response is one label field, because it compiles to one "
-                f"supervised span."
-            )
-        members[name] = (
-            []
-            if name in response_slot_names
-            else [features_by_name[source_name] for source_name in slot.feature_names]
-        )
+        members[name] = [
+            features_by_name[source_name] for source_name in slot.feature_names
+        ]
 
     group_types_by_slot_name: Dict[str, "FeatureGroupType.ValueType"] = {}
     fill_modes_by_slot_name: Dict[str, FillMode] = {}
     for name, slot_members in members.items():
-        if name in response_slot_names:
+        if name in label_response_slots:
             group_type, fill_mode = FeatureGroupType.JAGGED_SEQUENCE, FillMode.INLINE
         else:
             group_type, fill_mode = _derive_slot_layout(name, slot_members)
+        if name in response_slot_names and fill_mode is not FillMode.INLINE:
+            raise ValueError(
+                f"response slot [{name}] must be INLINE; its feature must omit "
+                "embedding_dim so its ids fill the response directly, with no "
+                "projection."
+            )
         group_types_by_slot_name[name] = group_type
         fill_modes_by_slot_name[name] = fill_mode
 
@@ -486,9 +616,33 @@ def compile_prompt(
             "projection"
         ):
             raise ValueError(
-                f"prompt slot [{name}] is INLINE -- one sequence feature with no "
-                f"embedding -- so it has no group to project; drop its projection."
+                f"prompt slot [{name}] is INLINE -- one passthrough feature with "
+                f"no embedding -- so it has no group to project; drop its projection."
             )
+        if not slot.HasField("input_type"):
+            continue
+        if slot.input_type not in ("SID_CODES", "TOKEN_IDS"):
+            raise ValueError(
+                f"prompt slot [{name}] input_type must be SID_CODES or TOKEN_IDS, "
+                f"got {slot.input_type!r}."
+            )
+        if name in response_slot_names:
+            raise ValueError(
+                f"response slot [{name}] is governed by "
+                f"prompt_config.response_type; drop its input_type."
+            )
+        if fill_modes_by_slot_name[name] is not FillMode.INLINE:
+            raise ValueError(
+                f"prompt slot [{name}] declares input_type but is not INLINE; "
+                f"input_type is only meaningful on an INLINE slot."
+            )
+        if isinstance(members[name][0].config, feature_pb2.TokenizeFeature):
+            raise ValueError(
+                f"prompt slot [{name}] names a tokenize_feature, which already "
+                f"renders a token sequence; drop its input_type."
+            )
+        if slot.input_type == "TOKEN_IDS":
+            _check_token_ids_member(members[name][0])
 
     tok = Tokenizer.from_file(cfg.tokenizer_path)
     base_vocab_size = tok.get_vocab_size(with_added_tokens=True)
@@ -503,7 +657,9 @@ def compile_prompt(
     for name, slot in resolved_slots_by_name.items():
         group_type = group_types_by_slot_name[name]
         fill_mode = fill_modes_by_slot_name[name]
-        if name in response_slot_names:
+        is_label_response = name in label_response_slots
+        is_token_ids = slot.input_type == "TOKEN_IDS"
+        if is_label_response:
             if response_type is ResponseType.TOKEN_IDS:
                 width = Width(WidthKind.BOUNDED, int(cfg.response_max_length))
                 id_shift = 0
@@ -511,10 +667,14 @@ def compile_prompt(
                 width = Width(WidthKind.STATIC, sid_space.num_levels)
                 id_shift = sid_space.base_vocab_size
         else:
-            if fill_mode is FillMode.INLINE:
+            if fill_mode is FillMode.INLINE and not is_token_ids:
                 _check_inline_member(members[name][0], cfg, sid_space)
             width = _slot_width(members[name], group_type, fill_mode)
-            id_shift = _id_shift(members[name], fill_mode, sid_space.base_vocab_size)
+            id_shift = (
+                0
+                if is_token_ids
+                else _id_shift(members[name], fill_mode, sid_space.base_vocab_size)
+            )
         segs[name] = SlotSeg(
             slot_id=slot_ids[name],
             name=name,
@@ -526,6 +686,7 @@ def compile_prompt(
             fill=fill_mode,
             width=width,
             id_shift=id_shift,
+            is_token_ids=is_token_ids,
             reverse_items=slot.reverse_items,
         )
 
@@ -548,6 +709,7 @@ def compile_prompt(
         static_prefix_len=_static_prefix_len(body),
         projected_slots=projected,
         response_type=response_type,
+        response_from_features=response_from_features,
     )
     _validate(plan)
 
