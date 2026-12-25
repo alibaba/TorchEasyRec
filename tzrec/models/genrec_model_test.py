@@ -28,12 +28,14 @@ from tzrec.main import _create_model
 from tzrec.models.genrec_model import (
     SLOT_EMBEDS,
     GenRecFrontEnd,
-    _SplitVocabEmbedding,
-    _SplitVocabLinear,
     project_slots,
 )
 from tzrec.models.model import BaseModel, ScriptWrapper, TrainWrapper
 from tzrec.modules.genrec.backbone.base_backbone import PARAM_DTYPE as _PARAM_DTYPE
+from tzrec.modules.genrec.split_vocab import (
+    _SplitVocabEmbedding,
+    _SplitVocabLinear,
+)
 from tzrec.optim.ema import DenseEMA, EMAOptimizer
 from tzrec.prompt.assembler import (
     HOLE_POSITIONS,
