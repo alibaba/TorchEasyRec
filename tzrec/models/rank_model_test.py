@@ -94,6 +94,42 @@ class RankModelTest(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "Missing grouping ID missing"):
             _group_ids({}, batch, "missing", 3)
 
+    def test_xauc_in_batch_and_grouped_xauc_from_proto(self):
+        config = model_pb2.ModelConfig(
+            metrics=[
+                metric_pb2.MetricConfig(xauc=metric_pb2.XAUC(in_batch=True)),
+                metric_pb2.MetricConfig(
+                    grouped_xauc=metric_pb2.GroupedXAUC(
+                        grouping_key="user_id", max_pairs_per_group=100
+                    )
+                ),
+            ],
+            train_metrics=[
+                metric_pb2.TrainMetricConfig(
+                    xauc=metric_pb2.XAUC(in_batch=True), decay_step=1
+                )
+            ],
+        )
+        model = _TestRegressionModel(config, [], ["label"])
+        model.init_metric()
+        batch = Batch(
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["user_id"],
+                    values=torch.tensor([1, 1, 2, 2]),
+                    lengths=torch.tensor([1, 1, 1, 1]),
+                )
+            },
+            labels={"label": torch.tensor([1.0, 2.0, 2.0, 1.0])},
+        )
+        predictions = {"y": torch.tensor([0.1, 0.2, 0.3, 0.4])}
+        model.update_metric(predictions, batch)
+        model.update_train_metric(predictions, batch)
+        eval_metrics = model.compute_metric()
+        train_metrics = model.compute_train_metric()
+        torch.testing.assert_close(eval_metrics["grouped_xauc"], torch.tensor(0.5))
+        torch.testing.assert_close(eval_metrics["xauc"], train_metrics["xauc"])
+
     @parameterized.expand(
         [
             [TestGraphType.NORMAL, False],

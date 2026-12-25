@@ -9,16 +9,82 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import shutil
 import unittest
+from datetime import timedelta
 
 import numpy as np
 import torch
+from torch import distributed as dist
+from torch.multiprocessing import spawn
 
 from tzrec.metrics.grouped_xauc import GroupedXAUC
+from tzrec.utils.test_util import make_test_dir
+
+
+def _distributed_grouped_xauc_worker(rank, test_dir):
+    dist.init_process_group(
+        "gloo",
+        init_method="file://" + os.path.abspath(os.path.join(test_dir, "rendezvous")),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        # Split user groups across ranks with unequal batch counts.
+        # group 10 (count=2, xauc=1.0), group 11 (count=2, xauc=0.0) -> weighted 0.5.
+        metric = GroupedXAUC(max_pairs_per_group=100)
+        if rank == 0:
+            metric.update(torch.tensor([0.1]), torch.tensor([1.0]), torch.tensor([10]))
+            metric.update(torch.tensor([0.9]), torch.tensor([1.0]), torch.tensor([11]))
+        else:
+            metric.update(
+                torch.tensor([0.8, 0.2]),
+                torch.tensor([2.0, 2.0]),
+                torch.tensor([10, 11]),
+            )
+        torch.testing.assert_close(metric.compute(), torch.tensor(0.5))
+
+        # Empty rank still participates cleanly without deadlock.
+        metric.reset()
+        if rank == 0:
+            metric.update(
+                torch.tensor([0.1, 0.9]),
+                torch.tensor([1.0, 2.0]),
+                torch.tensor([-3, -3]),
+            )
+        torch.testing.assert_close(metric.compute(), torch.tensor(1.0))
+
+        # Reset with no samples returns NaN on all ranks.
+        metric.reset()
+        assert torch.isnan(metric.compute())
+    finally:
+        dist.destroy_process_group()
 
 
 class GroupedXAUCTest(unittest.TestCase):
     def test_grouped_xauc(self):
+        metric = GroupedXAUC(max_pairs_per_group=100)
+        metric.update(
+            torch.tensor([0.1, 0.2, 0.3, 0.4]),
+            torch.tensor([1.0, 2.0, 2.0, 1.0]),
+            torch.tensor([10, 10, 20, 20]),
+        )
+
+        torch.testing.assert_close(metric.compute(), torch.tensor(0.5))
+
+    def test_ignores_single_sample_groups(self):
+        metric = GroupedXAUC()
+        metric.update(
+            torch.tensor([0.1, 0.2, 0.3]),
+            torch.tensor([1.0, 2.0, 3.0]),
+            torch.tensor([10, 10, 20]),
+        )
+
+        torch.testing.assert_close(metric.compute(), torch.tensor(1.0))
+
+    def test_grouped_xauc_sampling(self):
         res = []
 
         for _ in range(300):
@@ -32,6 +98,41 @@ class GroupedXAUCTest(unittest.TestCase):
         mean_value = np.mean(res)
 
         torch.testing.assert_close(mean_value, 0.75, rtol=1e-2, atol=1e-2)
+
+    def test_accepts_string_max_pairs_per_group(self):
+        metric = GroupedXAUC(max_pairs_per_group="100")
+        self.assertEqual(metric.max_pairs_per_group, 100)
+        with self.assertRaises(ValueError):
+            GroupedXAUC(max_pairs_per_group="0")
+        with self.assertRaises(ValueError):
+            GroupedXAUC(max_pairs_per_group=-1)
+
+    def test_empty_and_singletons_return_nan(self):
+        metric = GroupedXAUC()
+        self.assertTrue(torch.isnan(metric.compute()))
+        metric.update(
+            torch.tensor([0.1, 0.2]),
+            torch.tensor([1.0, 2.0]),
+            torch.tensor([10, 20]),
+        )
+        self.assertTrue(torch.isnan(metric.compute()))
+
+    def test_distributed_merge(self):
+        test_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, test_dir)
+        spawn(_distributed_grouped_xauc_worker, args=(test_dir,), nprocs=2, join=True)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_cuda_inputs(self):
+        metric = GroupedXAUC().cuda()
+        metric.update(
+            torch.tensor([0.1, 0.9], device="cuda", requires_grad=True),
+            torch.tensor([1.0, 2.0], device="cuda"),
+            torch.tensor([10, 10], device="cuda"),
+        )
+        torch.testing.assert_close(metric.compute(), torch.tensor(1.0, device="cuda"))
+        self.assertEqual(metric.preds[0].device.type, "cpu")
+        self.assertFalse(metric.preds[0].requires_grad)
 
 
 if __name__ == "__main__":
