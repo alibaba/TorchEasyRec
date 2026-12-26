@@ -52,6 +52,8 @@ class SharedPrefixAttentionTest(unittest.TestCase):
     @mark_ci_scope("gpu")
     def test_shared_prefix_attention_isolates_targets(self, attn_kernel: str) -> None:
         package = "flash_attn_3" if attn_kernel == "flash_attention_3" else "flash_attn"
+        if package == "flash_attn_3" and torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("The flash_attn_3 wheel requires SM90")
         if importlib.util.find_spec(package) is None:
             self.skipTest(f"{package} is required")
         generator = torch.Generator(device="cuda").manual_seed(0)
