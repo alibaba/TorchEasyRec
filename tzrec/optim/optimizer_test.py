@@ -30,7 +30,7 @@ from torchrec.optim import KeyedOptimizerWrapper
 from tzrec.optim.ema import DenseEMA
 from tzrec.optim.optimizer import TZRecOptimizer, set_sparse_init_accumulator_value
 from tzrec.utils import checkpoint_util
-from tzrec.utils.test_util import make_test_dir, parameterized_name_func
+from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
 
 
 class TZRecOptimizerTest(unittest.TestCase):
@@ -272,6 +272,7 @@ class SparseInitAccumulatorValueTest(unittest.TestCase):
     def tearDown(self):
         set_sparse_init_accumulator_value(0.0)
 
+    @mark_ci_scope("gpu")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cpu_weight_initialization_keeps_accumulator_on_device(self):
         set_sparse_init_accumulator_value(0.1)
