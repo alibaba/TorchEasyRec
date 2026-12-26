@@ -454,6 +454,16 @@ class CheckpointUtilTest(unittest.TestCase):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
 
+    def test_static_cpu_checkpoint_with_dynamicemb_installed(self):
+        model = nn.Linear(3, 2)
+        with (
+            mock.patch.object(checkpoint_util, "has_dynamicemb", True),
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+        ):
+            checkpoint_util.save_model(self.test_dir, model)
+        self.assertTrue((Path(self.test_dir) / "model" / ".metadata").is_file())
+        self.assertFalse((Path(self.test_dir) / "dynamicemb").exists())
+
     def _prepare_dynamicemb_checkpoint(self):
         if not checkpoint_util.has_dynamicemb:
             self.skipTest("requires dynamicemb")
