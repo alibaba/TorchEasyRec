@@ -557,6 +557,10 @@ class RocksDBPlannerTest(unittest.TestCase):
         except ImportError:
             self.skipTest("tzrec_ext.rocksdb is not installed")
 
+        # Match the simulated CUDA topology even on hosts without a driver.
+        with mock.patch.object(torch.cuda, "is_available", return_value=True):
+            self.sharders = plan_util.get_default_sharders()
+
     def _planner(
         self,
         tables,
@@ -619,7 +623,7 @@ class RocksDBPlannerTest(unittest.TestCase):
 
     def _plan(self, tables, hbm_gib, ddr_gib, **kwargs):
         planner, model = self._planner(tables, hbm_gib, ddr_gib, **kwargs)
-        plan = planner.plan(model, plan_util.get_default_sharders())
+        plan = planner.plan(model, self.sharders)
         offloaded = {
             name: p.dynamicemb_options
             for m in plan.plan.values()
@@ -637,7 +641,7 @@ class RocksDBPlannerTest(unittest.TestCase):
         per-table candidate cost instead.
         """
         planner, model = self._planner(tables, hbm_gib, ddr_gib, **kwargs)
-        space = planner._enumerator.enumerate(model, plan_util.get_default_sharders())
+        space = planner._enumerator.enumerate(model, self.sharders)
         shared = rocksdb_util.shared_storage(1)
         worst = {}
         for o in space:
@@ -671,13 +675,13 @@ class RocksDBPlannerTest(unittest.TestCase):
             fqn_constraints=constraints,
             allow_rocksdb=True,
         )
-        options = enumerator.enumerate(model, plan_util.get_default_sharders())
+        options = enumerator.enumerate(model, self.sharders)
         ordinary_options = plan_util.EmbeddingEnumerator(
             topology=topology,
             batch_size=128,
             fqn_constraints=constraints,
             allow_rocksdb=False,
-        ).enumerate(model, plan_util.get_default_sharders())
+        ).enumerate(model, self.sharders)
         self.assertEqual(
             [
                 (
@@ -868,7 +872,7 @@ class RocksDBPlannerTest(unittest.TestCase):
             "hbm": (rows, 64, {"cache_load_factor": 1}),
         }
         planner, model = self._planner(tables, 8, 16)
-        space = planner._enumerator.enumerate(model, plan_util.get_default_sharders())
+        space = planner._enumerator.enumerate(model, self.sharders)
         self.assertEqual(
             {
                 (o.name, o.dynamicemb_storage.local_hbm_for_values)
@@ -900,7 +904,7 @@ class RocksDBPlannerTest(unittest.TestCase):
             fqn_constraints=constraints,
             allow_rocksdb=True,
         )
-        options = enumerator.enumerate(model, plan_util.get_default_sharders())
+        options = enumerator.enumerate(model, self.sharders)
         ps = [
             o for o in options if rocksdb_util.is_rocksdb_options(o.dynamicemb_options)
         ]
@@ -964,7 +968,7 @@ class RocksDBPlannerTest(unittest.TestCase):
             fqn_constraints=constraints,
             allow_rocksdb=True,
         )
-        options = enumerator.enumerate(model, plan_util.get_default_sharders())
+        options = enumerator.enumerate(model, self.sharders)
         required = int(128 * pooling)
         row_bytes = 64 * 4
         for rocksdb in (False, True):
@@ -1001,7 +1005,7 @@ class RocksDBPlannerTest(unittest.TestCase):
             fqn_constraints=constraints,
             allow_rocksdb=True,
         )
-        options = enumerator.enumerate(model, plan_util.get_default_sharders())
+        options = enumerator.enumerate(model, self.sharders)
         for o in options:
             if rocksdb_util.is_rocksdb_options(o.dynamicemb_options):
                 self.assertGreaterEqual(
@@ -1027,7 +1031,7 @@ class RocksDBPlannerTest(unittest.TestCase):
             },
             allow_rocksdb=True,
         )
-        options = enumerator.enumerate(model, plan_util.get_default_sharders())
+        options = enumerator.enumerate(model, self.sharders)
         perf = {}
         config = HardwarePerfConfig()
         sharder_data = SharderData(
@@ -1070,7 +1074,7 @@ class RocksDBPlannerTest(unittest.TestCase):
         # Construction only needs the model and the candidate space; the
         # capless default keeps the machine-scaled shared reserve in budget.
         planner, model = self._planner(tables, 1.76, 7.0, ssd_gib=None)
-        space = planner._enumerator.enumerate(model, plan_util.get_default_sharders())
+        space = planner._enumerator.enumerate(model, self.sharders)
         ssd_cost = {}
         for fqn in ("sparse.ebc.a", "sparse.ebc.b"):
             costs = [
@@ -1111,7 +1115,7 @@ class RocksDBPlannerTest(unittest.TestCase):
             planner._topology.devices[0].storage.ddr,
             planner._topology.devices[0].storage.ssd,
         )
-        plan = planner.plan(model, plan_util.get_default_sharders())
+        plan = planner.plan(model, self.sharders)
         offloaded = {
             name: p.dynamicemb_options
             for m in plan.plan.values()
@@ -1143,7 +1147,7 @@ class RocksDBPlannerTest(unittest.TestCase):
             allow_rocksdb=True,
             rocksdb_row_cache_strategies=rocksdb_util.ROCKSDB_SUPPORTED_SCORE_STRATEGIES,
         )
-        options = enumerator.enumerate(model, plan_util.get_default_sharders())
+        options = enumerator.enumerate(model, self.sharders)
         by_gpu_ratio: dict[float, list[tuple[int, float]]] = {}
         builtin_perf: dict[float, float] = {}
         for o in options:
@@ -1189,7 +1193,7 @@ class RocksDBPlannerTest(unittest.TestCase):
         )
         planner._enumerator._fqn_constraints["sparse.ebc.hot"].unique_id_factor = 100.0
         planner._enumerator._fqn_constraints["sparse.ebc.cold"].unique_id_factor = 1.0
-        plan = planner.plan(model, plan_util.get_default_sharders())
+        plan = planner.plan(model, self.sharders)
         offloaded = {
             name: p.dynamicemb_options
             for m in plan.plan.values()
@@ -1369,7 +1373,7 @@ class RocksDBPlannerTest(unittest.TestCase):
         planner, model = self._planner(
             tables, 4, 8, rocksdb_config=rocksdb_config, rocksdb_mode=mode
         )
-        space = planner._enumerator.enumerate(model, plan_util.get_default_sharders())
+        space = planner._enumerator.enumerate(model, self.sharders)
         rocksdb_options = {
             name: [
                 option

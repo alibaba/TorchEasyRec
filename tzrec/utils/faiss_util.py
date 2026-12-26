@@ -16,6 +16,7 @@ import faiss
 import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
+import torch
 
 from tzrec.datasets.dataset import create_reader
 from tzrec.utils.logging_util import logger
@@ -108,8 +109,9 @@ def build_faiss_index(
     else:
         raise ValueError(f"Unknown index_type: {index_type}")
 
+    # The PPU build aborts inside get_num_gpus when no driver is visible.
     # pyre-ignore [16]
-    if faiss.get_num_gpus() > 0:
+    if torch.cuda.is_available() and faiss.get_num_gpus() > 0:
         # pyre-ignore [16]
         res = faiss.StandardGpuResources()
         # pyre-ignore [16]
