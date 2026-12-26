@@ -30,7 +30,7 @@ from torchrec.optim import KeyedOptimizerWrapper
 from tzrec.optim.ema import DenseEMA
 from tzrec.optim.optimizer import TZRecOptimizer, set_sparse_init_accumulator_value
 from tzrec.utils import checkpoint_util
-from tzrec.utils.test_util import make_test_dir, parameterized_name_func
+from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
 
 
 class TZRecOptimizerTest(unittest.TestCase):
@@ -271,6 +271,30 @@ class SparseInitAccumulatorValueTest(unittest.TestCase):
 
     def tearDown(self):
         set_sparse_init_accumulator_value(0.0)
+
+    @mark_ci_scope("gpu")
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cpu_weight_initialization_keeps_accumulator_on_device(self):
+        set_sparse_init_accumulator_value(0.1)
+        emb = SplitTableBatchedEmbeddingBagsCodegen(
+            embedding_specs=[
+                (
+                    self._NUM_EMBEDDINGS,
+                    self._EMBEDDING_DIM,
+                    EmbeddingLocation.DEVICE,
+                    ComputeDevice.CUDA,
+                )
+            ],
+            optimizer=EmbOptimType.EXACT_ADAGRAD,
+            learning_rate=0.01,
+            weight_init_on_cpu=True,
+        )
+        self.assertEqual(emb.weights_dev.device.type, "cpu")
+        self.assertTrue(emb.weights_offsets.is_cuda)
+        self.assertTrue(emb.momentum1_dev.is_cuda)
+        torch.testing.assert_close(
+            emb.momentum1_dev, torch.full_like(emb.momentum1_dev, 0.1)
+        )
 
     def _build_tbe(self, optimizer, value, prefix="momentum1"):
         set_sparse_init_accumulator_value(value, prefix)

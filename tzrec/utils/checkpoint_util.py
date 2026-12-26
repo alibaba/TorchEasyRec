@@ -80,7 +80,7 @@ from tzrec.optim.lr_scheduler import BaseLR
 from tzrec.optim.optimizer import TZRecOptimizer
 from tzrec.protos import export_pb2
 from tzrec.utils import env_util
-from tzrec.utils.dynamicemb_util import has_dynamicemb
+from tzrec.utils.dynamicemb_util import get_dynamicemb_modules, has_dynamicemb
 from tzrec.utils.logging_util import logger
 from tzrec.utils.state_dict_util import strip_dmp_prefix as _strip_dmp_prefix
 
@@ -1601,7 +1601,9 @@ def save_model(
         _save_dcp(optimizer.state_dict(), os.path.join(checkpoint_dir, "optimizer"))
     if dense_ema is not None:
         _save_dcp(dense_ema.state_dict(), os.path.join(checkpoint_dir, "dense_ema"))
-    if has_dynamicemb:
+    # DynamicEmbDump enters a CUDA barrier before inspecting the model.
+    # Keep all accelerator ranks participating, even those without local tables.
+    if has_dynamicemb and (torch.cuda.is_available() or get_dynamicemb_modules(model)):
         from dynamicemb.dump_load import DynamicEmbDump
 
         DynamicEmbDump(

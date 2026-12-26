@@ -36,7 +36,7 @@ bash upload_data.sh ${ODPS_PROJECT_NAME}
 
 进入[PAI控制台](https://pai.console.aliyun.com)，并选择需要使用的工作空间，点击 **模型开发与训练-分布式训练(DLC)**，点击创建任务。
 
-**节点镜像** 选择官方镜像`torcheasyrec:1.5.0-pytorch2.13.0-ppu-py312-cu130-ubuntu24.04`
+**节点镜像** 选择官方镜像`torcheasyrec:1.6.0-pytorch2.13.0-ppu-py312-cu130-ubuntu24.04`
 
 **数据集配置** 选择刚新建的NAS数据集
 
@@ -79,6 +79,7 @@ wget https://tzrec.oss-accelerate.aliyuncs.com/config/quick_start/multi_tower_di
 pip install "tzrec[ppu]==${TZREC_NIGHTLY_VERSION}" \
     -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
     --trusted-host mirrors.cloud.aliyuncs.com \
+    --extra-index-url https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple \
     -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 ODPS_ENDPOINT=http://service.{region}-vpc.maxcompute.aliyun-inc.com/api \
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
@@ -108,6 +109,7 @@ nproc-per-node: 如果是cpu训练，则设置为固定值1
 pip install "tzrec[ppu]==${TZREC_NIGHTLY_VERSION}" \
     -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
     --trusted-host mirrors.cloud.aliyuncs.com \
+    --extra-index-url https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple \
     -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 ODPS_ENDPOINT=http://service.{region}-vpc.maxcompute.aliyun-inc.com/api \
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
@@ -129,6 +131,7 @@ torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 pip install "tzrec[ppu]==${TZREC_NIGHTLY_VERSION}" \
     -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
     --trusted-host mirrors.cloud.aliyuncs.com \
+    --extra-index-url https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple \
     -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 ODPS_ENDPOINT=http://service.{region}-vpc.maxcompute.aliyun-inc.com/api \
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
@@ -150,6 +153,7 @@ torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \
 pip install "tzrec[ppu]==${TZREC_NIGHTLY_VERSION}" \
     -i http://mirrors.cloud.aliyuncs.com/pypi/simple/ \
     --trusted-host mirrors.cloud.aliyuncs.com \
+    --extra-index-url https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple \
     -f https://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html
 ODPS_ENDPOINT=http://service.{region}-vpc.maxcompute.aliyun-inc.com/api \
 torchrun --master_addr=$MASTER_ADDR --master_port=$MASTER_PORT \

@@ -295,6 +295,7 @@ def apply_split_helper(
     uvm_host_mapped: bool = False,
     make_persistent: bool = False,
     preallocated_host_buffer: Optional[torch.Tensor] = None,
+    dev_init_on_cpu: bool = False,
 ) -> None:
     """Patch for state split helper of FBGEMM SplitTableBatchedEmbeddingBagsCodegen."""
     init_value = sparse_init_accumulator_value()
@@ -318,17 +319,22 @@ def apply_split_helper(
         torch.tensor(placements, device=current_device, dtype=torch.int32),
     )
     if split.dev_size > 0:
+        dev_device = (
+            torch.device("cpu")
+            if dev_init_on_cpu and prefix == "weights"
+            else current_device
+        )
         dev_buffer = (
             torch.zeros(
                 split.dev_size,
-                device=current_device,
+                device=dev_device,
                 dtype=dtype,
             )
             if not use_init_value
             else torch.full(
                 (split.dev_size,),
                 init_value,
-                device=current_device,
+                device=dev_device,
                 dtype=dtype,
             )
         )

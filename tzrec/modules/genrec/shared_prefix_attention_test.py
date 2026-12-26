@@ -19,6 +19,7 @@ from tzrec.modules.genrec.shared_prefix_attention import (
     left_pad,
     shared_prefix_flash_attention,
 )
+from tzrec.ops import is_ppu_arch
 from tzrec.utils.test_util import (
     mark_ci_scope,
     nv_gpu_unavailable,
@@ -54,6 +55,12 @@ class SharedPrefixAttentionTest(unittest.TestCase):
         package = "flash_attn_3" if attn_kernel == "flash_attention_3" else "flash_attn"
         if importlib.util.find_spec(package) is None:
             self.skipTest(f"{package} is required")
+        if (
+            attn_kernel == "flash_attention_3"
+            and not is_ppu_arch()
+            and torch.cuda.get_device_capability()[0] != 9
+        ):
+            self.skipTest("The FA3 CUDA wheel requires Hopper.")
         generator = torch.Generator(device="cuda").manual_seed(0)
         q, k, v = [
             torch.randn(
