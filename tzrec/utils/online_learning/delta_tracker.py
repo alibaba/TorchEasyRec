@@ -411,7 +411,9 @@ class ModelDeltaTracker:
                 continue
 
             module_fqn = module._module_fqn
-            if not module_fqn:
+            # TorchRec 1.10 passes the wrapper FQN to its inner collection.
+            # The state dict keeps the inner _embedding_module path.
+            if id(module) in mc_modules_by_inner or not module_fqn:
                 module_fqn = self._clean_module_fqn(named_fqn)
             self.tracked_modules[module_fqn] = module
             wrapper, mc_modules = mc_modules_by_inner.get(id(module), (module, {}))

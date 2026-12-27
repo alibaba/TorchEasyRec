@@ -183,6 +183,9 @@ class ModelDeltaTrackerPlainLookupTest(unittest.TestCase):
         }
         wrapper = mock.Mock(spec=nn.Module)
         wrapper.register_post_lookup_tracker_fn = mock.Mock()
+        self.model.named_modules.return_value = [
+            ("_dmp_wrapped_module.module.ebc._embedding_module", self.module)
+        ]
         zch_tables = [
             SimpleNamespace(
                 inner=self.module,
@@ -201,7 +204,8 @@ class ModelDeltaTrackerPlainLookupTest(unittest.TestCase):
             self.assertRaisesRegex(
                 ValueError,
                 "feature 'shared' shared by managed collision tables "
-                "ebc.embedding_bags.table_0 and ebc.embedding_bags.table_1",
+                "ebc._embedding_module.embedding_bags.table_0 and "
+                "ebc._embedding_module.embedding_bags.table_1",
             ),
         ):
             ModelDeltaTracker(self.model)
