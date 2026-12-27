@@ -99,6 +99,23 @@ class TestRunnerTest(unittest.TestCase):
         self.assertNotIn("successful group output", text)
         self.assertFalse(list(self.root.rglob("summary.txt")))
 
+    def test_credential_response_redacted_in_artifact_and_summary(self):
+        (self.tests / "response_test.py").write_text(
+            "import unittest\n"
+            "class ResponseTest(unittest.TestCase):\n"
+            " def test_failure(self):\n"
+            "  print('InvalidHeader: AccessKeySecret=example-key')\n"
+            "  raise ValueError('SecurityToken=example-token')\n"
+        )
+        result = self.cli()
+        self.assertEqual(result.returncode, 1)
+        (log,) = (self.root / "tmp").rglob("*.log")
+        for output in (log.read_text(), result.stderr):
+            self.assertIn("ERROR: test_failure", output)
+            self.assertIn("[redacted ECS credential response]", output)
+            self.assertNotIn("example-key", output)
+            self.assertNotIn("example-token", output)
+
     def test_case_isolation_and_pre_import_environment(self):
         (self.tests / "case_test.py").write_text(
             "import os, subprocess, sys, tempfile, time, unittest\n"
