@@ -799,6 +799,17 @@ class OdpsDatasetTest(unittest.TestCase):
         self._test_odps_dataset_with_sampler(id_type="bigint", schema="rec")
 
 
+def _spawn_writers(world_size, writer_world_size, path, quota):
+    # A multi-rank Gloo subgroup requires every rank to enter new_group.
+    if writer_world_size not in (1, world_size):
+        raise ValueError("ODPS tests require one writer or all ranks")
+    mp.spawn(
+        _writer_worker,
+        args=(get_free_port(), world_size, writer_world_size, path, quota),
+        nprocs=world_size,
+    )
+
+
 def _writer_worker(rank, port, world_size, writer_world_size, path, quota):
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
@@ -809,7 +820,7 @@ def _writer_worker(rank, port, world_size, writer_world_size, path, quota):
         if rank >= writer_world_size:
             return
         writer = OdpsWriter(path, quota_name=quota, world_size=writer_world_size)
-        for _ in range(10 // writer_world_size):
+        for _ in range(rank, 10, writer_world_size):
             writer.write(
                 {
                     "int_a": pa.array(np.random.randint(0, 100, 128)),
@@ -841,6 +852,14 @@ class OdpsWriterTest(unittest.TestCase):
             self.o.delete_table(f"test_odps_dataset_{self.test_suffix}", if_exists=True)
         self.o = None
 
+    def test_partial_writer_group_rejected_before_spawn(self):
+        with (
+            mock.patch.object(mp, "spawn") as spawn,
+            self.assertRaisesRegex(ValueError, "one writer or all ranks"),
+        ):
+            _spawn_writers(4, 2, "unused", "unused")
+        spawn.assert_not_called()
+
     @parameterized.expand(
         [["", 2, 2], ["/dt=20240401", 2, 2], ["/dt=20240401", 2, 1]],
         name_func=test_util.parameterized_name_func,
@@ -858,17 +877,7 @@ class OdpsWriterTest(unittest.TestCase):
             f"odps://{self.test_project}/tables/test_odps_dataset_"
             f"{self.test_suffix}{partition_spec}"
         )
-        mp.spawn(
-            _writer_worker,
-            args=(
-                get_free_port(),
-                default_world_size,
-                writer_world_size,
-                path,
-                self.test_quota,
-            ),
-            nprocs=default_world_size,
-        )
+        _spawn_writers(default_world_size, writer_world_size, path, self.test_quota)
 
         t = self.o.get_table(f"test_odps_dataset_{self.test_suffix}")
         if partition_spec:
@@ -905,17 +914,7 @@ class OdpsWriterTest(unittest.TestCase):
             f"odps://{self.test_schema_project}/tables/{schema}.test_odps_dataset_"
             f"{self.test_suffix}{partition_spec}"
         )
-        mp.spawn(
-            _writer_worker,
-            args=(
-                get_free_port(),
-                default_world_size,
-                writer_world_size,
-                path,
-                self.test_quota,
-            ),
-            nprocs=default_world_size,
-        )
+        _spawn_writers(default_world_size, writer_world_size, path, self.test_quota)
 
         t = self.o.get_table(f"test_odps_dataset_{self.test_suffix}")
         if partition_spec:
