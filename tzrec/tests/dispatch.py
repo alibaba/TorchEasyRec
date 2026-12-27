@@ -12,6 +12,7 @@
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -63,8 +64,17 @@ def terminate(process: subprocess.Popen) -> None:
         process.wait()
 
 
+_CREDENTIAL_LINE = re.compile(
+    r"(?i:access[ _-]?(?:id|key(?:[ _-]?(?:id|secret))?)\b"
+    r"|(?:security|sts|bearer)[ _-]?token\b"
+    r"|\bauthorization['\"]?\s*[:=]"
+    r"|\binvalidheader\b|in header value:)"
+    r"|\bLTAI[a-zA-Z0-9]{12,}|\bCAIS[a-zA-Z0-9+/=]{12,}"
+)
+
+
 def _copy_failure_log(source: Path, output: TextIO) -> None:
-    """Withhold ECS credential responses from both CI artifacts and stderr.
+    """Copy a failure log, replacing lines that may contain credentials.
 
     Args:
         source: Raw log or unittest error file for a failed group.
@@ -72,11 +82,7 @@ def _copy_failure_log(source: Path, output: TextIO) -> None:
     """
     with source.open(errors="replace") as stream:
         for line in stream:
-            lower = line.lower()
-            if any(
-                key in lower
-                for key in ("accesskeyid", "accesskeysecret", "securitytoken")
-            ):
+            if _CREDENTIAL_LINE.search(line):
                 output.write("[redacted ECS credential response]\n")
             else:
                 output.write(line)
