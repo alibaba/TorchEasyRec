@@ -12,7 +12,6 @@
 
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -62,6 +61,25 @@ def terminate(process: subprocess.Popen) -> None:
         except ProcessLookupError:
             pass
         process.wait()
+
+
+def _copy_failure_log(source: Path, output: TextIO) -> None:
+    """Withhold ECS credential responses from both CI artifacts and stderr.
+
+    Args:
+        source: Raw log or unittest error file for a failed group.
+        output: Artifact stream or the CI console.
+    """
+    with source.open(errors="replace") as stream:
+        for line in stream:
+            lower = line.lower()
+            if any(
+                key in lower
+                for key in ("accesskeyid", "accesskeysecret", "securitytoken")
+            ):
+                output.write("[redacted ECS credential response]\n")
+            else:
+                output.write(line)
 
 
 def schedule(
@@ -225,13 +243,12 @@ def schedule(
                 if not log_path.exists():
                     continue
                 failure_logs.mkdir(parents=True, exist_ok=True)
-                with log_path.open("a") as stream:
+                with (failure_logs / log_path.name).open("w") as stream:
+                    _copy_failure_log(log_path, stream)
                     if i in problems:
                         print(f"\nGROUP ERROR: {problems[i]}", file=stream)
                     else:
-                        with (scratch / f"{i}.errors").open() as errors:
-                            shutil.copyfileobj(errors, stream)
-                log_path.replace(failure_logs / f"{i}.log")
+                        _copy_failure_log(scratch / f"{i}.errors", stream)
             if failure_logs.exists():
                 print(f"Failed group logs: {failure_logs}", file=sys.stderr)
 
@@ -257,8 +274,7 @@ def _print_summary(
         else:
             path = scratch / f"{i}.errors"
         if path.exists():
-            with path.open(errors="replace") as stream:
-                shutil.copyfileobj(stream, sys.stderr)
+            _copy_failure_log(path, sys.stderr)
     failed = bool(
         problems
         or counts["errors"]
