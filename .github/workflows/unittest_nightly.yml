@@ -21,7 +21,6 @@ jobs:
       - name: RunUnitTestNightly
         id: run_unittest_nightly
         env:
-          LD_LIBRARY_PATH: /usr/local/cuda-13/compat
           ALIBABA_CLOUD_ECS_METADATA: ${{ secrets.ALIBABA_CLOUD_ECS_METADATA }}
           CI_ODPS_PROJECT_NAME: ${{ secrets.CI_ODPS_PROJECT_NAME }}
           ODPS_ENDPOINT: ${{ secrets.ODPS_ENDPOINT }}
