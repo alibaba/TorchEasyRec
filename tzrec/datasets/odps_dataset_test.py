@@ -10,9 +10,7 @@
 # limitations under the License.
 
 
-import multiprocessing as mp
 import os
-import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -20,6 +18,7 @@ from unittest import mock
 import numpy as np
 import pyarrow as pa
 import requests
+import torch.multiprocessing as mp
 from odps import ODPS
 from odps.apis.storage_api import SessionRequest, SessionStatus
 from odps.errors import ODPSError
@@ -59,6 +58,40 @@ def _odps_test_configured(*, with_schema: bool = False) -> bool:
             or os.environ.get("ALIBABA_CLOUD_CREDENTIALS_URI")
         )
     )
+
+
+# Spawn ODPS workers so they cannot inherit the parent SDK connection pool.
+def _reader_worker(rank, port, world_size, path, quota, feature_cfgs, queue):
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo")
+    try:
+        dataset = OdpsDataset(
+            data_config=data_pb2.DataConfig(
+                batch_size=8196,
+                dataset_type=data_pb2.DatasetType.OdpsDataset,
+                fg_mode=FgMode.FG_DAG,
+                label_fields=["label"],
+                is_orderby_partition=True,
+                odps_data_quota_name=quota,
+                num_workers=2,
+            ),
+            features=create_features(feature_cfgs, fg_mode=FgMode.FG_DAG),
+            input_path=path,
+        )
+        reader = dataset._reader
+        session_ids = [x.session_id for x in list(reader._input_to_sess.values())[0]]
+        queue.put(
+            (
+                rank,
+                session_ids,
+                [reader._sess_row_counts[x] for x in session_ids],
+            )
+        )
+    finally:
+        dist.destroy_process_group()
 
 
 class _PartitionLabel(BaseSamplePreprocessor):
@@ -365,54 +398,23 @@ class OdpsDatasetTest(unittest.TestCase):
                 )
 
         world_size = 2
-        queue = mp.Queue()
-
-        def _reader_worker(rank, port):
-            os.environ["RANK"] = str(rank)
-            os.environ["WORLD_SIZE"] = str(world_size)
-            os.environ["MASTER_ADDR"] = "127.0.0.1"
-            os.environ["MASTER_PORT"] = str(port)
-            dist.init_process_group(backend="gloo")
-            time.sleep(rank)  # prevent get credential failed
-            dataset = OdpsDataset(
-                data_config=data_pb2.DataConfig(
-                    batch_size=8196,
-                    dataset_type=data_pb2.DatasetType.OdpsDataset,
-                    fg_mode=FgMode.FG_DAG,
-                    label_fields=["label"],
-                    is_orderby_partition=True,
-                    odps_data_quota_name=self.test_quota,
-                    num_workers=2,
-                ),
-                features=create_features(feature_cfgs, fg_mode=FgMode.FG_DAG),
-                input_path=f"odps://{self.test_project}/tables/test_odps_dataset_{self.test_suffix}/dt=20240319&dt=20240321&dt=20240322",
-            )
-            reader = dataset._reader
-            session_ids = [
-                x.session_id for x in list(reader._input_to_sess.values())[0]
-            ]
-            queue.put(
-                (
-                    rank,
-                    session_ids,
-                    [reader._sess_row_counts[x] for x in session_ids],
-                )
-            )
-
-        port = get_free_port()
-        procs = []
-        for rank in range(world_size):
-            p = mp.Process(target=_reader_worker, args=(rank, port))
-            p.start()
-            procs.append(p)
-        for p in procs:
-            p.join(timeout=600)
-        for i, p in enumerate(procs):
-            if p.is_alive():
-                p.terminate()
-                p.join()
-            if p.exitcode != 0:
-                raise RuntimeError(f"reader worker-{i} failed.")
+        queue = mp.get_context("spawn").Queue()
+        path = (
+            f"odps://{self.test_project}/tables/test_odps_dataset_{self.test_suffix}"
+            "/dt=20240319&dt=20240321&dt=20240322"
+        )
+        mp.spawn(
+            _reader_worker,
+            args=(
+                get_free_port(),
+                world_size,
+                path,
+                self.test_quota,
+                feature_cfgs,
+                queue,
+            ),
+            nprocs=world_size,
+        )
         results = sorted(queue.get(timeout=10) for _ in range(world_size))
 
         self.assertEqual(results[0][1:], results[1][1:])
@@ -797,6 +799,28 @@ class OdpsDatasetTest(unittest.TestCase):
         self._test_odps_dataset_with_sampler(id_type="bigint", schema="rec")
 
 
+def _writer_worker(rank, port, world_size, writer_world_size, path, quota):
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo")
+    try:
+        if rank >= writer_world_size:
+            return
+        writer = OdpsWriter(path, quota_name=quota, world_size=writer_world_size)
+        for _ in range(10 // writer_world_size):
+            writer.write(
+                {
+                    "int_a": pa.array(np.random.randint(0, 100, 128)),
+                    "float_b": pa.array(np.random.random(128)),
+                }
+            )
+        writer.close()
+    finally:
+        dist.destroy_process_group()
+
+
 @ci_resources(split="case", timeout=600)
 class OdpsWriterTest(unittest.TestCase):
     def setUp(self):
@@ -830,41 +854,21 @@ class OdpsWriterTest(unittest.TestCase):
             endpoint=odps_endpoint,
         )
 
-        def _writer_worker(rank, port):
-            os.environ["RANK"] = str(rank)
-            os.environ["WORLD_SIZE"] = str(default_world_size)
-            os.environ["MASTER_ADDR"] = "127.0.0.1"
-            os.environ["MASTER_PORT"] = str(port)
-            dist.init_process_group(backend="gloo")
-            time.sleep(rank)  # prevent get credential failed
-            writer = OdpsWriter(
-                f"odps://{self.test_project}/tables/test_odps_dataset_{self.test_suffix}{partition_spec}",
-                quota_name=self.test_quota,
-                world_size=writer_world_size,
-            )
-            for _ in range(5):
-                writer.write(
-                    {
-                        "int_a": pa.array(np.random.randint(0, 100, 128)),
-                        "float_b": pa.array(np.random.random(128)),
-                    }
-                )
-            writer.close()
-
-        writer_world_size = 2
-        port = get_free_port()
-        procs = []
-        for rank in range(writer_world_size):
-            p = mp.Process(
-                target=_writer_worker,
-                args=(rank, port),
-            )
-            p.start()
-            procs.append(p)
-        for i, p in enumerate(procs):
-            p.join()
-            if p.exitcode != 0:
-                raise RuntimeError(f"writer worker-{i} failed.")
+        path = (
+            f"odps://{self.test_project}/tables/test_odps_dataset_"
+            f"{self.test_suffix}{partition_spec}"
+        )
+        mp.spawn(
+            _writer_worker,
+            args=(
+                get_free_port(),
+                default_world_size,
+                writer_world_size,
+                path,
+                self.test_quota,
+            ),
+            nprocs=default_world_size,
+        )
 
         t = self.o.get_table(f"test_odps_dataset_{self.test_suffix}")
         if partition_spec:
@@ -897,41 +901,21 @@ class OdpsWriterTest(unittest.TestCase):
             schema=schema,
         )
 
-        def _writer_worker(rank, port):
-            os.environ["RANK"] = str(rank)
-            os.environ["WORLD_SIZE"] = str(default_world_size)
-            os.environ["MASTER_ADDR"] = "127.0.0.1"
-            os.environ["MASTER_PORT"] = str(port)
-            dist.init_process_group(backend="gloo")
-            time.sleep(rank)  # prevent get credential failed
-            writer = OdpsWriter(
-                f"odps://{self.test_schema_project}/tables/{schema}.test_odps_dataset_{self.test_suffix}{partition_spec}",
-                quota_name=self.test_quota,
-                world_size=writer_world_size,
-            )
-            for _ in range(5):
-                writer.write(
-                    {
-                        "int_a": pa.array(np.random.randint(0, 100, 128)),
-                        "float_b": pa.array(np.random.random(128)),
-                    }
-                )
-            writer.close()
-
-        writer_world_size = 2
-        port = get_free_port()
-        procs = []
-        for rank in range(writer_world_size):
-            p = mp.Process(
-                target=_writer_worker,
-                args=(rank, port),
-            )
-            p.start()
-            procs.append(p)
-        for i, p in enumerate(procs):
-            p.join()
-            if p.exitcode != 0:
-                raise RuntimeError(f"writer worker-{i} failed.")
+        path = (
+            f"odps://{self.test_schema_project}/tables/{schema}.test_odps_dataset_"
+            f"{self.test_suffix}{partition_spec}"
+        )
+        mp.spawn(
+            _writer_worker,
+            args=(
+                get_free_port(),
+                default_world_size,
+                writer_world_size,
+                path,
+                self.test_quota,
+            ),
+            nprocs=default_world_size,
+        )
 
         t = self.o.get_table(f"test_odps_dataset_{self.test_suffix}")
         if partition_spec:
