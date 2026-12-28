@@ -382,6 +382,22 @@ pipeline.global-job-parameters: |
 - `in_order=true`时，一个worker读数据变慢（如ODPS读取抖动）会阻塞该rank，其他worker最多只能提前准备`prefetch_factor`个batch；调大该值可以吸收读取抖动、减少训练等数据的时间，同时保持batch顺序
 - 每个rank最多缓存`num_workers * prefetch_factor`个batch，调大时需关注内存占用
 
+### 训练进程分核与稀疏缓冲区复用
+
+以下环境变量默认关闭。每次修改后重新启动训练进程和 worker。先用原配置记录吞吐和内存，再逐项开启。
+
+- `TZREC_TRAIN_CPUS` 和 `TZREC_WORKER_CPUS` 要一起设置。每项可以是一个 CPU 列表，也可以用分号按本机 rank 顺序指定多组列表。两类 CPU 应位于进程允许的范围内且互不重叠。请按本机 NUMA 拓扑划分，训练进程的亲和性会保持到退出。
+- `TZREC_SPARSE_BUFFER_MIB` 设置每个槽位的容量，单位为 MiB。0 表示关闭。要求 Linux、fork、可用的加速设备、`num_workers > 0` 和 `pin_memory: true`。每个 worker 按需分配最多 `prefetch_factor` 个槽位。启动前检查 `/dev/shm`，按本机进程数 × 每进程 worker 数 × 预取因子 × 槽容量估算上限，并为其他张量留出余量。
+- 每批只复用首个符合条件的普通稀疏 ID 组，支持连续的一维 int32 和 int64。小于 32 MiB、超过槽容量、无空槽或不适用的组沿用原路径。完成独立锁页复制后才允许下一批覆盖槽位。取消这两个分核变量，将槽容量设回 0 即可恢复默认行为。
+
+例如，两个训练进程可分别使用如下 CPU 列表。请根据实际批次大小和主机内存调整 `num_workers` 和槽容量。
+
+```bash
+export TZREC_TRAIN_CPUS='0-1;8-9'
+export TZREC_WORKER_CPUS='2-7;10-15'
+export TZREC_SPARSE_BUFFER_MIB=64
+```
+
 ### kafka_partition_round_robin
 
 - 仅对KafkaDataset生效，默认为false；开启后启动时按leader排序分区并分发到各worker（有效全局worker数为`world_size * max(data_config.num_workers, 1)`），每个worker为自己负责的分区各创建一个consumer
