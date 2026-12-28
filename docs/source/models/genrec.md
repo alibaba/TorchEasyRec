@@ -137,7 +137,7 @@ model_config {
 
 直接引用单个特征时，可在模板中使用其特征名，例如 `{{hist__sid}}`。组合多个特征或配置投影时，在 `slots` 中声明，例如上面的 `{{recent_meta}}`。`slots.name` 须与模板中的占位符一致，声明的槽位必须在模板中使用。
 
-若历史从新到旧排列，可在 `prompt_config` 中添加 `slots { name: "hist__sid" feature_names: "hist__sid" reverse_items: true }`，并在已有的 `history_tags` 槽位中设置 `reverse_items: true`。引用同一特征或同一 `sequence_name` 的槽位须使用相同的设置。其他序列可独立配置，未设置的槽位保持原序。训练和导出按各自的输入顺序配置，修改后需重新导出模型。
+若历史从新到旧排列，可在 `prompt_config` 中添加 `slots { name: "hist__sid" feature_names: "hist__sid" reverse_items: true }`，并在已有的 `history_tags` 槽位中设置 `reverse_items: true`。引用同一特征或同一 `sequence_name` 的槽位须使用相同的设置。其他序列可独立配置，未设置的槽位保持原序。
 
 #### 特征填充方式
 
