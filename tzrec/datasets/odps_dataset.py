@@ -776,12 +776,13 @@ class OdpsReader(BaseReader):
             a finite read plan.
         """
         sources = self._sources()
+        source_rows = [(prefix, rows) for prefix, rows, _, _, _ in sources]
 
         tasks = []
         planned_rows = 0
         for reader_id in range(num_readers):
             plan = self._worker_intervals(
-                [(prefix, rows) for prefix, rows, _, _, _ in sources],
+                source_rows,
                 rank * num_readers + reader_id,
                 num_readers * world_size,
                 world_size,

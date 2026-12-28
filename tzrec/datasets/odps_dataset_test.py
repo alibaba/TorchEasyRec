@@ -1134,6 +1134,7 @@ class OdpsSamplePlanTest(unittest.TestCase):
     )
     def test_plan(self, _name, world_size, num_readers, consumed=None):
         reader = self._reader()
+        reader.max_buffered_rows = 3
         sources = reader._sources()
         if consumed:
             reader._checkpoint_state = {
@@ -1173,7 +1174,10 @@ class OdpsSamplePlanTest(unittest.TestCase):
                     self.assertTrue(covered.isdisjoint(positions))
                     covered |= positions
             self.assertEqual(sum(worker_rows), plan.planned_rows)
-            self.assertEqual(reader.planned_rows_per_worker(num_readers), worker_rows)
+            self.assertEqual(
+                reader.safe_batches(num_readers),
+                sum(max(0, n - 3) // reader._batch_size for n in worker_rows),
+            )
         self.assertEqual(covered, expected)
         if num_readers > 2:
             self.assertGreater(len(plans[0].tasks), 1)

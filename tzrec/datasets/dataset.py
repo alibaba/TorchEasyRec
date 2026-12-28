@@ -144,7 +144,13 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._input_path = input_path
         self._reserved_columns = reserved_columns or []
         self._mode = mode
-        self.enable_tail_sync = _enable_tail_sync(data_config, mode)
+        self.enable_tail_sync = (
+            mode != Mode.PREDICT
+            and self._world_size > 1
+            and data_config.HasField("sample_preprocessor")
+            and data_config.sample_preprocessor.enable_offline_batch_sync
+            and data_config.dataset_type != data_pb2.KafkaDataset
+        )
         self._debug_level = debug_level
         self.sampler_type = (
             self._data_config.WhichOneof("sampler")
@@ -732,12 +738,12 @@ class BaseReader(metaclass=_reader_meta_cls):
         """Return ordered source ids and row counts, or None if unknown."""
         return None
 
-    def planned_rows_per_worker(self, num_workers: int) -> Optional[List[int]]:
-        """Count each local worker's remaining rows using its actual read plan."""
+    def safe_batches(self, num_workers: int) -> int:
+        """Count guaranteed full batches on this rank, rounding down per worker."""
         sources = self._planning_sources()
-        if sources is None:
-            return None
-        rows = []
+        limit = self.max_buffered_rows
+        assert sources is not None and limit is not None
+        total = 0
         for worker in range(num_workers):
             plan = self._worker_intervals(
                 sources,
@@ -745,8 +751,9 @@ class BaseReader(metaclass=_reader_meta_cls):
                 self._world_size * num_workers,
                 self._world_size,
             )
-            rows.append(sum(end - start for spans in plan for start, end in spans))
-        return rows
+            rows = sum(end - start for spans in plan for start, end in spans)
+            total += max(0, rows - limit) // self._batch_size
+        return total
 
     def _worker_intervals(
         self,
@@ -1022,17 +1029,6 @@ def create_writer(
     return writer
 
 
-def _enable_tail_sync(config: data_pb2.DataConfig, mode: Mode) -> bool:
-    """Check whether the loader aligns offline plugin batches across ranks."""
-    return (
-        mode != Mode.PREDICT
-        and acc_utils.get_world_size() > 1
-        and config.HasField("sample_preprocessor")
-        and config.sample_preprocessor.enable_offline_batch_sync
-        and config.dataset_type != data_pb2.KafkaDataset
-    )
-
-
 def _dataset_min(value: int) -> int:
     """Reduce a row-plan or availability count on the CPU dataset group."""
     count = torch.tensor(value, dtype=torch.int64, device="cpu")
@@ -1040,20 +1036,6 @@ def _dataset_min(value: int) -> int:
         count, op=dist.ReduceOp.MIN, group=dist_util.get_dataset_process_group()
     )
     return int(count.item())
-
-
-def _compute_safe_batches(loader: DataLoader) -> int:
-    """Return the common guaranteed full-batch prefix for this pass."""
-    reader = loader.dataset._reader
-    limit = reader.max_buffered_rows
-    if limit is None:
-        return 0
-
-    rows = reader.planned_rows_per_worker(max(1, loader.num_workers))
-    batch_size = reader._batch_size
-    # Workers cannot pool their partial batches.
-    local = sum(max(0, n - limit) // batch_size for n in rows or [])
-    return _dataset_min(local)
 
 
 def _aligned_batches(source: Iterator[Batch], safe_batches: int) -> Iterator[Batch]:
@@ -1218,16 +1200,20 @@ def create_dataloader(
         nonlocal first_iterator
         loader = dataloader_ref()
         assert loader is not None
+        reader = loader.dataset._reader
         if first_iterator is not None:
             it, first_iterator = first_iterator, None
         else:
             # Workers clear their own copies. The rank plans from the parent copy.
-            if loader.dataset._reader.max_buffered_rows is not None:
+            if reader.max_buffered_rows is not None:
                 loader.dataset.load_state_dict(None)
             it = iter(loader)
-        if loader.dataset.enable_tail_sync:
-            return _aligned_batches(it, _compute_safe_batches(loader))
-        return it
+        if not loader.dataset.enable_tail_sync:
+            return it
+        safe_batches = 0
+        if reader.max_buffered_rows is not None:
+            safe_batches = _dataset_min(reader.safe_batches(num_workers))
+        return _aligned_batches(it, safe_batches)
 
     dataloader.get_iterator = get_iterator  # pyre-ignore[16]
     return dataloader

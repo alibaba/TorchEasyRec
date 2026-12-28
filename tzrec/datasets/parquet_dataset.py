@@ -267,7 +267,8 @@ class ParquetReader(BaseReader):
         Raises:
             ValueError: when parquet rebalancing is disabled.
         """
-        if not self._rebalance:
+        sources = self._planning_sources()
+        if sources is None:
             raise ValueError(
                 "sample-level shuffle requires parquet rebalance to plan per-rank rows"
             )
@@ -275,7 +276,7 @@ class ParquetReader(BaseReader):
         planned_rows = 0
         for reader_id in range(num_readers):
             intervals = self._worker_intervals(
-                [(self._input_path, sum(self._num_rows))],
+                sources,
                 rank * num_readers + reader_id,
                 num_readers * world_size,
                 world_size,
@@ -314,9 +315,10 @@ class ParquetReader(BaseReader):
             return
 
         worker_intervals = [(0, sys.maxsize)]
-        if self._rebalance:
+        sources = self._planning_sources()
+        if sources is not None:
             worker_intervals = self._worker_intervals(
-                [(self._input_path, sum(self._num_rows))],
+                sources,
                 worker_id,
                 num_workers,
                 world_size,

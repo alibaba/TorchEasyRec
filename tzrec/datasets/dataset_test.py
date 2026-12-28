@@ -34,8 +34,6 @@ from tzrec.datasets.dataset import (
     BaseDataset,
     BaseReader,
     _aligned_batches,
-    _compute_safe_batches,
-    _enable_tail_sync,
     create_dataloader,
 )
 from tzrec.datasets.parquet_dataset import ParquetDataset
@@ -97,40 +95,6 @@ class _PairChunks(_DeriveColumns):
 
 
 class PreprocessorTailSyncTest(unittest.TestCase):
-    def test_offline_multi_rank_only(self):
-        config = data_pb2.DataConfig(dataset_type=data_pb2.ParquetDataset)
-        with mock.patch.dict(os.environ, WORLD_SIZE="2"):
-            self.assertFalse(_enable_tail_sync(config, Mode.TRAIN))
-            config.sample_preprocessor.class_path = "test.Plugin"
-            self.assertTrue(_enable_tail_sync(config, Mode.TRAIN))
-            self.assertTrue(_enable_tail_sync(config, Mode.EVAL))
-            self.assertFalse(_enable_tail_sync(config, Mode.PREDICT))
-            config.sample_preprocessor.enable_offline_batch_sync = False
-            self.assertFalse(_enable_tail_sync(config, Mode.TRAIN))
-            config.sample_preprocessor.enable_offline_batch_sync = True
-            config.dataset_type = data_pb2.KafkaDataset
-            self.assertFalse(_enable_tail_sync(config, Mode.TRAIN))
-        with mock.patch.dict(os.environ, WORLD_SIZE="1"):
-            config.dataset_type = data_pb2.OdpsDataset
-            self.assertFalse(_enable_tail_sync(config, Mode.TRAIN))
-
-    @mock.patch("tzrec.datasets.dataset._dataset_min", side_effect=lambda n: n)
-    def test_per_worker_bound(self, reduce):
-        loader = mock.Mock(num_workers=2)
-        reader = loader.dataset._reader
-        reader.max_buffered_rows = None
-        self.assertEqual(_compute_safe_batches(loader), 0)
-        reader.planned_rows_per_worker.assert_not_called()
-        reduce.assert_not_called()
-        reader._batch_size = 1024
-        reader.max_buffered_rows = 4092
-        reader.planned_rows_per_worker.return_value = [10000, 5000]
-        self.assertEqual(_compute_safe_batches(loader), 5)
-        reader.planned_rows_per_worker.assert_called_once_with(2)
-        reader.planned_rows_per_worker.return_value = None
-        self.assertEqual(_compute_safe_batches(loader), 0)
-        reduce.assert_called_with(0)
-
     @parameterized.expand([(3, 0, []), (5, 1, [4])], name_func=parameterized_name_func)
     @mock.patch("tzrec.datasets.dataset._dataset_min", side_effect=[1, 0])
     def test_only_tail_fetches_synchronize(self, size, last_status, remaining, reduce):
@@ -204,16 +168,41 @@ class DatasetPreprocessorTest(unittest.TestCase):
             seen.extend(weights)
         self.assertCountEqual(seen, [1, 2, 3, 4])
 
+    def test_per_worker_bound(self):
+        self.plugin.max_buffered_rows_per_worker = 1
+        reader = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)._reader
+        # Two workers cannot combine their one guaranteed row into a batch.
+        self.assertEqual(reader.safe_batches(1), 1)
+        self.assertEqual(reader.safe_batches(2), 0)
+
+    def test_tail_sync_disabled(self):
+        with mock.patch.dict(os.environ, WORLD_SIZE="1"):
+            self.assertFalse(BaseDataset(*self.dataset_args).enable_tail_sync)
+        with mock.patch.dict(os.environ, WORLD_SIZE="2"):
+            self.data.dataset_type = data_pb2.KafkaDataset
+            self.assertFalse(BaseDataset(*self.dataset_args).enable_tail_sync)
+            self.data.dataset_type = data_pb2.ParquetDataset
+            self.data.ClearField("sample_preprocessor")
+            self.assertFalse(BaseDataset(*self.dataset_args).enable_tail_sync)
+
     @parameterized.expand(
-        [(Mode.TRAIN, [2, 0]), (Mode.EVAL, [1, 1, 0]), (Mode.PREDICT, [])],
+        [
+            (Mode.TRAIN, True, 0, [2, 0]),
+            (Mode.TRAIN, True, None, [1, 1, 0]),
+            (Mode.TRAIN, False, 0, []),
+            (Mode.EVAL, True, 0, [1, 1, 0]),
+            (Mode.PREDICT, True, 0, []),
+        ],
         name_func=parameterized_name_func,
     )
     @mock.patch.dict(os.environ, WORLD_SIZE="2", RANK="0")
     @mock.patch.object(BaseDataset, "get_worker_info", return_value=(0, 2, 2))
     @mock.patch("tzrec.datasets.dataset._dataset_min", side_effect=lambda n: n)
-    def test_get_iterator_sync(self, mode, calls, reduce, _worker_info):
+    def test_get_iterator_sync(self, mode, enabled, limit, calls, reduce, _worker_info):
         self.data.batch_size = 1
-        self.plugin.max_buffered_rows_per_worker = 0
+        self.plugin.enable_offline_batch_sync = enabled
+        if limit is not None:
+            self.plugin.max_buffered_rows_per_worker = limit
         if mode == Mode.PREDICT:
             del self.plugin.output_columns[1:]
         loader = create_dataloader(*self.dataset_args, mode=mode)
@@ -272,12 +261,13 @@ class DatasetPreprocessorTest(unittest.TestCase):
         if workers:
             self.addCleanup(first._shutdown_workers)
         reader = loader.dataset._reader
-        self.assertEqual(reader.planned_rows_per_worker(1), [10])
+        if bounded:
+            self.assertEqual(reader.safe_batches(1), 4)
         self.assertEqual(next(first).sample_weights["weight"].tolist(), [2, 3])
         # Simulate another rank exhausting its input before this one.
         second = loader.get_iterator()
         if bounded:
-            self.assertEqual(reader.planned_rows_per_worker(1), [12])
+            self.assertEqual(reader.safe_batches(1), 5)
         self.assertEqual(next(second).sample_weights["weight"].tolist(), [0, 1])
 
     @parameterized.expand(
