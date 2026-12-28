@@ -50,8 +50,7 @@ def _device_node(index: int) -> int:
     """Resolve a visible device to its Linux NUMA node in runtime order."""
     props = torch.cuda.get_device_properties(index)
     address = (
-        f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:"
-        f"{props.pci_device_id:02x}.0"
+        f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
     )
     node = int((Path("/sys/bus/pci/devices") / address / "numa_node").read_text())
     if node < 0:
