@@ -1433,26 +1433,19 @@ class PreprocessorTailSyncTest(unittest.TestCase):
             self.assertFalse(_enable_tail_sync(config))
 
     @mock.patch("tzrec.main._dataset_min", side_effect=lambda n: n)
-    def test_per_worker_bound_and_fallbacks(self, reduce):
-        config = DataConfig(batch_size=1024)
+    def test_per_worker_bound(self, reduce):
         loader = mock.Mock(num_workers=2)
-        loader.dataset._data_config = config
-        loader.dataset._sample_shuffle = None
-        plan = loader.dataset._reader.planned_rows_per_worker
+        reader = loader.dataset._reader
+        reader.max_buffered_rows = None
         self.assertEqual(_compute_safe_batches(loader), 0)
-        config.sample_preprocessor.max_buffered_rows_per_worker = 4092
-        loader.dataset._sample_shuffle = object()
-        self.assertEqual(_compute_safe_batches(loader), 0)
-        loader.dataset._sample_shuffle = None
-        config.batch_cost_size = 10
-        self.assertEqual(_compute_safe_batches(loader), 0)
-        plan.assert_not_called()
+        reader.planned_rows_per_worker.assert_not_called()
         reduce.assert_not_called()
-        config.ClearField("batch_cost_size")
-        plan.return_value = [4096, 4096]
+        reader._batch_size = 1024
+        reader.max_buffered_rows = 4092
+        reader.planned_rows_per_worker.return_value = [4096, 4096]
         self.assertEqual(_compute_safe_batches(loader), 2)
-        plan.assert_called_once_with(2)
-        plan.return_value = None
+        reader.planned_rows_per_worker.assert_called_once_with(2)
+        reader.planned_rows_per_worker.return_value = None
         self.assertEqual(_compute_safe_batches(loader), 0)
         reduce.assert_called_with(0)
 
@@ -1469,6 +1462,13 @@ class PreprocessorTailSyncTest(unittest.TestCase):
     def test_early_eof(self):
         with self.assertRaisesRegex(RuntimeError, "max_buffered_rows_per_worker"):
             list(_aligned_batches(iter([]), 1))
+
+    @mock.patch("tzrec.main._dataset_min")
+    def test_local_eof_signals_once(self, reduce):
+        batches = _aligned_batches(iter([1]), 1)
+        self.assertEqual(list(batches), [1])
+        self.assertIsNone(next(batches, None))
+        reduce.assert_called_once_with(0)
 
 
 class TrainStepCounterMultiPassTest(unittest.TestCase):

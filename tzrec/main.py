@@ -168,19 +168,13 @@ def _dataset_min(value: int) -> int:
 
 def _compute_safe_batches(loader: DataLoader) -> int:
     """Return the common guaranteed full-batch prefix for this pass."""
-    dataset = loader.dataset
-    config = dataset._data_config
-    plugin = config.sample_preprocessor
-    if (
-        not plugin.HasField("max_buffered_rows_per_worker")
-        or config.HasField("batch_cost_size")
-        or dataset._sample_shuffle is not None
-    ):
+    reader = loader.dataset._reader
+    limit = reader.max_buffered_rows
+    if limit is None:
         return 0
 
-    rows = dataset._reader.planned_rows_per_worker(max(1, loader.num_workers))
-    batch_size = config.batch_size
-    limit = plugin.max_buffered_rows_per_worker
+    rows = reader.planned_rows_per_worker(max(1, loader.num_workers))
+    batch_size = reader._batch_size
     # Outputs are whole batches, and workers cannot pool their remainders.
     local = sum((max(0, n - limit) + batch_size - 1) // batch_size for n in rows or [])
     return _dataset_min(local)
@@ -188,18 +182,18 @@ def _compute_safe_batches(loader: DataLoader) -> int:
 
 def _aligned_batches(source: Iterator[Batch], safe_batches: int) -> Iterator[Batch]:
     """Count pipeline fetches, including prefetch, and stop at the first EOF."""
-    while True:
-        batch = next(source, None)
+    for batch in source:
         if safe_batches:
-            if batch is None:
-                raise RuntimeError(
-                    f"Rank {acc_utils.get_rank()} exhausted input with {safe_batches} "
-                    "guaranteed batches left. Check max_buffered_rows_per_worker."
-                )
             safe_batches -= 1
-        elif not _dataset_min(int(batch is not None)):
+        elif not _dataset_min(1):
             return
-        yield cast(Batch, batch)
+        yield batch
+    if safe_batches:
+        raise RuntimeError(
+            f"Rank {acc_utils.get_rank()} exhausted input {safe_batches} batches "
+            "early. Check max_buffered_rows_per_worker."
+        )
+    _dataset_min(0)
 
 
 def _get_sampler_type(data_config: DataConfig) -> Optional[str]:

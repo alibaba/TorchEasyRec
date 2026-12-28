@@ -58,7 +58,6 @@ class PreprocessorRunner:
         mode: Mode,
         required: Set[str],
         rank: int = 0,
-        full_batch_size: Optional[int] = None,
     ) -> None:
         self.class_path = config.class_path
         self._config = config.config
@@ -68,14 +67,10 @@ class PreprocessorRunner:
         self._rank = rank
         self._in_empty_run = False
         self._types: Optional[Dict[str, pa.DataType]] = None
-        self.full_batch_size = full_batch_size
-        self._max_buffered_rows = config.max_buffered_rows_per_worker
-        self._pending_rows = 0
 
     def reset(self) -> None:
         """Discard buffered rows before a persistent worker starts another pass."""
         self._plugin = None
-        self._pending_rows = 0
         self._in_empty_run = False
 
     def _get_plugin(self) -> BaseSamplePreprocessor:
@@ -134,19 +129,6 @@ class PreprocessorRunner:
         lengths = {len(column) for column in data.values()}
         if len(lengths) != 1:
             raise ValueError(f"Inconsistent preprocessor column lengths: {lengths}")
-        if self.full_batch_size is not None:
-            output_rows = next(iter(lengths))
-            self._pending_rows += len(next(iter(batch.values()))) - output_rows
-            if output_rows % self.full_batch_size or not (
-                0 <= self._pending_rows <= self._max_buffered_rows
-            ):
-                raise ValueError(
-                    f"Preprocessor {self.class_path} violated its buffering contract: "
-                    f"rank={self._rank}, worker={worker_id}, "
-                    f"output_rows={output_rows}, batch_size={self.full_batch_size}, "
-                    f"pending_rows={self._pending_rows}, "
-                    f"max_buffered_rows_per_worker={self._max_buffered_rows}"
-                )
         if lengths == {0}:
             if not self._in_empty_run:
                 logger.warning(

@@ -292,19 +292,16 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         required = self._effective_names
         if self._selected_input_names is None:
             required = self._effective_names | names.difference(reader._partition_cols)
-        bounded = (
+        if (
             self._mode == Mode.TRAIN
             and config.HasField("max_buffered_rows_per_worker")
             and not self._data_config.HasField("batch_cost_size")
             and not sample_shuffle_enabled(self._data_config, self._mode)
             and reader._planning_sources() is not None
-        )
+        ):
+            reader.max_buffered_rows = config.max_buffered_rows_per_worker
         reader._preprocessor = PreprocessorRunner(
-            config,
-            self._mode,
-            required,
-            self._rank,
-            full_batch_size=self._batch_size if bounded else None,
+            config, self._mode, required, self._rank
         )
 
     def launch_sampler_cluster(
@@ -706,6 +703,7 @@ class BaseReader(metaclass=_reader_meta_cls):
         self._world_size = acc_utils.get_world_size()
         self._rank = acc_utils.get_rank()
         self._preprocessor: Optional[PreprocessorRunner] = None
+        self.max_buffered_rows: Optional[int] = None
         self._use_sample_cost = False
         self._checkpoint_state: Optional[Dict[str, Any]] = None
         if self._batch_cost_size is not None and self._batch_cost_size > 0:
@@ -847,15 +845,28 @@ class BaseReader(metaclass=_reader_meta_cls):
         shuffle_buffer = []
         buff_data = None
         worker = get_worker_info()
+        worker_id = worker.id if worker else 0
+        pending_rows = 0
+        limit = self.max_buffered_rows
         while True:
             data = None
             if buff_data is None or len(buff_data) < self._batch_size:
                 try:
                     read_data = next(reader)
                     if self._preprocessor is not None and not preprocessed:
-                        read_data = self._preprocessor.apply_chunk(
-                            read_data, worker.id if worker else 0
-                        )
+                        input_rows = read_data.num_rows
+                        read_data = self._preprocessor.apply_chunk(read_data, worker_id)
+                        if limit is not None:
+                            rows = read_data.num_rows if read_data is not None else 0
+                            pending_rows += input_rows - rows
+                            if rows % self._batch_size or not (
+                                0 <= pending_rows <= limit
+                            ):
+                                raise ValueError(
+                                    f"rank={self._rank}, worker={worker_id}: "
+                                    f"output_rows={rows}, batch={self._batch_size}, "
+                                    f"pending_rows={pending_rows}, limit={limit}"
+                                )
                         if read_data is None:
                             continue
                     if buff_data is None:
@@ -1162,12 +1173,8 @@ def create_dataloader(
         loader = dataloader_ref()
         assert loader is not None
         # Workers clear their own copies. The rank plans from the parent copy.
-        reader = loader.dataset._reader
-        if (
-            reader._preprocessor is not None
-            and reader._preprocessor.full_batch_size is not None
-        ):
-            reader.load_state_dict(None)
+        if loader.dataset._reader.max_buffered_rows is not None:
+            loader.dataset.load_state_dict(None)
         return iter(loader)
 
     dataloader.get_iterator = get_iterator  # pyre-ignore[16]

@@ -217,6 +217,19 @@ class DatasetPreprocessorTest(unittest.TestCase):
         batches = list(ParquetDataset(*self.dataset_args, mode=Mode.EVAL))
         self.assertEqual([len(b.labels["label"]) for b in batches], [2, 1])
 
+    def test_bound_requires_fixed_batching(self):
+        self.plugin.max_buffered_rows_per_worker = 2
+        self.data.shuffle = True
+        self.data.shuffle_mode = "SAMPLE_WINDOW"
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        self.assertIsNone(dataset._reader.max_buffered_rows)
+        self.data.shuffle = False
+        self.data.shuffle_mode = "BATCH"
+        self.data.sample_cost_field = "weight"
+        self.data.batch_cost_size = 5
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        self.assertIsNone(dataset._reader.max_buffered_rows)
+
     def test_resume_preserving_preprocessor(self):
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
         first = next(iter(dataset))
