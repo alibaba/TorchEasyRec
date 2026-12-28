@@ -13,7 +13,7 @@ import copy
 import random
 import weakref
 from collections import OrderedDict
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
@@ -980,6 +980,7 @@ def create_dataloader(
     debug_level: int = 0,
     checkpoint_state: Optional[Dict[str, Any]] = None,
     compiled_prompt: Optional[CompiledPrompt] = None,
+    eval_worker_init_fn: Optional[Callable[[int], None]] = None,
 ) -> DataLoader:
     """Build dataloader.
 
@@ -996,6 +997,8 @@ def create_dataloader(
             eager ``iter()`` forks workers so it reaches them.
         compiled_prompt (CompiledPrompt, optional): when set, each batch carries
             the assembled prompt streams in ``additional_infos``.
+        eval_worker_init_fn: reuse the training loader's worker affinity when
+            creating its companion evaluation loader.
 
     Return:
         dataloader (dataloader): a DataLoader.
@@ -1076,6 +1079,12 @@ def create_dataloader(
         )
         if pool is not None:
             dataset._data_parser.sparse_pool = pool
+            logger.info(
+                "Sparse ID buffers enabled: workers=%d slots_per_worker=%d slot_mib=%d",
+                num_workers,
+                pool.prefetch,
+                pool.capacity >> 20,
+            )
         if data_config.num_workers > 0:
             init_worker = configure_affinity()
             if init_worker is not None:
@@ -1084,6 +1093,8 @@ def create_dataloader(
         # for train_dataloader and eval_dataloader
         dataset.launch_sampler_cluster(num_client_per_rank=num_workers * 2)
     else:
+        if mode == Mode.EVAL and data_config.num_workers > 0 and eval_worker_init_fn:
+            kwargs["worker_init_fn"] = eval_worker_init_fn
         if gl_cluster:
             # Reuse the gl cluster for eval_dataloader
             dataset.launch_sampler_cluster(

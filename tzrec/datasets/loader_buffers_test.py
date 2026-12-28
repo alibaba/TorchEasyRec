@@ -17,17 +17,165 @@ from unittest.mock import patch
 
 import pyarrow as pa
 import torch
+from parameterized import parameterized
+from torch.utils.data import DataLoader, IterableDataset
 
 from tzrec.constant import Mode
-from tzrec.datasets import loader_buffers
+from tzrec.datasets import dataset, loader_buffers
 from tzrec.datasets.data_parser import DataParser
 from tzrec.datasets.loader_buffers import SparseBufferPool, configure_affinity
-from tzrec.datasets.utils import BASE_DATA_GROUP
+from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
 from tzrec.features.feature import FgMode, create_features
-from tzrec.protos import feature_pb2
+from tzrec.protos import data_pb2, feature_pb2
+from tzrec.utils.test_util import parameterized_name_func
+
+
+def _id_parser(passthrough=False):
+    feature = feature_pb2.FeatureConfig()
+    feature.id_feature.feature_name = "item"
+    feature.id_feature.expression = "item:item"
+    feature.id_feature.num_buckets = 100
+    feature.id_feature.value_dim = 1
+    if not passthrough:
+        feature.id_feature.embedding_dim = 4
+    return DataParser(
+        create_features([feature], fg_mode=FgMode.FG_NONE), mode=Mode.TRAIN
+    )
+
+
+class _SparseBatches(IterableDataset):
+    def __init__(self, pool):
+        self.parser = _id_parser()
+        self.parser.sparse_pool = pool
+
+    def __iter__(self):
+        for i in (1, 2):
+            yield self.parser.to_batch(
+                {"item.values": torch.tensor([i]), "item.lengths": torch.tensor([1])}
+            )
 
 
 class LoaderBuffersTest(unittest.TestCase):
+    def test_forked_worker(self):
+        pool = SparseBufferPool(1, 1, 64)
+        loader = DataLoader(
+            _SparseBatches(pool),
+            batch_size=None,
+            num_workers=1,
+            multiprocessing_context="fork",
+            collate_fn=pool.collate,
+            pin_memory=False,
+            timeout=30,
+        )
+        # With no pinning thread the first lease remains outstanding.
+        with patch.object(loader_buffers, "_MIN_BYTES", 1):
+            first, second = list(loader)
+        self.assertIsInstance(first, loader_buffers._SharedBatch)
+        self.assertIsInstance(second, Batch)
+        self.assertEqual(
+            first.batch.sparse_features[BASE_DATA_GROUP].values().item(), 1
+        )
+        self.assertEqual(second.sparse_features[BASE_DATA_GROUP].values().item(), 2)
+
+    def test_loader_wiring(self):
+        config = data_pb2.DataConfig(
+            dataset_type=data_pb2.ParquetDataset,
+            num_workers=3,
+            prefetch_factor=2,
+            pin_memory=True,
+        )
+        pool = SparseBufferPool(1, 2, 32 << 20)
+        with (
+            patch.object(dataset.BaseDataset, "create_class") as factory,
+            patch.object(dataset, "DataLoader") as loader,
+            patch.object(SparseBufferPool, "from_env", return_value=pool) as create,
+            patch.object(dataset, "configure_affinity") as affinity,
+            patch.object(dataset.acc_utils, "get_world_size", return_value=1),
+        ):
+            instance = factory.return_value.return_value
+            instance._reader.num_files.return_value = 1
+            with self.assertLogs("tzrec", level="INFO") as logs:
+                dataset.create_dataloader(config, [], "", mode=Mode.TRAIN)
+            self.assertIn("slots_per_worker=2 slot_mib=32", " ".join(logs.output))
+            self.assertIs(instance._data_parser.sparse_pool, pool)
+            train = loader.call_args.kwargs
+            self.assertEqual(train["collate_fn"], pool.collate)
+            self.assertIs(train["worker_init_fn"], affinity.return_value)
+            dataset.create_dataloader(
+                config,
+                [],
+                "",
+                mode=Mode.EVAL,
+                eval_worker_init_fn=train["worker_init_fn"],
+            )
+            evaluation = loader.call_args.kwargs
+            self.assertIs(evaluation["worker_init_fn"], train["worker_init_fn"])
+            self.assertIs(evaluation["collate_fn"](self), self)
+            dataset.create_dataloader(config, [], "", mode=Mode.EVAL)
+            self.assertNotIn("worker_init_fn", loader.call_args.kwargs)
+            create.assert_called_once_with(1, 2, True)
+            affinity.assert_called_once_with()
+
+    def test_passthrough_skips_pool(self):
+        parser = _id_parser(passthrough=True)
+        pool = SparseBufferPool(1, 1, 64)
+        parser.sparse_pool = pool
+        ids = torch.tensor([1, 2])
+        with (
+            patch.object(loader_buffers, "_MIN_BYTES", 1),
+            patch.object(
+                loader_buffers, "get_worker_info", return_value=SimpleNamespace(id=0)
+            ),
+        ):
+            batch = parser.to_batch(
+                {"item.values": ids, "item.lengths": torch.tensor([1, 1])}
+            )
+            self.assertIs(pool.collate(batch), batch)
+        torch.testing.assert_close(
+            batch.passthrough_features[BASE_DATA_GROUP].values(), ids
+        )
+
+    @parameterized.expand(
+        [("weighted",), ("suffix",), ("tile",), ("tile_emb",)],
+        name_func=parameterized_name_func,
+    )
+    def test_skip_ineligible_group(self, case):
+        parser = _id_parser()
+        parser.sparse_pool = SparseBufferPool(1, 1, 64)
+        parser._is_input_tile_enabled = case == "tile"
+        parser._is_input_tile_emb_enabled = case == "tile_emb"
+        suffix = "_user" if case == "suffix" else ""
+        keys = ["item", "weighted"] if case == "weighted" else ["item"]
+        weights = [torch.ones(1)] if case == "weighted" else []
+        with patch.object(parser.sparse_pool, "stage") as stage:
+            parser._pack_sparse_features(
+                BASE_DATA_GROUP,
+                keys,
+                [torch.tensor([1])] * len(keys),
+                [torch.tensor([1])] * len(keys),
+                weights,
+                suffix,
+            )
+            stage.assert_not_called()
+
+    def test_changed_before_handoff(self):
+        pool = SparseBufferPool(1, 1, 64)
+        parser = _id_parser()
+        parser.sparse_pool = pool
+        with (
+            patch.object(loader_buffers, "_MIN_BYTES", 1),
+            patch.object(
+                loader_buffers, "get_worker_info", return_value=SimpleNamespace(id=0)
+            ),
+        ):
+            batch = parser.to_batch(
+                {"item.values": torch.tensor([1]), "item.lengths": torch.tensor([1])}
+            )
+            group = batch.sparse_features[BASE_DATA_GROUP]
+            with patch.object(group, "values", return_value=group.values().clone()):
+                with self.assertRaisesRegex(RuntimeError, "changed before handoff"):
+                    pool.collate(batch)
+
     def test_automatic_affinity(self):
         # Device order differs from NUMA node order. The job sees a partial CPU set.
         topology = {
@@ -130,7 +278,11 @@ class LoaderBuffersTest(unittest.TestCase):
             self.assertTrue(first.is_shared())
             torch.testing.assert_close(first, ids[:8])
             pool.pending = None
-            self.assertIsNone(pool.reserve("group", 8, torch.int64))
+            with self.assertLogs("tzrec", level="INFO") as logs:
+                self.assertIsNone(pool.reserve("group", 8, torch.int64))
+                self.assertIsNone(pool.reserve("group", 8, torch.int64))
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("no free slot", logs.output[0])
             worker.id = 1
             self.assertIsNotNone(pool.reserve("group", 8, torch.int64))
 

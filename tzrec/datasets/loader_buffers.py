@@ -171,6 +171,7 @@ class SparseBufferPool:
         self.prefetch = prefetch
         self.state = mp.get_context("fork").Array("q", workers * prefetch)
         self.buffers: Dict[int, torch.Tensor] = {}
+        self._reported: Set[str] = set()
         self.pending: Optional[Tuple[str, int, int, torch.Tensor]] = None
         # Forked workers inherit the ID. The pinning thread resolves it in the parent.
         self.pool_id = id(self)
@@ -199,17 +200,25 @@ class SparseBufferPool:
             raise ValueError("Insufficient /dev/shm for the requested sparse buffers")
         return cls(workers, prefetch, size)
 
+    def _report_once(self, worker_id: int, reason: str, nbytes: int) -> None:
+        """Sample the first worker to avoid logging every batch on every worker."""
+        if worker_id == 0 and reason not in self._reported:
+            self._reported.add(reason)
+            logger.info("Sparse ID buffers: worker=0 %s bytes=%d", reason, nbytes)
+
     def reserve(
         self, group: str, count: int, dtype: torch.dtype
     ) -> Optional[torch.Tensor]:
         """Acquire a free worker-local slot without waiting for the pinning thread."""
         if self.pending is not None or dtype not in (torch.int32, torch.int64):
             return None
-        nbytes = count * dtype.itemsize
-        if not _MIN_BYTES <= nbytes <= self.capacity:
-            return None
         worker = get_worker_info()
         if worker is None:
+            return None
+        nbytes = count * dtype.itemsize
+        if not _MIN_BYTES <= nbytes <= self.capacity:
+            reason = "below minimum" if nbytes < _MIN_BYTES else "above capacity"
+            self._report_once(worker.id, reason, nbytes)
             return None
         start = worker.id * self.prefetch
         with self.state.get_lock():
@@ -219,11 +228,15 @@ class SparseBufferPool:
                     self.state[slot] = generation
                     break
             else:
-                return None
+                slot, generation = -1, 0
+        if slot < 0:
+            self._report_once(worker.id, "no free slot", nbytes)
+            return None
         if slot not in self.buffers:
             self.buffers[slot] = torch.empty(
                 self.capacity, dtype=torch.uint8, device="cpu"
             ).share_memory_()
+            self._report_once(worker.id, "slot allocated", nbytes)
         view = self.buffers[slot][:nbytes].view(dtype)
         self.pending = group, slot, generation, view
         return view

@@ -780,6 +780,7 @@ class DataParser:
             ids = torch.cat(values[:split])
             if (
                 self.sparse_pool is not None
+                and dg not in self._passthrough_groups
                 and not self._is_input_tile_enabled
                 and not self._is_input_tile_emb_enabled
                 and not suffix
