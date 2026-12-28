@@ -997,22 +997,13 @@ class MainTest(unittest.TestCase):
             )
 
     @parameterized.expand(
-        [
-            ("continue_train", True, False, True),
-            ("ignore_optimizer", True, True, False),
-            ("fine_tune", False, False, True),
-            ("fine_tune_ignore_optimizer", False, True, False),
-        ],
+        [("continue_train", True), ("fine_tune", False)],
         name_func=parameterized_name_func,
     )
-    def test_dense_ema_restore_follows_the_checkpoint_kind(
-        self,
-        _name: str,
-        restore_from_model_dir: bool,
-        ignore_optimizer: bool,
-        restored: bool,
+    def test_ignore_restore_optimizer_keeps_dense_ema_restore(
+        self, _name: str, restore_from_model_dir: bool
     ) -> None:
-        """EMA follows the optimizer switch; a weights-only restore starts fresh."""
+        """Ignoring optimizer state must not alter the global EMA restore path."""
         ckpt_dir = os.path.join(self.test_dir, "model.ckpt-0")
         os.makedirs(ckpt_dir)
         manager = mock.Mock()
@@ -1034,19 +1025,13 @@ class MainTest(unittest.TestCase):
                 "pipeline.config",
                 continue_train=restore_from_model_dir,
                 fine_tune_checkpoint=None if restore_from_model_dir else ckpt_dir,
-                ignore_restore_optimizer=ignore_optimizer,
+                ignore_restore_optimizer=True,
             )
 
         manager.restore.assert_called_once()
         dense_ema = ema.return_value
-        self.assertIs(
-            manager.restore.call_args.kwargs["dense_ema"],
-            dense_ema if restored else None,
-        )
-        if restored:
-            dense_ema.reset.assert_not_called()
-        else:
-            dense_ema.reset.assert_called_once_with()
+        self.assertIs(manager.restore.call_args.kwargs["dense_ema"], dense_ema)
+        dense_ema.reset.assert_not_called()
 
 
 class KafkaOffsetLogTest(unittest.TestCase):
