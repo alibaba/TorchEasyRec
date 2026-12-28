@@ -17,7 +17,7 @@ import random
 import socket
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 import graphlearn as gl
 import numpy as np
@@ -137,8 +137,11 @@ def _run_gl_server(
     graph: gl.Graph,
     cluster: Dict[str, Union[int, str]],
     task_index: int,
+    worker_init_fn: Optional[Callable[[int], None]] = None,
 ) -> None:
     """Run a graphlearn server until clients disconnect (inlined _server_manager)."""
+    if worker_init_fn is not None:
+        worker_init_fn(0)
     graph.init(cluster=cluster, job_name="server", task_index=task_index)
     graph.server_get_stats()  # blocks until all clients disconnect
     graph.close()
@@ -332,7 +335,9 @@ class BaseSampler(metaclass=_meta_cls):
         else:
             self._cluster = _get_cluster_spec(self._num_client_per_rank)
 
-    def launch_server(self) -> None:
+    def launch_server(
+        self, worker_init_fn: Optional[Callable[[int], None]] = None
+    ) -> None:
         """Launch sampler server."""
         assert self._cluster, "should init cluster first."
         gl.set_tracker_mode(0)
@@ -341,6 +346,7 @@ class BaseSampler(metaclass=_meta_cls):
             proc = mp.Process(
                 target=_run_gl_server,
                 args=(self._g, self._cluster, int(os.environ.get("GROUP_RANK", 0))),
+                kwargs={"worker_init_fn": worker_init_fn},
                 daemon=True,
             )
             proc.start()

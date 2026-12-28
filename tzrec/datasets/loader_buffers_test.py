@@ -13,7 +13,7 @@ import os
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import torch
@@ -21,13 +21,17 @@ from parameterized import parameterized
 from torch.utils.data import DataLoader, IterableDataset
 
 from tzrec.constant import Mode
-from tzrec.datasets import dataset, loader_buffers
+from tzrec.datasets import dataset, loader_buffers, sample_shuffle, sampler
 from tzrec.datasets.data_parser import DataParser
 from tzrec.datasets.loader_buffers import SparseBufferPool, configure_affinity
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
 from tzrec.features.feature import FgMode, create_features
 from tzrec.protos import data_pb2, feature_pb2
-from tzrec.utils.test_util import parameterized_name_func
+from tzrec.utils.test_util import (
+    gpu_unavailable,
+    mark_ci_scope,
+    parameterized_name_func,
+)
 
 
 def _id_parser(passthrough=False):
@@ -44,12 +48,13 @@ def _id_parser(passthrough=False):
 
 
 class _SparseBatches(IterableDataset):
-    def __init__(self, pool):
+    def __init__(self, pool, count=2):
+        self.count = count
         self.parser = _id_parser()
         self.parser.sparse_pool = pool
 
     def __iter__(self):
-        for i in (1, 2):
+        for i in range(1, self.count + 1):
             yield self.parser.to_batch(
                 {"item.values": torch.tensor([i]), "item.lengths": torch.tensor([1])}
             )
@@ -77,6 +82,45 @@ class LoaderBuffersTest(unittest.TestCase):
         )
         self.assertEqual(second.sparse_features[BASE_DATA_GROUP].values().item(), 2)
 
+    @mark_ci_scope("gpu")
+    @unittest.skipIf(*gpu_unavailable)
+    def test_pinning_thread_reuses_slot(self):
+        pool = SparseBufferPool(1, 1, 64)
+        loader = DataLoader(
+            _SparseBatches(pool, count=3),
+            batch_size=None,
+            num_workers=1,
+            prefetch_factor=1,
+            multiprocessing_context="fork",
+            collate_fn=pool.collate,
+            pin_memory=True,
+            timeout=30,
+        )
+        with patch.object(loader_buffers, "_MIN_BYTES", 1):
+            batches = list(loader)
+        self.assertEqual(len(batches), 3)
+        self.assertEqual(list(pool.state), [-3])
+        for i, batch in enumerate(batches, 1):
+            self.assertIsInstance(batch, Batch)
+            ids = batch.sparse_features[BASE_DATA_GROUP].values()
+            self.assertTrue(ids.is_pinned())
+            self.assertEqual(ids.item(), i)
+
+    def test_service_affinity_before_startup(self):
+        bind = Mock()
+        graph = Mock()
+        graph.init.side_effect = lambda **kw: bind.assert_called_once_with(0)
+        sampler._run_gl_server(graph, {}, 0, worker_init_fn=bind)
+        graph.init.assert_called_once()
+        bind.reset_mock()
+        with patch.object(sample_shuffle, "Coordinator") as coordinator:
+            coordinator.return_value.run.side_effect = lambda: (
+                bind.assert_called_once_with(0)
+            )
+            sample_shuffle._coordinator_entry(worker_init_fn=bind)
+            coordinator.assert_called_once_with()
+            coordinator.return_value.run.assert_called_once()
+
     def test_loader_wiring(self):
         config = data_pb2.DataConfig(
             dataset_type=data_pb2.ParquetDataset,
@@ -88,6 +132,8 @@ class LoaderBuffersTest(unittest.TestCase):
         with (
             patch.object(dataset.BaseDataset, "create_class") as factory,
             patch.object(dataset, "DataLoader") as loader,
+            patch.object(dataset, "sample_shuffle_enabled", return_value=True),
+            patch.object(dataset, "SampleShuffleHandle") as shuffle,
             patch.object(SparseBufferPool, "from_env", return_value=pool) as create,
             patch.object(dataset, "configure_affinity") as affinity,
             patch.object(dataset.acc_utils, "get_world_size", return_value=1),
@@ -101,6 +147,12 @@ class LoaderBuffersTest(unittest.TestCase):
             train = loader.call_args.kwargs
             self.assertEqual(train["collate_fn"], pool.collate)
             self.assertIs(train["worker_init_fn"], affinity.return_value)
+            instance.launch_sampler_cluster.assert_called_once_with(
+                num_client_per_rank=2, worker_init_fn=affinity.return_value
+            )
+            shuffle.return_value.start.assert_called_once_with(
+                worker_init_fn=affinity.return_value
+            )
             dataset.create_dataloader(
                 config,
                 [],
@@ -115,6 +167,10 @@ class LoaderBuffersTest(unittest.TestCase):
             self.assertNotIn("worker_init_fn", loader.call_args.kwargs)
             create.assert_called_once_with(1, 2, True)
             affinity.assert_called_once_with()
+            with patch.object(dataset.acc_utils, "is_input_tile", return_value=True):
+                dataset.create_dataloader(config, [], "", mode=Mode.TRAIN)
+                create.assert_called_once()
+                self.assertIs(loader.call_args.kwargs["collate_fn"](self), self)
 
     def test_passthrough_skips_pool(self):
         parser = _id_parser(passthrough=True)
@@ -203,6 +259,16 @@ class LoaderBuffersTest(unittest.TestCase):
             initialize(0)
             bind.assert_called_with({4, 6, 12}, 0)
 
+    def test_unknown_device_node(self):
+        device = SimpleNamespace(pci_domain_id=0, pci_bus_id=7, pci_device_id=0)
+        with (
+            patch.object(torch.cuda, "get_device_properties", return_value=device),
+            patch.object(Path, "read_text", side_effect=["-1", "0", "-1", "0-1"]),
+        ):
+            self.assertEqual(loader_buffers._device_node(0), 0)
+            with self.assertRaisesRegex(ValueError, "Unknown device NUMA"):
+                loader_buffers._device_node(0)
+
     def test_automatic_affinity_fallback(self):
         with (
             patch.dict(os.environ, {"TZREC_AUTO_AFFINITY": "1"}, clear=True),
@@ -243,8 +309,15 @@ class LoaderBuffersTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     configure_affinity()
 
+    def test_reject_range_before_expansion(self):
+        with patch.object(loader_buffers, "range", create=True) as expand:
+            with self.assertRaisesRegex(ValueError, "CPU range"):
+                loader_buffers._rank_cpus("0-2147483647", {0, 1})
+            expand.assert_not_called()
+
     def test_preflight(self):
-        with patch.dict(os.environ, {"TZREC_SPARSE_BUFFER_MIB": "32"}):
+        env = {"TZREC_SPARSE_BUFFER_MIB": "32", "LOCAL_WORLD_SIZE": "2"}
+        with patch.dict(os.environ, env, clear=True):
             with self.assertRaises(ValueError):
                 SparseBufferPool.from_env(2, 2, False)
             with (
@@ -254,8 +327,20 @@ class LoaderBuffersTest(unittest.TestCase):
                 ),
                 patch.object(loader_buffers.shutil, "disk_usage") as usage,
             ):
-                usage.return_value.free = 1
+                usage.return_value.free = 256 << 20
+                self.assertIsNotNone(SparseBufferPool.from_env(2, 2, True))
+                usage.return_value.free -= 1
                 with self.assertRaisesRegex(ValueError, "/dev/shm"):
+                    SparseBufferPool.from_env(2, 2, True)
+                os.environ["LOCAL_WORLD_SIZE"] = "0"
+                with self.assertRaisesRegex(ValueError, "LOCAL_WORLD_SIZE"):
+                    SparseBufferPool.from_env(2, 2, True)
+                del os.environ["LOCAL_WORLD_SIZE"]
+                with self.assertLogs("tzrec", level="WARNING") as logs:
+                    self.assertIsNotNone(SparseBufferPool.from_env(2, 2, True))
+                self.assertIn("LOCAL_WORLD_SIZE", logs.output[0])
+                os.environ["WORLD_SIZE"] = "2"
+                with self.assertRaisesRegex(ValueError, "LOCAL_WORLD_SIZE"):
                     SparseBufferPool.from_env(2, 2, True)
 
     def test_unsupported_inputs(self):

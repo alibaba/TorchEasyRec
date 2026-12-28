@@ -30,7 +30,7 @@ _MIN_BYTES = 32 << 20
 _POOLS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 
-def _rank_cpus(spec: str) -> Set[int]:
+def _rank_cpus(spec: str, allowed: Optional[Set[int]] = None) -> Set[int]:
     """Resolve a shared CPU list or one list per local rank."""
     masks = spec.split(";")
     rank = int(os.environ.get("LOCAL_RANK", "0")) if len(masks) > 1 else 0
@@ -42,6 +42,8 @@ def _rank_cpus(spec: str) -> Set[int]:
         start, end = int(first), int(last if sep else first)
         if start < 0 or end < start:
             raise ValueError("Invalid CPU range")
+        if allowed is not None and (end not in allowed or end - start >= len(allowed)):
+            raise ValueError("CPU range exceeds the allowed CPUs")
         cpus.update(range(start, end + 1))
     return cpus
 
@@ -53,16 +55,36 @@ def _device_node(index: int) -> int:
         f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
     )
     node = int((Path("/sys/bus/pci/devices") / address / "numa_node").read_text())
+    if node == -1:
+        online = _rank_cpus(Path("/sys/devices/system/node/online").read_text())
+        if len(online) == 1:
+            return next(iter(online))
     if node < 0:
         raise ValueError("Unknown device NUMA node")
     return node
 
 
+def _local_world_size() -> int:
+    """Avoid assuming a single local process for distributed jobs."""
+    size = os.getenv("LOCAL_WORLD_SIZE")
+    if size is None:
+        if int(os.getenv("WORLD_SIZE", "1")) > 1 or (
+            torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            raise ValueError("Set LOCAL_WORLD_SIZE for distributed training")
+        logger.warning("LOCAL_WORLD_SIZE is unset, assuming one local process")
+        size = "1"
+    if not 0 <= int(os.getenv("LOCAL_RANK", "0")) < int(size):
+        raise ValueError("Expected 0 <= LOCAL_RANK < LOCAL_WORLD_SIZE")
+    return int(size)
+
+
 def _auto_cpus() -> Tuple[Set[int], Set[int]]:
     """Split allowed node-local CPUs, keeping sibling threads together."""
     rank = int(os.getenv("LOCAL_RANK", "0"))
-    size = int(os.getenv("LOCAL_WORLD_SIZE", "1"))
-    if not 0 <= rank < size <= torch.cuda.device_count():
+    size = _local_world_size()
+    if size > torch.cuda.device_count():
         raise ValueError("Expected one visible device per local rank")
     if torch.cuda.current_device() != rank:
         raise ValueError("Current device does not match LOCAL_RANK")
@@ -117,8 +139,11 @@ def configure_affinity() -> Optional[Callable[[int], None]]:
     else:
         if not train or not workers or not hasattr(os, "sched_getaffinity"):
             raise ValueError("Set both CPU lists on a Linux host")
-        rank_cpus, worker_cpus = _rank_cpus(train), _rank_cpus(workers)
         allowed = os.sched_getaffinity(0)
+        rank_cpus, worker_cpus = (
+            _rank_cpus(train, allowed),
+            _rank_cpus(workers, allowed),
+        )
         if rank_cpus & worker_cpus or not (rank_cpus | worker_cpus) <= allowed:
             raise ValueError("CPU lists must be disjoint subsets of the allowed CPUs")
     _bind_threads(rank_cpus)
@@ -195,7 +220,7 @@ class SparseBufferPool:
             or not torch.accelerator.is_available()
         ):
             raise ValueError("Sparse buffers require fork workers and device pinning")
-        slots = workers * prefetch * int(os.getenv("LOCAL_WORLD_SIZE", "1"))
+        slots = workers * prefetch * _local_world_size()
         if shutil.disk_usage("/dev/shm").free < slots * size:
             raise ValueError("Insufficient /dev/shm for the requested sparse buffers")
         return cls(workers, prefetch, size)

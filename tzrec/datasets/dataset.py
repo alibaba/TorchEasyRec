@@ -301,6 +301,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         num_client_per_rank: int = 1,
         client_id_bias: int = 0,
         cluster: Optional[Dict[str, Union[int, str]]] = None,
+        worker_init_fn: Optional[Callable[[int], None]] = None,
     ) -> None:
         """Launch sampler cluster and server."""
         if self._data_config.HasField("sampler") and self._mode != Mode.PREDICT:
@@ -339,7 +340,10 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 )
             self._sampler.init_cluster(num_client_per_rank, client_id_bias, cluster)
             if cluster is None:
-                self._sampler.launch_server()
+                if worker_init_fn is None:
+                    self._sampler.launch_server()
+                else:
+                    self._sampler.launch_server(worker_init_fn=worker_init_fn)
 
     def get_sampler_cluster(self) -> Optional[Dict[str, Union[int, str]]]:
         """Get sampler cluster."""
@@ -997,8 +1001,8 @@ def create_dataloader(
             eager ``iter()`` forks workers so it reaches them.
         compiled_prompt (CompiledPrompt, optional): when set, each batch carries
             the assembled prompt streams in ``additional_infos``.
-        eval_worker_init_fn: reuse the training loader's worker affinity when
-            creating its companion evaluation loader.
+        eval_worker_init_fn (Callable[[int], None], optional): reuse the training
+            loader's worker affinity for its companion evaluation loader.
 
     Return:
         dataloader (dataloader): a DataLoader.
@@ -1072,11 +1076,12 @@ def create_dataloader(
 
     pool = None
     if mode == Mode.TRAIN:
-        pool = SparseBufferPool.from_env(
-            kwargs.get("num_workers", 0),
-            data_config.prefetch_factor,
-            data_config.pin_memory,
-        )
+        if not acc_utils.is_input_tile():
+            pool = SparseBufferPool.from_env(
+                kwargs.get("num_workers", 0),
+                data_config.prefetch_factor,
+                data_config.pin_memory,
+            )
         if pool is not None:
             dataset._data_parser.sparse_pool = pool
             logger.info(
@@ -1091,7 +1096,10 @@ def create_dataloader(
                 kwargs["worker_init_fn"] = init_worker
         # When in train_and_eval mode, use 2x worker in gl cluster
         # for train_dataloader and eval_dataloader
-        dataset.launch_sampler_cluster(num_client_per_rank=num_workers * 2)
+        dataset.launch_sampler_cluster(
+            num_client_per_rank=num_workers * 2,
+            worker_init_fn=kwargs.get("worker_init_fn"),
+        )
     else:
         if mode == Mode.EVAL and data_config.num_workers > 0 and eval_worker_init_fn:
             kwargs["worker_init_fn"] = eval_worker_init_fn
@@ -1103,7 +1111,10 @@ def create_dataloader(
                 cluster=gl_cluster,
             )
         else:
-            dataset.launch_sampler_cluster(num_client_per_rank=num_workers)
+            dataset.launch_sampler_cluster(
+                num_client_per_rank=num_workers,
+                worker_init_fn=kwargs.get("worker_init_fn"),
+            )
 
     dataloader = DataLoader(
         dataset=dataset,
@@ -1120,7 +1131,7 @@ def create_dataloader(
         first_iterator = iter(dataloader)
         # Start after workers fork so they inherit no live service state.
         if sample_shuffle is not None:
-            sample_shuffle.start()
+            sample_shuffle.start(worker_init_fn=kwargs.get("worker_init_fn"))
     except Exception:
         if sample_shuffle is not None:
             sample_shuffle.stop()

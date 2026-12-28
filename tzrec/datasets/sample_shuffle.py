@@ -934,8 +934,12 @@ class Coordinator:
             p.join(timeout=remaining)
 
 
-def _coordinator_entry(**kwargs: Any) -> None:
+def _coordinator_entry(
+    worker_init_fn: Optional[Callable[[int], None]] = None, **kwargs: Any
+) -> None:
     """Coordinator process entry point."""
+    if worker_init_fn is not None:
+        worker_init_fn(0)
     Coordinator(**kwargs).run()
 
 
@@ -1055,7 +1059,7 @@ class SampleShuffleHandle:
                 # Abandoning one consumer cancels the rank's service.
                 self._put_request((_CANCEL, consumer_id))
 
-    def start(self) -> None:
+    def start(self, worker_init_fn: Optional[Callable[[int], None]] = None) -> None:
         """Spawn the coordinator; idempotent."""
         if self._proc is not None or self._stop_event.is_set():
             return
@@ -1071,6 +1075,7 @@ class SampleShuffleHandle:
         proc = self._ctx.Process(
             target=_coordinator_entry,
             kwargs=dict(
+                worker_init_fn=worker_init_fn,
                 first_plan=self._first_plan,
                 full_plan=self._full_plan,
                 request_q=self._request_q,
