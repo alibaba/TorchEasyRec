@@ -78,11 +78,15 @@ class _RepeatRows(_DeriveColumns):
         return {k: pc.take(v, indices) for k, v in super().transform(columns).items()}
 
 
-class _BufferOneChunk(_DeriveColumns):
+class _PairChunks(_DeriveColumns):
     def transform(self, columns):
-        previous = getattr(self, "held", None)
-        self.held = super().transform(columns)
-        return previous or {k: v.slice(0, 0) for k, v in self.held.items()}
+        data = super().transform(columns)
+        if not hasattr(self, "held"):
+            self.held = data
+            return {k: v.slice(0, 0) for k, v in data.items()}
+        previous = self.held
+        del self.held
+        return {k: pa.concat_arrays([previous[k], v]) for k, v in data.items()}
 
 
 class DatasetPreprocessorTest(unittest.TestCase):
@@ -179,8 +183,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
     @parameterized.expand(
         [(0, True), (1, True), (1, False)], name_func=parameterized_name_func
     )
-    def test_buffered_resume_and_next_pass(self, workers, bounded):
-        self.plugin.class_path = f"{__name__}._BufferOneChunk"
+    def test_resume_and_next_pass(self, workers, bounded):
         if bounded:
             self.plugin.max_buffered_rows_per_worker = 2
         self.data.num_workers = workers
@@ -201,8 +204,30 @@ class DatasetPreprocessorTest(unittest.TestCase):
             self.assertEqual(reader.planned_rows_per_worker(1), [12])
         self.assertEqual(next(second).sample_weights["weight"].tolist(), [0, 1])
 
+    @parameterized.expand(
+        [(0, True), (1, True), (1, False)], name_func=parameterized_name_func
+    )
+    def test_plugin_keeps_buffered_rows_across_passes(self, workers, bounded):
+        self.plugin.class_path = f"{__name__}._PairChunks"
+        if bounded:
+            self.plugin.max_buffered_rows_per_worker = 2
+        self.data.num_workers = workers
+        parquet.write_table(pa.table({"value": list(range(6))}), self.dataset_args[2])
+        loader = create_dataloader(*self.dataset_args, mode=Mode.TRAIN)
+        first = loader.get_iterator()
+        if workers:
+            self.addCleanup(first._shutdown_workers)
+        self.assertEqual(
+            [b.sample_weights["weight"].tolist() for b in first], [[0, 1], [2, 3]]
+        )
+        second = loader.get_iterator()
+        self.assertEqual(
+            [b.sample_weights["weight"].tolist() for b in second],
+            [[4, 5], [0, 1], [2, 3], [4, 5]],
+        )
+
     def test_buffer_limit_checked_on_empty_output(self):
-        self.plugin.class_path = f"{__name__}._BufferOneChunk"
+        self.plugin.class_path = f"{__name__}._PairChunks"
         self.plugin.max_buffered_rows_per_worker = 1
         with self.assertRaisesRegex(ValueError, "pending_rows=2"):
             list(ParquetDataset(*self.dataset_args, mode=Mode.TRAIN))

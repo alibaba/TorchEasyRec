@@ -415,16 +415,14 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 yield self._build_batch(input_data)
             return
         worker_id, num_workers, world_size = self.get_worker_info()
-        runner = self._reader._preprocessor
         if (
-            runner is not None
+            self._reader._preprocessor is not None
             and self._mode == Mode.TRAIN
             and self._data_config.dataset_type != data_pb2.KafkaDataset
         ):
             # A longer rank may never have reached the previous pass's EOF.
             if self._pass_started:
                 self._reader.load_state_dict(None)
-                runner.reset()
             self._pass_started = True
         for input_data in self._reader.to_batches(worker_id, num_workers, world_size):
             yield self._build_batch(input_data)
@@ -704,6 +702,8 @@ class BaseReader(metaclass=_reader_meta_cls):
         self._rank = acc_utils.get_rank()
         self._preprocessor: Optional[PreprocessorRunner] = None
         self.max_buffered_rows: Optional[int] = None
+        # Persistent workers keep the same plugin and its buffered rows across passes.
+        self._pending_rows = 0
         self._use_sample_cost = False
         self._checkpoint_state: Optional[Dict[str, Any]] = None
         if self._batch_cost_size is not None and self._batch_cost_size > 0:
@@ -846,7 +846,6 @@ class BaseReader(metaclass=_reader_meta_cls):
         buff_data = None
         worker = get_worker_info()
         worker_id = worker.id if worker else 0
-        pending_rows = 0
         limit = self.max_buffered_rows
         while True:
             data = None
@@ -858,14 +857,14 @@ class BaseReader(metaclass=_reader_meta_cls):
                         read_data = self._preprocessor.apply_chunk(read_data, worker_id)
                         if limit is not None:
                             rows = read_data.num_rows if read_data is not None else 0
-                            pending_rows += input_rows - rows
+                            self._pending_rows += input_rows - rows
                             if rows % self._batch_size or not (
-                                0 <= pending_rows <= limit
+                                0 <= self._pending_rows <= limit
                             ):
                                 raise ValueError(
                                     f"rank={self._rank}, worker={worker_id}: "
                                     f"output_rows={rows}, batch={self._batch_size}, "
-                                    f"pending_rows={pending_rows}, limit={limit}"
+                                    f"pending_rows={self._pending_rows}, limit={limit}"
                                 )
                         if read_data is None:
                             continue

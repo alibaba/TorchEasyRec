@@ -68,11 +68,6 @@ class PreprocessorRunner:
         self._in_empty_run = False
         self._types: Optional[Dict[str, pa.DataType]] = None
 
-    def reset(self) -> None:
-        """Discard buffered rows before a persistent worker starts another pass."""
-        self._plugin = None
-        self._in_empty_run = False
-
     def _get_plugin(self) -> BaseSamplePreprocessor:
         """Defer loading native code and other resources until after worker startup."""
         if self._plugin is None:
