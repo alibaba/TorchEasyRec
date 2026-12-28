@@ -176,8 +176,8 @@ def _compute_safe_batches(loader: DataLoader) -> int:
 
     rows = reader.planned_rows_per_worker(max(1, loader.num_workers))
     batch_size = reader._batch_size
-    # Outputs are whole batches, and workers cannot pool their remainders.
-    local = sum((max(0, n - limit) + batch_size - 1) // batch_size for n in rows or [])
+    # Workers cannot pool their partial batches.
+    local = sum(max(0, n - limit) // batch_size for n in rows or [])
     return _dataset_min(local)
 
 

@@ -75,8 +75,7 @@ message SamplePreprocessor {
     reserved 3;
     // New columns returned by transform, excluded from the reader projection.
     repeated string output_columns = 4;
-    // Full-batch transforms only. Maximum outstanding input rows across all
-    // buffers in one worker, including rows carried over from earlier passes.
+    // Maximum rows buffered by one worker across all queues and passes.
     optional uint64 max_buffered_rows_per_worker = 5;
     // Sync batch availability during offline distributed training and evaluation.
     // Disable only if all ranks are guaranteed to produce the same batch count.

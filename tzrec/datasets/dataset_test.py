@@ -226,23 +226,26 @@ class DatasetPreprocessorTest(unittest.TestCase):
             [[4, 5], [0, 1], [2, 3], [4, 5]],
         )
 
-    def test_buffer_limit_checked_on_empty_output(self):
-        self.plugin.class_path = f"{__name__}._PairChunks"
+    @parameterized.expand(
+        [("_PairChunks", 2), ("_RepeatRows", -1)], name_func=parameterized_name_func
+    )
+    def test_buffer_bounds(self, plugin, pending):
+        self.plugin.class_path = f"{__name__}.{plugin}"
         self.plugin.max_buffered_rows_per_worker = 1
-        with self.assertRaisesRegex(ValueError, "pending_rows=2"):
+        with self.assertRaisesRegex(ValueError, f"pending_rows={pending}"):
             list(ParquetDataset(*self.dataset_args, mode=Mode.TRAIN))
 
-    def test_full_batch_contract_requires_training_sync(self):
+    def test_partial_output_with_buffer_limit(self):
         self.plugin.max_buffered_rows_per_worker = 0
         self.data.batch_size = 3
-        with self.assertRaisesRegex(ValueError, "output_rows=1"):
-            list(ParquetDataset(*self.dataset_args, mode=Mode.TRAIN))
-        batches = list(ParquetDataset(*self.dataset_args, mode=Mode.EVAL))
-        self.assertEqual([len(b.labels["label"]) for b in batches], [3, 1])
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        self.assertEqual(dataset._reader.max_buffered_rows, 0)
+        self.assertEqual([len(b.labels["label"]) for b in dataset], [3, 1])
+        evaluation = ParquetDataset(*self.dataset_args, mode=Mode.EVAL)
+        self.assertIsNone(evaluation._reader.max_buffered_rows)
         self.plugin.enable_offline_batch_sync = False
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
         self.assertIsNone(dataset._reader.max_buffered_rows)
-        self.assertEqual([len(b.labels["label"]) for b in dataset], [3, 1])
 
     def test_resume_preserving_preprocessor(self):
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)

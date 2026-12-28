@@ -1446,8 +1446,8 @@ class PreprocessorTailSyncTest(unittest.TestCase):
         reduce.assert_not_called()
         reader._batch_size = 1024
         reader.max_buffered_rows = 4092
-        reader.planned_rows_per_worker.return_value = [4096, 4096]
-        self.assertEqual(_compute_safe_batches(loader), 2)
+        reader.planned_rows_per_worker.return_value = [10000, 5000]
+        self.assertEqual(_compute_safe_batches(loader), 5)
         reader.planned_rows_per_worker.assert_called_once_with(2)
         reader.planned_rows_per_worker.return_value = None
         self.assertEqual(_compute_safe_batches(loader), 0)

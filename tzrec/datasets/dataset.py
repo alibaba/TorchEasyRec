@@ -859,12 +859,9 @@ class BaseReader(metaclass=_reader_meta_cls):
                         if limit is not None:
                             rows = read_data.num_rows if read_data is not None else 0
                             self._pending_rows += input_rows - rows
-                            if rows % self._batch_size or not (
-                                0 <= self._pending_rows <= limit
-                            ):
+                            if not 0 <= self._pending_rows <= limit:
                                 raise ValueError(
                                     f"rank={self._rank}, worker={worker_id}: "
-                                    f"output_rows={rows}, batch={self._batch_size}, "
                                     f"pending_rows={self._pending_rows}, limit={limit}"
                                 )
                         if read_data is None:
