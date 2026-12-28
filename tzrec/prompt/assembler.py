@@ -195,8 +195,9 @@ class PromptAssembler(nn.Module):
 
     The collator calls it eagerly on the host; export compiles the same module
     via TorchScript or ``torch.export`` / AOTInductor into the serving
-    front-end, avoiding data-dependent host scalars. It trusts the parsed
-    batch: the data contract belongs to the parser and to the request.
+    front-end, avoiding data-dependent host scalars. Call ``prepare_inputs``
+    once before batching and pass its result to ``forward``, embedding lookup
+    and the serving cache key builder.
 
     Args:
         prompt_plan: the compiled walk order and its constants.

@@ -20,6 +20,7 @@ from parameterized import parameterized
 from torchrec import KeyedJaggedTensor
 from transformers import AutoModelForCausalLM
 
+from tzrec.acc.aot_utils import _extract_distributed_dense_consumed_keys
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
 from tzrec.main import _create_model
 from tzrec.models.genrec_model import (
@@ -521,23 +522,40 @@ class GenRecFrontEndTest(unittest.TestCase):
         self.assertTrue(torch.allclose(out[SLOT_EMBEDS], expected))
         self.assertEqual(tuple(out[SLOT_EMBEDS].shape), (2, 32))
 
-    def test_newest_first_export_matches_chronological_front_end(self) -> None:
-        model, _ = create_genrec_test_model(
-            self.test_dir,
-            feature_configs=[_hist(), _projected("beh", 8)],
-            prompt="History : {{hist}} . {{beh}} Predict :",
-            slots=[PromptSlot(name="beh", feature_names=["beh"], reverse_items=True)],
-        )
-        init_parameters(model, device=torch.device("cpu"))
-        wrapped = ScriptWrapper(GenRecFrontEnd(model))
-        wrapped.load_state_dict(self.wrapped.state_dict())
-        expected = self.wrapped(self.data)
+    @parameterized.expand([[False], [True]], name_func=parameterized_name_func)
+    def test_newest_first_export_matches_chronological_front_end(self, weighted):
+        beh = _projected("beh", 8)
+        beh.sequence_id_feature.weighted = weighted
+        beh.sequence_id_feature.use_weight = weighted
+
+        def front_end(reverse_items: bool) -> ScriptWrapper:
+            slot = PromptSlot(
+                name="beh", feature_names=["beh"], reverse_items=reverse_items
+            )
+            model, _ = create_genrec_test_model(
+                self.test_dir,
+                feature_configs=[_hist(), beh],
+                prompt="History : {{hist}} . {{beh}} Predict :",
+                slots=[slot],
+            )
+            init_parameters(model, device=torch.device("cpu"))
+            wrapper = ScriptWrapper(GenRecFrontEnd(model))
+            wrapper.load_state_dict(self.wrapped.state_dict())
+            return wrapper
+
+        chronological = dict(self.data)
         newest = dict(self.data)
         newest["beh.values"] = self.data["beh.values"].flip(0)
+        if weighted:
+            chronological["beh.weights"] = torch.tensor([0.25, 0.75])
+            newest["beh.weights"] = chronological["beh.weights"].flip(0)
+        reference = front_end(False) if weighted else self.wrapped
+        expected = reference(chronological)
+        wrapped = front_end(True)
         scripted = torch.jit.script(symbolic_trace(wrapped))
         torch.testing.assert_close(scripted(newest), expected)
 
-        # A split export receives the lookup rows in request order.
+        # External lookups supply unweighted rows in request order.
         external = self.model.embedding_group(self.wrapped.get_batch(newest))
         dense, _, _ = build_dense_graph_module(
             wrapped,
@@ -547,6 +565,8 @@ class GenRecFrontEndTest(unittest.TestCase):
         dense.load_state_dict(self.wrapped.state_dict(), strict=False)
         newest["beh"] = external["beh.sequence"]
         newest["beh__lengths"] = newest["beh.lengths"]
+        consumed = _extract_distributed_dense_consumed_keys(dense, newest)
+        self.assertEqual("beh.weights" in consumed, weighted)
         torch.testing.assert_close(torch.jit.script(dense)(newest), expected)
 
     def test_front_end_joins_several_projected_slots_in_order(self) -> None:
