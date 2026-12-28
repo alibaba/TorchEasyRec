@@ -237,28 +237,14 @@ def _parse_fg_encoded_dense_feature_impl(
 def _trim_empty_sequence_placeholders(
     key_lengths: np.ndarray, seq_lengths: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Drop the zero-length placeholder items pyfg emits for empty values.
-
-    With an empty default value pyfg can emit one zero key length for an empty
-    row placeholder or for an empty item. The values buffer already omits them,
-    so key lengths and row lengths are realigned.
-
-    Args:
-        key_lengths: per-item value counts from pyfg.
-        seq_lengths: per-row item counts from pyfg.
-
-    Returns:
-        Tuple of trimmed ``(key_lengths, seq_lengths)``.
-    """
-    if key_lengths.size == 0:
-        return key_lengths, seq_lengths
+    """Remove zero-length pyfg placeholders and update sequence lengths."""
     positive = key_lengths > 0
-    if bool(np.all(positive)):
+    if positive.all():
         return key_lengths, seq_lengths
     # newer pyfg stores one key length per item; older layouts pad empty rows
-    counts = np.maximum(seq_lengths, 1)
-    if key_lengths.size == int(seq_lengths.sum()):
-        counts = seq_lengths
+    counts = seq_lengths
+    if key_lengths.size != seq_lengths.sum():
+        counts = np.maximum(seq_lengths, 1)
     row_ids = np.repeat(np.arange(seq_lengths.size), counts)
     trimmed_seq_lengths = np.bincount(
         row_ids[positive], minlength=seq_lengths.size
@@ -708,7 +694,7 @@ class BaseFeature(object, metaclass=_meta_cls):
     @property
     def has_empty_sequence_default(self) -> bool:
         """Whether an empty sequence value parses as zero-length rows."""
-        return self._allows_empty_sequence_default and not self.default_value
+        return self.is_sequence and not self.default_value
 
     @property
     def default_value(self) -> str:
