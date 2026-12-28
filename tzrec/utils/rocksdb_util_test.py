@@ -293,6 +293,9 @@ class RocksDBRuntimeTest(unittest.TestCase):
         with (
             mock.patch.object(checkpoint_util, "_save_dcp"),
             mock.patch.object(checkpoint_util, "has_dynamicemb", True),
+            mock.patch.object(
+                checkpoint_util, "get_dynamicemb_modules", return_value=[managed, other]
+            ),
             mock.patch.dict(
                 "sys.modules",
                 {"dynamicemb.dump_load": SimpleNamespace(DynamicEmbDump=flush)},

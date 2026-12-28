@@ -1,4 +1,4 @@
-ARG BASE_IMAGE
+ARG BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:2.13.0-ubuntu24.04-cuda13.0-py312-v2.2.2
 FROM ${BASE_IMAGE}
 
 # the vendor base may point apt at a mirror unreachable outside its network
@@ -19,13 +19,10 @@ RUN mkdir -p /root/.config/pip && \
 # the vendor base sets PIP_INDEX_URL to its internal mirror, which beats pip.conf
 ENV PIP_INDEX_URL=http://${PIP_MIRROR}/pypi/simple PIP_TRUSTED_HOST=${PIP_MIRROR}
 
-# Only torch is installed here (the PPU build from the vendor index);
-# everything else is pinned in requirements/ppu.txt.
 ARG PPU_PIP_INDEX
 RUN pip install torch==2.13.0 -i ${PPU_PIP_INDEX} && \
     pip cache purge
-# the EIC base pins packaging 21.3 under setuptools 75, which breaks sdist
-# metadata generation for requirements deps the vendor index serves as source
+# The FlyTiger index serves platform packages as source distributions.
 RUN pip install -U packaging && \
     pip cache purge
 
@@ -42,8 +39,12 @@ ADD requirements-ppu.txt /root/requirements-ppu.txt
 # requirements-ppu.txt is only the include file). The build may pass a local
 # PIP_MIRROR for speed; reset pip.conf and the pip env to the canonical mirror so the
 # shipped image never points at it.
+# The unused TPU client pins a Google API client that requires protobuf 3.
+# Resolve the vendor image's remaining NumPy and protobuf consumers together.
 RUN cd /root && \
-    pip install -r requirements-ppu.txt --extra-index-url ${PPU_PIP_INDEX} && \
+    pip uninstall -y cloud-tpu-client && \
+    pip install -r requirements-ppu.txt --extra-index-url ${PPU_PIP_INDEX} \
+        --only-binary=grpcio-tools numba "google-api-core>=2" "google-api-python-client>=2" && \
     pip cache purge && \
     grep -h ' @ ' requirements/ppu.txt requirements/runtime.txt > /tmp/urlpins.txt && \
     pip download --no-deps -r /tmp/urlpins.txt -d /tmp/wheels && \
