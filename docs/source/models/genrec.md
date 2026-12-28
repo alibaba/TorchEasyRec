@@ -178,85 +178,23 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 `response_type: "TOKEN_IDS"` 当前仅支持训练与评估，预测/导出阶段不支持 token 生成。
 
-#### 特征响应与五任务混训
+#### 特征响应
 
-`response` 也可以直接引用 `feature_configs` 中的 INLINE 特征，例如 `response: "{{answer_sid}}{{answer_text}}"`。此时编译器自动推导为自回归 token 序列监督，无需配置 `response_type: "TOKEN_IDS"` 或 `response_max_length`（显式配置 `response_type: "SID_CODES"` 会报错），长度上限由各特征的 `value_dim`、`sequence_length` 与静态文本自动求和。框架不会自动追加 EOS，也不要求在模板中配置 EOS；如业务需要结束符，可在模板中显式写入静态文本，或在构造数据时为非空的 `answer_text` 追加 `<|im_end|>`。
-
-同一个 `response` 中不能混用 `data_config.label_fields` 与 `feature_configs`；响应槽位只能引用 INLINE 特征，不能使用 PROJECTED 特征或 `reverse_items`。SID 槽位（`id_shift > 0`）要求每行长度为 `0` 或码本层数的整数倍；所有 response token 须落在有效内容词表内。
-
-SID 直接使用 `offset_codebook` 编码列表（Parquet 为整型数组，CSV/ODPS 为 `"1,8194,16387"`），无需拼接 `<|sid_...|>` 字符串，也无需预分词或扩展词表；不使用的位置填空字符串或空数组即可产出 0 个 token。以下同一套模板可在一个 batch 内混训五种 CPT 任务：
+`response` 支持直接引用 `feature_configs` 中的 INLINE 特征：
 
 ```protobuf
-feature_configs {
-    tokenize_feature {
-        feature_name: "prefix_text"
-        expression: "user:prefix_text"
-        tokens_as_sequence: true
-        sequence_length: 256
-    }
-}
-feature_configs {
-    sequence_feature {
-        sequence_name: "hist"
-        sequence_length: 100
-        sequence_delim: ";"
-        features {
-            id_feature {
-                feature_name: "sid"
-                expression: "item:sid_codes"
-                separator: ","
-                value_dim: 3
-                num_buckets: 24576
-            }
-        }
-    }
-}
-feature_configs {
-    tokenize_feature {
-        feature_name: "suffix_text"
-        expression: "user:suffix_text"
-        tokens_as_sequence: true
-        sequence_length: 64
-    }
-}
-feature_configs {
-    id_feature {
-        feature_name: "answer_sid"
-        expression: "user:answer_sid"
-        separator: ","
-        value_dim: 3
-        num_buckets: 24576
-    }
-}
-feature_configs {
-    tokenize_feature {
-        feature_name: "answer_text"
-        expression: "user:answer_text"
-        tokens_as_sequence: true
-        sequence_length: 64
-    }
-}
 prompt_config {
-    tokenizer_path: "/models/tokenizer.json"
     prompt: "{{prefix_text}}{{hist__sid}}{{suffix_text}}"
     response: "{{answer_sid}}{{answer_text}}"
-    sid_space {
-        codebook: 8192
-        codebook: 8192
-        codebook: 8192
-    }
 }
 ```
 
-| 任务       | `prefix_text`                    | `hist__sid` 的 `sid_codes`             | `suffix_text`            | `answer_sid`       | `answer_text` | 监督的 Response 序列 |
-| ---------- | -------------------------------- | -------------------------------------- | ------------------------ | ------------------ | ------------- | -------------------- |
-| NLP2SID    | `"预测商品SID：华为手机"`        | 空                                     | 空                       | `[1, 8194, 16387]` | 空            | SID(A)               |
-| SID2NLP    | `"写出商品标题："`               | `[[1, 8194, 16387]]`                   | 空                       | 空                 | `"华为手机"`  | 分词(`"华为手机"`)   |
-| SIDSeq2SID | `"历史购买商品："`               | `[[1, 8194, 16387], [4, 8197, 16390]]` | `"，预测下一商品SID："`  | `[7, 8200, 16393]` | 空            | SID(C)               |
-| SIDSeq2NLP | `"历史购买商品："`               | `[[1, 8194, 16387], [4, 8197, 16390]]` | `"，预测下一商品标题："` | 空                 | `"苹果耳机"`  | 分词(`"苹果耳机"`)   |
-| NLPSeq2SID | `"历史购买：华为手机、小米电脑"` | 空                                     | `"，预测下一商品SID："`  | `[7, 8200, 16393]` | 空            | SID(C)               |
+- Response 中的占位符必须全部来自 Feature 或全部来自 Label，不支持混用；引用 Feature 时只能使用 INLINE 特征，不能使用 PROJECTED 特征或 `reverse_items`。
+- 引用 Feature 时自动推导为 `TOKEN_IDS`，长度上限由特征配置及静态文本决定，无需配置 `response_type` 和 `response_max_length`。
+- 省略 `embedding_dim` 的透传特征支持空输入，空字段不产生 Token；框架不会自动追加 EOS。
+- 通过将不需要的字段置空，可以在同一个 Batch 中混合训练 SID 生成和自然语言生成任务。
 
-特征响应当前仅支持训练与评估，预测/导出阶段会直接报错。
+SID 槽位每行长度须为 `0` 或码本层数的整数倍，所有 response token 须落在有效内容词表内；特征响应仅支持训练与评估，预测/导出阶段会直接报错。
 
 #### 新增词表训练与阶段切换
 
