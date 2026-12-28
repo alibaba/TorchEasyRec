@@ -1163,18 +1163,16 @@ class OdpsSamplePlanTest(unittest.TestCase):
                 divmod(plan.planned_rows, reader._batch_size),
                 divmod(len(expected) // world_size, reader._batch_size),
             )
-            rows = 0
             for task in plan.tasks:
                 self.assertLess(task.reader_id, num_readers)
                 self.assertIn("session_id", task.kwargs)
                 prefix = task.kwargs["source_prefix"]
                 for start, end in task.kwargs["intervals"]:
-                    rows += end - start
                     worker_rows[task.reader_id] += end - start
                     positions = {(prefix, pos) for pos in range(start, end)}
                     self.assertTrue(covered.isdisjoint(positions))
                     covered |= positions
-            self.assertEqual(rows, plan.planned_rows)
+            self.assertEqual(sum(worker_rows), plan.planned_rows)
             self.assertEqual(reader.planned_rows_per_worker(num_readers), worker_rows)
         self.assertEqual(covered, expected)
         if num_readers > 2:

@@ -78,14 +78,11 @@ class _RepeatRows(_DeriveColumns):
         return {k: pc.take(v, indices) for k, v in super().transform(columns).items()}
 
 
-class _HoldFirstChunk(_DeriveColumns):
+class _BufferOneChunk(_DeriveColumns):
     def transform(self, columns):
-        data = super().transform(columns)
-        if not hasattr(self, "held"):
-            self.held = data
-            return {k: v.slice(0, 0) for k, v in data.items()}
-        out, self.held = self.held, data
-        return out
+        previous = getattr(self, "held", None)
+        self.held = super().transform(columns)
+        return previous or {k: v.slice(0, 0) for k, v in self.held.items()}
 
 
 class DatasetPreprocessorTest(unittest.TestCase):
@@ -161,6 +158,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.data.shuffle = shuffle_mode != "BATCH"
         if self.data.shuffle:
             self.data.num_workers = 2
+            self.plugin.max_buffered_rows_per_worker = 2
         self.data.shuffle_mode = shuffle_mode
         self.data.shuffle_buffer_size = 2
         self.plugin.class_path = f"{__name__}._RepeatRows"
@@ -169,6 +167,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
             pa.table({"value": [1, 0, 0, 0, 3, 1]}), self.dataset_args[2]
         )
         loader = create_dataloader(*self.dataset_args, mode=Mode.TRAIN)
+        self.assertIsNone(loader.dataset._reader.max_buffered_rows)
         for epoch in range(2):
             batches = loader.get_iterator()
             if epoch == 0 and self.data.shuffle:
@@ -181,7 +180,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
         [(0, True), (1, True), (1, False)], name_func=parameterized_name_func
     )
     def test_buffered_resume_and_next_pass(self, workers, bounded):
-        self.plugin.class_path = f"{__name__}._HoldFirstChunk"
+        self.plugin.class_path = f"{__name__}._BufferOneChunk"
         if bounded:
             self.plugin.max_buffered_rows_per_worker = 2
         self.data.num_workers = workers
@@ -203,32 +202,18 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.assertEqual(next(second).sample_weights["weight"].tolist(), [0, 1])
 
     def test_buffer_limit_checked_on_empty_output(self):
-        self.plugin.class_path = f"{__name__}._HoldFirstChunk"
+        self.plugin.class_path = f"{__name__}._BufferOneChunk"
         self.plugin.max_buffered_rows_per_worker = 1
-        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
         with self.assertRaisesRegex(ValueError, "pending_rows=2"):
-            next(iter(dataset))
+            list(ParquetDataset(*self.dataset_args, mode=Mode.TRAIN))
 
     def test_full_batch_contract_train_only(self):
         self.plugin.max_buffered_rows_per_worker = 0
-        parquet.write_table(pa.table({"value": [1, 2, 3]}), self.dataset_args[2])
+        self.data.batch_size = 3
         with self.assertRaisesRegex(ValueError, "output_rows=1"):
             list(ParquetDataset(*self.dataset_args, mode=Mode.TRAIN))
         batches = list(ParquetDataset(*self.dataset_args, mode=Mode.EVAL))
-        self.assertEqual([len(b.labels["label"]) for b in batches], [2, 1])
-
-    def test_bound_requires_fixed_batching(self):
-        self.plugin.max_buffered_rows_per_worker = 2
-        self.data.shuffle = True
-        self.data.shuffle_mode = "SAMPLE_WINDOW"
-        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
-        self.assertIsNone(dataset._reader.max_buffered_rows)
-        self.data.shuffle = False
-        self.data.shuffle_mode = "BATCH"
-        self.data.sample_cost_field = "weight"
-        self.data.batch_cost_size = 5
-        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
-        self.assertIsNone(dataset._reader.max_buffered_rows)
+        self.assertEqual([len(b.labels["label"]) for b in batches], [3, 1])
 
     def test_resume_preserving_preprocessor(self):
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
@@ -291,10 +276,12 @@ class DatasetPreprocessorTest(unittest.TestCase):
             create_dataloader(*self.dataset_args, mode=Mode.TRAIN)
 
     def test_generated_cost(self):
+        self.plugin.max_buffered_rows_per_worker = 2
         self.data.sample_cost_field = "weight"
         self.data.batch_cost_size = 5
         self.data.batch_size = 4
         batches = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        self.assertIsNone(batches._reader.max_buffered_rows)
         weights = [b.sample_weights["weight"].tolist() for b in batches]
         self.assertEqual(weights, [[1, 2], [3], [4]])
         self.data.batch_cost_size = 2

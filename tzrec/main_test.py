@@ -1449,26 +1449,20 @@ class PreprocessorTailSyncTest(unittest.TestCase):
         self.assertEqual(_compute_safe_batches(loader), 0)
         reduce.assert_called_with(0)
 
+    @parameterized.expand([(3, 0, []), (5, 1, [4])], name_func=parameterized_name_func)
     @mock.patch("tzrec.main._dataset_min", side_effect=[1, 0])
-    def test_only_tail_fetches_synchronize(self, reduce):
-        source = iter(range(6))
+    def test_only_tail_fetches_synchronize(self, size, last_status, remaining, reduce):
+        source = iter(range(size))
         batches = _aligned_batches(source, 2)
         self.assertEqual([next(batches), next(batches)], [0, 1])
         reduce.assert_not_called()
         self.assertEqual(list(batches), [2])
-        self.assertEqual(reduce.call_count, 2)
-        self.assertEqual(next(source), 4)
+        self.assertEqual(reduce.call_args_list, [mock.call(1), mock.call(last_status)])
+        self.assertEqual(list(source), remaining)
 
     def test_early_eof(self):
         with self.assertRaisesRegex(RuntimeError, "max_buffered_rows_per_worker"):
             list(_aligned_batches(iter([]), 1))
-
-    @mock.patch("tzrec.main._dataset_min")
-    def test_local_eof_signals_once(self, reduce):
-        batches = _aligned_batches(iter([1]), 1)
-        self.assertEqual(list(batches), [1])
-        self.assertIsNone(next(batches, None))
-        reduce.assert_called_once_with(0)
 
 
 class TrainStepCounterMultiPassTest(unittest.TestCase):
