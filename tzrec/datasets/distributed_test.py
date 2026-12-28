@@ -29,10 +29,12 @@ from torch import distributed as dist
 
 from tzrec.acc import utils as acc_utils
 from tzrec.datasets.csv_dataset import CsvReader
+from tzrec.datasets.dataset import _aligned_batches, _dataset_min
 from tzrec.datasets.kafka_dataset import KafkaReader
 from tzrec.datasets.odps_dataset import OdpsReader
 from tzrec.datasets.parquet_dataset import ParquetDataset, ParquetReader
 from tzrec.datasets.sampler import _bootstrap
+from tzrec.datasets.utils import Batch
 from tzrec.features.feature import create_features
 from tzrec.protos import data_pb2, feature_pb2
 from tzrec.utils import dist_util
@@ -192,6 +194,12 @@ def _dataset_worker(rank, backend, timeout_seconds, test_dir):
             ):
                 _check_readers(test_dir, pg)
                 _bootstrap(1, rank, 0)
+                # Rank 1 has an extra batch. Both ranks stop after rank 0's third.
+                safe = _dataset_min(2 + rank)
+                case.assertEqual(safe, 2)
+                batches = [Batch(data_timestamp=i) for i in range(3 + rank)]
+                aligned = _aligned_batches(iter(batches), safe)
+                case.assertEqual(list(aligned), batches[:3])
                 for collective in (broadcast, gather, reduce):
                     case.assertTrue(collective.called)
                     for call in collective.call_args_list:

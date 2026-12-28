@@ -513,9 +513,11 @@ Python 插件和 C++ 封装类均继承 `tzrec.datasets.preprocessor.sample_prep
 
 仅在能保证各卡批数一致时，才可设置 `enable_offline_batch_sync: false` 关闭插件同步，例如插件只新增特征列。关闭后 `max_buffered_rows_per_worker` 不生效。各卡批数不一致时关闭同步可能导致任务卡住。
 
-使用 ODPS 或按行均衡的 Parquet 训练时，若批大小固定且未启用样本级打散，可设置 `max_buffered_rows_per_worker` 减少同步。过滤、扩行或切换分区时丢弃余量的插件请勿设置。
+使用 ODPS 或 Parquet 训练时，若批大小固定且未启用样本级打散，可设置 `max_buffered_rows_per_worker` 减少同步。过滤、扩行或切换分区时丢弃余量的插件请勿设置。
 
 例如，每个 worker 有 4 个队列，每个队列攒满 1,024 行输出一批，则设置 `max_buffered_rows_per_worker: 4092`（4 × 1,023）。
+
+若报错中 `pending_rows` 超过 `limit`，且插件只攒批或重排，请按单个 worker 所有队列的最大缓存总行数调高上限。若 `pending_rows` 为负、插件会增删样本或无法确定上限，请移除 `max_buffered_rows_per_worker`。
 
 #### 断点续训
 
