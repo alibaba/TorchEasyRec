@@ -239,7 +239,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
             list(ParquetDataset(*self.dataset_args, mode=Mode.TRAIN))
         batches = list(ParquetDataset(*self.dataset_args, mode=Mode.EVAL))
         self.assertEqual([len(b.labels["label"]) for b in batches], [3, 1])
-        self.plugin.enable_batch_sync = False
+        self.plugin.enable_offline_batch_sync = False
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
         self.assertIsNone(dataset._reader.max_buffered_rows)
         self.assertEqual([len(b.labels["label"]) for b in dataset], [3, 1])

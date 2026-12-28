@@ -1426,9 +1426,9 @@ class PreprocessorTailSyncTest(unittest.TestCase):
             self.assertFalse(_enable_tail_sync(config))
             config.sample_preprocessor.class_path = "test.Plugin"
             self.assertTrue(_enable_tail_sync(config))
-            config.sample_preprocessor.enable_batch_sync = False
+            config.sample_preprocessor.enable_offline_batch_sync = False
             self.assertFalse(_enable_tail_sync(config))
-            config.sample_preprocessor.enable_batch_sync = True
+            config.sample_preprocessor.enable_offline_batch_sync = True
             self.assertTrue(_enable_tail_sync(config))
             config.dataset_type = DatasetType.KafkaDataset
             self.assertFalse(_enable_tail_sync(config))
