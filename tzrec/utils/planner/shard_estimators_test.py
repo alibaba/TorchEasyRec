@@ -13,12 +13,18 @@ import unittest
 
 import torch
 from parameterized import param, parameterized
+from torch.distributed.optim import _apply_optimizer_in_backward
 from torchrec.distributed.embedding_types import EmbeddingComputeKernel
+from torchrec.distributed.embeddingbag import EmbeddingBagCollectionSharder
 from torchrec.distributed.model_parallel import get_default_sharders
-from torchrec.distributed.planner.types import SharderData, Topology
+from torchrec.distributed.planner.types import (
+    ParameterConstraints,
+    SharderData,
+    Topology,
+)
 from torchrec.distributed.test_utils.test_model import TestSparseNN
 from torchrec.distributed.types import ShardingType
-from torchrec.modules.embedding_configs import EmbeddingBagConfig
+from torchrec.modules.embedding_configs import DataType, EmbeddingBagConfig
 
 from tzrec.utils.planner.enumerators import EmbeddingEnumerator
 from tzrec.utils.planner.shard_estimators import calculate_shard_storages
@@ -26,6 +32,48 @@ from tzrec.utils.test_util import parameterized_name_func
 
 
 class EmbeddingStorageEstimatorTest(unittest.TestCase):
+    def test_cpu_weight_init_storage(self):
+        table = EmbeddingBagConfig(
+            num_embeddings=128,
+            embedding_dim=16,
+            name="table",
+            feature_names=["feature"],
+        )
+        model = TestSparseNN(tables=[table], sparse_device=torch.device("meta"))
+        topology = Topology(world_size=1, compute_device="cuda")
+        weight_bytes = table.num_embeddings * table.embedding_dim * 4
+
+        def estimate(cpu_init=False, dtype=None):
+            params = {"weight_init_on_cpu": True} if cpu_init else {}
+            constraints = ParameterConstraints(
+                sharding_types=[ShardingType.TABLE_WISE.value],
+                compute_kernels=[EmbeddingComputeKernel.FUSED.value],
+                quantized_weight_dtype=dtype,
+            )
+            enumerator = EmbeddingEnumerator(
+                topology=topology, batch_size=8, constraints={table.name: constraints}
+            )
+            (option,) = enumerator.enumerate(
+                model, [EmbeddingBagCollectionSharder(fused_params=params)]
+            )
+            (shard,) = option.shards
+            return shard.storage
+
+        base = estimate()
+        _apply_optimizer_in_backward(
+            torch.optim.Adagrad, model.sparse.ebc.parameters(), {"lr": 0.01}
+        )
+        device = estimate()
+        self.assertEqual(device.hbm - base.hbm, weight_bytes)
+        self.assertEqual(device.ddr, 0)
+        host = estimate(cpu_init=True)
+        self.assertEqual(host.ddr, weight_bytes)
+        self.assertEqual(host.hbm, device.hbm)
+        quantized = estimate(cpu_init=True, dtype=DataType.FP16)
+        self.assertEqual(quantized.ddr, weight_bytes)
+        self.assertEqual(quantized.hbm, device.hbm - weight_bytes // 2)
+        self.assertEqual(estimate(dtype=DataType.FP16), device)
+
     @parameterized.expand(
         [
             param(
@@ -50,7 +98,6 @@ class EmbeddingStorageEstimatorTest(unittest.TestCase):
         # path then prices a shared pooled bag one output row per input,
         # while an unpooled collection keeps every position
         from torchrec.distributed.planner.shard_estimators import get_num_poolings
-        from torchrec.distributed.planner.types import ParameterConstraints
 
         topology = Topology(world_size=1, compute_device="cpu")
         tables = [

@@ -170,6 +170,57 @@ class ModelDeltaTrackerPlainLookupTest(unittest.TestCase):
             second_tracker.record_plain_lookup
         )
 
+    @parameterized.expand(
+        [
+            ("explicit", "ebc", "module.alias", "ebc"),
+            ("fallback", "", "_dmp_wrapped_module.module.ebc", "ebc"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_plain_module_fqn(self, name, module_fqn, named_fqn, expected):
+        self.module._module_fqn = module_fqn
+        self.model.named_modules.return_value = [(named_fqn, self.module)]
+        tracker = ModelDeltaTracker(self.model)
+        self.assertEqual(tracker.tracked_modules, {expected: self.module})
+        self.assertEqual(
+            tracker.fqn_to_feature_names,
+            {
+                f"{expected}.embedding_bags.first": ["shared", "extra"],
+                f"{expected}.embedding_bags.second": ["shared"],
+            },
+        )
+        self.assertFalse(tracker.zch_modules)
+
+    def test_managed_collision_uses_inner_module_fqn(self):
+        self.module._table_name_to_config = {"first": self.config.embedding_tables[0]}
+        self.model.named_modules.return_value = [
+            ("_dmp_wrapped_module.module.ebc._embedding_module", self.module)
+        ]
+        wrapper = mock.Mock()
+        mch = mock.Mock(spec=MCHManagedCollisionModule)
+        table = SimpleNamespace(
+            inner=self.module, wrapper=wrapper, table_name="first", mc_module=mch
+        )
+        with (
+            mock.patch(
+                "tzrec.utils.online_learning.delta_tracker.iter_zch_tables",
+                return_value=[table],
+            ),
+            mock.patch(
+                "tzrec.utils.online_learning.delta_tracker.register_post_zch_event_tracker_fn"
+            ),
+        ):
+            tracker = ModelDeltaTracker(self.model)
+        fqn = "ebc._embedding_module.embedding_bags.first"
+        self.assertEqual(
+            tracker.tracked_modules, {"ebc._embedding_module": self.module}
+        )
+        self.assertEqual(tracker.zch_modules, {fqn: mch})
+        self.assertEqual(tracker.fqn_to_feature_names, {fqn: ["shared", "extra"]})
+        wrapper.register_post_lookup_tracker_fn.assert_called_once_with(
+            tracker.record_zch_lookup
+        )
+
     @parameterized.expand([(2,), (3,)], name_func=parameterized_name_func)
     def test_init_rejects_shared_managed_collision_feature(self, table_count):
         self.module._table_name_to_config = {
@@ -183,6 +234,9 @@ class ModelDeltaTrackerPlainLookupTest(unittest.TestCase):
         }
         wrapper = mock.Mock(spec=nn.Module)
         wrapper.register_post_lookup_tracker_fn = mock.Mock()
+        self.model.named_modules.return_value = [
+            ("_dmp_wrapped_module.module.ebc._embedding_module", self.module)
+        ]
         zch_tables = [
             SimpleNamespace(
                 inner=self.module,
@@ -201,7 +255,8 @@ class ModelDeltaTrackerPlainLookupTest(unittest.TestCase):
             self.assertRaisesRegex(
                 ValueError,
                 "feature 'shared' shared by managed collision tables "
-                "ebc.embedding_bags.table_0 and ebc.embedding_bags.table_1",
+                "ebc._embedding_module.embedding_bags.table_0 and "
+                "ebc._embedding_module.embedding_bags.table_1",
             ),
         ):
             ModelDeltaTracker(self.model)
