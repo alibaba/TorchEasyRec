@@ -183,7 +183,11 @@ class _SharedBatch:
         with pool.state.get_lock():
             if pool.state[self.slot] != self.generation:
                 raise RuntimeError("Stale sparse buffer lease")
-            pool.buffers.setdefault(self.slot, src)
+            if self.slot not in pool.buffers:
+                # Keep the entire byte slot even when this batch uses only a prefix.
+                pool.buffers[self.slot] = src.new_empty(0, dtype=torch.uint8).set_(
+                    src.untyped_storage()
+                )
             pool.state[self.slot] = -self.generation
         return pinned
 

@@ -100,6 +100,8 @@ class LoaderBuffersTest(unittest.TestCase):
             batches = list(loader)
         self.assertEqual(len(batches), 3)
         self.assertEqual(list(pool.state), [-3])
+        self.assertEqual(pool.buffers[0].dtype, torch.uint8)
+        self.assertEqual(pool.buffers[0].numel(), pool.capacity)
         for i, batch in enumerate(batches, 1):
             self.assertIsInstance(batch, Batch)
             ids = batch.sparse_features[BASE_DATA_GROUP].values()
@@ -345,9 +347,19 @@ class LoaderBuffersTest(unittest.TestCase):
 
     def test_unsupported_inputs(self):
         pool = SparseBufferPool(1, 2, 64)
-        for ids in (torch.arange(4), torch.ones(10), torch.arange(10)[::2]):
-            self.assertIs(pool.stage("group", ids), ids)
-        self.assertIsNone(pool.pending)
+        ids = torch.arange(8)
+        with (
+            patch.object(loader_buffers, "_MIN_BYTES", 8),
+            patch.object(
+                loader_buffers, "get_worker_info", return_value=SimpleNamespace(id=0)
+            ),
+        ):
+            for unsupported in (ids.view(2, 4), ids[::2], ids.float()):
+                self.assertIs(pool.stage("group", unsupported), unsupported)
+                self.assertIsNone(pool.pending)
+            self.assertTrue(pool.stage("group", ids).is_shared())
+            self.assertIs(pool.stage("other", ids), ids)
+            self.assertEqual(list(pool.state), [1, 0])
 
     def test_worker_isolation_and_overflow(self):
         pool = SparseBufferPool(2, 1, 64)
@@ -414,8 +426,11 @@ class LoaderBuffersTest(unittest.TestCase):
                 patch.object(torch.Tensor, "pin_memory", torch.Tensor.clone),
                 patch.object(torch.Tensor, "is_pinned", return_value=True),
             ):
+                # The parent has no worker-side slot entry on first receipt.
+                del pool.buffers[lease.slot]
                 pinned = lease.pin_memory()
-                next_ids = pool.reserve("other", 4, torch.int64)
+                next_ids = pool.reserve("other", 8, torch.int64)
+                self.assertEqual(next_ids.numel(), 8)
                 self.assertEqual(next_ids.data_ptr(), actual.values().data_ptr())
                 next_ids.zero_()
                 with self.assertRaisesRegex(RuntimeError, "Stale"):
