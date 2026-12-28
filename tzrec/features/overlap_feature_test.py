@@ -255,9 +255,9 @@ class SequenceOverlapFeatureTest(unittest.TestCase):
         self.assertEqual(seq_feat.is_sparse, False)
         self.assertEqual(seq_feat.inputs, ["query", "title"])
         self.assertEqual(seq_feat.sequence_input_names, ["title"])
-        self.assertEqual(
-            seq_feat.fg_json()[0].get("sequence_fields"), sequence_fields or None
-        )
+        fg_cfg = seq_feat.fg_json()[0]
+        self.assertEqual(fg_cfg["default_value"], "0")
+        self.assertEqual(fg_cfg.get("sequence_fields"), sequence_fields or None)
 
         input_data = {
             "query": pa.array(["abc\x1defg", "abc\x1defg"]),

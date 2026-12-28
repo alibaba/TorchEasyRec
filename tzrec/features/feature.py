@@ -715,7 +715,7 @@ class BaseFeature(object, metaclass=_meta_cls):
         """Effective default value for the feature."""
         default_value = self._default_value
         if default_value is None:
-            val = self.config.default_value
+            val = getattr(self.config, "default_value", "0")
             if self.is_sequence and not val:
                 if self._allows_empty_sequence_default:
                     default_value = val
