@@ -486,6 +486,7 @@ Kafka 每条消息调用一次插件，只传入业务列。输出行继承原�
 | `class_path`                   | `string`              | 是             | 插件类的完整 Python 导入路径。C++ 插件填写 Python 封装类的路径。                     |
 | `output_columns`               | `repeated string`     | 有新增列时必填 | 插件返回的全部新增列名，每列声明一次，不能与源列重名。                               |
 | `config`                       | `google.protobuf.Any` | 否             | 插件自定义的 Protobuf 消息。使用时需在插件模块中导入对应的 `*_pb2` 模块。            |
+| `enable_batch_sync`            | `bool`                | 否             | 离线多卡训练和评估时，是否同步各卡的批次可用状态。默认为 `true`。                    |
 | `max_buffered_rows_per_worker` | `uint64`              | 否             | 单个 worker 内所有队列合计最多暂存的行数。仅适用于只攒批、重排且输出整批的训练插件。 |
 
 - 仅供插件使用的源列需在 `data_config.input_fields` 或 `data_config.input_fields_str` 中声明。
@@ -508,7 +509,9 @@ Python 插件和 C++ 封装类均继承 `tzrec.datasets.preprocessor.sample_prep
 
 #### 离线多卡训练和评估
 
-启用插件后，任一卡读完数据，其他卡多出的批次不参与训练或评估。
+默认逐批检查各卡是否还有数据。任一卡读完，其他卡多出的批次不参与训练或评估。
+
+仅在能保证各卡批数一致时，才可设置 `enable_batch_sync: false` 关闭插件同步，例如插件只新增特征列。关闭后 `max_buffered_rows_per_worker` 不生效。各卡批数不一致时关闭同步可能导致任务卡住。
 
 使用 ODPS 或按行均衡的 Parquet 训练时，若批大小固定且未启用样本级打散，可设置 `max_buffered_rows_per_worker` 减少同步。过滤、扩行或切换分区时丢弃余量的插件请勿设置。
 

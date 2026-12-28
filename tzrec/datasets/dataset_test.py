@@ -232,13 +232,17 @@ class DatasetPreprocessorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pending_rows=2"):
             list(ParquetDataset(*self.dataset_args, mode=Mode.TRAIN))
 
-    def test_full_batch_contract_train_only(self):
+    def test_full_batch_contract_requires_training_sync(self):
         self.plugin.max_buffered_rows_per_worker = 0
         self.data.batch_size = 3
         with self.assertRaisesRegex(ValueError, "output_rows=1"):
             list(ParquetDataset(*self.dataset_args, mode=Mode.TRAIN))
         batches = list(ParquetDataset(*self.dataset_args, mode=Mode.EVAL))
         self.assertEqual([len(b.labels["label"]) for b in batches], [3, 1])
+        self.plugin.enable_batch_sync = False
+        dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
+        self.assertIsNone(dataset._reader.max_buffered_rows)
+        self.assertEqual([len(b.labels["label"]) for b in dataset], [3, 1])
 
     def test_resume_preserving_preprocessor(self):
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)

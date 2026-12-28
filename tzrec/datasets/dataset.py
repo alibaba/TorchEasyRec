@@ -294,6 +294,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             required = self._effective_names | names.difference(reader._partition_cols)
         if (
             self._mode == Mode.TRAIN
+            and config.enable_batch_sync
             and config.HasField("max_buffered_rows_per_worker")
             and not self._data_config.HasField("batch_cost_size")
             and not sample_shuffle_enabled(self._data_config, self._mode)

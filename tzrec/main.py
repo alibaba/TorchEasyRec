@@ -155,6 +155,7 @@ def _enable_tail_sync(config: DataConfig) -> bool:
     return (
         acc_utils.get_world_size() > 1
         and config.HasField("sample_preprocessor")
+        and config.sample_preprocessor.enable_batch_sync
         and config.dataset_type != DatasetType.KafkaDataset
     )
 
