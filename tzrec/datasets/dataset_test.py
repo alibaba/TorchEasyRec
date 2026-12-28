@@ -1995,7 +1995,8 @@ class MixedTaskFeatureResponseTest(unittest.TestCase):
             ),
         }
 
-    def _build_batch(self, rows: Dict[str, pa.Array]) -> Any:
+    def test_five_tasks_assemble_in_one_batch(self) -> None:
+        rows = self._rows()
         dataset = _TestDataset(
             data_config=data_pb2.DataConfig(
                 batch_size=len(rows["prefix_text"]),
@@ -2009,10 +2010,7 @@ class MixedTaskFeatureResponseTest(unittest.TestCase):
             mode=Mode.TRAIN,
             compiled_prompt=self.compiled_prompt,
         )
-        return dataset._build_batch(rows)
-
-    def test_five_tasks_assemble_in_one_batch(self) -> None:
-        batch = self._build_batch(self._rows())
+        batch = dataset._build_batch(rows)
         self.assertEqual(
             batch.additional_infos[RESPONSE_LENGTHS].tolist(), [3, 1, 3, 2, 3]
         )

@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import unittest
+from typing import Optional
 
 import pyarrow as pa
 import torch
@@ -700,20 +701,36 @@ class CompilePromptTest(unittest.TestCase):
         self.assertEqual(len(compiled.projection_plan.feature_groups), 0)
         self.assertIsNone(compiled.sid_space.sentinel_token_id)
 
-    def test_feature_response_rejects_explicit_sid_codes(self) -> None:
+        cfg.response_type = "TOKEN_IDS"
+        explicit = self._compile(cfg, features)
+        self.assertIs(explicit.prompt_plan.response_type, ResponseType.TOKEN_IDS)
+
+    @parameterized.expand(
+        [
+            ["explicit_sid_codes", "SID_CODES", 0, "always compile as TOKEN_IDS"],
+            ["response_max_length", None, 8, "response_max_length applies only"],
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_feature_response_rejects_incompatible_config(
+        self,
+        _name: str,
+        response_type: Optional[str],
+        response_max_length: int,
+        error: str,
+    ) -> None:
         features = [
             _feature(_tokenize_named("title", self.tok_path)),
             _feature(_ANSWER_SID),
         ]
         cfg = self._config(prompt="Title : {{title}}", response="{{answer_sid}}")
         cfg.sid_space.codebook.extend([4, 4, 4])
-        cfg.response_type = "SID_CODES"
-        with self.assertRaisesRegex(ValueError, "always compile as TOKEN_IDS"):
+        if response_type is not None:
+            cfg.response_type = response_type
+        if response_max_length:
+            cfg.response_max_length = response_max_length
+        with self.assertRaisesRegex(ValueError, error):
             self._compile(cfg, features)
-
-        cfg.response_type = "TOKEN_IDS"
-        compiled = self._compile(cfg, features)
-        self.assertIs(compiled.prompt_plan.response_type, ResponseType.TOKEN_IDS)
 
     def test_response_rejects_mixing_labels_and_features(self) -> None:
         cfg = self._config(
@@ -722,13 +739,6 @@ class CompilePromptTest(unittest.TestCase):
         )
         cfg.sid_space.codebook.extend([4, 4, 4])
         with self.assertRaisesRegex(ValueError, "cannot mix"):
-            self._compile(cfg, [_feature(_HIST), _feature(_ANSWER_SID)])
-
-    def test_response_feature_rejects_response_max_length(self) -> None:
-        cfg = self._config(prompt="History : {{hist}}", response="{{answer_sid}}")
-        cfg.sid_space.codebook.extend([4, 4, 4])
-        cfg.response_max_length = 8
-        with self.assertRaisesRegex(ValueError, "response_max_length applies only"):
             self._compile(cfg, [_feature(_HIST), _feature(_ANSWER_SID)])
 
     def test_response_slot_takes_exactly_one_label_field(self) -> None:

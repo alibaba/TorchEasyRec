@@ -89,15 +89,14 @@ def _md5(path: str) -> str:
 
 
 def _write_token_data(path: str, base_vocab_size: int, repeats: int = 2) -> str:
-    """Write the unified ``{hist, answer}`` schema for token-response training.
+    """Write ``{hist, answer}`` token-response data.
 
-    ``hist`` carries nested raw SID codes for the prompt feature; ``answer``
-    carries final LM token ids: base-word ids and SID atoms
-    (``base_vocab_size + flat``).
+    ``hist`` carries nested raw SID codes; ``answer`` carries base word ids and
+    SID atom ids (``base_vocab_size + flat``).
 
     Args:
         path: directory to write into.
-        base_vocab_size: tokenizer size before the SID atoms were appended.
+        base_vocab_size: tokenizer size before SID atoms were appended.
         repeats: how often to repeat the row list.
 
     Returns:
@@ -107,21 +106,15 @@ def _write_token_data(path: str, base_vocab_size: int, repeats: int = 2) -> str:
     def sid(flat: int) -> int:
         return base_vocab_size + flat
 
-    histories = [
-        [[0, 5, 10], [3, 4, 9]],
-        [[1, 6, 11]],
-        [[0, 5, 10], [3, 4, 9]],
-        [[1, 6, 11]],
-        [[0, 5, 10]],
-    ]
-    answers = [
-        [sid(0), sid(5), sid(10)],
-        [2, 3],
-        [sid(0), sid(5), sid(10), sid(3)],
-        [1, 4, 5],
-        [sid(1), sid(6), sid(11)],
-    ]
-    rows = list(zip(histories, answers)) * repeats
+    two_items = [[0, 5, 10], [3, 4, 9]]
+    one_item = [[1, 6, 11]]
+    rows = [
+        (two_items, [sid(0), sid(5), sid(10)]),
+        (one_item, [2, 3]),
+        (two_items, [sid(0), sid(5), sid(10), sid(3)]),
+        (one_item, [1, 4, 5]),
+        ([[0, 5, 10]], [sid(1), sid(6), sid(11)]),
+    ] * repeats
     os.makedirs(path, exist_ok=True)
     pq.write_table(
         pa.table(
@@ -372,8 +365,7 @@ class GenRecIntegrationTest(unittest.TestCase):
         config1 = self._prepare_token_config(
             stage1, GenRecModelConfig.NEW_TOKENS_ONLY, num_epochs=3, assets=assets
         )
-        # one epoch of a three-epoch run leaves two epochs to resume while the
-        # frozen vocabulary rows stay fixed across the restored optimizer state
+        # train one epoch, then resume the remaining two with optimizer state
         self.success = utils.test_train_eval(
             config1, stage1, num_epochs=1, pythonpath=pythonpath
         )
@@ -384,8 +376,6 @@ class GenRecIntegrationTest(unittest.TestCase):
             :base_vocab_size
         ]
 
-        # resuming with the optimizer must still keep the frozen vocabulary rows
-        # unchanged
         self.success = utils.test_train_eval(
             config1, stage1, args_str="--continue_train", pythonpath=pythonpath
         )
@@ -429,8 +419,7 @@ class GenRecIntegrationTest(unittest.TestCase):
                 backbone_frozen,
             )
         )
-        # Stage 2 starts EMA fresh from the restored weights: one epoch of two
-        # batches updates EMA twice instead of continuing Stage 1's six-step count.
+        # Stage 2 restarts EMA from restored weights: two batches give count 2.
         stage2_ema_keys = _checkpoint_keys(ckpt_full, "dense_ema")
         self.assertTrue(
             any(key.endswith("embed_tokens.weight") for key in stage2_ema_keys)

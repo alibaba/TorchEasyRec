@@ -10,9 +10,11 @@
 # limitations under the License.
 
 import unittest
+from typing import List
 
 import numpy as np
 import torch
+from parameterized import parameterized
 
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
@@ -35,6 +37,7 @@ from tzrec.prompt.types import (
     WidthKind,
 )
 from tzrec.protos.model_pb2 import FeatureGroupType
+from tzrec.utils.test_util import parameterized_name_func
 
 _BASE_VOCAB_SIZE = 1000
 _SENTINEL = 1099
@@ -469,22 +472,26 @@ class FeatureResponseValidationTest(unittest.TestCase):
     def test_valid_feature_response_passes(self) -> None:
         validate_response_tokens(self._batch(), self._plan(), _sid_space())
 
-    def test_feature_response_over_slot_width_is_rejected(self) -> None:
-        batch = self._batch(
-            **{"answer_sid.lengths": torch.tensor([3], dtype=torch.int64)}
-        )
-        with self.assertRaisesRegex(ValueError, "response width is 2"):
-            validate_response_tokens(batch, self._plan(sid_width=2), _sid_space())
-
-    def test_feature_response_sid_length_must_be_multiple_of_levels(self) -> None:
+    @parameterized.expand(
+        [
+            ["over_width", [1, 6, 11], 2, "response width is 2"],
+            ["partial_sid", [1, 6], 6, "multiple of 3 levels"],
+            ["past_vocab", [12, 1, 6], 3, "outside the content vocabulary"],
+            ["negative_id", [-1, 1, 6], 3, "outside the content vocabulary"],
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_feature_response_rejects_invalid_tokens(
+        self, _name: str, values: List[int], width: int, error: str
+    ) -> None:
         batch = self._batch(
             **{
-                "answer_sid.values": torch.tensor([1, 6], dtype=torch.int64),
-                "answer_sid.lengths": torch.tensor([2], dtype=torch.int64),
+                "answer_sid.values": torch.tensor(values, dtype=torch.int64),
+                "answer_sid.lengths": torch.tensor([len(values)], dtype=torch.int64),
             }
         )
-        with self.assertRaisesRegex(ValueError, "multiple of 3 levels"):
-            validate_response_tokens(batch, self._plan(sid_width=6), _sid_space())
+        with self.assertRaisesRegex(ValueError, error):
+            validate_response_tokens(batch, self._plan(sid_width=width), _sid_space())
 
     def test_feature_response_sid_uses_key_lengths_for_row_lengths(self) -> None:
         plan = _plan(
@@ -500,17 +507,6 @@ class FeatureResponseValidationTest(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "multiple of 3 levels"):
             validate_response_tokens(batch, plan, _sid_space())
-
-    def test_feature_response_out_of_content_vocab_is_rejected(self) -> None:
-        for values in ([12, 1, 6], [-1, 1, 6]):
-            with self.subTest(values=values):
-                batch = self._batch(
-                    **{"answer_sid.values": torch.tensor(values, dtype=torch.int64)}
-                )
-                with self.assertRaisesRegex(
-                    ValueError, "outside the content vocabulary"
-                ):
-                    validate_response_tokens(batch, self._plan(), _sid_space())
 
 
 if __name__ == "__main__":

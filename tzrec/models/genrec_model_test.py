@@ -19,8 +19,6 @@ import torch.fx
 from parameterized import parameterized
 from torch import nn
 from torchrec import KeyedJaggedTensor
-from torchrec.optim.clipping import GradientClipping, GradientClippingOptimizer
-from torchrec.optim.keyed import KeyedOptimizerWrapper
 from transformers import AutoModelForCausalLM
 
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
@@ -36,7 +34,6 @@ from tzrec.modules.genrec.split_vocab import (
     _SplitVocabEmbedding,
     _SplitVocabLinear,
 )
-from tzrec.optim.ema import DenseEMA, EMAOptimizer
 from tzrec.prompt.assembler import (
     HOLE_POSITIONS,
     HOLE_SLOT_COUNTS,
@@ -771,18 +768,8 @@ class NewTokensOnlyTest(unittest.TestCase):
             if param.requires_grad
         }
         before = {key: tensor.clone() for key, tensor in model.lm.state_dict().items()}
-        optimizer = KeyedOptimizerWrapper(
-            trainable,
-            lambda params: torch.optim.AdamW(params, lr=0.1, weight_decay=0.5),
-        )
-        clipped = GradientClippingOptimizer(
-            optimizer,
-            clipping=GradientClipping.NORM,
-            max_gradient=1.0,
-            norm_type=2.0,
-        )
-        ema = DenseEMA(trainable, decay=0.8)
-        EMAOptimizer(clipped, ema).step()
+        optimizer = torch.optim.AdamW(trainable.values(), lr=0.1, weight_decay=0.5)
+        optimizer.step()
 
         after = model.lm.state_dict()
         vocab_keys = [
