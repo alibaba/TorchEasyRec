@@ -93,10 +93,9 @@ class GenRecCausalLMModel(BaseGenRecModel):
             is_inference: whether the model is entering inference.
 
         Raises:
-            ValueError: the response is a TOKEN_IDS sequence or a body slot
-                carries pre-tokenized ids. Every export and predict entry point
-                flips this flag before wrapping, so the refusal lands before
-                any artifact is written.
+            ValueError: the response is a TOKEN_IDS sequence. Every export and
+                predict entry point flips this flag before wrapping, so the
+                refusal lands before any artifact is written.
         """
         if is_inference:
             self._prompt.prompt_plan.check_sid_serving("inference")

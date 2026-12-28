@@ -111,12 +111,12 @@ def _projected_batch(compiled_prompt) -> Batch:
 
 
 def _token_batch(compiled_prompt) -> Batch:
-    """Two rows of pre-tokenized prompt ids with token responses."""
+    """Two rows of prompt SID codes with token responses."""
     return _batch(
         compiled_prompt,
         {
-            "prompt_ids.values": torch.tensor([3, 4, 5, 6, 7]),
-            "prompt_ids.lengths": torch.tensor([3, 2]),
+            "hist.values": torch.tensor([0, 5, 10, 2, 7]).reshape(-1, 1),
+            "hist.lengths": torch.tensor([3, 2]),
             "answer.values": torch.tensor([1, 2, 3]),
             "answer.lengths": torch.tensor([2, 1]),
         },
@@ -596,23 +596,6 @@ class NewTokensOnlyTest(unittest.TestCase):
     ):
         return create_genrec_test_model(
             self.test_dir,
-            feature_configs=[
-                feature_pb2.FeatureConfig(
-                    sequence_id_feature=feature_pb2.IdFeature(
-                        feature_name="prompt_ids",
-                        expression="user:prompt_ids",
-                        sequence_length=8,
-                    )
-                )
-            ],
-            prompt="History : {{prompt_ids}} . Predict :",
-            slots=[
-                PromptSlot(
-                    name="prompt_ids",
-                    feature_names=["prompt_ids"],
-                    input_type="TOKEN_IDS",
-                )
-            ],
             response_type="TOKEN_IDS",
             response_max_length=8,
             tie_word_embeddings=tie_word_embeddings,
@@ -816,43 +799,6 @@ class NewTokensOnlyTest(unittest.TestCase):
             self.assertFalse(
                 torch.allclose(after[key][base_vocab_size:], original[base_vocab_size:])
             )
-
-
-class PreTokenizedInputTest(unittest.TestCase):
-    """A pre-tokenized prompt slot reaches training but not inference."""
-
-    def setUp(self) -> None:
-        self.test_dir = make_test_dir()
-
-    def _model(self):
-        return create_genrec_test_model(
-            self.test_dir,
-            feature_configs=[
-                feature_pb2.FeatureConfig(
-                    sequence_id_feature=feature_pb2.IdFeature(
-                        feature_name="prompt_ids",
-                        expression="user:prompt_ids",
-                        sequence_length=8,
-                    )
-                )
-            ],
-            prompt="History : {{prompt_ids}} . Predict :",
-            slots=[
-                PromptSlot(
-                    name="prompt_ids",
-                    feature_names=["prompt_ids"],
-                    input_type="TOKEN_IDS",
-                )
-            ],
-        )
-
-    def test_inference_is_refused(self) -> None:
-        model, _ = self._model()
-        with self.assertRaisesRegex(ValueError, "pre-tokenized prompt inference"):
-            model.set_is_inference(True)
-        # training and evaluation still construct and run with the flag off
-        model.set_is_inference(False)
-        self.assertFalse(model.is_inference)
 
 
 if __name__ == "__main__":

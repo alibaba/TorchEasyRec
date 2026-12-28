@@ -123,7 +123,6 @@ model_config {
 | `prompt`                  | 必填，输入模板，使用 `{{name}}` 引用特征或槽位；需要的提示文本直接写入模板                                                                                                 |
 | `response`                | 必填，监督目标模板，占位符引用 `data_config.label_fields` 或 `feature_configs` 中的 INLINE 特征；预测时也必须保留配置。框架不会自动追加 EOS，静态文本按 tokenizer 原样分词 |
 | `slots`                   | 可选，配置模板中槽位的名称、所引用的特征及投影方式                                                                                                                         |
-| `slots[].input_type`      | 可选，INLINE 槽位的取值语义，默认 `"SID_CODES"`；设为 `"TOKEN_IDS"` 时序列值直接作为最终 LM token id，不再叠加词表偏移                                                     |
 | `slots[].reverse_items`   | 可选，默认 `false`。仅用于输入序列。设为 `true` 时逐样本反转物品顺序，保留物品内的编码和词序                                                                               |
 | `sid_space.codebook`      | 必填，每层的码本大小，各项必须为正数；列表长度决定生成 SID 的层数                                                                                                          |
 | `sid_space.token_format`  | 可选，SID token 的文本格式，默认 `<\|sid_{i}\|>`，必须包含 `{i}`；`i` 是按层偏移后的编码                                                                                   |
@@ -154,8 +153,6 @@ model_config {
 `hist__tag` 保留每个历史物品的标签，经 `pooling: "mean"` 聚合后，使用 `history_tags` 槽位逐项投影；SID 与 tag 历史须逐项对应且长度一致。
 
 同一槽位组合多个特征时，成员必须同为标量或同为序列；序列须逐项对应且长度一致。
-
-单个序列 `id_feature` 还可声明 `input_type: "TOKEN_IDS"`，由离线脚本直接喂入预分词好的最终 LM token id。该槽位须为 `FG_NONE` 下的 INLINE 序列，`sequence_length` 大于 `0`、`value_dim` 为 `1`，且不配置 `embedding_dim`、投影、bucketize 或词表；数据列为 `list<int>`，可混合自然语言词表 id 与 SID atom id，流程不会再叠加 `base_vocab_size` 偏移。
 
 `response` 指定监督目标；预测时仅使用 Prompt 中的输入特征。本例中的最近物品及其标题词均来自保留的历史行为。
 
@@ -260,55 +257,6 @@ prompt_config {
 | NLPSeq2SID | `"历史购买：华为手机、小米电脑"` | 空                                     | `"，预测下一商品SID："`  | `[7, 8200, 16393]` | 空            | SID(C)               |
 
 特征响应当前仅支持训练与评估，预测/导出阶段会直接报错。
-
-#### 预分词输入与多任务混训
-
-`slots[].input_type: "TOKEN_IDS"` 与 `response_type: "TOKEN_IDS"` 可以组合出统一的 `{prompt_ids, answer}` 样本结构，在同一个 batch 中混训多种 CPT / SFT 任务（自然语言到 SID、SID 到自然语言、SID 序列到 SID 等）。例如：
-
-```protobuf
-feature_configs {
-    sequence_id_feature {
-        feature_name: "prompt_ids"
-        expression: "user:prompt_ids"
-        sequence_length: 1024
-    }
-}
-data_config {
-    fg_mode: FG_NONE
-    label_fields: "answer"
-}
-prompt_config {
-    tokenizer_path: "data/genrec/backbone/tokenizer.json"
-    prompt: "{{prompt_ids}}"
-    response: "{{answer}}"
-    response_type: "TOKEN_IDS"
-    response_max_length: 512
-    slots {
-        name: "prompt_ids"
-        feature_names: "prompt_ids"
-        input_type: "TOKEN_IDS"
-    }
-    sid_space {
-        codebook: 8192
-        codebook: 8192
-        codebook: 8192
-    }
-}
-model_config {
-    genrec_causal_lm_model {
-        common {
-            lm_train_mode: NEW_TOKENS_ONLY
-            beam_widths: 10
-            beam_widths: 20
-            beam_widths: 5
-        }
-    }
-}
-```
-
-离线预分词时，SID atom 的起始 id 必须以基础 tokenizer 的 `get_vocab_size(with_added_tokens=True)` 为准（即追加 SID token 之前的大小），不要使用骨干模型的 `config.vocab_size`；Qwen 系列两者可能相差数百，偏移取错会让整段 token 落到错误的词表行。`prompt_ids` 为空的样本没有前驱 token，其 response 无法被监督，会被静默跳过；每条样本至少应包含一个 prompt token（例如 BOS）。
-
-`input_type: "TOKEN_IDS"` 仅在 `FG_NONE` 数据上支持训练与评估；与 `response_type: "TOKEN_IDS"` 一样，预测/导出阶段会直接报错（服务链路不会再次校验预分词的越界 id）。需要在线服务时，请改用常规 FG 特征槽位。
 
 #### 新增词表训练与阶段切换
 

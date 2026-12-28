@@ -190,35 +190,6 @@ def validate_response_tokens(
             )
 
 
-def validate_prompt_tokens(
-    batch: Dict[str, torch.Tensor],
-    prompt_plan: PromptPlan,
-    sid_space: ResolvedSidSpace,
-) -> None:
-    """Reject pre-tokenized prompt ids the model cannot score.
-
-    Runs on the host in the collator, outside the exported graph. A body slot
-    with ``input_type TOKEN_IDS`` carries arbitrary pre-tokenized ids, so
-    neither its length nor its ids can be proven by the plan. SID code columns
-    are left alone; the codebook fixes them.
-
-    Args:
-        batch: the parsed batch, keyed ``{feature}.values`` / ``.lengths``.
-        prompt_plan: the compiled plan naming the token-id slots.
-        sid_space: the resolved token space the ids must fall inside.
-
-    Raises:
-        ValueError: a token-id column is not a sequence, is longer than its
-            declared ceiling, or carries an id that is not content.
-    """
-    for seg in prompt_plan.segments:
-        if isinstance(seg, SlotSeg) and seg.is_token_ids:
-            name = seg.feature_names[0]
-            _validate_token_column(
-                batch, seg, sid_space, f"prompt slot [{name}]", "sequence_length"
-            )
-
-
 def _destinations(
     seg_start: torch.Tensor,
     seg_len: torch.Tensor,

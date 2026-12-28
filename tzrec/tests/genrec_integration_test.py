@@ -89,16 +89,16 @@ def _md5(path: str) -> str:
 
 
 def _write_token_data(path: str, base_vocab_size: int, repeats: int = 2) -> str:
-    """Write the unified ``{prompt_ids, answer}`` pre-tokenized schema.
+    """Write the unified ``{hist, answer}`` schema for token-response training.
 
-    Both columns carry final LM token ids: base-word ids and SID atoms
-    (``base_vocab_size + flat``). The rows mix the five CPT compositions --
-    nlp2sid, sid2nlp, sidseq2sid, sidseq2nlp and nlpseq2sid -- in one batch.
+    ``hist`` carries nested raw SID codes for the prompt feature; ``answer``
+    carries final LM token ids: base-word ids and SID atoms
+    (``base_vocab_size + flat``).
 
     Args:
         path: directory to write into.
         base_vocab_size: tokenizer size before the SID atoms were appended.
-        repeats: how often to repeat the composition list.
+        repeats: how often to repeat the row list.
 
     Returns:
         The glob a data config points at.
@@ -107,20 +107,28 @@ def _write_token_data(path: str, base_vocab_size: int, repeats: int = 2) -> str:
     def sid(flat: int) -> int:
         return base_vocab_size + flat
 
-    compositions = [
-        ([0, 1, 2], [sid(0), sid(5), sid(10)]),
-        ([sid(1), sid(6), sid(11)], [2, 3]),
-        ([sid(0), sid(5), sid(10), sid(3)], [sid(2), sid(7), sid(11)]),
-        ([sid(4), sid(9), sid(2)], [1, 4, 5]),
-        ([0, 1, 2, 3], [sid(1), sid(6), sid(11)]),
+    histories = [
+        [[0, 5, 10], [3, 4, 9]],
+        [[1, 6, 11]],
+        [[0, 5, 10], [3, 4, 9]],
+        [[1, 6, 11]],
+        [[0, 5, 10]],
     ]
-    rows = compositions * repeats
+    answers = [
+        [sid(0), sid(5), sid(10)],
+        [2, 3],
+        [sid(0), sid(5), sid(10), sid(3)],
+        [1, 4, 5],
+        [sid(1), sid(6), sid(11)],
+    ]
+    rows = list(zip(histories, answers)) * repeats
     os.makedirs(path, exist_ok=True)
     pq.write_table(
         pa.table(
             {
-                "prompt_ids": pa.array(
-                    [prompt for prompt, _ in rows], type=pa.list_(pa.int64())
+                "hist": pa.array(
+                    [hist for hist, _ in rows],
+                    type=pa.list_(pa.list_(pa.int64())),
                 ),
                 "answer": pa.array(
                     [answer for _, answer in rows], type=pa.list_(pa.int64())
@@ -232,8 +240,8 @@ class GenRecIntegrationTest(unittest.TestCase):
         tokenizer = create_genrec_test_tokenizer(
             os.path.join(self.test_dir, "token_tok.json"), _WORDS
         )
-        # the offline pre-tokenizer must start SID atoms at the tokenizer's own
-        # added-token size, not at the HF config's vocab_size
+        # SID atom token ids start at the tokenizer's own added-token size, not at
+        # the HF config's vocab_size
         base_vocab_size = Tokenizer.from_file(tokenizer).get_vocab_size(
             with_added_tokens=True
         )
@@ -249,7 +257,7 @@ class GenRecIntegrationTest(unittest.TestCase):
         num_epochs: int,
         assets: Tuple[str, str, str, int],
     ) -> str:
-        """Write a pre-tokenized pipeline config under one stage directory.
+        """Write a token-response pipeline config under one stage directory.
 
         Args:
             stage_dir: stage directory the config is written into.
@@ -268,7 +276,7 @@ class GenRecIntegrationTest(unittest.TestCase):
         config.train_input_path = data_glob
         config.eval_input_path = data_glob
         data_config = config.data_config
-        # one batch covers all five CPT compositions the data repeats
+        # one batch covers the five rows the data repeats
         data_config.batch_size = 5
         data_config.dataset_type = data_pb2.DatasetType.ParquetDataset
         data_config.fg_mode = data_pb2.FgMode.FG_NONE
@@ -276,21 +284,18 @@ class GenRecIntegrationTest(unittest.TestCase):
         data_config.label_fields.append("answer")
 
         fc = config.feature_configs.add()
-        fc.sequence_id_feature.feature_name = "prompt_ids"
-        fc.sequence_id_feature.expression = "user:prompt_ids"
-        fc.sequence_id_feature.sequence_length = 16
+        fc.sequence_id_feature.feature_name = "hist"
+        fc.sequence_id_feature.expression = "user:hist"
+        fc.sequence_id_feature.value_dim = 3
+        fc.sequence_id_feature.sequence_length = 4
 
         prompt = config.prompt_config
         prompt.tokenizer_path = tokenizer
-        prompt.prompt = "{{prompt_ids}} Predict :"
+        prompt.prompt = "History : {{hist}} Predict :"
         prompt.response = "{{answer}}"
         prompt.response_type = "TOKEN_IDS"
         prompt.response_max_length = 6
         prompt.max_length = 32
-        slot = prompt.slots.add()
-        slot.name = "prompt_ids"
-        slot.feature_names.append("prompt_ids")
-        slot.input_type = "TOKEN_IDS"
         prompt.sid_space.codebook.extend(_CODEBOOK)
 
         lm_config = config.model_config.genrec_causal_lm_model
@@ -338,7 +343,7 @@ class GenRecIntegrationTest(unittest.TestCase):
         )
         return trained
 
-    def test_genrec_pretokenized_new_tokens_then_full(self) -> None:
+    def test_genrec_new_tokens_then_full(self) -> None:
         """Stage 1 trains only new tokens; Stage 2 resumes full-parameter training."""
         pythonpath = os.environ.get("PYTHONPATH", ".")
         assets = self._prepare_token_assets()
