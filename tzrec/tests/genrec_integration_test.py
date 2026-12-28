@@ -372,9 +372,8 @@ class GenRecIntegrationTest(unittest.TestCase):
         self.assertTrue(self.success)
         stage1_model_dir = os.path.join(stage1, "train")
         ckpt_before, _ = checkpoint_util.latest_checkpoint(stage1_model_dir)
-        old_rows = _checkpoint_tensor(ckpt_before, "embed_tokens.weight")[
-            :base_vocab_size
-        ]
+        embed_before = _checkpoint_tensor(ckpt_before, "embed_tokens.weight")
+        old_rows = embed_before[:base_vocab_size]
 
         self.success = utils.test_train_eval(
             config1, stage1, args_str="--continue_train", pythonpath=pythonpath
@@ -382,13 +381,10 @@ class GenRecIntegrationTest(unittest.TestCase):
         self.assertTrue(self.success)
         ckpt_resumed, _ = checkpoint_util.latest_checkpoint(stage1_model_dir)
         self.assertNotEqual(ckpt_resumed, ckpt_before)
-        self.assertTrue(
-            torch.equal(
-                _checkpoint_tensor(ckpt_resumed, "embed_tokens.weight")[
-                    :base_vocab_size
-                ],
-                old_rows,
-            )
+        resumed_embed = _checkpoint_tensor(ckpt_resumed, "embed_tokens.weight")
+        self.assertTrue(torch.equal(resumed_embed[:base_vocab_size], old_rows))
+        self.assertFalse(
+            torch.equal(resumed_embed[base_vocab_size:], embed_before[base_vocab_size:])
         )
         backbone_frozen = _checkpoint_tensor(
             ckpt_resumed, "layers.0.self_attn.q_proj.weight"

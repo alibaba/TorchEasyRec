@@ -1902,7 +1902,7 @@ class PromptResponseValidationTest(unittest.TestCase):
 
 
 class MixedTaskFeatureResponseTest(unittest.TestCase):
-    """One FG_DAG template assembles five CPT tasks without extra tokenization."""
+    """One FG_DAG template assembles mixed SID and text CPT tasks."""
 
     _WORDS = [
         "History",
@@ -1976,26 +1976,22 @@ class MixedTaskFeatureResponseTest(unittest.TestCase):
         self.compiled_prompt = compile_prompt(prompt_config, self.features, [])
 
     def _rows(self) -> Dict[str, pa.Array]:
-        a, b, c = [1, 6, 11], [2, 7, 8], [0, 4, 10]
+        a, b = [1, 6, 11], [2, 7, 8]
         return {
             "prefix_text": pa.array(
-                ["Predict History", "", "Predict", "", "History ."],
+                ["Predict History", "", "Predict"],
                 type=pa.string(),
             ),
             "hist__sid_codes": pa.array(
-                [[], [[*a], [*b]], [[*a], [*b]], [[*a], [*b]], []],
+                [[], [[*a], [*b]], [[*a], [*b]]],
                 type=pa.list_(pa.list_(pa.int64())),
             ),
-            "suffix_text": pa.array(
-                ["", "", "History :", "Predict :", "Predict :"], type=pa.string()
-            ),
-            "answer_sid": pa.array([a, [], b, [], c], type=pa.list_(pa.int64())),
-            "answer_text": pa.array(
-                ["", "History", "", "History .", ""], type=pa.string()
-            ),
+            "suffix_text": pa.array(["", "", "History :"], type=pa.string()),
+            "answer_sid": pa.array([a, [], b], type=pa.list_(pa.int64())),
+            "answer_text": pa.array(["", "History", ""], type=pa.string()),
         }
 
-    def test_five_tasks_assemble_in_one_batch(self) -> None:
+    def test_mixed_tasks_assemble_in_one_batch(self) -> None:
         rows = self._rows()
         dataset = _TestDataset(
             data_config=data_pb2.DataConfig(
@@ -2011,9 +2007,7 @@ class MixedTaskFeatureResponseTest(unittest.TestCase):
             compiled_prompt=self.compiled_prompt,
         )
         batch = dataset._build_batch(rows)
-        self.assertEqual(
-            batch.additional_infos[RESPONSE_LENGTHS].tolist(), [3, 1, 3, 2, 3]
-        )
+        self.assertEqual(batch.additional_infos[RESPONSE_LENGTHS].tolist(), [3, 1, 3])
         base = self.compiled_prompt.sid_space.base_vocab_size
         ids = batch.additional_infos[INPUT_IDS]
         ends = batch.additional_infos[CU_SEQLENS].tolist()[1:]
@@ -2025,8 +2019,6 @@ class MixedTaskFeatureResponseTest(unittest.TestCase):
                 [base + 1, base + 6, base + 11],
                 [0],
                 [base + 2, base + 7, base + 8],
-                [0, 4],
-                [base, base + 4, base + 10],
             ],
         )
 

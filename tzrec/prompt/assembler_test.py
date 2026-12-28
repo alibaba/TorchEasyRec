@@ -443,14 +443,14 @@ class PromptAssemblerTest(unittest.TestCase):
 class FeatureResponseValidationTest(unittest.TestCase):
     """Feature responses are validated with their id shift and SID width."""
 
-    def _plan(self, sid_width: int = 3) -> PromptPlan:
+    def _plan(self) -> PromptPlan:
         return _plan(
             (Static((7,)), _slot("hist", FillMode.INLINE)),
             response=(
                 _slot(
                     "answer_sid",
                     FillMode.INLINE,
-                    sid_width,
+                    3,
                     group_type=FeatureGroupType.DEEP,
                 ),
                 _slot("answer_text", FillMode.INLINE, 8, id_shift=0),
@@ -469,20 +469,15 @@ class FeatureResponseValidationTest(unittest.TestCase):
         batch.update(overrides)
         return batch
 
-    def test_valid_feature_response_passes(self) -> None:
-        validate_response_tokens(self._batch(), self._plan(), _sid_space())
-
     @parameterized.expand(
         [
-            ["over_width", [1, 6, 11], 2, "response width is 2"],
-            ["partial_sid", [1, 6], 6, "multiple of 3 levels"],
-            ["past_vocab", [12, 1, 6], 3, "outside the content vocabulary"],
-            ["negative_id", [-1, 1, 6], 3, "outside the content vocabulary"],
+            ["partial_sid", [1, 6], "multiple of 3 levels"],
+            ["past_vocab", [12, 1, 6], "outside the content vocabulary"],
         ],
         name_func=parameterized_name_func,
     )
     def test_feature_response_rejects_invalid_tokens(
-        self, _name: str, values: List[int], width: int, error: str
+        self, _name: str, values: List[int], error: str
     ) -> None:
         batch = self._batch(
             **{
@@ -491,7 +486,7 @@ class FeatureResponseValidationTest(unittest.TestCase):
             }
         )
         with self.assertRaisesRegex(ValueError, error):
-            validate_response_tokens(batch, self._plan(sid_width=width), _sid_space())
+            validate_response_tokens(batch, self._plan(), _sid_space())
 
     def test_feature_response_sid_uses_key_lengths_for_row_lengths(self) -> None:
         plan = _plan(

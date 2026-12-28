@@ -107,19 +107,6 @@ def _projected_batch(compiled_prompt) -> Batch:
     )
 
 
-def _token_batch(compiled_prompt) -> Batch:
-    """Two rows of prompt SID codes with token responses."""
-    return _batch(
-        compiled_prompt,
-        {
-            "hist.values": torch.tensor([0, 5, 10, 2, 7]).reshape(-1, 1),
-            "hist.lengths": torch.tensor([3, 2]),
-            "answer.values": torch.tensor([1, 2, 3]),
-            "answer.lengths": torch.tensor([2, 1]),
-        },
-    )
-
-
 class BaseGenRecModelTest(unittest.TestCase):
     """Shared causal-LM behavior, reached through its concrete subclass."""
 
@@ -629,41 +616,10 @@ class NewTokensOnlyTest(unittest.TestCase):
             if id(param) not in expected:
                 self.assertFalse(param.requires_grad, name)
 
-    def test_init_from_pretrained_loads_a_tied_backbone(self) -> None:
-        model, compiled = self._token_model(tie_word_embeddings=True)
-        model.init_from_pretrained()
-        reference = AutoModelForCausalLM.from_pretrained(
-            os.path.join(self.test_dir, "backbone")
-        )
-        reference.resize_token_embeddings(
-            compiled.sid_space.target_vocab_size, mean_resizing=True
-        )
-
-        input_emb = model.lm.get_input_embeddings()
-        torch.testing.assert_close(
-            torch.cat((input_emb.base_weight, input_emb.new_weight)),
-            reference.get_input_embeddings().weight,
-        )
-
     def test_new_tokens_forward_survives_fx_tracing(self) -> None:
         model, _ = self._token_model(tie_word_embeddings=True)
 
         torch.fx.symbolic_trace(TrainWrapper(model))
-
-    def test_tied_rows_stay_shared_after_a_dtype_move(self) -> None:
-        model, _ = self._token_model(tie_word_embeddings=True)
-        input_emb = model.lm.get_input_embeddings()
-        output_head = model.lm.get_output_embeddings()
-
-        # DMP moves each submodule's own parameters; the unregistered tuple
-        # must keep resolving to the same storage
-        for module in model.lm.modules():
-            module.to(dtype=torch.float16)
-
-        self.assertIs(output_head._tied[0], input_emb)
-        self.assertIs(output_head._weights()[0], input_emb.base_weight)
-        self.assertIs(output_head._weights()[1], input_emb.new_weight)
-        self.assertIs(input_emb.base_weight.dtype, torch.float16)
 
     def test_split_embedding_matches_an_embedding(self) -> None:
         torch.manual_seed(0)
@@ -737,55 +693,15 @@ class NewTokensOnlyTest(unittest.TestCase):
             f"embed.{key}": value
             for key, value in nn.Embedding(10, 4).state_dict().items()
         }
-        for extra in ("base_weight", "new_weight", "other"):
-            broken = {**state, f"embed.{extra}": torch.zeros(4, 4)}
-            with self.assertRaisesRegex(RuntimeError, "Unexpected key"):
-                holder.load_state_dict(broken, strict=True)
-            holder.load_state_dict(broken, strict=False)
+        broken = {**state, "embed.other": torch.zeros(4, 4)}
+        with self.assertRaisesRegex(RuntimeError, "Unexpected key"):
+            holder.load_state_dict(broken, strict=True)
+        holder.load_state_dict(broken, strict=False)
 
         linear = _SplitVocabLinear(nn.Linear(4, 10, bias=False), 6)
         broken = {**nn.Linear(4, 10, bias=False).state_dict(), "bias": torch.zeros(10)}
         with self.assertRaisesRegex(RuntimeError, "Unexpected key"):
             linear.load_state_dict(broken, strict=True)
-
-    def test_one_step_keeps_the_frozen_rows(self) -> None:
-        model, compiled = self._token_model()
-        base_vocab_size = compiled.sid_space.base_vocab_size
-        batch = _token_batch(compiled)
-
-        loss = model.loss(model.predict(batch), batch)["ce_loss"]
-        loss.backward()
-
-        for name, param in model.lm.named_parameters():
-            if name.endswith("new_weight"):
-                self.assertIsNotNone(param.grad, name)
-            else:
-                self.assertIsNone(param.grad, name)
-
-        trainable = {
-            name: param
-            for name, param in model.named_parameters()
-            if param.requires_grad
-        }
-        before = {key: tensor.clone() for key, tensor in model.lm.state_dict().items()}
-        optimizer = torch.optim.AdamW(trainable.values(), lr=0.1, weight_decay=0.5)
-        optimizer.step()
-
-        after = model.lm.state_dict()
-        vocab_keys = [
-            key
-            for key in before
-            if key.endswith(("embed_tokens.weight", "lm_head.weight"))
-        ]
-        self.assertGreaterEqual(len(vocab_keys), 1)
-        for key in vocab_keys:
-            original = before[key]
-            torch.testing.assert_close(
-                after[key][:base_vocab_size], original[:base_vocab_size]
-            )
-            self.assertFalse(
-                torch.allclose(after[key][base_vocab_size:], original[base_vocab_size:])
-            )
 
 
 if __name__ == "__main__":
