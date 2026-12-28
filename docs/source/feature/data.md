@@ -390,7 +390,7 @@ pipeline.global-job-parameters: |
 
 - 仅在训练加载器的 `num_workers > 0` 时读取分核变量。设为 0 时忽略分核设置。训练进程的亲和性保持到退出。分核生效时，GraphLearn 采样服务、样本打乱协调进程和它启动的读取进程也使用 worker 核。训练中创建的评估加载器沿用训练加载器的 worker 核，独立评估和预测不主动分核。
 - 设置 `TZREC_AUTO_AFFINITY=1` 开启自动分核。要求 Linux、本机进程数不超过可见设备数，且当前设备序号等于 `LOCAL_RANK`。框架通过设备 PCI 地址查询 NUMA 节点，仅分配进程在该节点上允许使用的 CPU。同一节点的训练进程共享训练核，目标为每个 rank 两个逻辑核，按同核线程成组分配，至少保留一半逻辑核给数据加载。
-- 设备的 `numa_node` 为 -1 时，仅当系统只有一个在线 NUMA 节点才使用该节点。设备映射仍不明、无法读取拓扑或可用核不足会打印 `Skipping automatic CPU affinity` 并保留原调度。应用分核方案失败会报错。通过 `Loader CPU affinity` 日志核对实际分配。
+- 设备的 `numa_node` 为 -1 时，仅当系统只有一个在线 NUMA 节点才使用该节点。若不满足上述自动分核条件（例如当前设备序号与 `LOCAL_RANK` 不一致），或设备映射仍不明、无法读取拓扑、可用核不足，框架会打印 `Skipping automatic CPU affinity`，保留原调度并继续训练。已生成分核方案但实际绑核失败时会报错。通过 `Loader CPU affinity` 日志核对实际分配。
 - 手动分核优先于自动分核。请同时设置 `TZREC_TRAIN_CPUS` 和 `TZREC_WORKER_CPUS`。每项用逗号分隔 CPU 编号或闭区间，例如 `0,2-3`。默认本机所有 rank 共用一份列表，也可用分号按本机 rank 顺序分隔多份列表，例如 `'0,2-3;4-6'`。只设一项、列表格式错误、两组 CPU 重叠或超出进程允许范围会报错。
 
 #### 训练稀疏缓冲区
