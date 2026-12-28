@@ -625,7 +625,7 @@ feature_configs {
 
 - **vocab_file**: 分词字典，完全兼容 https://github.com/mlc-ai/tokenizers-cpp 库的分词文件。未配置时自动取 `prompt_config.tokenizer_path`（未声明 `prompt_config` 时必须配置，否则创建特征时报错）；作为 inline slot 使用时，内容与之不一致会在 prompt 编译时报错
 
-- **embedding_dim** 可省略：省略时透传 int64 分词 ID，不建 embedding 表，可直接作为 prompt_config 中的 inline slot；非序列形态的宽度上限取 `sequence_length`，`tokens_as_sequence: true` 等序列形态按序列长度与单值宽度计算上限
+- **embedding_dim** 可省略：省略时透传 int64 分词 ID，不建 embedding 表，可直接作为 prompt_config 中的 inline slot（须为序列形态，如 `tokens_as_sequence: true`，宽度上限按序列长度与单值宽度计算）
 
 - **tokenizer_type**: 分词类型，默认为`bpe`。`bpe`表示用huggingface tokenizers的json词典，具体是BPE还是WordPiece等由`tokenizer.json`的内容决定；`sentencepiece`表示用sentencepiece模型
 

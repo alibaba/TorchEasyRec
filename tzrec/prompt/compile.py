@@ -90,22 +90,16 @@ def _slot_width(
 
     A PROJECTED DEEP slot pools to exactly one position. A DEEP INLINE slot
     emits the values of a scalar passthrough feature, bounded by its
-    ``value_dim`` or, for tokenizers, its ``sequence_length``. An INLINE
-    sequence slot emits every value of every item, so its bound is that cap
-    times the values an item carries; unbounded when no member declares a cap,
-    or when an item may carry any number of values.
+    ``value_dim``. An INLINE sequence slot emits every value of every item, so
+    its bound is that cap times the values an item carries; unbounded when no
+    member declares a cap, or when an item may carry any number of values.
     """
     if group_type == FeatureGroupType.DEEP:
-        if fill_mode is not FillMode.INLINE:
+        if fill_mode is FillMode.PROJECTED:
             return Width(WidthKind.STATIC, 1)
-        member = members[0]
-        per_item = member.value_dim
-        if per_item:
-            return Width(WidthKind.BOUNDED, per_item)
-        if isinstance(member.config, feature_pb2.TokenizeFeature):
-            cap = member.config.sequence_length
-            if cap:
-                return Width(WidthKind.BOUNDED, cap)
+        dim = members[0].value_dim
+        if dim:
+            return Width(WidthKind.BOUNDED, dim)
         return Width(WidthKind.UNBOUNDED)
     # BaseFeature.sequence_length, not config: a member of a SequenceFeature
     # group inherits the group's cap and never sets its own field.
@@ -190,6 +184,12 @@ def _check_inline_member(
 ) -> None:
     """Reject an INLINE member whose values cannot be LM token ids."""
     if isinstance(member.config, feature_pb2.TokenizeFeature):
+        if not member.is_sequence:
+            raise ValueError(
+                f"prompt slot member [{member.name}] is a non-sequence "
+                "tokenize_feature; set tokens_as_sequence: true to fill a prompt "
+                "slot inline, or give it an embedding_dim to project it."
+            )
         vocab_file = member.vocab_file
         try:
             same = vocab_file == cfg.tokenizer_path or _file_md5(

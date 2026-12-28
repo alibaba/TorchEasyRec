@@ -331,19 +331,15 @@ class CompilePromptTest(unittest.TestCase):
         self.assertIs(seg.fill, FillMode.PROJECTED)
         self.assertEqual(seg.id_shift, 0)
 
-    def test_non_sequence_passthrough_tokenize_is_inline(self) -> None:
+    def test_non_sequence_tokenize_inline_is_rejected(self) -> None:
         text = (
             'tokenize_feature { feature_name: "tokens" expression: "user:tokens" '
             f'sequence_length: 8 vocab_file: "{self.tok_path}" }}'
         )
         cfg = self._config(prompt="Tokens : {{tokens}}")
         cfg.sid_space.codebook.extend([4])
-        compiled = self._compile(cfg, [_feature(text)])
-        seg = next(s for s in compiled.prompt_plan.segments if isinstance(s, SlotSeg))
-        self.assertIs(seg.fill, FillMode.INLINE)
-        self.assertEqual(seg.id_shift, 0)
-        self.assertIs(seg.width.kind, WidthKind.BOUNDED)
-        self.assertEqual(seg.width.num_positions, 8)
+        with self.assertRaisesRegex(ValueError, "tokens_as_sequence"):
+            self._compile(cfg, [_feature(text)])
 
     def test_sid_id_feature_without_embedding_is_inline(self) -> None:
         cfg = self._config(prompt="History : {{sid}}")

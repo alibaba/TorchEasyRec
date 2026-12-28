@@ -143,7 +143,7 @@ model_config {
 
 填充方式由特征配置自动确定，无需单独指定：
 
-- **INLINE**：将 SID 或文本分词 ID 直接填入 Prompt。单个 `id_feature`、`tokenize_feature` 省略 `embedding_dim` 时使用此方式，标量透传特征也可使用；不配置 `projection`。
+- **INLINE**：将 SID 或文本分词 ID 直接填入 Prompt。单个序列 `id_feature`、`tokenize_feature`（`tokens_as_sequence: true`）省略 `embedding_dim` 时使用此方式，非序列标量透传 `id_feature` 也可使用；不配置 `projection`。非序列 `tokenize_feature` 若省略 `embedding_dim` 会报错，请设置 `tokens_as_sequence: true` 或配置 `embedding_dim` 走 PROJECTED。
 - **PROJECTED**：用于需要 embedding 或数值处理的特征。可通过 `projection.mlp.hidden_units` 配置 MLP；省略 `projection` 时使用默认的线性投影。
 
 本例的 `query` 和 `hist__sid` 使用 INLINE，SID 的 `value_dim: 3` 表示三层编码。`recent_item`、`title_words` 和 `history_count` 使用 PROJECTED；`title_words` 通过 `pooling: "mean"` 聚合多个标题词，`value_dim: 0` 允许词数不同。组合槽位 `recent_meta` 复用 `recent_item` 和 `title_words`，通过 `projection.mlp.hidden_units` 配置投影。
