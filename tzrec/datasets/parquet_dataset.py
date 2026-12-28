@@ -242,6 +242,12 @@ class ParquetReader(BaseReader):
         """Table schema."""
         return self._schema
 
+    def _planning_sources(self) -> Optional[List[Tuple[str, int]]]:
+        """Rebalanced files form one logical source for checkpoint slicing."""
+        if not self._rebalance:
+            return None
+        return [(self._input_path, sum(self._num_rows))]
+
     def create_read_plan(
         self, rank: int, world_size: int, num_readers: int
     ) -> ReadPlan:

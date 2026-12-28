@@ -29,8 +29,11 @@ from parameterized import param, parameterized
 from tzrec.acc import utils as acc_utils
 from tzrec.datasets.utils import Batch, RecordBatchTensor
 from tzrec.main import (
+    _aligned_batches,
+    _compute_safe_batches,
     _create_model,
     _create_train_profiler,
+    _enable_tail_sync,
     _train_and_evaluate,
     evaluate,
     export,
@@ -1414,6 +1417,58 @@ class PredictionLifecycleTest(unittest.TestCase):
                     self._run_predict_checkpoint(pipeline, writer)
                     self.assertEqual(writer.write.call_count, 2)
                     writer.close.assert_called_once_with()
+
+
+class PreprocessorTailSyncTest(unittest.TestCase):
+    def test_offline_multi_rank_only(self):
+        config = DataConfig(dataset_type=DatasetType.ParquetDataset)
+        with mock.patch.dict(os.environ, WORLD_SIZE="2"):
+            self.assertFalse(_enable_tail_sync(config))
+            config.sample_preprocessor.class_path = "test.Plugin"
+            self.assertTrue(_enable_tail_sync(config))
+            config.dataset_type = DatasetType.KafkaDataset
+            self.assertFalse(_enable_tail_sync(config))
+        with mock.patch.dict(os.environ, WORLD_SIZE="1"):
+            config.dataset_type = DatasetType.OdpsDataset
+            self.assertFalse(_enable_tail_sync(config))
+
+    @mock.patch("tzrec.main._dataset_min", side_effect=lambda n: n)
+    def test_per_worker_bound_and_fallbacks(self, reduce):
+        config = DataConfig(batch_size=1024)
+        loader = mock.Mock(num_workers=2)
+        loader.dataset._data_config = config
+        loader.dataset._sample_shuffle = None
+        plan = loader.dataset._reader.planned_rows_per_worker
+        self.assertEqual(_compute_safe_batches(loader), 0)
+        config.sample_preprocessor.max_buffered_rows_per_worker = 4092
+        loader.dataset._sample_shuffle = object()
+        self.assertEqual(_compute_safe_batches(loader), 0)
+        loader.dataset._sample_shuffle = None
+        config.batch_cost_size = 10
+        self.assertEqual(_compute_safe_batches(loader), 0)
+        plan.assert_not_called()
+        reduce.assert_not_called()
+        config.ClearField("batch_cost_size")
+        plan.return_value = [4096, 4096]
+        self.assertEqual(_compute_safe_batches(loader), 2)
+        plan.assert_called_once_with(2)
+        plan.return_value = None
+        self.assertEqual(_compute_safe_batches(loader), 0)
+        reduce.assert_called_with(0)
+
+    @mock.patch("tzrec.main._dataset_min", side_effect=[1, 0])
+    def test_only_tail_fetches_synchronize(self, reduce):
+        source = iter(range(6))
+        batches = _aligned_batches(source, 2)
+        self.assertEqual([next(batches), next(batches)], [0, 1])
+        reduce.assert_not_called()
+        self.assertEqual(list(batches), [2])
+        self.assertEqual(reduce.call_count, 2)
+        self.assertEqual(next(source), 4)
+
+    def test_early_eof(self):
+        with self.assertRaisesRegex(RuntimeError, "max_buffered_rows_per_worker"):
+            list(_aligned_batches(iter([]), 1))
 
 
 class TrainStepCounterMultiPassTest(unittest.TestCase):

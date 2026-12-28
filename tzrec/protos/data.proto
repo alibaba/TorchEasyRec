@@ -75,6 +75,9 @@ message SamplePreprocessor {
     reserved 3;
     // New columns returned by transform, excluded from the reader projection.
     repeated string output_columns = 4;
+    // Full-batch transforms only. Maximum outstanding input rows across all
+    // buffers in one worker, carried across sources within a training pass.
+    optional uint64 max_buffered_rows_per_worker = 5;
 }
 
 message DataConfig {

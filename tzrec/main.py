@@ -19,7 +19,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from queue import Queue
 from threading import Event, Thread
-from typing import Any, Dict, List, Optional, Tuple, Type, Union, cast
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Type, Union, cast
 
 import pyarrow as pa
 import torch
@@ -95,6 +95,7 @@ from tzrec.utils.dist_util import (
     PredictPipelineSparseDist,
     TrainPipelineSparseDist,
     create_train_pipeline,
+    get_dataset_process_group,
     init_process_group,
 )
 from tzrec.utils.export_util import (
@@ -147,6 +148,58 @@ def _compile_prompt(
         features,
         list(pipeline_config.data_config.label_fields),
     )
+
+
+def _enable_tail_sync(config: DataConfig) -> bool:
+    """Align offline plugin output at the iterator shared by both pipelines."""
+    return (
+        acc_utils.get_world_size() > 1
+        and config.HasField("sample_preprocessor")
+        and config.dataset_type != DatasetType.KafkaDataset
+    )
+
+
+def _dataset_min(value: int) -> int:
+    """Reduce a row-plan or availability count on the CPU dataset group."""
+    count = torch.tensor(value, dtype=torch.int64, device="cpu")
+    dist.all_reduce(count, op=dist.ReduceOp.MIN, group=get_dataset_process_group())
+    return int(count.item())
+
+
+def _compute_safe_batches(loader: DataLoader) -> int:
+    """Return the common guaranteed full-batch prefix for this pass."""
+    dataset = loader.dataset
+    config = dataset._data_config
+    plugin = config.sample_preprocessor
+    if (
+        not plugin.HasField("max_buffered_rows_per_worker")
+        or config.HasField("batch_cost_size")
+        or dataset._sample_shuffle is not None
+    ):
+        return 0
+
+    rows = dataset._reader.planned_rows_per_worker(max(1, loader.num_workers))
+    batch_size = config.batch_size
+    limit = plugin.max_buffered_rows_per_worker
+    # Outputs are whole batches, and workers cannot pool their remainders.
+    local = sum((max(0, n - limit) + batch_size - 1) // batch_size for n in rows or [])
+    return _dataset_min(local)
+
+
+def _aligned_batches(source: Iterator[Batch], safe_batches: int) -> Iterator[Batch]:
+    """Count pipeline fetches, including prefetch, and stop at the first EOF."""
+    while True:
+        batch = next(source, None)
+        if safe_batches:
+            if batch is None:
+                raise RuntimeError(
+                    f"Rank {acc_utils.get_rank()} exhausted input with {safe_batches} "
+                    "guaranteed batches left. Check max_buffered_rows_per_worker."
+                )
+            safe_batches -= 1
+        elif not _dataset_min(int(batch is not None)):
+            return
+        yield cast(Batch, batch)
 
 
 def _get_sampler_type(data_config: DataConfig) -> Optional[str]:
@@ -241,16 +294,20 @@ def _evaluate(
     is_local_rank_zero = int(os.environ.get("LOCAL_RANK", 0)) == 0
     model.eval()
     eval_reader = eval_dataloader.dataset._reader
+    enable_tail_sync = _enable_tail_sync(eval_dataloader.dataset._data_config)
     pipeline = create_train_pipeline(
         model,
         check_all_workers_data_status=(
-            check_all_workers_data_status or is_finite_kafka_replay(eval_reader)
+            not enable_tail_sync
+            and (check_all_workers_data_status or is_finite_kafka_replay(eval_reader))
         ),
         rocksdb=rocksdb,
     )
 
     use_step = eval_config.num_steps and eval_config.num_steps > 0
     iterator = eval_dataloader.get_iterator()  # pyre-ignore[16]
+    if enable_tail_sync:
+        iterator = _aligned_batches(iterator, 0)
     step_iter = range(eval_config.num_steps) if use_step else itertools.count(0)
 
     desc_suffix = ""
@@ -482,6 +539,7 @@ def _train_and_evaluate(
     # pyre-ignore [16]
     dataset_config = train_dataloader.dataset._data_config
     train_reader = train_dataloader.dataset._reader
+    enable_tail_sync = _enable_tail_sync(dataset_config)
     kafka_log_enabled = (
         dataset_config.dataset_type == DatasetType.KafkaDataset
         and dataset_config.kafka_log_every_n_messages > 0
@@ -639,8 +697,11 @@ def _train_and_evaluate(
                 model,
                 optimizer,
                 check_all_workers_data_status=(
-                    check_all_workers_data_status
-                    or is_finite_kafka_replay(train_reader)
+                    not enable_tail_sync
+                    and (
+                        check_all_workers_data_status
+                        or is_finite_kafka_replay(train_reader)
+                    )
                 ),
                 rocksdb=runtime.rocksdb,
             )
@@ -648,6 +709,9 @@ def _train_and_evaluate(
                 plogger.set_description(f"Training Epoch {i_epoch}")
 
             train_iterator = train_dataloader.get_iterator()  # pyre-ignore[16]
+            if enable_tail_sync:
+                safe_batches = _compute_safe_batches(train_dataloader)
+                train_iterator = _aligned_batches(train_iterator, safe_batches)
 
             for i_step in step_iter:
                 try:

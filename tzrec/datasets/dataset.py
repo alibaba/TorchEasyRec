@@ -245,6 +245,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
 
         self._data_reader: Optional["BaseReader"] = None
         self._sample_shuffle: Optional[SampleShuffleHandle] = None
+        self._pass_started = False
 
     def _plan_preprocessor(self) -> None:
         """Separate required batch columns from physical reader columns."""
@@ -291,8 +292,19 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         required = self._effective_names
         if self._selected_input_names is None:
             required = self._effective_names | names.difference(reader._partition_cols)
+        bounded = (
+            self._mode == Mode.TRAIN
+            and config.HasField("max_buffered_rows_per_worker")
+            and not self._data_config.HasField("batch_cost_size")
+            and not sample_shuffle_enabled(self._data_config, self._mode)
+            and reader._planning_sources() is not None
+        )
         reader._preprocessor = PreprocessorRunner(
-            config, self._mode, required, self._rank
+            config,
+            self._mode,
+            required,
+            self._rank,
+            full_batch_size=self._batch_size if bounded else None,
         )
 
     def launch_sampler_cluster(
@@ -406,6 +418,17 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 yield self._build_batch(input_data)
             return
         worker_id, num_workers, world_size = self.get_worker_info()
+        runner = self._reader._preprocessor
+        if (
+            runner is not None
+            and self._mode == Mode.TRAIN
+            and self._data_config.dataset_type != data_pb2.KafkaDataset
+        ):
+            # A longer rank may never have reached the previous pass's EOF.
+            if self._pass_started:
+                self._reader.load_state_dict(None)
+                runner.reset()
+            self._pass_started = True
         for input_data in self._reader.to_batches(worker_id, num_workers, world_size):
             yield self._build_batch(input_data)
         # pass complete: clear the resume state so later epochs do full passes
@@ -703,6 +726,26 @@ class BaseReader(metaclass=_reader_meta_cls):
     def schema(self) -> pa.Schema:
         """Table schema."""
         raise NotImplementedError
+
+    def _planning_sources(self) -> Optional[List[Tuple[str, int]]]:
+        """Return ordered source ids and row counts, or None if unknown."""
+        return None
+
+    def planned_rows_per_worker(self, num_workers: int) -> Optional[List[int]]:
+        """Count each local worker's remaining rows using its actual read plan."""
+        sources = self._planning_sources()
+        if sources is None:
+            return None
+        rows = []
+        for worker in range(num_workers):
+            plan = self._worker_intervals(
+                sources,
+                self._rank * num_workers + worker,
+                self._world_size * num_workers,
+                self._world_size,
+            )
+            rows.append(sum(end - start for spans in plan for start, end in spans))
+        return rows
 
     def _worker_intervals(
         self,
@@ -1118,6 +1161,13 @@ def create_dataloader(
             return it
         loader = dataloader_ref()
         assert loader is not None
+        # Workers clear their own copies. The rank plans from the parent copy.
+        reader = loader.dataset._reader
+        if (
+            reader._preprocessor is not None
+            and reader._preprocessor.full_batch_size is not None
+        ):
+            reader.load_state_dict(None)
         return iter(loader)
 
     dataloader.get_iterator = get_iterator  # pyre-ignore[16]

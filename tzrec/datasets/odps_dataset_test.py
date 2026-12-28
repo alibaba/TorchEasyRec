@@ -1151,7 +1151,9 @@ class OdpsSamplePlanTest(unittest.TestCase):
         ]
         self.assertEqual(sum(p.planned_rows or 0 for p in plans), len(expected))
         covered = set()
-        for plan in plans:
+        for rank, plan in enumerate(plans):
+            reader._rank, reader._world_size = rank, world_size
+            worker_rows = [0] * num_readers
             self.assertTrue(plan.is_finite)
             self.assertEqual(
                 plan.schema.names, ["id", "label", CKPT_SOURCE_ID, CKPT_ROW_IDX]
@@ -1168,10 +1170,12 @@ class OdpsSamplePlanTest(unittest.TestCase):
                 prefix = task.kwargs["source_prefix"]
                 for start, end in task.kwargs["intervals"]:
                     rows += end - start
+                    worker_rows[task.reader_id] += end - start
                     positions = {(prefix, pos) for pos in range(start, end)}
                     self.assertTrue(covered.isdisjoint(positions))
                     covered |= positions
             self.assertEqual(rows, plan.planned_rows)
+            self.assertEqual(reader.planned_rows_per_worker(num_readers), worker_rows)
         self.assertEqual(covered, expected)
         if num_readers > 2:
             self.assertGreater(len(plans[0].tasks), 1)
