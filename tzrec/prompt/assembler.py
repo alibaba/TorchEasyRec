@@ -147,36 +147,54 @@ def validate_response_tokens(
                 )
 
 
+@torch.fx.wrap
+def _reverse_items(
+    batch: Dict[str, torch.Tensor], groups: List[List[str]], keep_indices: bool = False
+) -> Dict[str, torch.Tensor]:
+    """Reverse each history per sample before batching, projection and keying."""
+    result = batch.copy()
+    for members in groups:
+        first = members[0]
+        lengths = batch[first + ".lengths"].to(torch.int64)
+        count = batch.get(first + ".key_lengths", batch[first + ".values"]).size(0)
+        # For a row [start, end), item i reads from start + end - 1 - i.
+        ends = lengths.cumsum(0)
+        items = torch.repeat_interleave(
+            2 * ends - lengths - 1, lengths, output_size=count
+        ) - torch.arange(count, device=lengths.device)
+        for name in members:
+            values = batch[name + ".values"]
+            indices = items
+            key = name + ".key_lengths"
+            if key in batch:
+                widths = batch[key]
+                reversed_widths = widths.index_select(0, items)
+                result[key] = reversed_widths
+                # Shift whole item spans, preserving the order inside each span.
+                shifts = widths.cumsum(0).index_select(
+                    0, items
+                ) - reversed_widths.cumsum(0)
+                indices = torch.arange(
+                    values.size(0), device=values.device
+                ) + torch.repeat_interleave(
+                    shifts, reversed_widths, output_size=values.size(0)
+                )
+            result[name + ".values"] = values.index_select(0, indices)
+            if keep_indices:
+                result[name + ".reverse_indices"] = indices
+            weight = name + ".weights"
+            if weight in batch:
+                result[weight] = batch[weight].index_select(0, indices)
+    return result
+
+
 def _destinations(
-    seg_start: torch.Tensor,
-    seg_len: torch.Tensor,
-    output_size: int,
-    reverse: bool = False,
-    item_widths: Optional[torch.Tensor] = None,
+    seg_start: torch.Tensor, seg_len: torch.Tensor, output_size: int
 ) -> torch.Tensor:
-    """Map items to packed positions, keeping the tokens of each item in order.
-
-    ``item_widths`` gives the token count of each item across all rows.
-    Without widths, each item occupies one position.
-    """
-    if reverse:
-        base = seg_start + torch.cumsum(seg_len, dim=0)
-    else:
-        base = seg_start - _exclusive_cumsum(seg_len)
+    """Absolute index of every value of one segment in the packed stream."""
+    base = seg_start - _exclusive_cumsum(seg_len)
     base = torch.repeat_interleave(base, seg_len, output_size=output_size)
-    positions = torch.arange(output_size, dtype=torch.int64, device=seg_len.device)
-    if not reverse:
-        return base + positions
-    if item_widths is None:
-        return base - 1 - positions
-
-    # For item [start, end), write token i at (base - end) + (i - start).
-    ends = torch.cumsum(item_widths, dim=0)
-    starts = ends - item_widths
-    item_offsets = torch.repeat_interleave(
-        ends + starts, item_widths, output_size=output_size
-    )
-    return base - item_offsets + positions
+    return base + torch.arange(output_size, device=seg_len.device)
 
 
 class PromptAssembler(nn.Module):
@@ -203,7 +221,7 @@ class PromptAssembler(nn.Module):
     static_tokens: List[List[int]]
     hole_slots: List[int]
     is_sequences: List[bool]
-    reverse_items: List[bool]
+    reverse_groups: List[List[str]]
     member_names: List[List[str]]
     id_shifts: List[int]
 
@@ -229,7 +247,7 @@ class PromptAssembler(nn.Module):
         self.static_tokens = []
         self.hole_slots = []
         self.is_sequences = []
-        self.reverse_items = []
+        self.reverse_groups = []
         self.member_names = []
         self.id_shifts = []
         # the first slot member sizes the batch; an all-static plan reads the
@@ -239,6 +257,7 @@ class PromptAssembler(nn.Module):
         # the order of ``projected_slots``, of the front-end's projections and
         # of ``hole_keys``
         occurrences = 0
+        seen = set()
         for seg in segments:
             if isinstance(seg, Static):
                 self._append(
@@ -246,6 +265,11 @@ class PromptAssembler(nn.Module):
                 )
                 continue
             assert isinstance(seg, SlotSeg)
+            if seg.reverse_items:
+                members = [name for name in seg.feature_names if name not in seen]
+                if members:
+                    self.reverse_groups.append(members)
+                    seen.update(members)
             if not self.anchor:
                 self.anchor = seg.feature_names[0]
             is_sequence = seg.group_type == FeatureGroupType.JAGGED_SEQUENCE
@@ -257,7 +281,6 @@ class PromptAssembler(nn.Module):
                     is_sequence,
                     [seg.feature_names[0]],
                     int(seg.id_shift),
-                    reverse_items=seg.reverse_items,
                 )
             else:
                 self._append(
@@ -267,7 +290,6 @@ class PromptAssembler(nn.Module):
                     is_sequence,
                     list(seg.feature_names),
                     0,
-                    reverse_items=seg.reverse_items,
                 )
                 occurrences += 1
 
@@ -282,16 +304,21 @@ class PromptAssembler(nn.Module):
         is_sequence: bool,
         members: List[str],
         id_shift: int,
-        reverse_items: bool = False,
     ) -> None:
         """Record one unrolled segment's constants."""
         self.kinds.append(kind)
         self.static_tokens.append(tokens)
         self.hole_slots.append(hole_slot)
         self.is_sequences.append(is_sequence)
-        self.reverse_items.append(reverse_items)
         self.member_names.append(members)
         self.id_shifts.append(id_shift)
+
+    @torch.jit.export
+    def prepare_inputs(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """Normalize parsed histories once for all consumers of the batch."""
+        if self.reverse_groups:
+            return _reverse_items(batch, self.reverse_groups)
+        return batch
 
     def _batch_size(self, batch: Dict[str, torch.Tensor]) -> int:
         """Row count, from the anchor member.
@@ -376,8 +403,8 @@ class PromptAssembler(nn.Module):
         """Assemble one batch.
 
         Args:
-            batch: the parsed feature dict, keyed ``{feature}.values`` /
-                ``.lengths`` / ``.key_lengths`` as the data parser emits it.
+            batch: the feature dict returned by ``prepare_inputs``, shared with
+                the embedding lookup and serving cache keys.
 
         Returns:
             ``input_ids``, ``cu_seqlens``, ``hole_positions``,
@@ -413,17 +440,10 @@ class PromptAssembler(nn.Module):
         response_lengths = torch.zeros(batch_size, dtype=torch.int64, device=device)
         dests: List[torch.Tensor] = []
         for i in range(self.num_segments):
-            widths: Optional[torch.Tensor] = None
-            if self.reverse_items[i] and self.kinds[i] == self.KIND_INLINE:
-                key = self.member_names[i][0] + ".key_lengths"
-                if key in batch:
-                    widths = batch[key].reshape(-1)
             dest = _destinations(
                 row_start + seg_offsets[i],
                 seg_lens[i],
                 output_size=seg_values[i].numel(),
-                reverse=self.reverse_items[i],
-                item_widths=widths,
             )
             dests.append(dest)
             slot = self.hole_slots[i]

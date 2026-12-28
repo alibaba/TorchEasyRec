@@ -289,7 +289,7 @@ class PromptAssemblerTest(unittest.TestCase):
         sid = _slot("sid", FillMode.INLINE, reverse_items=True)
         text = _slot("text", FillMode.INLINE, id_shift=0, reverse_items=True)
         asm = _asm((sid, text))
-        out = asm(
+        prepared = asm.prepare_inputs(
             {
                 "sid.values": torch.tensor([3, 4, 9, 0, 5, 10, 1, 6, 11]),
                 "sid.lengths": torch.tensor([2, 1]),
@@ -299,10 +299,36 @@ class PromptAssemblerTest(unittest.TestCase):
                 "text.key_lengths": torch.tensor([2, 1, 2]),
             }
         )
+        self.assertEqual(prepared["text.key_lengths"].tolist(), [1, 2, 2])
+        out = asm(prepared)
         self.assertEqual(
             out[INPUT_IDS].tolist(),
             [1000, 1005, 1010, 1003, 1004, 1009, 9, 7, 8, 1001, 1006, 1011, 5, 6],
         )
+
+    def test_reverse_weighted_history_with_empty_items_and_repeated_slots(self) -> None:
+        slot = _slot(
+            "items",
+            FillMode.PROJECTED,
+            feature_names=["tags", "price"],
+            reverse_items=True,
+        )
+        asm = _asm((slot, slot))
+        data = {
+            "tags.lengths": torch.tensor([3, 0, 2]),
+            "tags.key_lengths": torch.tensor([2, 0, 1, 0, 2], dtype=torch.int32),
+            "tags.values": torch.tensor([7, 8, 9, 4, 5]),
+            "tags.weights": torch.tensor([0.7, 0.8, 0.9, 0.4, 0.5]),
+            "price.lengths": torch.tensor([3, 0, 2]),
+            "price.values": torch.arange(10).reshape(5, 2),
+        }
+        expected = dict(data)
+        expected["tags.key_lengths"] = torch.tensor([1, 0, 2, 2, 0], dtype=torch.int32)
+        expected["tags.values"] = torch.tensor([9, 7, 8, 4, 5])
+        expected["tags.weights"] = torch.tensor([0.9, 0.7, 0.8, 0.4, 0.5])
+        expected["price.values"] = data["price.values"][[2, 1, 0, 4, 3]]
+        for module in (asm, torch.jit.script(asm)):
+            torch.testing.assert_close(module.prepare_inputs(data), expected)
 
     def test_column_shaped_values_are_flattened(self) -> None:
         # the data parser emits (total, value_dim) for a dense sequence feature

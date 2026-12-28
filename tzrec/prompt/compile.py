@@ -462,7 +462,7 @@ def compile_prompt(
         group_types_by_slot_name[name] = group_type
         fill_modes_by_slot_name[name] = fill_mode
 
-    slot_by_sequence: Dict[str, PromptSlot] = {}
+    slot_by_sequence: Dict[Tuple[bool, str], PromptSlot] = {}
     for name, slot in resolved_slots_by_name.items():
         if slot.reverse_items and (
             name in response_slot_names
@@ -473,10 +473,12 @@ def compile_prompt(
                 "in the prompt body."
             )
         for member in members[name]:
-            sequence = member.sequence_name
-            if sequence is None:
+            if not member.is_sequence:
                 continue
-            first = slot_by_sequence.setdefault(sequence, slot)
+            sequence = member.sequence_name or member.name
+            first = slot_by_sequence.setdefault(
+                (member.sequence_name is not None, sequence), slot
+            )
             if first.reverse_items != slot.reverse_items:
                 raise ValueError(
                     f"prompt slots [{first.name}] and [{name}] share sequence "

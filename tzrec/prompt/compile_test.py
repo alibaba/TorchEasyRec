@@ -157,6 +157,7 @@ class CompilePromptTest(unittest.TestCase):
             "sid.lengths": lengths,
             "sid.key_lengths": torch.tensor([3, 3, 3], dtype=torch.int32),
             "prof.lengths": lengths,
+            "prof.values": torch.tensor([7, 8, 9]),
             "age.values": torch.tensor([1, 2, 3]),
             "answer.values": torch.tensor([1, 5, 9, 2, 6, 10, 3, 7, 11, 0, 4, 8]),
             "answer.lengths": torch.tensor([6, 3, 3]),
@@ -168,11 +169,11 @@ class CompilePromptTest(unittest.TestCase):
         descending = self._compile(cfg, features)
         assemble = PromptAssembler(descending.prompt_plan, descending.sid_space)
         data["sid.values"] = torch.tensor([3, 4, 9, 0, 5, 10, 1, 6, 11])
-        # Projections and cache keys stay paired in input order, so only the
-        # first two holes of the history slot exchange destinations.
-        expected[HOLE_POSITIONS] = expected[HOLE_POSITIONS][[1, 0, 2, 3, 4, 5]]
-        torch.testing.assert_close(assemble(data), expected)
-        torch.testing.assert_close(torch.jit.script(assemble)(data), expected)
+        data["prof.values"] = torch.tensor([8, 7, 9])
+        for module in (assemble, torch.jit.script(assemble)):
+            prepared = module.prepare_inputs(data)
+            self.assertEqual(prepared["prof.values"].tolist(), [7, 8, 9])
+            torch.testing.assert_close(module(prepared), expected)
 
     def test_reverse_sid_and_item_id_together(self) -> None:
         cfg = self._config(prompt="{{sid}}{{item_id}}")
@@ -196,9 +197,10 @@ class CompilePromptTest(unittest.TestCase):
                 "item_id": pa.array([[102, 101, 100], [], [103, 100]]),
             }
         )
+        data = assemble.prepare_inputs(data)
         out = assemble(data)
-        torch.testing.assert_close(torch.jit.script(assemble)(data), out)
         self.assertEqual(out[CU_SEQLENS].tolist(), [0, 12, 12, 20])
+        self.assertEqual(out[HOLE_POSITIONS].tolist(), [9, 10, 11, 18, 19])
         # Materialize each projected position with its item ID.
         packed = out[INPUT_IDS] - compiled.sid_space.base_vocab_size
         packed.index_copy_(0, out[HOLE_POSITIONS], data["item_id.values"])
@@ -220,6 +222,7 @@ class CompilePromptTest(unittest.TestCase):
             {"hist": pa.array([[6, 5, 4, 3, 2, 1], [], [8, 7], [9]])}
         )
         self.assertNotIn("hist.key_lengths", data)
+        data = assemble.prepare_inputs(data)
         out = assemble(data)
         self.assertEqual(out[CU_SEQLENS].tolist(), [0, 6, 6, 8, 9])
         values = out[INPUT_IDS] - compiled.sid_space.base_vocab_size
@@ -238,6 +241,7 @@ class CompilePromptTest(unittest.TestCase):
         data = DataParser(features=features).parse(
             {"sid": pa.array([[[1, 5, 9], [0, 4, 8]]]), "hist": pa.array([[2, 3]])}
         )
+        data = assemble.prepare_inputs(data)
         values = assemble(data)[INPUT_IDS] - compiled.sid_space.base_vocab_size
         self.assertEqual(values.tolist(), [0, 4, 8, 1, 5, 9, 2, 3])
 
@@ -248,6 +252,15 @@ class CompilePromptTest(unittest.TestCase):
         cfg.slots.add(name=name, feature_names=[name], reverse_items=True)
         with self.assertRaisesRegex(ValueError, "reverse_items requires a sequence"):
             self._compile(cfg, [_feature(_AGE)])
+
+    def test_aliases_of_one_history_require_matching_reverse_items(self) -> None:
+        cfg = self._config(prompt="{{recent}}{{hist}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.slots.add(name="recent", feature_names=["hist"], reverse_items=True)
+        with self.assertRaisesRegex(
+            ValueError, r"share sequence \[hist\].*reverse_items"
+        ):
+            self._compile(cfg, [_feature(_HIST)])
 
     def test_slots_of_one_sequence_require_matching_reverse_items(self) -> None:
         fc = feature_pb2.FeatureConfig()

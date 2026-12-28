@@ -46,8 +46,14 @@ from tzrec.datasets.utils import (
     NEG_DATA_GROUP,
 )
 from tzrec.features.feature import BaseFeature, create_features
-from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
+from tzrec.prompt.assembler import (
+    CU_SEQLENS,
+    HOLE_POSITIONS,
+    INPUT_IDS,
+    RESPONSE_LENGTHS,
+)
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
+from tzrec.protos.prompt_pb2 import PromptSlot
 from tzrec.tests.utils import stop_sample
 from tzrec.utils import checkpoint_util
 from tzrec.utils.config_util import load_pipeline_config
@@ -1807,6 +1813,51 @@ class DatasetTest(unittest.TestCase):
         iterator = iter(dataloader)
         batch = next(iterator)
         self.assertEqual(batch.sparse_features[BASE_DATA_GROUP].lengths().size(), (6,))
+
+
+class PromptHistoryTest(unittest.TestCase):
+    def test_training_reverses_projected_items_before_batching(self) -> None:
+        compiled, features = create_genrec_test_prompt(
+            make_test_dir(),
+            feature_configs=[
+                feature_pb2.FeatureConfig(
+                    sequence_id_feature=feature_pb2.IdFeature(
+                        feature_name="hist",
+                        expression="user:hist",
+                        num_buckets=32,
+                        embedding_dim=8,
+                        sequence_length=3,
+                    )
+                )
+            ],
+            prompt="{{hist}}",
+            slots=[PromptSlot(name="hist", feature_names=["hist"], reverse_items=True)],
+        )
+        dataset = _TestDataset(
+            data_config=data_pb2.DataConfig(
+                batch_size=2,
+                dataset_type=data_pb2.DatasetType.OdpsDataset,
+                fg_mode=data_pb2.FgMode.FG_NONE,
+                label_fields=["answer"],
+            ),
+            features=features,
+            input_path="",
+            input_fields=[],
+            mode=Mode.TRAIN,
+            compiled_prompt=compiled,
+        )
+        batch = dataset._build_batch(
+            {
+                "hist": pa.array([[3, 2, 1], [5, 4]]),
+                "answer": pa.array([[1, 5, 9], [2, 6, 10]]),
+            }
+        )
+        self.assertEqual(
+            batch.sparse_features[BASE_DATA_GROUP].values().tolist(), [1, 2, 3, 4, 5]
+        )
+        self.assertEqual(
+            batch.additional_infos[HOLE_POSITIONS].tolist(), [0, 1, 2, 6, 7]
+        )
 
 
 class PromptResponseValidationTest(unittest.TestCase):

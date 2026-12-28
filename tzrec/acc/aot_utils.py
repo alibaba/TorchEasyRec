@@ -807,7 +807,7 @@ def _extract_distributed_dense_consumed_keys(
             continue
         for members in mod.member_names:
             for member in members:
-                for suffix in (".values", ".lengths", ".key_lengths"):
+                for suffix in (".values", ".lengths", ".key_lengths", ".weights"):
                     key = f"{member}{suffix}"
                     if key in data:
                         consumed_keys.add(key)

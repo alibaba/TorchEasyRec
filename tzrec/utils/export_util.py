@@ -79,6 +79,7 @@ from tzrec.features.feature import (
 from tzrec.models.genrec_model import BaseGenRecModel, GenRecFrontEnd
 from tzrec.modules.embedding import _expand_hard_search_input_tile
 from tzrec.modules.utils import BaseModule
+from tzrec.prompt.assembler import _reverse_items
 from tzrec.protos import model_pb2
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.utils import checkpoint_util, config_util, env_util, npz_util, quant_util
@@ -1131,8 +1132,15 @@ def _rewrite_dense_serving_graph(
     disable_input_tile = _should_disable_input_tile(root=root, features=features)
     dense_graph_config["sequence__ec"] = []
     ec_weights: Set[str] = set()
+    reversed_features: Dict[str, torch.fx.Node] = {}
     for node in list(graph.nodes):
-        if node.op == "call_function" and node.target == fx_mark_keyed_tensor:
+        if node.op == "call_function" and node.target == _reverse_items:
+            # External lookups bypass the reordering of the raw IDs.
+            node.update_kwarg("keep_indices", True)
+            for group in cast(List[List[str]], node.args[1]):
+                for feature in group:
+                    reversed_features[feature] = node
+        elif node.op == "call_function" and node.target == fx_mark_keyed_tensor:
             name = cast(str, node.args[0])
             if node.kwargs.get("is_dense", False):
                 continue
@@ -1170,11 +1178,20 @@ def _rewrite_dense_serving_graph(
                 node_kt.replace_all_uses_with(new_node)
         elif node.op == "call_function" and node.target == fx_mark_seq_ec_jt:
             name = node.args[0]
+            raw_name = name.split("@", 1)[0]
+            prepared = reversed_features.get(raw_name)
             node_jt = node.args[1]
             with graph.inserting_before(node_jt):
                 getitem_node = graph.call_function(
                     operator.getitem, args=(input_node, name)
                 )
+                if prepared is not None:
+                    indices = graph.call_function(
+                        operator.getitem, args=(prepared, raw_name + ".reverse_indices")
+                    )
+                    getitem_node = graph.call_method(
+                        "index_select", args=(getitem_node, 0, indices)
+                    )
                 getitem_lengths = graph.call_function(
                     operator.getitem, args=(input_node, name + "__lengths")
                 )
@@ -1186,11 +1203,14 @@ def _rewrite_dense_serving_graph(
             if len(node.args) > 2:
                 # Read weights directly so the dense graph can drop the raw ID KJT.
                 node_weights = node.args[2]
-                raw_name = name.split("@", 1)[0]
                 ec_weights.add(raw_name)
                 with graph.inserting_before(node_weights):
                     getitem_weights = graph.call_function(
-                        operator.getitem, args=(input_node, raw_name + ".weights")
+                        operator.getitem,
+                        args=(
+                            prepared if prepared is not None else input_node,
+                            raw_name + ".weights",
+                        ),
                     )
                 node_weights.replace_all_uses_with(getitem_weights)
             emb_name = name + "__ec"

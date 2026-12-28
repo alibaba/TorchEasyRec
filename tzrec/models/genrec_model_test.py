@@ -40,6 +40,7 @@ from tzrec.protos import feature_pb2
 from tzrec.protos.model_pb2 import ModelConfig
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig, MCoreConfig
 from tzrec.protos.prompt_pb2 import PromptSlot
+from tzrec.utils.export_util import build_dense_graph_module
 from tzrec.utils.fx_util import symbolic_trace
 from tzrec.utils.state_dict_util import init_parameters
 from tzrec.utils.test_util import (
@@ -519,6 +520,38 @@ class GenRecFrontEndTest(unittest.TestCase):
         )
         self.assertTrue(torch.allclose(out[SLOT_EMBEDS], expected))
         self.assertEqual(tuple(out[SLOT_EMBEDS].shape), (2, 32))
+
+    def test_newest_first_export_matches_chronological_front_end(self) -> None:
+        model, _ = create_genrec_test_model(
+            self.test_dir,
+            feature_configs=[_hist(), _projected("beh", 8)],
+            prompt="History : {{hist}} . {{beh}} Predict :",
+            slots=[PromptSlot(name="beh", feature_names=["beh"], reverse_items=True)],
+        )
+        init_parameters(model, device=torch.device("cpu"))
+        wrapped = ScriptWrapper(GenRecFrontEnd(model))
+        wrapped.load_state_dict(self.wrapped.state_dict())
+        expected = self.wrapped(self.data)
+        newest = dict(self.data)
+        newest["beh.values"] = self.data["beh.values"].flip(0)
+        for frontend in (wrapped, torch.jit.script(symbolic_trace(wrapped))):
+            out = frontend(newest)
+            positions = out[HOLE_POSITIONS]
+            self.assertTrue((positions[1:] > positions[:-1]).all())
+            torch.testing.assert_close(out, expected)
+        self.assertEqual(newest["beh.values"].tolist(), [9, 3])
+
+        # A split export receives the lookup rows in request order.
+        external = self.model.embedding_group(self.wrapped.get_batch(newest))
+        dense, _, _ = build_dense_graph_module(
+            wrapped,
+            {**newest, "beh.values": torch.zeros(2, dtype=torch.long)},
+            torch.device("cpu"),
+        )
+        dense.load_state_dict(self.wrapped.state_dict(), strict=False)
+        newest["beh"] = external["beh.sequence"]
+        newest["beh__lengths"] = newest["beh.lengths"]
+        torch.testing.assert_close(torch.jit.script(dense)(newest), expected)
 
     def test_front_end_joins_several_projected_slots_in_order(self) -> None:
         """Two slots: ``slot_embeds`` is their projections, occurrence by occurrence."""
