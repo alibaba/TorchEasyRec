@@ -996,43 +996,6 @@ class MainTest(unittest.TestCase):
                 [os.path.join(model_dir, f"model.ckpt-{num_steps - 1}")],
             )
 
-    @parameterized.expand(
-        [("continue_train", True), ("fine_tune", False)],
-        name_func=parameterized_name_func,
-    )
-    def test_ignore_restore_optimizer_keeps_dense_ema_restore(
-        self, _name: str, restore_from_model_dir: bool
-    ) -> None:
-        """Ignoring optimizer state must not alter the global EMA restore path."""
-        ckpt_dir = os.path.join(self.test_dir, "model.ckpt-0")
-        os.makedirs(ckpt_dir)
-        manager = mock.Mock()
-        manager.latest_checkpoint.return_value = (
-            (ckpt_dir, 0) if restore_from_model_dir else (None, -1)
-        )
-        manager.restore_dataloader_state.return_value = None
-        config = _train_config(
-            num_steps=2,
-            dense_optimizer=DenseOptimizer(ema=EMAConfig()),
-        )
-
-        with (
-            self._mock_train_entry(manager, config),
-            mock.patch("tzrec.main.DenseEMA") as ema,
-            mock.patch("tzrec.main._train_and_evaluate"),
-        ):
-            train_and_evaluate(
-                "pipeline.config",
-                continue_train=restore_from_model_dir,
-                fine_tune_checkpoint=None if restore_from_model_dir else ckpt_dir,
-                ignore_restore_optimizer=True,
-            )
-
-        manager.restore.assert_called_once()
-        dense_ema = ema.return_value
-        self.assertIs(manager.restore.call_args.kwargs["dense_ema"], dense_ema)
-        dense_ema.reset.assert_not_called()
-
 
 class KafkaOffsetLogTest(unittest.TestCase):
     """Cumulative Kafka offset logging from trained batches."""

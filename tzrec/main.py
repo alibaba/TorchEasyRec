@@ -1026,11 +1026,7 @@ def train_and_evaluate(
         part_optim_cls, part_optim_kwargs, part_optim_regex_patterns = (
             optimizer_builder.create_part_optimizer(train_config.dense_optimizer)
         )
-        dense_params = {
-            name: param
-            for name, param in in_backward_optimizer_filter(model.named_parameters())
-            if param.requires_grad
-        }
+        dense_params = dict(in_backward_optimizer_filter(model.named_parameters()))
         remaining_params, part_optim_params = (
             optimizer_builder.group_param_by_regex_pattern(
                 dense_params,
@@ -1039,8 +1035,14 @@ def train_and_evaluate(
         )
         dense_ema = None
         if train_config.dense_optimizer.HasField("ema"):
+            # Frozen parameters (e.g. NEW_TOKENS_ONLY backbone/base rows) carry
+            # no EMA state; only trainable dense parameters are averaged.
             dense_ema = DenseEMA(
-                dense_params,
+                {
+                    name: param
+                    for name, param in dense_params.items()
+                    if param.requires_grad
+                },
                 train_config.dense_optimizer.ema.decay,
             )
         dense_optimizer = KeyedOptimizerWrapper(

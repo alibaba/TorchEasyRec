@@ -404,9 +404,9 @@ class GenRecIntegrationTest(unittest.TestCase):
             ckpt_resumed, "layers.0.self_attn.q_proj.weight"
         )
         stage1_ema_keys = _checkpoint_keys(ckpt_resumed, "dense_ema")
-        self.assertTrue(
-            any(key.endswith("embed_tokens.new_weight") for key in stage1_ema_keys)
-        )
+        stage1_ema_params = [key for key in stage1_ema_keys if key != "__n_averaged__"]
+        self.assertTrue(stage1_ema_params)
+        self.assertTrue(all(key.endswith("new_weight") for key in stage1_ema_params))
 
         stage2 = os.path.join(self.test_dir, "stage2")
         config2 = self._prepare_token_config(
