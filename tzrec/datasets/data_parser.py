@@ -31,6 +31,7 @@ from tzrec.acc.utils import (
     use_distributed_embedding,
 )
 from tzrec.constant import Mode
+from tzrec.datasets.loader_buffers import SparseBufferPool
 from tzrec.datasets.utils import (
     CAND_POS_LENGTHS,
     HARD_NEG_INDICES,
@@ -148,6 +149,7 @@ class DataParser:
         sampler_type: Optional[str] = None,
     ) -> None:
         self._features = features
+        self.sparse_pool: Optional[SparseBufferPool] = None
         self._is_input_tile_enabled = is_input_tile()
         self._is_input_tile_emb_enabled = is_input_tile_emb()
         self._is_input_tile_3_online_enabled = is_input_tile_3_online()
@@ -775,9 +777,18 @@ class DataParser:
         result = {}
         split = len(keys) - len(weights)
         if split:
+            ids = torch.cat(values[:split])
+            if (
+                self.sparse_pool is not None
+                and not self._is_input_tile_enabled
+                and not self._is_input_tile_emb_enabled
+                and not suffix
+                and not weights
+            ):
+                ids = self.sparse_pool.stage(dg, ids)
             result[dg + suffix] = KeyedJaggedTensor(
                 keys=keys[:split],
-                values=torch.cat(values[:split]),
+                values=ids,
                 lengths=torch.cat(lengths[:split]),
                 stride=lengths[0].size(0),
                 length_per_key=[x.numel() for x in values[:split]],

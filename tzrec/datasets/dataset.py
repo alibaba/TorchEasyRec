@@ -24,6 +24,7 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from tzrec.acc import utils as acc_utils
 from tzrec.constant import Mode
 from tzrec.datasets.data_parser import DataParser
+from tzrec.datasets.loader_buffers import SparseBufferPool, configure_affinity
 from tzrec.datasets.preprocessor.sample_preprocessor import PreprocessorRunner
 from tzrec.datasets.sample_shuffle import (
     ReadPlan,
@@ -1028,7 +1029,7 @@ def create_dataloader(
     if checkpoint_state:
         dataset.load_state_dict(dict(checkpoint_state))
 
-    kwargs = {}
+    kwargs: Dict[str, Any] = {}
     if data_config.num_workers < 1:
         num_workers = 1
     else:
@@ -1066,7 +1067,19 @@ def create_dataloader(
         )
         dataset._sample_shuffle = sample_shuffle
 
+    pool = None
     if mode == Mode.TRAIN:
+        pool = SparseBufferPool.from_env(
+            kwargs.get("num_workers", 0),
+            data_config.prefetch_factor,
+            data_config.pin_memory,
+        )
+        if pool is not None:
+            dataset._data_parser.sparse_pool = pool
+        if data_config.num_workers > 0:
+            init_worker = configure_affinity()
+            if init_worker is not None:
+                kwargs["worker_init_fn"] = init_worker
         # When in train_and_eval mode, use 2x worker in gl cluster
         # for train_dataloader and eval_dataloader
         dataset.launch_sampler_cluster(num_client_per_rank=num_workers * 2)
@@ -1085,7 +1098,7 @@ def create_dataloader(
         dataset=dataset,
         batch_size=None,
         pin_memory=data_config.pin_memory if mode != Mode.PREDICT else False,
-        collate_fn=lambda x: x,
+        collate_fn=pool.collate if pool is not None else lambda x: x,
         in_order=data_config.in_order,
         **kwargs,
     )

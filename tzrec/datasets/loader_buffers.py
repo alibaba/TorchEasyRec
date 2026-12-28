@@ -1,0 +1,187 @@
+# Copyright (c) 2026, Alibaba Group;
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#    http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import multiprocessing as mp
+import os
+import shutil
+import weakref
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Set, Tuple, Union
+
+import torch
+from torch.utils.data import get_worker_info
+
+if TYPE_CHECKING:
+    from tzrec.datasets.utils import Batch
+
+_MIN_BYTES = 32 << 20
+_POOLS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+
+def _rank_cpus(spec: str) -> Set[int]:
+    """Resolve a shared CPU list or one list per local rank."""
+    masks = spec.split(";")
+    rank = int(os.environ.get("LOCAL_RANK", "0")) if len(masks) > 1 else 0
+    if not 0 <= rank < len(masks):
+        raise ValueError("Missing CPU list for local rank")
+    cpus = set()
+    for item in masks[rank].split(","):
+        first, sep, last = item.partition("-")
+        start, end = int(first), int(last if sep else first)
+        if start < 0 or end < start:
+            raise ValueError("Invalid CPU range")
+        cpus.update(range(start, end + 1))
+    return cpus
+
+
+def _bind_threads(cpus: Set[int], worker_id: Optional[int] = None) -> None:
+    """Bind existing threads as well as threads created after initialization."""
+    os.sched_setaffinity(0, cpus)
+    for thread in Path("/proc/self/task").iterdir():
+        try:
+            os.sched_setaffinity(int(thread.name), cpus)
+        except ProcessLookupError:
+            continue
+    if os.sched_getaffinity(0) != cpus:
+        raise RuntimeError("Could not apply the requested CPU affinity")
+
+
+def configure_affinity() -> Optional[Callable[[int], None]]:
+    """Apply opt-in training affinity and return the worker initialization hook."""
+    train = os.getenv("TZREC_TRAIN_CPUS")
+    workers = os.getenv("TZREC_WORKER_CPUS")
+    if not train and not workers:
+        return None
+    if not train or not workers or not hasattr(os, "sched_getaffinity"):
+        raise ValueError("Set both CPU lists on a Linux host")
+    rank_cpus, worker_cpus = _rank_cpus(train), _rank_cpus(workers)
+    allowed = os.sched_getaffinity(0)
+    if rank_cpus & worker_cpus or not (rank_cpus | worker_cpus) <= allowed:
+        raise ValueError("CPU lists must be disjoint subsets of the allowed CPUs")
+    _bind_threads(rank_cpus)
+    return partial(_bind_threads, worker_cpus)
+
+
+@dataclass
+class _SharedBatch:
+    """Carry a small lease through the worker queue, never the pool itself."""
+
+    batch: "Batch"
+    pool_id: int
+    group: str
+    slot: int
+    generation: int
+
+    def pin_memory(self) -> "Batch":
+        """Return storage only after the independent pinned copy is complete."""
+        pinned = self.batch.pin_memory()
+        src = self.batch.sparse_features[self.group].values()
+        dst = pinned.sparse_features[self.group].values()
+        if not (
+            src.is_shared()
+            and dst.is_pinned()
+            and dst.data_ptr() != src.data_ptr()
+            and dst.dtype == src.dtype
+            and dst.shape == src.shape
+        ):
+            raise RuntimeError("Expected an independent pinned copy of sparse IDs")
+        pool = _POOLS[self.pool_id]
+        with pool.state.get_lock():
+            if pool.state[self.slot] != self.generation:
+                raise RuntimeError("Stale sparse buffer lease")
+            pool.buffers.setdefault(self.slot, src)
+            pool.state[self.slot] = -self.generation
+        return pinned
+
+
+class SparseBufferPool:
+    """Reuse bounded shared CPU tensors across batches from one forked loader."""
+
+    def __init__(self, workers: int, prefetch: int, capacity: int) -> None:
+        self.capacity = capacity
+        self.prefetch = prefetch
+        self.state = mp.get_context("fork").Array("q", workers * prefetch)
+        self.buffers: Dict[int, torch.Tensor] = {}
+        self.pending: Optional[Tuple[str, int, int, torch.Tensor]] = None
+        # Forked workers inherit the ID. The pinning thread resolves it in the parent.
+        self.pool_id = id(self)
+        _POOLS[self.pool_id] = self
+
+    @classmethod
+    def from_env(
+        cls, workers: int, prefetch: int, pin_memory: bool
+    ) -> Optional["SparseBufferPool"]:
+        """Check the transport and the node-wide shared memory budget before fork."""
+        size = int(os.getenv("TZREC_SPARSE_BUFFER_MIB", "0")) << 20
+        if not size:
+            return None
+        if size < _MIN_BYTES:
+            raise ValueError("TZREC_SPARSE_BUFFER_MIB must be at least 32 or zero")
+        if (
+            workers < 1
+            or prefetch < 1
+            or not pin_memory
+            or mp.get_start_method() != "fork"
+            or not torch.accelerator.is_available()
+        ):
+            raise ValueError("Sparse buffers require fork workers and device pinning")
+        slots = workers * prefetch * int(os.getenv("LOCAL_WORLD_SIZE", "1"))
+        if shutil.disk_usage("/dev/shm").free < slots * size:
+            raise ValueError("Insufficient /dev/shm for the requested sparse buffers")
+        return cls(workers, prefetch, size)
+
+    def reserve(
+        self, group: str, count: int, dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """Acquire a free worker-local slot without waiting for the pinning thread."""
+        if self.pending is not None or dtype not in (torch.int32, torch.int64):
+            return None
+        nbytes = count * dtype.itemsize
+        if not _MIN_BYTES <= nbytes <= self.capacity:
+            return None
+        worker = get_worker_info()
+        if worker is None:
+            return None
+        start = worker.id * self.prefetch
+        with self.state.get_lock():
+            for slot in range(start, start + self.prefetch):
+                if self.state[slot] <= 0:
+                    generation = 1 - self.state[slot]
+                    self.state[slot] = generation
+                    break
+            else:
+                return None
+        if slot not in self.buffers:
+            self.buffers[slot] = torch.empty(
+                self.capacity, dtype=torch.uint8, device="cpu"
+            ).share_memory_()
+        view = self.buffers[slot][:nbytes].view(dtype)
+        self.pending = group, slot, generation, view
+        return view
+
+    def stage(self, group: str, ids: torch.Tensor) -> torch.Tensor:
+        """Stage the first eligible group and keep the normal tensor otherwise."""
+        if ids.device.type != "cpu" or ids.ndim != 1 or not ids.is_contiguous():
+            return ids
+        shared = self.reserve(group, ids.numel(), ids.dtype)
+        return ids if shared is None else shared.copy_(ids)
+
+    def collate(self, batch: "Batch") -> Union["Batch", _SharedBatch]:
+        """Attach a lease only if the final batch still owns the reserved view."""
+        if self.pending is None:
+            return batch
+        group, slot, generation, view = self.pending
+        if batch.sparse_features[group].values() is not view:
+            raise RuntimeError("Shared sparse IDs changed before handoff")
+        self.pending = None
+        return _SharedBatch(batch, self.pool_id, group, slot, generation)
