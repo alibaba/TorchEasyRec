@@ -701,21 +701,30 @@ class BaseFeature(object, metaclass=_meta_cls):
         return self._is_sequence
 
     @property
+    def _allows_empty_sequence_default(self) -> bool:
+        """Whether this sequence feature may keep an empty default value."""
+        return self.is_sequence and self.is_passthrough and not self.stub_type
+
+    @property
+    def has_empty_sequence_default(self) -> bool:
+        """Whether an empty sequence value parses as zero-length rows."""
+        return self._allows_empty_sequence_default and not self.default_value
+
+    @property
     def default_value(self) -> str:
         """Effective default value for the feature."""
         default_value = self._default_value
         if default_value is None:
             val = self.config.default_value
-            if (
-                self.is_sequence
-                and not val
-                and (self.stub_type or not self.is_passthrough)
-            ):
-                logger.warning(
-                    f"Sequence{self.__class__.__name__}[{self.name}] "
-                    "not support empty default value now. reset to zero."
-                )
-                default_value = "0"
+            if self.is_sequence and not val:
+                if self._allows_empty_sequence_default:
+                    default_value = val
+                else:
+                    logger.warning(
+                        f"Sequence{self.__class__.__name__}[{self.name}] "
+                        "not support empty default value now. reset to zero."
+                    )
+                    default_value = "0"
             else:
                 default_value = val
             self._default_value = default_value
@@ -1146,7 +1155,7 @@ class BaseFeature(object, metaclass=_meta_cls):
                 if self.is_sparse:
                     key_lengths = feat_data.np_key_lengths
                     seq_lengths = feat_data.np_lengths
-                    if self.is_passthrough and not self.default_value:
+                    if self.has_empty_sequence_default:
                         key_lengths, seq_lengths = _trim_empty_sequence_placeholders(
                             key_lengths, seq_lengths
                         )
@@ -1211,7 +1220,7 @@ class BaseFeature(object, metaclass=_meta_cls):
                 # TokenizeFeature) may not have default_value in their dict,
                 # pyfg asserts non-empty default_value for sequence features.
                 if not fg_cfg.get("default_value"):
-                    fg_cfg["default_value"] = "" if self.is_passthrough else "0"
+                    fg_cfg["default_value"] = self.default_value
                 if not self._is_grouped_seq:
                     fg_cfg["sequence_delim"] = self.sequence_delim
                     fg_cfg["sequence_length"] = self.sequence_length

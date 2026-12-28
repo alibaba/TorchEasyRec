@@ -179,15 +179,14 @@ def validate_response_tokens(
     for seg in prompt_plan.response_segments:
         if not isinstance(seg, SlotSeg):
             continue
-        name = seg.feature_names[0]
         if prompt_plan.response_from_features:
-            _validate_token_column(
-                batch, seg, sid_space, f"response [{name}]", "response width"
-            )
+            limit_name = "response width"
         elif prompt_plan.response_type is ResponseType.TOKEN_IDS:
-            _validate_token_column(
-                batch, seg, sid_space, f"response [{name}]", "response_max_length"
-            )
+            limit_name = "response_max_length"
+        else:
+            continue
+        name = seg.feature_names[0]
+        _validate_token_column(batch, seg, sid_space, f"response [{name}]", limit_name)
 
 
 def _destinations(

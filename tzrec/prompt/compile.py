@@ -20,7 +20,8 @@ import hashlib
 import json
 import os
 import re
-from typing import Collection, Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from tokenizers import Tokenizer
 
@@ -385,31 +386,46 @@ def _special_id(tok: Tokenizer, candidates: Sequence[str]) -> int:
     )
 
 
-def _response_uses_features(
-    response_slot_names: Collection[str],
+@dataclass(frozen=True)
+class _ResponseSpec:
+    """Placeholders in ``prompt_config.response`` grouped by their source."""
+
+    label_slots: Set[str]
+    feature_slots: Set[str]
+    response_type: ResponseType
+
+    @property
+    def from_features(self) -> bool:
+        """Whether the response reads INLINE features instead of label fields."""
+        return bool(self.feature_slots)
+
+
+def _resolve_response(
+    cfg: PromptConfig,
+    response_names: Sequence[str],
     resolved_slots_by_name: Dict[str, PromptSlot],
     features_by_name: Dict[str, BaseFeature],
     label_fields: Sequence[str],
-) -> bool:
-    """Classify the response source and reject invalid or mixed references.
+) -> _ResponseSpec:
+    """Classify response placeholders and resolve their supervision mode.
 
     Args:
-        response_slot_names: slot names referenced by ``prompt_config.response``.
+        cfg: prompt config carrying ``response_type`` and ``response_max_length``.
+        response_names: placeholder names referenced by ``prompt_config.response``.
         resolved_slots_by_name: all declared or implicit slots by name.
         features_by_name: created features by name.
         label_fields: ``data_config.label_fields``.
 
     Returns:
-        True when the response reads INLINE features, False when it reads label
-        fields.
+        The response slot classification and resolved token semantics.
 
     Raises:
-        ValueError: a response slot names multiple or unknown sources, or mixes
-            label fields with features.
+        ValueError: a response slot names multiple or unknown sources, mixes
+            label fields with features, or has an invalid response type.
     """
-    response_from_labels = False
-    response_from_features = False
-    for name in sorted(response_slot_names):
+    label_slots: Set[str] = set()
+    feature_slots: Set[str] = set()
+    for name in sorted(set(response_names)):
         slot = resolved_slots_by_name[name]
         if len(slot.feature_names) != 1:
             raise ValueError(
@@ -419,20 +435,24 @@ def _response_uses_features(
             )
         member_name = slot.feature_names[0]
         if member_name in label_fields:
-            response_from_labels = True
+            label_slots.add(name)
         elif member_name in features_by_name:
-            response_from_features = True
+            feature_slots.add(name)
         else:
             raise ValueError(
                 f"prompt slot [{name}] names {[member_name]}, which are not in "
                 "data_config.label_fields or feature_configs."
             )
-    if response_from_labels and response_from_features:
+    if label_slots and feature_slots:
         raise ValueError(
             "prompt_config.response cannot mix data_config.label_fields and "
             "feature_configs placeholders; use one source for the whole response."
         )
-    return response_from_features
+    return _ResponseSpec(
+        label_slots=label_slots,
+        feature_slots=feature_slots,
+        response_type=_resolve_response_type(cfg, bool(feature_slots)),
+    )
 
 
 def _resolve_response_type(
@@ -516,16 +536,13 @@ def compile_prompt(
             f"by a {{{{name}}}} placeholder."
         )
 
-    response_slot_names = set(resp_names)
-    response_from_features = _response_uses_features(
-        response_slot_names, resolved_slots_by_name, features_by_name, label_fields
+    response_spec = _resolve_response(
+        cfg, resp_names, resolved_slots_by_name, features_by_name, label_fields
     )
-    label_response_slots = set() if response_from_features else response_slot_names
-    response_type = _resolve_response_type(cfg, response_from_features)
 
     members: Dict[str, List[BaseFeature]] = {}
     for name, slot in resolved_slots_by_name.items():
-        if name in label_response_slots:
+        if name in response_spec.label_slots:
             members[name] = []
             continue
         missing = [
@@ -545,11 +562,11 @@ def compile_prompt(
     group_types_by_slot_name: Dict[str, "FeatureGroupType.ValueType"] = {}
     fill_modes_by_slot_name: Dict[str, FillMode] = {}
     for name, slot_members in members.items():
-        if name in label_response_slots:
+        if name in response_spec.label_slots:
             group_type, fill_mode = FeatureGroupType.JAGGED_SEQUENCE, FillMode.INLINE
         else:
             group_type, fill_mode = _derive_slot_layout(name, slot_members)
-        if name in response_slot_names and fill_mode is not FillMode.INLINE:
+        if name in response_spec.feature_slots and fill_mode is not FillMode.INLINE:
             raise ValueError(
                 f"response slot [{name}] must be INLINE; its feature must omit "
                 "embedding_dim so its ids fill the response directly, with no "
@@ -561,7 +578,8 @@ def compile_prompt(
     slot_by_sequence: Dict[str, PromptSlot] = {}
     for name, slot in resolved_slots_by_name.items():
         if slot.reverse_items and (
-            name in response_slot_names
+            name in response_spec.label_slots
+            or name in response_spec.feature_slots
             or group_types_by_slot_name[name] != FeatureGroupType.JAGGED_SEQUENCE
         ):
             raise ValueError(
@@ -599,9 +617,8 @@ def compile_prompt(
     for name, slot in resolved_slots_by_name.items():
         group_type = group_types_by_slot_name[name]
         fill_mode = fill_modes_by_slot_name[name]
-        is_label_response = name in label_response_slots
-        if is_label_response:
-            if response_type is ResponseType.TOKEN_IDS:
+        if name in response_spec.label_slots:
+            if response_spec.response_type is ResponseType.TOKEN_IDS:
                 width = Width(WidthKind.BOUNDED, int(cfg.response_max_length))
                 id_shift = 0
             else:
@@ -644,8 +661,8 @@ def compile_prompt(
         max_holes=_max_holes(projected),
         static_prefix_len=_static_prefix_len(body),
         projected_slots=projected,
-        response_type=response_type,
-        response_from_features=response_from_features,
+        response_type=response_spec.response_type,
+        response_from_features=response_spec.from_features,
     )
     _validate(plan)
 

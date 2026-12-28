@@ -499,7 +499,7 @@ class DataParser:
                 if feature.is_sparse:
                     feat_lengths = feat_data.np_lengths
                     key_lengths = None
-                    if feature.is_passthrough and not feature.default_value:
+                    if feature.has_empty_sequence_default:
                         key_lengths, feat_lengths = _trim_empty_sequence_placeholders(
                             feat_data.np_key_lengths, feat_lengths
                         )
