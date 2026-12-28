@@ -46,9 +46,10 @@ message PromptConfig {
     // always compiled as TOKEN_IDS; an explicit non-TOKEN_IDS type is rejected.
     optional string response_type = 8 [default = "SID_CODES"];
 
-    // Required (> 0) only for TOKEN_IDS responses from label_fields.
-    // Must be 0 or unset for SID_CODES responses or responses naming INLINE
-    // features.
+    // Required (> 0) for TOKEN_IDS responses from label_fields. Optional for
+    // responses naming INLINE features: when > 0, caps the total response
+    // token count, including static text in the response template. Must be 0
+    // or unset for SID_CODES responses.
     optional uint32 response_max_length = 9 [default = 0];
 }
 

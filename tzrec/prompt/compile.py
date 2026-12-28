@@ -442,11 +442,11 @@ def _resolve_response_type(
 ) -> ResponseType:
     """Resolve and validate the response token semantics.
 
-    A response built from INLINE features is always a token sequence whose
-    ceiling comes from those features and the static text, so
-    ``response_max_length`` is illegal for it. For a label response,
-    ``response_max_length`` is the only ceiling a TOKEN_IDS span has and is
-    meaningless under SID_CODES, whose width the codebook fixes.
+    A response built from INLINE features always compiles as a token sequence;
+    its ceiling comes from those features and static text, optionally capped by
+    ``response_max_length``. For a label response, ``response_max_length`` is
+    the only ceiling a TOKEN_IDS span has and is meaningless under SID_CODES,
+    whose width the codebook fixes.
     """
     if cfg.response_type not in ("SID_CODES", "TOKEN_IDS"):
         raise ValueError(
@@ -458,12 +458,6 @@ def _resolve_response_type(
             raise ValueError(
                 "prompt_config.response names inline features, which always "
                 "compile as TOKEN_IDS; drop response_type or set it to TOKEN_IDS."
-            )
-        if cfg.response_max_length > 0:
-            raise ValueError(
-                "prompt_config.response_max_length applies only to a response "
-                "that names data_config.label_fields; a response built from "
-                "inline features derives its ceiling from those features."
             )
         return ResponseType.TOKEN_IDS
     if cfg.response_type == "TOKEN_IDS":
@@ -635,16 +629,28 @@ def compile_prompt(
     )
     projection_plan = _build_projection_plan(projected, resolved_slots_by_name)
 
+    body_width = _max_total_length(body)
+    response_width = _max_total_length(response)
+    if response_spec.from_features and cfg.response_max_length > 0:
+        cap = int(cfg.response_max_length)
+        response_width = cap if response_width is None else min(response_width, cap)
+    max_total_length = (
+        None
+        if body_width is None or response_width is None
+        else body_width + response_width
+    )
+
     plan = PromptPlan(
         segments=body,
         response_segments=response,
         max_length=int(cfg.max_length),
-        max_total_length=_max_total_length(body + response),
+        max_total_length=max_total_length,
         max_holes=_max_holes(projected),
         static_prefix_len=_static_prefix_len(body),
         projected_slots=projected,
         response_type=response_spec.response_type,
         response_from_features=response_spec.from_features,
+        response_max_length=int(cfg.response_max_length),
     )
     _validate(plan)
 

@@ -13,7 +13,6 @@ import json
 import os
 import shutil
 import unittest
-from typing import Optional
 
 import pyarrow as pa
 import torch
@@ -680,6 +679,7 @@ class CompilePromptTest(unittest.TestCase):
 
         self.assertIs(plan.response_type, ResponseType.TOKEN_IDS)
         self.assertTrue(plan.response_from_features)
+        self.assertEqual(plan.response_max_length, 0)
         response_slots = [s for s in plan.response_segments if isinstance(s, SlotSeg)]
         self.assertEqual(
             [s.name for s in response_slots], ["answer_sid", "answer_text"]
@@ -704,32 +704,51 @@ class CompilePromptTest(unittest.TestCase):
         cfg.response_type = "TOKEN_IDS"
         explicit = self._compile(cfg, features)
         self.assertIs(explicit.prompt_plan.response_type, ResponseType.TOKEN_IDS)
+        cfg.response_max_length = 64
+        capped = self._compile(cfg, features)
+        self.assertEqual(capped.prompt_plan.response_max_length, 64)
+        self.assertEqual(capped.prompt_plan.max_total_length, static_tokens + 8 + 3 + 8)
 
-    @parameterized.expand(
-        [
-            ["explicit_sid_codes", "SID_CODES", 0, "always compile as TOKEN_IDS"],
-            ["response_max_length", None, 8, "response_max_length applies only"],
-        ],
-        name_func=parameterized_name_func,
-    )
-    def test_feature_response_rejects_incompatible_config(
-        self,
-        _name: str,
-        response_type: Optional[str],
-        response_max_length: int,
-        error: str,
-    ) -> None:
+    def test_feature_response_rejects_explicit_sid_codes(self) -> None:
         features = [
             _feature(_tokenize_named("title", self.tok_path)),
             _feature(_ANSWER_SID),
         ]
         cfg = self._config(prompt="Title : {{title}}", response="{{answer_sid}}")
         cfg.sid_space.codebook.extend([4, 4, 4])
-        if response_type is not None:
-            cfg.response_type = response_type
-        if response_max_length:
-            cfg.response_max_length = response_max_length
-        with self.assertRaisesRegex(ValueError, error):
+        cfg.response_type = "SID_CODES"
+        with self.assertRaisesRegex(ValueError, "always compile as TOKEN_IDS"):
+            self._compile(cfg, features)
+
+    def test_feature_response_max_length_caps_plan_length(self) -> None:
+        features = [
+            _feature(_tokenize_named("title", self.tok_path)),
+            _feature(
+                f'tokenize_feature {{ feature_name: "answer_text" '
+                f'expression: "user:answer_text" tokens_as_sequence: true '
+                f'vocab_file: "{self.tok_path}" }}'
+            ),
+        ]
+        cfg = self._config(
+            prompt="Title : {{title}}",
+            response="EOS {{answer_text}}",
+        )
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.response_max_length = 5
+        plan = self._compile(cfg, features).prompt_plan
+
+        self.assertEqual(plan.response_max_length, 5)
+        body_width = 0
+        for seg in plan.segments:
+            if isinstance(seg, Static):
+                body_width += len(seg.token_ids)
+            else:
+                assert seg.width.num_positions is not None
+                body_width += seg.width.num_positions
+        self.assertEqual(plan.max_total_length, body_width + 5)
+
+        cfg.max_length = body_width + 4
+        with self.assertRaisesRegex(ValueError, "can reach"):
             self._compile(cfg, features)
 
     def test_response_rejects_mixing_labels_and_features(self) -> None:

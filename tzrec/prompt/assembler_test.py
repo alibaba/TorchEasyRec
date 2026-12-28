@@ -102,6 +102,7 @@ def _plan(
     response=(),
     response_type=ResponseType.SID_CODES,
     response_from_features=False,
+    response_max_length=0,
 ) -> PromptPlan:
     projected = tuple(
         s
@@ -118,6 +119,7 @@ def _plan(
         projected_slots=projected,
         response_type=response_type,
         response_from_features=response_from_features,
+        response_max_length=response_max_length,
     )
 
 
@@ -280,6 +282,67 @@ class PromptAssemblerTest(unittest.TestCase):
                     }
                 )
             )
+
+    def test_feature_response_max_length_caps_total_response_tokens(self) -> None:
+        response = (
+            Static((8,)),
+            _slot(
+                "answer_sid",
+                FillMode.INLINE,
+                3,
+                group_type=FeatureGroupType.DEEP,
+            ),
+        )
+        batch = _parsed(
+            {
+                "hist": [np.array([1, 6, 11])],
+                "answer_sid": [np.array([1, 6, 11])],
+            }
+        )
+        asm = PromptAssembler(
+            _plan(
+                (Static((7,)), _slot("hist", FillMode.INLINE)),
+                response=response,
+                response_type=ResponseType.TOKEN_IDS,
+                response_from_features=True,
+                response_max_length=4,
+            ),
+            _sid_space(),
+        )
+        out = asm(batch)
+        self.assertEqual(out[RESPONSE_LENGTHS].tolist(), [4])
+        scripted = torch.jit.script(asm)
+        self.assertEqual(scripted(batch)[RESPONSE_LENGTHS].tolist(), [4])
+
+        tight = PromptAssembler(
+            _plan(
+                (Static((7,)), _slot("hist", FillMode.INLINE)),
+                response=response,
+                response_type=ResponseType.TOKEN_IDS,
+                response_from_features=True,
+                response_max_length=3,
+            ),
+            _sid_space(),
+        )
+        with self.assertRaisesRegex(ValueError, "response_max_length"):
+            tight(batch)
+
+    def test_label_response_ignores_total_response_max_length(self) -> None:
+        plan = _plan(
+            (Static((7,)), _slot("hist", FillMode.INLINE)),
+            response=(Static((8,)), _slot("answer", FillMode.INLINE, 3)),
+            response_type=ResponseType.TOKEN_IDS,
+            response_max_length=2,
+        )
+        out = PromptAssembler(plan, _sid_space())(
+            _parsed(
+                {
+                    "hist": [np.array([1, 6, 11])],
+                    "answer": [np.array([1, 6, 11])],
+                }
+            )
+        )
+        self.assertEqual(out[RESPONSE_LENGTHS].tolist(), [4])
 
     def test_a_multi_value_history_walks_like_the_flat_layout(self) -> None:
         """Items with key_lengths and one code per position are one stream."""

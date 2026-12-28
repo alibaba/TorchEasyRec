@@ -249,6 +249,7 @@ class PromptAssembler(nn.Module):
     reverse_items: List[bool]
     member_names: List[List[str]]
     id_shifts: List[int]
+    response_max_length: int
 
     def __init__(
         self,
@@ -316,6 +317,12 @@ class PromptAssembler(nn.Module):
 
         self.num_segments = len(self.kinds)
         self.num_hole_slots = occurrences
+        # label responses keep their per-segment validation semantics
+        self.response_max_length = (
+            int(prompt_plan.response_max_length)
+            if prompt_plan.response_from_features
+            else 0
+        )
 
     def _append(
         self,
@@ -472,6 +479,12 @@ class PromptAssembler(nn.Module):
         out.index_copy_(0, flat_dests, flat_values)
 
         if self.num_segments > self.num_body:
+            if self.response_max_length > 0 and bool(
+                (response_lengths > self.response_max_length).any()
+            ):
+                raise ValueError(
+                    "PromptAssembler: a response exceeds response_max_length."
+                )
             # the first response token is predicted by the one before it, so a
             # row that is nothing but its response supervises nothing
             response_lengths = response_lengths * (row_total > response_lengths)

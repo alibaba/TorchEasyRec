@@ -117,19 +117,19 @@ model_config {
 
 ### prompt_config
 
-| 参数                      | 说明                                                                                                                                                                       |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tokenizer_path`          | 必填，基础 tokenizer JSON 文件的本地路径。使用未扩展 SID token 的词表，并与骨干模型对应                                                                                    |
-| `prompt`                  | 必填，输入模板，使用 `{{name}}` 引用特征或槽位；需要的提示文本直接写入模板                                                                                                 |
-| `response`                | 必填，监督目标模板，占位符引用 `data_config.label_fields` 或 `feature_configs` 中的 INLINE 特征；预测时也必须保留配置。框架不会自动追加 EOS，静态文本按 tokenizer 原样分词 |
-| `slots`                   | 可选，配置模板中槽位的名称、所引用的特征及投影方式                                                                                                                         |
-| `slots[].reverse_items`   | 可选，默认 `false`。仅用于输入序列。设为 `true` 时逐样本反转物品顺序，保留物品内的编码和词序                                                                               |
-| `sid_space.codebook`      | 必填，每层的码本大小，各项必须为正数；列表长度决定生成 SID 的层数                                                                                                          |
-| `sid_space.token_format`  | 可选，SID token 的文本格式，默认 `<\|sid_{i}\|>`，必须包含 `{i}`；`i` 是按层偏移后的编码                                                                                   |
-| `sid_space.manifest_path` | 可选，SID 冲突后处理产出的 manifest JSON 文件本地路径，其中的码本大小须与 `sid_space.codebook` 一致                                                                        |
-| `response_type`           | 可选，`response` 的语义，默认 `"SID_CODES"`（按层偏移的 SID 编码）；引用 INLINE 特征时自动按 token 序列监督，无需配置，显式设为 `"SID_CODES"` 会报错                       |
-| `response_max_length`     | 仅当 `response` 引用 `data_config.label_fields` 且 `response_type` 为 `"TOKEN_IDS"` 时必填且须大于 `0`；引用特征的 response 长度上限由特征和静态文本自动求和               |
-| `max_length`              | 可选，配置校验时的总长度上限，默认 `0`。计算范围包含 Prompt 和 response；不用于自动截断输入                                                                                |
+| 参数                      | 说明                                                                                                                                                                                                              |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tokenizer_path`          | 必填，基础 tokenizer JSON 文件的本地路径。使用未扩展 SID token 的词表，并与骨干模型对应                                                                                                                           |
+| `prompt`                  | 必填，输入模板，使用 `{{name}}` 引用特征或槽位；需要的提示文本直接写入模板                                                                                                                                        |
+| `response`                | 必填，监督目标模板，占位符引用 `data_config.label_fields` 或 `feature_configs` 中的 INLINE 特征；预测时也必须保留配置。框架不会自动追加 EOS，静态文本按 tokenizer 原样分词                                        |
+| `slots`                   | 可选，配置模板中槽位的名称、所引用的特征及投影方式                                                                                                                                                                |
+| `slots[].reverse_items`   | 可选，默认 `false`。仅用于输入序列。设为 `true` 时逐样本反转物品顺序，保留物品内的编码和词序                                                                                                                      |
+| `sid_space.codebook`      | 必填，每层的码本大小，各项必须为正数；列表长度决定生成 SID 的层数                                                                                                                                                 |
+| `sid_space.token_format`  | 可选，SID token 的文本格式，默认 `<\|sid_{i}\|>`，必须包含 `{i}`；`i` 是按层偏移后的编码                                                                                                                          |
+| `sid_space.manifest_path` | 可选，SID 冲突后处理产出的 manifest JSON 文件本地路径，其中的码本大小须与 `sid_space.codebook` 一致                                                                                                               |
+| `response_type`           | 可选，`response` 的语义，默认 `"SID_CODES"`（按层偏移的 SID 编码）；引用 INLINE 特征时自动按 token 序列监督，无需配置，显式设为 `"SID_CODES"` 会报错                                                              |
+| `response_max_length`     | 当 `response` 引用 `data_config.label_fields` 且 `response_type` 为 `"TOKEN_IDS"` 时必填且须大于 `0`；引用 INLINE 特征时可选，用于限制整个 response 的总 token 数（含静态文本），未配置时由特征及静态文本推导上限 |
+| `max_length`              | 可选，配置校验时的总长度上限，默认 `0`。计算范围包含 Prompt 和 response；不用于自动截断输入                                                                                                                       |
 
 `sid_space.codebook` 应与生成样本 SID 时使用的各层码本大小一致；使用冲突后处理结果时，应与工具的 `--codebook` 一致。
 
@@ -174,7 +174,7 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 `response_type: "TOKEN_IDS"` 将 `response` 声明为变长的 LM token id 序列，可混合自然语言 token、SID token 与静态文本；每个 response token 由它前一个位置的 token 预测，同一 response 内的 token 互相可见。
 
-`response_max_length` 须大于 `0`，超过该值、或出现非法 token id 时报错。每个 token 的损失等权平均。
+label 响应使用 `response_type: "TOKEN_IDS"` 时，`response_max_length` 须大于 `0`，超过该值、或出现非法 token id 时报错。每个 token 的损失等权平均。
 
 `response_type: "TOKEN_IDS"` 当前仅支持训练与评估，预测/导出阶段不支持 token 生成。
 
@@ -190,7 +190,7 @@ prompt_config {
 ```
 
 - Response 中的占位符必须全部来自 Feature 或全部来自 Label，不支持混用；引用 Feature 时只能使用 INLINE 特征，不能使用 PROJECTED 特征或 `reverse_items`。
-- 引用 Feature 时自动推导为 `TOKEN_IDS`，长度上限由特征配置及静态文本决定，无需配置 `response_type` 和 `response_max_length`。
+- 引用 Feature 时自动推导为 `TOKEN_IDS`，长度上限由特征配置及静态文本决定，无需配置 `response_type`；可配置 `response_max_length` 限制整个 response（含静态文本）的总 token 数，超长样本会报错，不做截断。
 - 省略 `embedding_dim` 的透传特征支持空输入，空字段不产生 Token；框架不会自动追加 EOS。
 - 通过将不需要的字段置空，可以在同一个 Batch 中混合训练 SID 生成和自然语言生成任务。
 
@@ -208,7 +208,7 @@ SID 槽位每行长度须为 `0` 或码本层数的整数倍，所有 response t
 
 通过 `sequence_length` 设置历史序列长度，SID 特征的 `value_dim` 须与码本层数一致。
 
-`max_length` 在配置校验时计算目标长度：`"SID_CODES"` 下按单个目标 SID 的码本层数计算；`"TOKEN_IDS"` 下按 `response_max_length` 加上 response 模板中的静态 token 数计算；引用 INLINE 特征的 response 按各特征的 `value_dim`/`sequence_length` 与静态 token 数自动求和。它不会在运行时检查或自动截断多目标样本。使用多目标时，需按“Prompt 长度 + 目标数 × 码本层数”预估实际输入长度和显存用量。
+`max_length` 在配置校验时计算目标长度：`"SID_CODES"` 下按单个目标 SID 的码本层数计算；`"TOKEN_IDS"` 下按 `response_max_length` 加上 response 模板中的静态 token 数计算；引用 INLINE 特征的 response 按各特征的 `value_dim`/`sequence_length` 与静态 token 数自动求和，若配置了 `response_max_length` 则 response 部分取自动推导值与 `response_max_length` 的较小值，无法自动推导长度上限时直接使用 `response_max_length`。它不会在运行时检查或自动截断多目标样本。使用多目标时，需按“Prompt 长度 + 目标数 × 码本层数”预估实际输入长度和显存用量。
 
 ### genrec_causal_lm_model
 

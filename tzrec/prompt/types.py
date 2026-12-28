@@ -179,6 +179,8 @@ class PromptPlan:
             as a token sequence and uses TOKEN_IDS internally.
         response_from_features: whether the response reads INLINE features from
             ``feature_configs`` rather than ``data_config.label_fields``.
+        response_max_length: configured total response token cap; 0 means no
+            extra cap. Enforced on feature responses.
     """
 
     segments: Tuple[Segment, ...]
@@ -190,6 +192,7 @@ class PromptPlan:
     projected_slots: Tuple[SlotSeg, ...]
     response_type: ResponseType = ResponseType.SID_CODES
     response_from_features: bool = False
+    response_max_length: int = 0
 
     def check_sid_serving(self, action: str) -> None:
         """Reject a plan that has no path through SID decoding.
