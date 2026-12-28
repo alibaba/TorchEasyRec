@@ -982,6 +982,7 @@ def train_and_evaluate(
                 mode=Mode.EVAL,
                 compiled_prompt=compiled_prompt,
                 gl_cluster=gl_cluster,
+                eval_worker_init_fn=train_dataloader.worker_init_fn,
             )
 
         sampler_type = _get_sampler_type(data_config)
