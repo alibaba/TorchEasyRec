@@ -296,6 +296,24 @@ class SparseInitAccumulatorValueTest(unittest.TestCase):
             emb.momentum1_dev, torch.full_like(emb.momentum1_dev, 0.1)
         )
 
+        device = torch.device("cuda", torch.cuda.current_device())
+        accumulator = emb.momentum1_dev.clone()
+        weights = torch.arange(
+            self._NUM_EMBEDDINGS * self._EMBEDDING_DIM, dtype=torch.float32
+        )
+        emb.weights_dev.copy_(weights)
+        emb.to(device)
+        self.assertEqual(emb.weights_dev.device, device)
+        self.assertEqual(emb.momentum1_dev.device, device)
+        torch.testing.assert_close(emb.momentum1_dev, accumulator)
+
+        output = emb(
+            torch.tensor([1, 3], device=device),
+            torch.tensor([0, 1, 2], device=device),
+        )
+        expected = weights.view(self._NUM_EMBEDDINGS, self._EMBEDDING_DIM)[[1, 3]]
+        torch.testing.assert_close(output, expected.to(device))
+
     def _build_tbe(self, optimizer, value, prefix="momentum1"):
         set_sparse_init_accumulator_value(value, prefix)
         return SplitTableBatchedEmbeddingBagsCodegen(
