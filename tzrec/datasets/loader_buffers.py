@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Callable, Dict, Optional, Set, Tuple, Union
 import torch
 from torch.utils.data import get_worker_info
 
+from tzrec.utils.logging_util import logger
+
 if TYPE_CHECKING:
     from tzrec.datasets.utils import Batch
 
@@ -44,6 +46,51 @@ def _rank_cpus(spec: str) -> Set[int]:
     return cpus
 
 
+def _device_node(index: int) -> int:
+    """Resolve a visible device to its Linux NUMA node in runtime order."""
+    props = torch.cuda.get_device_properties(index)
+    address = (
+        f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:"
+        f"{props.pci_device_id:02x}.0"
+    )
+    node = int((Path("/sys/bus/pci/devices") / address / "numa_node").read_text())
+    if node < 0:
+        raise ValueError("Unknown device NUMA node")
+    return node
+
+
+def _auto_cpus() -> Tuple[Set[int], Set[int]]:
+    """Split allowed node-local CPUs, keeping sibling threads together."""
+    rank = int(os.getenv("LOCAL_RANK", "0"))
+    size = int(os.getenv("LOCAL_WORLD_SIZE", "1"))
+    if not 0 <= rank < size <= torch.cuda.device_count():
+        raise ValueError("Expected one visible device per local rank")
+    if torch.cuda.current_device() != rank:
+        raise ValueError("Current device does not match LOCAL_RANK")
+    nodes = [_device_node(i) for i in range(size)]
+    node = nodes[rank]
+    system = Path("/sys/devices/system")
+    spec = (system / "node" / f"node{node}" / "cpulist").read_text().strip()
+    allowed = _rank_cpus(spec) & os.sched_getaffinity(0)
+    # Target two logical CPUs per local rank, leaving at least half for workers.
+    limit = min(2 * nodes.count(node), len(allowed) // 2)
+    train: Set[int] = set()
+    for cpu in sorted(allowed, reverse=True):
+        if len(train) >= limit:
+            break
+        if cpu in train:
+            continue
+        path = system / "cpu" / f"cpu{cpu}" / "topology" / "thread_siblings_list"
+        siblings = _rank_cpus(path.read_text().strip()) & allowed
+        if cpu not in siblings:
+            raise ValueError("Invalid CPU sibling list")
+        if len(train | siblings) <= len(allowed) // 2:
+            train.update(siblings)
+    if not train:
+        raise ValueError("Too few allowed CPU cores on the device NUMA node")
+    return train, allowed - train
+
+
 def _bind_threads(cpus: Set[int], worker_id: Optional[int] = None) -> None:
     """Bind existing threads as well as threads created after initialization."""
     os.sched_setaffinity(0, cpus)
@@ -61,14 +108,27 @@ def configure_affinity() -> Optional[Callable[[int], None]]:
     train = os.getenv("TZREC_TRAIN_CPUS")
     workers = os.getenv("TZREC_WORKER_CPUS")
     if not train and not workers:
-        return None
-    if not train or not workers or not hasattr(os, "sched_getaffinity"):
-        raise ValueError("Set both CPU lists on a Linux host")
-    rank_cpus, worker_cpus = _rank_cpus(train), _rank_cpus(workers)
-    allowed = os.sched_getaffinity(0)
-    if rank_cpus & worker_cpus or not (rank_cpus | worker_cpus) <= allowed:
-        raise ValueError("CPU lists must be disjoint subsets of the allowed CPUs")
+        if os.getenv("TZREC_AUTO_AFFINITY") != "1":
+            return None
+        try:
+            rank_cpus, worker_cpus = _auto_cpus()
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning("Skipping automatic CPU affinity: %s", exc)
+            return None
+    else:
+        if not train or not workers or not hasattr(os, "sched_getaffinity"):
+            raise ValueError("Set both CPU lists on a Linux host")
+        rank_cpus, worker_cpus = _rank_cpus(train), _rank_cpus(workers)
+        allowed = os.sched_getaffinity(0)
+        if rank_cpus & worker_cpus or not (rank_cpus | worker_cpus) <= allowed:
+            raise ValueError("CPU lists must be disjoint subsets of the allowed CPUs")
     _bind_threads(rank_cpus)
+    logger.info(
+        "Loader CPU affinity: local_rank=%s train=%s workers=%s",
+        os.getenv("LOCAL_RANK", "0"),
+        sorted(rank_cpus),
+        sorted(worker_cpus),
+    )
     return partial(_bind_threads, worker_cpus)
 
 

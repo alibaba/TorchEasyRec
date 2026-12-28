@@ -11,6 +11,7 @@
 
 import os
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -27,10 +28,56 @@ from tzrec.protos import feature_pb2
 
 
 class LoaderBuffersTest(unittest.TestCase):
+    def test_automatic_affinity(self):
+        # Device order differs from NUMA node order. The job sees a partial CPU set.
+        topology = {
+            "/sys/bus/pci/devices/0000:1a:00.0/numa_node": "1",
+            "/sys/bus/pci/devices/0000:07:00.0/numa_node": "0",
+            "/sys/devices/system/node/node1/cpulist": "4-7,12-15\n",
+            "/sys/devices/system/cpu/cpu15/topology/thread_siblings_list": "7,15",
+        }
+        env = {"TZREC_AUTO_AFFINITY": "1", "LOCAL_RANK": "0", "LOCAL_WORLD_SIZE": "2"}
+        devices = [
+            SimpleNamespace(pci_domain_id=0, pci_bus_id=bus, pci_device_id=0)
+            for bus in (26, 7)
+        ]
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(torch.cuda, "device_count", return_value=2),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "get_device_properties", side_effect=devices),
+            patch.object(Path, "read_text", lambda path: topology[str(path)]),
+            patch.object(os, "sched_getaffinity", return_value={0, 4, 6, 7, 12, 15}),
+            patch.object(loader_buffers, "_bind_threads") as bind,
+        ):
+            initialize = configure_affinity()
+            bind.assert_called_once_with({7, 15})
+            initialize(0)
+            bind.assert_called_with({4, 6, 12}, 0)
+
+    def test_automatic_affinity_fallback(self):
+        with (
+            patch.dict(os.environ, {"TZREC_AUTO_AFFINITY": "1"}, clear=True),
+            patch.object(torch.cuda, "device_count", return_value=1),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(loader_buffers, "_device_node", return_value=0),
+            patch.object(Path, "read_text", return_value="0-3") as read,
+            patch.object(os, "sched_getaffinity", return_value={2}),
+            patch.object(loader_buffers, "_bind_threads") as bind,
+        ):
+            self.assertIsNone(configure_affinity())
+            read.side_effect = FileNotFoundError()
+            self.assertIsNone(configure_affinity())
+            bind.assert_not_called()
+            os.environ["TZREC_TRAIN_CPUS"] = "2"
+            with self.assertRaises(ValueError):
+                configure_affinity()
+
     def test_cpu_lists(self):
         with patch.dict(os.environ, {"LOCAL_RANK": "1"}, clear=True):
             self.assertIsNone(configure_affinity())
             self.assertIsNone(SparseBufferPool.from_env(0, 0, False))
+            os.environ["TZREC_AUTO_AFFINITY"] = "1"
             os.environ["TZREC_TRAIN_CPUS"] = "0;2,3"
             os.environ["TZREC_WORKER_CPUS"] = "1;4-5"
             with (
