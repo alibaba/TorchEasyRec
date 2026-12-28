@@ -147,6 +147,15 @@ def validate_response_tokens(
                 )
 
 
+def _span_indices(
+    ends: torch.Tensor, lengths: torch.Tensor, output_size: int
+) -> torch.Tensor:
+    """Concatenate the index ranges [end - length, end) in the given order."""
+    offsets = ends - lengths.cumsum(0)
+    offsets = torch.repeat_interleave(offsets, lengths, output_size=output_size)
+    return offsets + torch.arange(output_size, device=ends.device)
+
+
 @torch.fx.wrap
 def _reverse_items(
     batch: Dict[str, torch.Tensor], groups: List[List[str]], keep_indices: bool = False
@@ -168,17 +177,10 @@ def _reverse_items(
             key = name + ".key_lengths"
             if key in batch:
                 widths = batch[key]
-                reversed_widths = widths.index_select(0, items)
-                result[key] = reversed_widths
-                # Shift whole item spans, preserving the order inside each span.
-                shifts = widths.cumsum(0).index_select(
-                    0, items
-                ) - reversed_widths.cumsum(0)
-                indices = torch.arange(
-                    values.size(0), device=values.device
-                ) + torch.repeat_interleave(
-                    shifts, reversed_widths, output_size=values.size(0)
-                )
+                result[key] = widths.index_select(0, items)
+                # Read each item's original span without reversing its contents.
+                item_ends = widths.cumsum(0).index_select(0, items)
+                indices = _span_indices(item_ends, result[key], values.size(0))
             result[name + ".values"] = values.index_select(0, indices)
             if keep_indices:
                 result[name + ".reverse_indices"] = indices
@@ -186,15 +188,6 @@ def _reverse_items(
             if weight in batch:
                 result[weight] = batch[weight].index_select(0, indices)
     return result
-
-
-def _destinations(
-    seg_start: torch.Tensor, seg_len: torch.Tensor, output_size: int
-) -> torch.Tensor:
-    """Absolute index of every value of one segment in the packed stream."""
-    base = seg_start - _exclusive_cumsum(seg_len)
-    base = torch.repeat_interleave(base, seg_len, output_size=output_size)
-    return base + torch.arange(output_size, device=seg_len.device)
 
 
 class PromptAssembler(nn.Module):
@@ -426,7 +419,7 @@ class PromptAssembler(nn.Module):
         stacked = torch.stack(seg_lens, dim=0)
         row_total = torch.sum(stacked, dim=0)
         row_start = _exclusive_cumsum(row_total)
-        seg_offsets = torch.cumsum(stacked, dim=0) - stacked
+        seg_ends = torch.cumsum(stacked, dim=0)
 
         # one entry per projected occurrence, and an empty stream under
         # Pattern I, where the concatenation below would otherwise have
@@ -440,8 +433,8 @@ class PromptAssembler(nn.Module):
         response_lengths = torch.zeros(batch_size, dtype=torch.int64, device=device)
         dests: List[torch.Tensor] = []
         for i in range(self.num_segments):
-            dest = _destinations(
-                row_start + seg_offsets[i],
+            dest = _span_indices(
+                row_start + seg_ends[i],
                 seg_lens[i],
                 output_size=seg_values[i].numel(),
             )

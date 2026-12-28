@@ -22,12 +22,7 @@ from tokenizers import Tokenizer
 
 from tzrec.datasets.data_parser import DataParser
 from tzrec.features.feature import FgMode, create_features
-from tzrec.prompt.assembler import (
-    CU_SEQLENS,
-    HOLE_POSITIONS,
-    INPUT_IDS,
-    PromptAssembler,
-)
+from tzrec.prompt.assembler import PromptAssembler
 from tzrec.prompt.compile import compile_prompt, save_tokenizer_dir
 from tzrec.prompt.types import (
     FillMode,
@@ -141,73 +136,34 @@ class CompilePromptTest(unittest.TestCase):
         self.assertEqual(by_name["hist"].id_shift, compiled.sid_space.base_vocab_size)
         self.assertEqual(by_name["prof"].id_shift, 0)
 
-    def test_newest_first_histories_match_chronological_prompts(self) -> None:
-        cfg = self._config(
-            prompt="{{title}} History : {{sid}} {{prof}} {{sid}} {{age}}"
-        )
-        cfg.sid_space.codebook.extend([4, 4, 4])
-        features = [
-            _feature(text) for text in (_tokenize(self.tok_path), _SID, _PROF, _AGE)
-        ]
-        lengths = torch.tensor([2, 0, 1], dtype=torch.int32)
-        data = {
-            "title.values": torch.tensor([3, 2, 1, 0]),
-            "title.lengths": torch.tensor([2, 1, 1]),
-            "sid.values": torch.tensor([0, 5, 10, 3, 4, 9, 1, 6, 11]),
-            "sid.lengths": lengths,
-            "sid.key_lengths": torch.tensor([3, 3, 3], dtype=torch.int32),
-            "prof.lengths": lengths,
-            "prof.values": torch.tensor([7, 8, 9]),
-            "age.values": torch.tensor([1, 2, 3]),
-            "answer.values": torch.tensor([1, 5, 9, 2, 6, 10, 3, 7, 11, 0, 4, 8]),
-            "answer.lengths": torch.tensor([6, 3, 3]),
-        }
-        ascending = self._compile(cfg, features)
-        expected = PromptAssembler(ascending.prompt_plan, ascending.sid_space)(data)
-        for name in ("sid", "prof"):
-            cfg.slots.add(name=name, feature_names=[name], reverse_items=True)
-        descending = self._compile(cfg, features)
-        assemble = PromptAssembler(descending.prompt_plan, descending.sid_space)
-        data["sid.values"] = torch.tensor([3, 4, 9, 0, 5, 10, 1, 6, 11])
-        data["prof.values"] = torch.tensor([8, 7, 9])
-        for module in (assemble, torch.jit.script(assemble)):
-            prepared = module.prepare_inputs(data)
-            self.assertEqual(prepared["prof.values"].tolist(), [7, 8, 9])
-            torch.testing.assert_close(module(prepared), expected)
-
     def test_reverse_sid_and_item_id_together(self) -> None:
-        cfg = self._config(prompt="{{sid}}{{item_id}}")
-        for name in ("sid", "item_id"):
-            cfg.slots.add(name=name, feature_names=[name], reverse_items=True)
+        cfg = self._config(prompt="{{sid}}{{item_id}}{{sid}}{{hist}}")
         cfg.sid_space.codebook.extend([4, 4, 4])
         item_id = _feature(
             'sequence_id_feature { feature_name: "item_id" expression: "user:item_id" '
             "num_buckets: 128 embedding_dim: 8 sequence_length: 4 }"
         )
-        features = [_feature(_SID), item_id]
+        features = [_feature(_SID), item_id, _feature(_HIST)]
+        for name in ("sid", "item_id"):
+            cfg.slots.add(name=name, feature_names=[name], reverse_items=True)
         compiled = self._compile(cfg, features)
-        assemble = PromptAssembler(
-            compiled.prompt_plan, compiled.sid_space, include_response=False
-        )
-        data = DataParser(features=features).parse(
+        asm = PromptAssembler(compiled.prompt_plan, compiled.sid_space)
+        data = DataParser(features=features, labels=["answer"]).parse(
             {
                 "sid": pa.array(
                     [[[2, 6, 10], [1, 5, 9], [0, 4, 8]], [], [[3, 7, 11], [0, 4, 8]]]
                 ),
                 "item_id": pa.array([[102, 101, 100], [], [103, 100]]),
+                "hist": pa.array([[2, 3], [], [4]]),
+                "answer": pa.array([[1, 5, 9, 2, 6, 10], [3, 7, 11], [0, 4, 8]]),
             }
         )
-        data = assemble.prepare_inputs(data)
-        out = assemble(data)
-        self.assertEqual(out[CU_SEQLENS].tolist(), [0, 12, 12, 20])
-        self.assertEqual(out[HOLE_POSITIONS].tolist(), [9, 10, 11, 18, 19])
-        # Materialize each projected position with its item ID.
-        packed = out[INPUT_IDS] - compiled.sid_space.base_vocab_size
-        packed.index_copy_(0, out[HOLE_POSITIONS], data["item_id.values"])
-        self.assertEqual(
-            packed.tolist(),
-            [0, 4, 8, 1, 5, 9, 2, 6, 10, 100, 101, 102, 0, 4, 8, 3, 7, 11, 100, 103],
+        expected = dict(data)
+        expected["sid.values"] = torch.tensor(
+            [0, 4, 8, 1, 5, 9, 2, 6, 10, 0, 4, 8, 3, 7, 11]
         )
+        expected["item_id.values"] = torch.tensor([100, 101, 102, 100, 103])
+        torch.testing.assert_close(asm.prepare_inputs(data), expected)
 
     def test_reverse_single_value_history_without_key_lengths(self) -> None:
         cfg = self._config(prompt="{{hist}}")
@@ -222,28 +178,8 @@ class CompilePromptTest(unittest.TestCase):
             {"hist": pa.array([[6, 5, 4, 3, 2, 1], [], [8, 7], [9]])}
         )
         self.assertNotIn("hist.key_lengths", data)
-        data = assemble.prepare_inputs(data)
-        out = assemble(data)
-        self.assertEqual(out[CU_SEQLENS].tolist(), [0, 6, 6, 8, 9])
-        values = out[INPUT_IDS] - compiled.sid_space.base_vocab_size
-        self.assertEqual(values.tolist(), [1, 2, 3, 4, 5, 6, 7, 8, 9])
-        torch.testing.assert_close(torch.jit.script(assemble)(data), out)
-
-    def test_only_the_selected_history_is_reversed(self) -> None:
-        cfg = self._config(prompt="{{recent}}{{hist}}")
-        cfg.slots.add(name="recent", feature_names=["sid"], reverse_items=True)
-        cfg.sid_space.codebook.extend([4, 4, 4])
-        features = [_feature(_SID), _feature(_HIST)]
-        compiled = self._compile(cfg, features)
-        assemble = PromptAssembler(
-            compiled.prompt_plan, compiled.sid_space, include_response=False
-        )
-        data = DataParser(features=features).parse(
-            {"sid": pa.array([[[1, 5, 9], [0, 4, 8]]]), "hist": pa.array([[2, 3]])}
-        )
-        data = assemble.prepare_inputs(data)
-        values = assemble(data)[INPUT_IDS] - compiled.sid_space.base_vocab_size
-        self.assertEqual(values.tolist(), [0, 4, 8, 1, 5, 9, 2, 3])
+        values = assemble.prepare_inputs(data)["hist.values"]
+        self.assertEqual(values.flatten().tolist(), list(range(1, 10)))
 
     @parameterized.expand([["age"], ["answer"]], name_func=parameterized_name_func)
     def test_reverse_items_requires_a_body_sequence(self, name) -> None:

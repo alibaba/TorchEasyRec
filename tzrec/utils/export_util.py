@@ -1179,15 +1179,15 @@ def _rewrite_dense_serving_graph(
         elif node.op == "call_function" and node.target == fx_mark_seq_ec_jt:
             name = node.args[0]
             raw_name = name.split("@", 1)[0]
-            prepared = reversed_features.get(raw_name)
+            source = reversed_features.get(raw_name, input_node)
             node_jt = node.args[1]
             with graph.inserting_before(node_jt):
                 getitem_node = graph.call_function(
                     operator.getitem, args=(input_node, name)
                 )
-                if prepared is not None:
+                if source is not input_node:
                     indices = graph.call_function(
-                        operator.getitem, args=(prepared, raw_name + ".reverse_indices")
+                        operator.getitem, args=(source, raw_name + ".reverse_indices")
                     )
                     getitem_node = graph.call_method(
                         "index_select", args=(getitem_node, 0, indices)
@@ -1207,10 +1207,7 @@ def _rewrite_dense_serving_graph(
                 with graph.inserting_before(node_weights):
                     getitem_weights = graph.call_function(
                         operator.getitem,
-                        args=(
-                            prepared if prepared is not None else input_node,
-                            raw_name + ".weights",
-                        ),
+                        args=(source, raw_name + ".weights"),
                     )
                 node_weights.replace_all_uses_with(getitem_weights)
             emb_name = name + "__ec"
