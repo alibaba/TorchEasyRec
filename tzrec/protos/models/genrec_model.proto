@@ -22,7 +22,6 @@ message GenRecModelConfig {
         MEGATRON_CORE = 1;
     }
 
-    // Which LM parameters a training step updates.
     enum LMTrainMode {
         FULL = 0;
         NEW_TOKENS_ONLY = 1;
@@ -49,8 +48,8 @@ message GenRecModelConfig {
     optional MCoreConfig mcore = 7;
 
     // FULL updates every LM parameter; NEW_TOKENS_ONLY freezes the LM backbone
-    // and the original vocabulary rows [0, base_vocab_size), updating only
-    // newly appended tokens [base_vocab_size, target_vocab_size).
+    // and original vocabulary rows [0, base_vocab_size), updating only appended
+    // rows [base_vocab_size, target_vocab_size).
     optional LMTrainMode lm_train_mode = 8 [default = FULL];
 }
 

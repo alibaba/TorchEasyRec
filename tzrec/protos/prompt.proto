@@ -42,15 +42,13 @@ message PromptConfig {
 
     // Response token semantics: "SID_CODES" or "TOKEN_IDS". SID_CODES trains
     // one offset-SID answer item; TOKEN_IDS trains an arbitrary-length
-    // autoregressive token sequence. A response that names INLINE features is
+    // autoregressive token sequence. A response naming INLINE features is
     // always compiled as TOKEN_IDS; an explicit non-TOKEN_IDS type is rejected.
     optional string response_type = 8 [default = "SID_CODES"];
 
-    // Required when a label response uses response_type == TOKEN_IDS (must be
-    // > 0); illegal when response_type == SID_CODES or the response names
-    // INLINE features, whose ceiling is derived from those features and the
-    // static text. Checked at compile time against max_length and again at
-    // collation time against each row.
+    // Required (> 0) only for TOKEN_IDS responses from label_fields.
+    // Must be 0 or unset for SID_CODES responses or responses naming INLINE
+    // features.
     optional uint32 response_max_length = 9 [default = 0];
 }
 
