@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import torch
 from torch import distributed as dist
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
@@ -56,7 +57,7 @@ from tzrec.prompt.assembler import (
 )
 from tzrec.prompt.types import CompiledPrompt
 from tzrec.protos import data_pb2
-from tzrec.utils import config_util
+from tzrec.utils import config_util, dist_util
 from tzrec.utils.load_class import get_register_class_meta
 from tzrec.utils.logging_util import logger
 
@@ -143,6 +144,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._input_path = input_path
         self._reserved_columns = reserved_columns or []
         self._mode = mode
+        self.enable_tail_sync = _enable_tail_sync(data_config, mode)
         self._debug_level = debug_level
         self.sampler_type = (
             self._data_config.WhichOneof("sampler")
@@ -1020,6 +1022,56 @@ def create_writer(
     return writer
 
 
+def _enable_tail_sync(config: data_pb2.DataConfig, mode: Mode) -> bool:
+    """Check whether the loader aligns offline plugin batches across ranks."""
+    return (
+        mode != Mode.PREDICT
+        and acc_utils.get_world_size() > 1
+        and config.HasField("sample_preprocessor")
+        and config.sample_preprocessor.enable_offline_batch_sync
+        and config.dataset_type != data_pb2.KafkaDataset
+    )
+
+
+def _dataset_min(value: int) -> int:
+    """Reduce a row-plan or availability count on the CPU dataset group."""
+    count = torch.tensor(value, dtype=torch.int64, device="cpu")
+    dist.all_reduce(
+        count, op=dist.ReduceOp.MIN, group=dist_util.get_dataset_process_group()
+    )
+    return int(count.item())
+
+
+def _compute_safe_batches(loader: DataLoader) -> int:
+    """Return the common guaranteed full-batch prefix for this pass."""
+    reader = loader.dataset._reader
+    limit = reader.max_buffered_rows
+    if limit is None:
+        return 0
+
+    rows = reader.planned_rows_per_worker(max(1, loader.num_workers))
+    batch_size = reader._batch_size
+    # Workers cannot pool their partial batches.
+    local = sum(max(0, n - limit) // batch_size for n in rows or [])
+    return _dataset_min(local)
+
+
+def _aligned_batches(source: Iterator[Batch], safe_batches: int) -> Iterator[Batch]:
+    """Count pipeline fetches, including prefetch, and stop at the first EOF."""
+    for batch in source:
+        if safe_batches:
+            safe_batches -= 1
+        elif not _dataset_min(1):
+            return
+        yield batch
+    if safe_batches:
+        raise RuntimeError(
+            f"Rank {acc_utils.get_rank()} exhausted input {safe_batches} batches "
+            "early. Check max_buffered_rows_per_worker."
+        )
+    _dataset_min(0)
+
+
 def create_dataloader(
     data_config: data_pb2.DataConfig,
     features: List[BaseFeature],
@@ -1162,17 +1214,20 @@ def create_dataloader(
     dataloader_ref = weakref.ref(dataloader)
 
     def get_iterator() -> Iterator[Batch]:
-        # return the eager iterator first (keeps its prefetch), then fresh ones
+        """Reuse the prefetched iterator on the first pass and align plugin batches."""
         nonlocal first_iterator
-        if first_iterator is not None:
-            it, first_iterator = first_iterator, None
-            return it
         loader = dataloader_ref()
         assert loader is not None
-        # Workers clear their own copies. The rank plans from the parent copy.
-        if loader.dataset._reader.max_buffered_rows is not None:
-            loader.dataset.load_state_dict(None)
-        return iter(loader)
+        if first_iterator is not None:
+            it, first_iterator = first_iterator, None
+        else:
+            # Workers clear their own copies. The rank plans from the parent copy.
+            if loader.dataset._reader.max_buffered_rows is not None:
+                loader.dataset.load_state_dict(None)
+            it = iter(loader)
+        if loader.dataset.enable_tail_sync:
+            return _aligned_batches(it, _compute_safe_batches(loader))
+        return it
 
     dataloader.get_iterator = get_iterator  # pyre-ignore[16]
     return dataloader
