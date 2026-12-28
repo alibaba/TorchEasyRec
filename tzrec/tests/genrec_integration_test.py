@@ -15,7 +15,7 @@ import json
 import os
 import shutil
 import unittest
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 from unittest import mock
 
 import pyarrow as pa
@@ -140,12 +140,32 @@ def _write_token_data(path: str, base_vocab_size: int, repeats: int = 2) -> str:
     return os.path.join(path, "*.parquet")
 
 
-def _checkpoint_tensor(ckpt_dir: str, key_suffix: str) -> torch.Tensor:
+def _checkpoint_keys(ckpt_dir: str, component: str = "model") -> List[str]:
+    """List state-dict keys stored in one distributed checkpoint component.
+
+    Args:
+        ckpt_dir: ``model.ckpt-<step>`` directory.
+        component: checkpoint subdirectory (``model`` or ``dense_ema``).
+
+    Returns:
+        The saved state-dict keys.
+    """
+    from torch.distributed.checkpoint.state_dict_loader import _storage_setup
+
+    component_dir = os.path.join(ckpt_dir, component)
+    reader = _storage_setup(None, component_dir, reader=True)
+    return list(reader.read_metadata().state_dict_metadata)
+
+
+def _checkpoint_tensor(
+    ckpt_dir: str, key_suffix: str, component: str = "model"
+) -> torch.Tensor:
     """Load one tensor from a distributed checkpoint by state-dict key suffix.
 
     Args:
         ckpt_dir: ``model.ckpt-<step>`` directory.
         key_suffix: state-dict name suffix, unique across the checkpoint.
+        component: checkpoint subdirectory (``model`` or ``dense_ema``).
 
     Returns:
         The tensor as saved.
@@ -155,8 +175,8 @@ def _checkpoint_tensor(ckpt_dir: str, key_suffix: str) -> torch.Tensor:
         _storage_setup,
     )
 
-    model_dir = os.path.join(ckpt_dir, "model")
-    reader = _storage_setup(None, model_dir, reader=True)
+    component_dir = os.path.join(ckpt_dir, component)
+    reader = _storage_setup(None, component_dir, reader=True)
     keys = [
         key
         for key in reader.read_metadata().state_dict_metadata
@@ -166,7 +186,7 @@ def _checkpoint_tensor(ckpt_dir: str, key_suffix: str) -> torch.Tensor:
         raise AssertionError(
             f"{len(keys)} checkpoint keys match [{key_suffix}] in [{ckpt_dir}]."
         )
-    return _load_state_dict_from_keys(set(keys), checkpoint_id=model_dir)[keys[0]]
+    return _load_state_dict_from_keys(set(keys), checkpoint_id=component_dir)[keys[0]]
 
 
 @ci_resources(split="case")
@@ -383,6 +403,10 @@ class GenRecIntegrationTest(unittest.TestCase):
         backbone_frozen = _checkpoint_tensor(
             ckpt_resumed, "layers.0.self_attn.q_proj.weight"
         )
+        stage1_ema_keys = _checkpoint_keys(ckpt_resumed, "dense_ema")
+        self.assertTrue(
+            any(key.endswith("embed_tokens.new_weight") for key in stage1_ema_keys)
+        )
 
         stage2 = os.path.join(self.test_dir, "stage2")
         config2 = self._prepare_token_config(
@@ -404,6 +428,17 @@ class GenRecIntegrationTest(unittest.TestCase):
                 _checkpoint_tensor(ckpt_full, "layers.0.self_attn.q_proj.weight"),
                 backbone_frozen,
             )
+        )
+        # Stage 2 starts EMA fresh from the restored weights: one epoch of two
+        # batches updates EMA twice instead of continuing Stage 1's six-step count.
+        stage2_ema_keys = _checkpoint_keys(ckpt_full, "dense_ema")
+        self.assertTrue(
+            any(key.endswith("embed_tokens.weight") for key in stage2_ema_keys)
+        )
+        self.assertFalse(any(key.endswith("new_weight") for key in stage2_ema_keys))
+        self.assertEqual(
+            _checkpoint_tensor(ckpt_full, "__n_averaged__", "dense_ema").item(),
+            2,
         )
 
     def _request(self, features, rows: int = 4):

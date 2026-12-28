@@ -264,7 +264,7 @@ prompt_config {
 
 该模式不保留旧词表的梯度、优化器两份状态和 DDP bucket，因此 Qwen 7B/8B 级别可省下约 10–20GB 显存；代价是词表按行拆成两次查表或两次线性计算，前向多一次拼接。
 
-阶段式训练使用两个独立作业：Stage 1 配置 `lm_train_mode: NEW_TOKENS_ONLY`，让新增 SID token 的嵌入适配目标任务；Stage 2 将配置改为 `lm_train_mode: FULL`，通过 `--fine_tune_checkpoint <Stage 1 的 model_dir> --ignore_restore_optimizer` 从 Stage 1 的 DCP 权重继续全参训练，无需导出或转换权重。同目录 `--continue_train` 续训会恢复优化器、学习率调度与 DenseEMA；该 Stage 2 组合只继承模型权重，优化器、学习率调度与 DenseEMA 均重新初始化。
+阶段式训练使用两个独立作业：Stage 1 配置 `lm_train_mode: NEW_TOKENS_ONLY`，让新增 SID token 的嵌入适配目标任务；Stage 2 将配置改为 `lm_train_mode: FULL`，通过 `--fine_tune_checkpoint <Stage 1 的 model_dir> --ignore_restore_optimizer` 从 Stage 1 的 DCP 权重继续全参训练，无需导出或转换权重。同目录 `--continue_train` 续训会恢复优化器、学习率调度与 DenseEMA；该 Stage 2 组合只继承模型权重，优化器与学习率调度重新初始化；DenseEMA 按参数名匹配，词表的 `new_weight` 与 `weight` 不匹配，因此词表参数不会继承 Stage 1 的 EMA 状态，而是从恢复后的模型权重重新累计。
 
 #### 长度配置
 

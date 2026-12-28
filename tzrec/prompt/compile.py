@@ -152,33 +152,6 @@ def _file_md5(path: str) -> str:
         return hashlib.md5(f.read()).hexdigest()
 
 
-def _configured_id_spaces(
-    member: BaseFeature, allow_num_buckets: Optional[int] = None
-) -> List[str]:
-    """Return the id-space config fields declared by a member.
-
-    Args:
-        member: the feature member to inspect.
-        allow_num_buckets: if set, a ``num_buckets`` equal to this value does
-            not count as an id-space declaration.
-
-    Returns:
-        Configured field names that restrict values to an id space.
-    """
-    return [
-        name
-        for name in ("hash_bucket_size", "num_buckets", "zch", "dynamicemb")
-        if member.config.HasField(name)
-        and not (
-            name == "num_buckets" and member.config.num_buckets == allow_num_buckets
-        )
-    ] + [
-        name
-        for name in ("vocab_list", "vocab_dict", "vocab_file")
-        if len(getattr(member.config, name)) > 0
-    ]
-
-
 def _check_inline_member(
     member: BaseFeature, cfg: PromptConfig, sid_space: ResolvedSidSpace
 ) -> None:
@@ -217,7 +190,16 @@ def _check_inline_member(
         # FG will not run a sequence id feature without a bucketize config, and
         # num_buckets over exactly the offset-code space maps every code to itself
         num_codes = sum(sid_space.codebook)
-        id_space = _configured_id_spaces(member, allow_num_buckets=num_codes)
+        id_space = [
+            name
+            for name in ("hash_bucket_size", "num_buckets", "zch", "dynamicemb")
+            if member.config.HasField(name)
+            and not (name == "num_buckets" and member.config.num_buckets == num_codes)
+        ] + [
+            name
+            for name in ("vocab_list", "vocab_dict", "vocab_file")
+            if len(getattr(member.config, name)) > 0
+        ]
         if id_space:
             raise ValueError(
                 f"prompt slot member [{member.name}] declares an id space "

@@ -176,14 +176,15 @@ def validate_response_tokens(
         ValueError: a response is not a sequence column, is longer than its
             declared ceiling, or carries a token id that is not content.
     """
+    if prompt_plan.response_type is not ResponseType.TOKEN_IDS:
+        return
+    limit_name = (
+        "response width"
+        if prompt_plan.response_from_features
+        else "response_max_length"
+    )
     for seg in prompt_plan.response_segments:
         if not isinstance(seg, SlotSeg):
-            continue
-        if prompt_plan.response_from_features:
-            limit_name = "response width"
-        elif prompt_plan.response_type is ResponseType.TOKEN_IDS:
-            limit_name = "response_max_length"
-        else:
             continue
         name = seg.feature_names[0]
         _validate_token_column(batch, seg, sid_space, f"response [{name}]", limit_name)

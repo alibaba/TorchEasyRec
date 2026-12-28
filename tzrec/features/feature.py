@@ -715,18 +715,17 @@ class BaseFeature(object, metaclass=_meta_cls):
         """Effective default value for the feature."""
         default_value = self._default_value
         if default_value is None:
-            val = getattr(self.config, "default_value", "0")
-            if self.is_sequence and not val:
-                if self._allows_empty_sequence_default:
-                    default_value = val
-                else:
-                    logger.warning(
-                        f"Sequence{self.__class__.__name__}[{self.name}] "
-                        "not support empty default value now. reset to zero."
-                    )
-                    default_value = "0"
-            else:
-                default_value = val
+            default_value = getattr(self.config, "default_value", "0")
+            if (
+                self.is_sequence
+                and not default_value
+                and not self._allows_empty_sequence_default
+            ):
+                logger.warning(
+                    f"Sequence{self.__class__.__name__}[{self.name}] "
+                    "not support empty default value now. reset to zero."
+                )
+                default_value = "0"
             self._default_value = default_value
         return default_value
 
@@ -1217,8 +1216,8 @@ class BaseFeature(object, metaclass=_meta_cls):
         if self.is_sequence:
             for fg_cfg in fg_cfgs:
                 # defensive: sub-feature entries (e.g. text_normalizer in
-                # TokenizeFeature) may not have default_value in their dict,
-                # pyfg asserts non-empty default_value for sequence features.
+                # TokenizeFeature) may omit default_value; inherit the feature's
+                # effective value.
                 if not fg_cfg.get("default_value"):
                     fg_cfg["default_value"] = self.default_value
                 if not self._is_grouped_seq:

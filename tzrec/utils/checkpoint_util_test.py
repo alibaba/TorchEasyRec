@@ -1014,6 +1014,47 @@ class CheckpointUtilTest(unittest.TestCase):
             torch.full_like(resumed_model.bias, 5.0),
         )
 
+    def test_dense_ema_unmatched_checkpoint_resets_state(self):
+        model = nn.Linear(2, 1)
+        with torch.no_grad():
+            model.weight.fill_(2.0)
+            model.bias.fill_(3.0)
+        dense_ema = DenseEMA({"new_weight": model.weight}, decay=0.5)
+        dense_ema.update()
+        with torch.no_grad():
+            model.weight.fill_(4.0)
+            model.bias.fill_(5.0)
+
+        with mock.patch.object(checkpoint_util, "has_dynamicemb", False):
+            checkpoint_util.save_model(
+                self.test_dir,
+                model,
+                dense_ema=dense_ema,
+            )
+            resumed_model = nn.Linear(2, 1)
+            resumed_ema = DenseEMA(
+                {
+                    "weight": resumed_model.weight,
+                    "bias": resumed_model.bias,
+                },
+                decay=0.5,
+            )
+            checkpoint_util.restore_model(
+                self.test_dir,
+                resumed_model,
+                dense_ema=resumed_ema,
+            )
+
+        self.assertEqual(resumed_ema.n_averaged.item(), 0)
+        torch.testing.assert_close(
+            resumed_ema.state_dict()["weight"],
+            torch.full_like(resumed_model.weight, 4.0),
+        )
+        torch.testing.assert_close(
+            resumed_ema.state_dict()["bias"],
+            torch.full_like(resumed_model.bias, 5.0),
+        )
+
     def test_remap_input_tile_user_key_maps_user_twins(self) -> None:
         self.assertEqual(
             checkpoint_util.remap_input_tile_user_key(
