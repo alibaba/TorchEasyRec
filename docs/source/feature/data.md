@@ -382,6 +382,29 @@ pipeline.global-job-parameters: |
 - `in_order=true`时，一个worker读数据变慢（如ODPS读取抖动）会阻塞该rank，其他worker最多只能提前准备`prefetch_factor`个batch；调大该值可以吸收读取抖动、减少训练等数据的时间，同时保持batch顺序
 - 每个rank最多缓存`num_workers * prefetch_factor`个batch，调大时需关注内存占用
 
+### 训练进程分核与稀疏缓冲区复用
+
+两项功能默认关闭，可独立开启。将以下字段分别加入 `pipeline.config` 中已有的 `train_config` 和 `data_config`，重启训练即可生效。示例适用于 Linux、使用 `fork` 加载数据且有可用加速设备的作业。
+
+```protobuf
+train_config {
+    auto_cpu_affinity: true
+}
+
+data_config {
+    num_workers: 4
+    prefetch_factor: 2
+    pin_memory: true
+    sparse_id_buffer_size_mib: 64
+}
+```
+
+- **自动分核**。设置 `auto_cpu_affinity: true` 且 `num_workers > 0`，用 `torchrun` 启动训练。训练过程中的评估复用相同的分核设置。独立评估、预测和数据工具不启用这些优化。看到 `Loader CPU affinity` 表示分核成功，若出现 `Skipping automatic CPU affinity`，请检查设备顺序、NUMA 拓扑和容器可用 CPU。
+- **手动分核**。可在 `train_config` 内指定 `cpu_bindings { train_cpus: "0-1" worker_cpus: "2-7" }`，优先于自动分核。只填一组时本机进程共用，填多组时按本机进程编号依次配置，每个进程一组。请按实际 CPU 编号调整，两组核不能重叠。
+- **共享内存复用**。`sparse_id_buffer_size_mib` 为每个槽位的容量，单位 MiB，开启时至少为 32。请开启 `pin_memory`，并将 `num_workers` 和 `prefetch_factor` 设为正数。用 `df -h /dev/shm` 检查可用空间，至少预留本机训练进程数 × 每进程加载进程数 × 预取因子 × 槽容量，再为其他张量留出余量。日志中的 `Sparse ID buffers enabled` 表示已启用。出现 `above capacity` 时，该组数据按原方式处理。
+
+临时调整可用 `--edit_config_json '{"train_config.auto_cpu_affinity": true, "data_config.sparse_id_buffer_size_mib": 64}'`。要恢复默认行为，请删除 `cpu_bindings`，将 `auto_cpu_affinity` 设为 `false`、`sparse_id_buffer_size_mib` 设为 `0`，移除相应命令行覆盖后重启训练。
+
 ### kafka_partition_round_robin
 
 - 仅对KafkaDataset生效，默认为false；开启后启动时按leader排序分区并分发到各worker（有效全局worker数为`world_size * max(data_config.num_workers, 1)`），每个worker为自己负责的分区各创建一个consumer

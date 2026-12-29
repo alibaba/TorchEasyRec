@@ -91,6 +91,7 @@ from tzrec.utils import (
     dynamicemb_util,
     predict_util,
 )
+from tzrec.utils.cpu_affinity import configure_affinity
 from tzrec.utils.dist_util import (
     PredictPipelineSparseDist,
     TrainPipelineSparseDist,
@@ -969,6 +970,9 @@ def train_and_evaluate(
         compiled_prompt = _compile_prompt(pipeline_config, features)
 
         # Build dataloader
+        worker_init_fn = (
+            configure_affinity(train_config) if data_config.num_workers > 0 else None
+        )
         train_dataloader = create_dataloader(
             data_config,
             features,
@@ -976,6 +980,7 @@ def train_and_evaluate(
             mode=Mode.TRAIN,
             compiled_prompt=compiled_prompt,
             checkpoint_state=dataloader_state,
+            worker_init_fn=worker_init_fn,
         )
         eval_dataloader = None
         if pipeline_config.eval_input_path:
@@ -988,6 +993,7 @@ def train_and_evaluate(
                 mode=Mode.EVAL,
                 compiled_prompt=compiled_prompt,
                 gl_cluster=gl_cluster,
+                worker_init_fn=worker_init_fn,
             )
 
         sampler_type = _get_sampler_type(data_config)

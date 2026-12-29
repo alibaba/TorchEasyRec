@@ -872,8 +872,8 @@ class ParquetSampleShuffleTest(unittest.TestCase):
         real_start = sample_shuffle.SampleShuffleHandle.start
         spawned = []
 
-        def _start_then_fail(handle):
-            real_start(handle)
+        def _start_then_fail(handle, worker_init_fn=None):
+            real_start(handle, worker_init_fn=worker_init_fn)
             spawned.append(handle._proc)
             raise RuntimeError("boom")
 
