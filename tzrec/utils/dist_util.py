@@ -474,7 +474,7 @@ def _next_padded_batch(
     return batch
 
 
-class EvalPipelineBase(TrainPipelineBase):
+class PredictPipelineBase(TrainPipelineBase):
     """Run dense evaluation with aligned forwards on uneven inputs."""
 
     def _next_batch(self, dataloader_iter: Iterator[In]) -> Optional[In]:
@@ -536,7 +536,7 @@ def create_train_pipeline(
     if optimizer is None and not check_all_workers_data_status:
         if has_sparse_module:
             return PredictPipelineSparseDist(model, None, model.device, rocksdb=rocksdb)
-        return EvalPipelineBase(model, None, model.device)
+        return PredictPipelineBase(model, None, model.device)
 
     if not has_sparse_module:
         # pyre-ignore [6]
