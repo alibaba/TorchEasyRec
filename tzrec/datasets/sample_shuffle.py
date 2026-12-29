@@ -455,6 +455,7 @@ def _reader_process_main(
     input_q: Any,
     stop_event: Any,
     cancel_event: Any,
+    abort_event: Any,
     reader_stop: Any,
     coordinator_pid: int,
     preprocessor: Optional[PreprocessorRunner] = None,
@@ -465,7 +466,7 @@ def _reader_process_main(
     streams the tasks' batches to the coordinator and ends each delivery
     with one EOF marker, then waits for the next one. A task failure
     flushes an ERROR marker and ends the process: it is fatal for the
-    whole service. Only stop/cancel or a dead coordinator may drop data.
+    whole service. A pass abort skips the remaining tasks but still sends EOF.
     """
 
     def _stopped() -> bool:
@@ -501,9 +502,13 @@ def _reader_process_main(
             for task in tasks:
                 if _stopped():
                     return
+                if abort_event.is_set():
+                    break
                 for batch in task.fn(**task.kwargs):
                     if _stopped():
                         return
+                    if abort_event.is_set():
+                        break
                     if batch.num_rows == 0:
                         continue
                     if schema is not None:
@@ -551,6 +556,7 @@ class Coordinator:
         response_queues: one capacity-1 response queue per consumer.
         stop_event: shared clean-stop signal; the coordinator exits when set.
         cancel_event: shared early-stop signal; set by a CANCEL message.
+        abort_event: skip the rest of this pass without stopping the service.
         mode: "SAMPLE_WINDOW" or "SAMPLE_ROLLING".
         capacity_rows: pool capacity in samples.
         batch_size: training batch size.
@@ -570,6 +576,7 @@ class Coordinator:
         response_queues: List[Any],
         stop_event: Any,
         cancel_event: Any,
+        abort_event: Any,
         mode: str,
         capacity_rows: int,
         batch_size: int,
@@ -586,6 +593,7 @@ class Coordinator:
         self._response_queues = response_queues
         self._stop_event = stop_event
         self._cancel_event = cancel_event
+        self._abort_event = abort_event
         self._batch_size = batch_size
         self._min_batch_size = min_batch_size
         self._num_consumers = num_consumers
@@ -624,6 +632,7 @@ class Coordinator:
                     self._input_q,
                     self._stop_event,
                     self._cancel_event,
+                    self._abort_event,
                     self._reader_stop,
                     pid,
                     self._preprocessor,
@@ -695,7 +704,11 @@ class Coordinator:
         if len(self._eof_readers) < self._plan.num_readers:
             return
         expected = self._plan.planned_rows
-        if expected is not None and self._rows_read != expected:
+        if (
+            expected is not None
+            and self._rows_read != expected
+            and not self._abort_event.is_set()
+        ):
             self._fail(
                 f"read {self._rows_read} rows but the read plan expected {expected}"
             )
@@ -777,6 +790,12 @@ class Coordinator:
                 self._response_queues[consumer_id].put_nowait((_ERROR, self._error))
                 self._closed[consumer_id] = True
             return
+
+        if self._abort_event.is_set():
+            # Keep accepting reader messages until every reader reports EOF.
+            self._remaining = 0
+            if self._pool.total_rows:
+                self._pool.discard()
 
         while self._request_order:
             consumer_id = self._request_order[0]
@@ -996,7 +1015,19 @@ class SampleShuffleHandle:
         self._stop_event = self._ctx.Event()
         self._fatal_event = self._ctx.Event()
         self._cancel_event = self._ctx.Event()
+        self._abort_event = self._ctx.Event()
         self._proc: Optional[Any] = None
+
+    def abort_pass(self, iterator: Iterator[Any]) -> None:
+        """Stop finite readers and let prefetched requests reach END before reuse."""
+        if not self._first_plan.is_finite:
+            return
+        self._abort_event.set()
+        try:
+            for _ in iterator:
+                pass
+        finally:
+            self._abort_event.clear()
 
     def _put_request(self, msg: Tuple) -> bool:
         """Queue a protocol message unless the service is stopping.
@@ -1077,6 +1108,7 @@ class SampleShuffleHandle:
                 response_queues=self._response_queues,
                 stop_event=self._stop_event,
                 cancel_event=self._cancel_event,
+                abort_event=self._abort_event,
                 mode=self._mode,
                 capacity_rows=self._capacity_rows,
                 batch_size=self._batch_size,

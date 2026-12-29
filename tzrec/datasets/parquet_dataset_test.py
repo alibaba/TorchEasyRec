@@ -739,8 +739,10 @@ class ParquetSampleShuffleTest(unittest.TestCase):
     )
     def test_sample_shuffle_epochs(self, mode, num_workers, overrides, expected_rows):
         dataloader = self._dataloader(mode, num_workers, **overrides)
-        iterator = None
+        iterator = dataloader.get_iterator()
         try:
+            # A shorter peer ends the first pass with prefetched batches pending.
+            next(iterator)
             for _ in range(2):
                 iterator = dataloader.get_iterator()
                 sizes, values, state = drain_sample(iterator)

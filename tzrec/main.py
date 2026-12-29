@@ -706,14 +706,6 @@ def _train_and_evaluate(
                             i_step, allow_dump=not is_final_step
                         )
                 except StopIteration:
-                    if (
-                        check_all_workers_data_status
-                        and train_dataloader.dataset._sample_shuffle is not None
-                        and (use_step or i_epoch + 1 < train_config.num_epochs)
-                    ):
-                        # Abandoning a shuffle consumer cancels the next pass.
-                        for _ in train_iterator:
-                            pass
                     # Input exhaustion is reported after the pipeline drains.
                     # Run maintenance before the pass-end saves.
                     runtime.maintain(global_step=i_step)

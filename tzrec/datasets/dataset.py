@@ -1112,16 +1112,22 @@ def create_dataloader(
         )  # pyre-ignore[16]
     # Avoid a loader -> closure -> loader cycle that delays cleanup.
     dataloader_ref = weakref.ref(dataloader)
+    shuffle_iterator = None
 
     def get_iterator() -> Iterator[Batch]:
         # return the eager iterator first (keeps its prefetch), then fresh ones
-        nonlocal first_iterator
+        nonlocal first_iterator, shuffle_iterator
         if first_iterator is not None:
             it, first_iterator = first_iterator, None
-            return it
-        loader = dataloader_ref()
-        assert loader is not None
-        return iter(loader)
+        else:
+            loader = dataloader_ref()
+            assert loader is not None
+            if sample_shuffle is not None:
+                sample_shuffle.abort_pass(shuffle_iterator)
+            it = iter(loader)
+        if sample_shuffle is not None:
+            shuffle_iterator = it
+        return it
 
     dataloader.get_iterator = get_iterator  # pyre-ignore[16]
     return dataloader
