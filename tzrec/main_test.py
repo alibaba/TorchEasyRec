@@ -31,6 +31,7 @@ from tzrec.datasets.utils import Batch, RecordBatchTensor
 from tzrec.main import (
     _create_model,
     _create_train_profiler,
+    _needs_batch_sync,
     _train_and_evaluate,
     evaluate,
     export,
@@ -564,6 +565,21 @@ class MainTest(unittest.TestCase):
         else:
             writer_cls.assert_not_called()
             self.assertIsNone(run_eval.call_args.kwargs["eval_summary_writer"])
+
+    @mock.patch.dict(os.environ, WORLD_SIZE="2")
+    def test_preprocessor_batch_sync(self) -> None:
+        config = DataConfig(dataset_type=DatasetType.ParquetDataset)
+        self.assertFalse(_needs_batch_sync(config))
+        config.sample_preprocessor.class_path = "plugin.Transform"
+        self.assertFalse(_needs_batch_sync(config))
+        config.sample_preprocessor.preserves_row_count = False
+        self.assertTrue(_needs_batch_sync(config))
+        with mock.patch.dict(os.environ, WORLD_SIZE="1"):
+            self.assertFalse(_needs_batch_sync(config))
+        config.dataset_type = DatasetType.KafkaDataset
+        self.assertFalse(_needs_batch_sync(config))
+        config.batch_cost_size = 10
+        self.assertTrue(_needs_batch_sync(config))
 
     def test_train_eval_uses_ema_and_restores_training_parameters(self) -> None:
         parameter = torch.nn.Parameter(torch.tensor([2.0]))

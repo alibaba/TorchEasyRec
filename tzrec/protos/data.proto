@@ -75,6 +75,8 @@ message SamplePreprocessor {
     reserved 3;
     // New columns returned by transform, excluded from the reader projection.
     repeated string output_columns = 4;
+    // Set to false when filtering, expanding or buffering rows across chunks.
+    optional bool preserves_row_count = 5 [default = true];
 }
 
 message DataConfig {

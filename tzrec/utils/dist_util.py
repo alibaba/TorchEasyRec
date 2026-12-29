@@ -260,8 +260,30 @@ def _pipeline_backward(losses: torch.Tensor, optimizer: torch.optim.Optimizer) -
             loss.backward()
 
 
+def _all_workers_have_batch(batch: Optional[In], device: torch.device) -> bool:
+    """Stop fetching new batches as soon as one rank runs out of data."""
+    has_batch = torch.tensor(int(batch is not None), dtype=torch.int32, device=device)
+    dist.all_reduce(has_batch, op=dist.ReduceOp.MIN)
+    return bool(has_batch.item())
+
+
 class TrainPipelineBase(_TrainPipelineBase):
     """TorchEasyRec's TrainPipelineBase, make backward support grad scaler."""
+
+    def __init__(
+        self, *args: Any, check_all_workers_data_status: bool = False, **kwargs: Any
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._check_all_workers_data_status = check_all_workers_data_status
+
+    def _next_batch(self, dataloader_iter: Iterator[In]) -> Optional[In]:
+        batch = super()._next_batch(dataloader_iter)
+        if self._check_all_workers_data_status and not _all_workers_have_batch(
+            batch, self._device
+        ):
+            self._data_iter_stopped = True
+            return None
+        return batch
 
     @property
     def input_drained(self) -> bool:
@@ -366,26 +388,14 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
             self._dataloader_exhausted = False
 
         if self._dataloader_exhausted:
+            return None
+        with record_function("## next_batch ##"):
+            batch = next(dataloader_iter, None)
+        if self._check_all_workers_data_status and not _all_workers_have_batch(
+            batch, self._device
+        ):
             batch = None
-        else:
-            with record_function("## next_batch ##"):
-                batch = next(dataloader_iter, None)
-
-            if self._check_all_workers_data_status:
-                # Check if all workers either have or do not have a batch available.
-                has_batch = torch.tensor(
-                    0 if batch is None else 1, dtype=torch.float, device=self._device
-                )
-                dist.all_reduce(has_batch, dist.ReduceOp.AVG)
-                available_fraction = has_batch.item()
-                if available_fraction < 1:
-                    # We drop remainder batches on all workers,
-                    # if one worker does not have a batch
-                    self._dataloader_exhausted = True
-                    batch = None
-            else:
-                if batch is None:
-                    self._dataloader_exhausted = True
+        self._dataloader_exhausted = batch is None
         return batch
 
     @property
@@ -499,7 +509,12 @@ def create_train_pipeline(
     if not has_sparse_module:
         # use TrainPipelineBase when model do not have sparse parameters.
         # pyre-ignore [6]
-        return TrainPipelineBase(model, optimizer, model.device)
+        return TrainPipelineBase(
+            model,
+            optimizer,
+            model.device,
+            check_all_workers_data_status=check_all_workers_data_status,
+        )
     else:
         return TrainPipelineSparseDist(
             model,

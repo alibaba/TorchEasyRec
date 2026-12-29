@@ -154,6 +154,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.data.shuffle_mode = shuffle_mode
         self.data.shuffle_buffer_size = 2
         self.plugin.class_path = f"{__name__}._RepeatRows"
+        self.plugin.preserves_row_count = False
         # Three source chunks produce one, zero and four rows.
         parquet.write_table(
             pa.table({"value": [1, 0, 0, 0, 3, 1]}), self.dataset_args[2]
@@ -167,15 +168,25 @@ class DatasetPreprocessorTest(unittest.TestCase):
             self.assertCountEqual([len(w) for w in weights], [2, 2, 1])
             self.assertCountEqual(sum(weights, []), [1, 3, 3, 3, 1])
 
-    def test_resume_preserving_preprocessor(self):
+    @parameterized.expand([(0,), (1,)], name_func=parameterized_name_func)
+    def test_resume_preserving_preprocessor(self, workers):
+        self.data.num_workers = workers
+        self.data.sample_cost_field = "weight"
+        self.data.batch_cost_size = 5
+        parquet.write_table(pa.table({"value": [1, 2, 3, 4] * 4}), self.dataset_args[2])
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
         first = next(iter(dataset))
         self.assertEqual(first.checkpoint_info, {f"{self.dataset_args[2]}:0": 1})
         loader = create_dataloader(
             *self.dataset_args, mode=Mode.TRAIN, checkpoint_state=first.checkpoint_info
         )
-        (remaining,) = loader.get_iterator()
-        self.assertEqual(remaining.sample_weights["weight"].tolist(), [3, 4])
+        resumed = loader.get_iterator()
+        if workers:
+            self.addCleanup(resumed._shutdown_workers)
+        self.assertEqual(next(resumed).sample_weights["weight"].tolist(), [3])
+        # Another rank exhausted input before this worker reached EOF.
+        first = next(loader.get_iterator())
+        self.assertEqual(first.sample_weights["weight"].tolist(), [1, 2])
 
     @parameterized.expand(
         [
@@ -187,6 +198,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
     )
     def test_resume_after_filter_or_expansion(self, values, weights, last_row):
         self.plugin.class_path = f"{__name__}._RepeatRows"
+        self.plugin.preserves_row_count = False
         parquet.write_table(pa.table({"value": values}), self.dataset_args[2])
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
         first = next(iter(dataset))
@@ -216,6 +228,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.data.batch_size = 4
         self.data.drop_remainder = True
         self.plugin.class_path = f"{__name__}._RepeatRows"
+        self.plugin.preserves_row_count = False
         parquet.write_table(
             pa.table({"value": [1, 1, 1, 0, 1, 1]}), self.dataset_args[2]
         )

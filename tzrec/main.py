@@ -149,6 +149,15 @@ def _compile_prompt(
     )
 
 
+def _needs_batch_sync(data_config: DataConfig) -> bool:
+    """Check for uneven batch counts after preprocessing or cost-based batching."""
+    return data_config.HasField("batch_cost_size") or (
+        data_config.dataset_type != DatasetType.KafkaDataset
+        and not data_config.sample_preprocessor.preserves_row_count
+        and acc_utils.get_world_size() > 1
+    )
+
+
 def _get_sampler_type(data_config: DataConfig) -> Optional[str]:
     try:
         sampler_type = (
@@ -1139,8 +1148,6 @@ def train_and_evaluate(
         try:
             if delta_embedding_dumper is not None:
                 delta_embedding_dumper.start()
-            # when slice batch by sample cost, data on all workers may not be balanced
-            check_all_workers_data_status = data_config.HasField("batch_cost_size")
             _train_and_evaluate(
                 model,
                 optimizer,
@@ -1152,7 +1159,7 @@ def train_and_evaluate(
                 eval_config=pipeline_config.eval_config,
                 runtime=runtime,
                 start_step=start_step,
-                check_all_workers_data_status=check_all_workers_data_status,
+                check_all_workers_data_status=_needs_batch_sync(data_config),
                 dataloader_state=dataloader_state,
                 delta_embedding_dumper=delta_embedding_dumper,
                 pipeline_config_path=os.path.join(
@@ -1255,8 +1262,6 @@ def evaluate(
         else:
             raise ValueError("Eval checkpoint path should be specified.")
 
-        # when slice batch by sample cost, data on all workers may not be balanced
-        check_all_workers_data_status = data_config.HasField("batch_cost_size")
         with (
             SummaryWriter(os.path.join(pipeline_config.model_dir, "eval"))
             if is_rank_zero
@@ -1271,7 +1276,7 @@ def evaluate(
                 ),
                 global_step=global_step,
                 eval_summary_writer=summary_writer,
-                check_all_workers_data_status=check_all_workers_data_status,
+                check_all_workers_data_status=_needs_batch_sync(data_config),
                 rocksdb=runtime.rocksdb,
             )
         if is_local_rank_zero:

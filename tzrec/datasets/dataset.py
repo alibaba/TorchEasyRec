@@ -245,6 +245,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
 
         self._data_reader: Optional["BaseReader"] = None
         self._sample_shuffle: Optional[SampleShuffleHandle] = None
+        self._pass_started = False
 
     def _plan_preprocessor(self) -> None:
         """Separate required batch columns from physical reader columns."""
@@ -406,10 +407,12 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 yield self._build_batch(input_data)
             return
         worker_id, num_workers, world_size = self.get_worker_info()
+        # A pass can end before EOF when another rank runs out of batches.
+        if self._pass_started:
+            self._reader.load_state_dict(None)
+        self._pass_started = True
         for input_data in self._reader.to_batches(worker_id, num_workers, world_size):
             yield self._build_batch(input_data)
-        # pass complete: clear the resume state so later epochs do full passes
-        self._reader.load_state_dict(None)
 
     def _reserve_columns(self, data: Dict[str, pa.Array]) -> Dict[str, pa.Array]:
         """Select reserved columns in the transformed batch's row order."""
@@ -1109,16 +1112,22 @@ def create_dataloader(
         )  # pyre-ignore[16]
     # Avoid a loader -> closure -> loader cycle that delays cleanup.
     dataloader_ref = weakref.ref(dataloader)
+    shuffle_iterator = None
 
     def get_iterator() -> Iterator[Batch]:
         # return the eager iterator first (keeps its prefetch), then fresh ones
-        nonlocal first_iterator
+        nonlocal first_iterator, shuffle_iterator
         if first_iterator is not None:
             it, first_iterator = first_iterator, None
-            return it
-        loader = dataloader_ref()
-        assert loader is not None
-        return iter(loader)
+        else:
+            loader = dataloader_ref()
+            assert loader is not None
+            if sample_shuffle is not None:
+                sample_shuffle.abort_pass(shuffle_iterator)
+            it = iter(loader)
+        if sample_shuffle is not None:
+            shuffle_iterator = it
+        return it
 
     dataloader.get_iterator = get_iterator  # pyre-ignore[16]
     return dataloader
