@@ -1077,7 +1077,7 @@ def create_dataloader(
 
     pool = None
     if mode == Mode.TRAIN:
-        if data_config.sparse_buffer_mib > 0 and not acc_utils.is_input_tile():
+        if data_config.sparse_id_buffer_size_mib > 0 and not acc_utils.is_input_tile():
             pool = SparseBufferPool(
                 data_config, num_workers=kwargs.get("num_workers", 0)
             )

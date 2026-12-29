@@ -47,7 +47,7 @@ def _id_parser(passthrough=False):
 
 def _small_pool(workers=1, prefetch=1):
     config = data_pb2.DataConfig(
-        sparse_buffer_mib=32, prefetch_factor=prefetch, pin_memory=True
+        sparse_id_buffer_size_mib=32, prefetch_factor=prefetch, pin_memory=True
     )
     with (
         patch.object(loader_buffers, "get_local_size", return_value=1),
@@ -143,7 +143,7 @@ class LoaderBuffersTest(unittest.TestCase):
             num_workers=3,
             prefetch_factor=2,
             pin_memory=True,
-            sparse_buffer_mib=32,
+            sparse_id_buffer_size_mib=32,
         )
         initialize = Mock()
         pool = Mock(prefetch=2, capacity=32 << 20)
@@ -198,7 +198,7 @@ class LoaderBuffersTest(unittest.TestCase):
         config = data_pb2.DataConfig(
             dataset_type=data_pb2.ParquetDataset,
             num_workers=1,
-            sparse_buffer_mib=1,
+            sparse_id_buffer_size_mib=1,
         )
         with (
             patch.object(dataset.BaseDataset, "create_class") as factory,
@@ -274,11 +274,14 @@ class LoaderBuffersTest(unittest.TestCase):
 
     def test_preflight(self):
         config = data_pb2.DataConfig(
-            sparse_buffer_mib=31, num_workers=3, prefetch_factor=2, pin_memory=True
+            sparse_id_buffer_size_mib=31,
+            num_workers=3,
+            prefetch_factor=2,
+            pin_memory=True,
         )
-        with self.assertRaisesRegex(ValueError, "sparse_buffer_mib"):
+        with self.assertRaisesRegex(ValueError, "sparse_id_buffer_size_mib"):
             SparseBufferPool(config, num_workers=2)
-        config.sparse_buffer_mib = 32
+        config.sparse_id_buffer_size_mib = 32
         config.pin_memory = False
         with self.assertRaisesRegex(ValueError, "device pinning"):
             SparseBufferPool(config, num_workers=2)

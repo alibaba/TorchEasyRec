@@ -226,7 +226,7 @@ class AddPoolingFactorToConfig(object):
             data_config.batch_size = self._batch_size
         data_config.drop_remainder = False
         data_config.min_batch_size = 0
-        data_config.sparse_buffer_mib = 0
+        data_config.sparse_id_buffer_size_mib = 0
         dataloader = create_dataloader(
             data_config, features, self._input_path or cfg.train_input_path
         )

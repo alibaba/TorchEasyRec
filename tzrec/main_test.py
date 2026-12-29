@@ -403,19 +403,19 @@ class MainTest(unittest.TestCase):
             data = entry.config.data_config
             self.assertFalse(entry.config.train_config.auto_cpu_affinity)
             self.assertFalse(entry.config.train_config.cpu_bindings)
-            self.assertEqual(data.sparse_buffer_mib, 0)
+            self.assertEqual(data.sparse_id_buffer_size_mib, 0)
             data.num_workers = 2
             train_and_evaluate(
                 "pipeline.config",
                 eval_input_path="eval",
                 edit_config_json=(
                     '{"train_config.auto_cpu_affinity": true, '
-                    '"data_config.sparse_buffer_mib": 64}'
+                    '"data_config.sparse_id_buffer_size_mib": 64}'
                 ),
             )
             affinity.assert_called_once_with(entry.config.train_config)
             self.assertTrue(entry.config.train_config.auto_cpu_affinity)
-            self.assertEqual(data.sparse_buffer_mib, 64)
+            self.assertEqual(data.sparse_id_buffer_size_mib, 64)
             train, evaluation = entry.loader.call_args_list
             self.assertIs(train.kwargs["worker_init_fn"], affinity.return_value)
             self.assertIs(evaluation.kwargs["worker_init_fn"], affinity.return_value)

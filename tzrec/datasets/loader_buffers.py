@@ -69,10 +69,10 @@ class SparseBufferPool:
     """Reuse bounded shared CPU tensors across batches from one forked loader."""
 
     def __init__(self, data_config: data_pb2.DataConfig, num_workers: int) -> None:
-        self.capacity = data_config.sparse_buffer_mib << 20
+        self.capacity = data_config.sparse_id_buffer_size_mib << 20
         self.prefetch = data_config.prefetch_factor
         if self.capacity < _MIN_BYTES:
-            raise ValueError("sparse_buffer_mib must be at least 32 or zero")
+            raise ValueError("sparse_id_buffer_size_mib must be at least 32 or zero")
         if (
             num_workers < 1
             or self.prefetch < 1

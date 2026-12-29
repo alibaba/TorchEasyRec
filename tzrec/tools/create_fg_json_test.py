@@ -19,7 +19,7 @@ from tzrec.protos.pipeline_pb2 import EasyRecConfig
 class CreateFgJsonTest(unittest.TestCase):
     def test_debug_skips_training_buffers(self):
         config = EasyRecConfig()
-        config.data_config.sparse_buffer_mib = 64
+        config.data_config.sparse_id_buffer_size_mib = 64
         with (
             patch("sys.argv", ["create_fg_json", "--debug"]),
             patch("tzrec.utils.config_util.load_pipeline_config", return_value=config),
@@ -30,4 +30,4 @@ class CreateFgJsonTest(unittest.TestCase):
             loader.return_value.get_iterator.return_value = iter([None])
             runpy.run_module("tzrec.tools.create_fg_json", run_name="__main__")
         loader.assert_called_once()
-        self.assertEqual(loader.call_args.args[0].sparse_buffer_mib, 0)
+        self.assertEqual(loader.call_args.args[0].sparse_id_buffer_size_mib, 0)

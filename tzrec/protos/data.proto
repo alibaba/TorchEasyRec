@@ -192,7 +192,7 @@ message DataConfig {
     optional SamplePreprocessor sample_preprocessor = 33;
 
     // Sparse ID buffer size per slot in MiB. Zero disables reuse.
-    optional uint32 sparse_buffer_mib = 34 [default = 0];
+    optional uint32 sparse_id_buffer_size_mib = 34 [default = 0];
 
     // negative sampler
     oneof sampler {
