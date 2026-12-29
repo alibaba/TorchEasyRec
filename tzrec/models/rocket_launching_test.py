@@ -184,7 +184,10 @@ class RocketLaunchingTest(unittest.TestCase):
                 rocket_launching.update_dummy_metric(predictions, batch)
                 metrics = rocket_launching._metric_modules
                 self.assertEqual(metrics["grouped_auc_booster"].update_count, 0)
-                self.assertEqual(metrics["grouped_auc_light"].update_count, 2)
+                light = metrics["grouped_auc_light"]
+                self.assertEqual(light.update_count, 2)
+                for state in (light.preds, light.target, light.grouping_key):
+                    self.assertEqual([tensor.numel() for tensor in state], [0, 0])
         else:
             self.assertEqual(predictions["logits_booster"].size(), (2,))
             self.assertEqual(predictions["probs_booster"].size(), (2,))

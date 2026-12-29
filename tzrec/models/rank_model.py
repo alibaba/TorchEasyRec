@@ -515,7 +515,11 @@ class RankModel(BaseModel):
         num_class: int = 1,
         suffix: str = "",
     ) -> None:
-        """Send only empty, dtype-matched inputs to metrics that need dummy steps."""
+        """Update one evaluation metric with its prediction and label.
+
+        On dummy batches, only metrics with ``requires_dummy_update`` receive
+        an update, using zero-row inputs with the original dtype and device.
+        """
         metric_type = metric_cfg.WhichOneof("metric")
         metric = self._metric_modules[metric_type + suffix]
         if batch.dummy and not getattr(metric, "requires_dummy_update", False):
@@ -557,7 +561,12 @@ class RankModel(BaseModel):
         batch: Batch,
         losses: Optional[Dict[str, torch.Tensor]] = None,
     ) -> None:
-        """Update metric state.
+        """Update ranking metrics and optional loss metrics.
+
+        ``update_dummy_metric`` is bound to this implementation. Overriding
+        ``update_metric`` alone only affects real batches. If the override
+        adds per-step collectives, also override ``update_dummy_metric`` as
+        described in ``BaseModel.update_dummy_metric``.
 
         Args:
             predictions (dict): a dict of predicted result.
