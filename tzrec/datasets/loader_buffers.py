@@ -10,17 +10,16 @@
 # limitations under the License.
 
 import multiprocessing as mp
-import os
 import shutil
 import weakref
 from dataclasses import dataclass
-from functools import partial
-from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Dict, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple, Union
 
 import torch
 from torch.utils.data import get_worker_info
+from torchrec.distributed.comm import get_local_size
 
+from tzrec.protos import data_pb2
 from tzrec.utils.logging_util import logger
 
 if TYPE_CHECKING:
@@ -28,132 +27,6 @@ if TYPE_CHECKING:
 
 _MIN_BYTES = 32 << 20
 _POOLS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
-
-
-def _rank_cpus(spec: str, allowed: Optional[Set[int]] = None) -> Set[int]:
-    """Resolve a shared CPU list or one list per local rank."""
-    masks = spec.split(";")
-    rank = int(os.environ.get("LOCAL_RANK", "0")) if len(masks) > 1 else 0
-    if not 0 <= rank < len(masks):
-        raise ValueError("Missing CPU list for local rank")
-    cpus = set()
-    for item in masks[rank].split(","):
-        first, sep, last = item.partition("-")
-        start, end = int(first), int(last if sep else first)
-        if start < 0 or end < start:
-            raise ValueError("Invalid CPU range")
-        if allowed is not None and (end not in allowed or end - start >= len(allowed)):
-            raise ValueError("CPU range exceeds the allowed CPUs")
-        cpus.update(range(start, end + 1))
-    return cpus
-
-
-def _device_node(index: int) -> int:
-    """Resolve a visible device to its Linux NUMA node in runtime order."""
-    props = torch.cuda.get_device_properties(index)
-    address = (
-        f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
-    )
-    node = int((Path("/sys/bus/pci/devices") / address / "numa_node").read_text())
-    if node == -1:
-        online = _rank_cpus(Path("/sys/devices/system/node/online").read_text())
-        if len(online) == 1:
-            return next(iter(online))
-    if node < 0:
-        raise ValueError("Unknown device NUMA node")
-    return node
-
-
-def _local_world_size() -> int:
-    """Avoid assuming a single local process for distributed jobs."""
-    size = os.getenv("LOCAL_WORLD_SIZE")
-    if size is None:
-        if int(os.getenv("WORLD_SIZE", "1")) > 1 or (
-            torch.distributed.is_initialized()
-            and torch.distributed.get_world_size() > 1
-        ):
-            raise ValueError("Set LOCAL_WORLD_SIZE for distributed training")
-        logger.warning("LOCAL_WORLD_SIZE is unset, assuming one local process")
-        size = "1"
-    if not 0 <= int(os.getenv("LOCAL_RANK", "0")) < int(size):
-        raise ValueError("Expected 0 <= LOCAL_RANK < LOCAL_WORLD_SIZE")
-    return int(size)
-
-
-def _auto_cpus() -> Tuple[Set[int], Set[int]]:
-    """Split allowed node-local CPUs, keeping sibling threads together."""
-    rank = int(os.getenv("LOCAL_RANK", "0"))
-    size = _local_world_size()
-    if size > torch.cuda.device_count():
-        raise ValueError("Expected one visible device per local rank")
-    if torch.cuda.current_device() != rank:
-        raise ValueError("Current device does not match LOCAL_RANK")
-    nodes = [_device_node(i) for i in range(size)]
-    node = nodes[rank]
-    system = Path("/sys/devices/system")
-    spec = (system / "node" / f"node{node}" / "cpulist").read_text().strip()
-    allowed = _rank_cpus(spec) & os.sched_getaffinity(0)
-    # Target two logical CPUs per local rank, leaving at least half for workers.
-    limit = min(2 * nodes.count(node), len(allowed) // 2)
-    train: Set[int] = set()
-    for cpu in sorted(allowed, reverse=True):
-        if len(train) >= limit:
-            break
-        if cpu in train:
-            continue
-        path = system / "cpu" / f"cpu{cpu}" / "topology" / "thread_siblings_list"
-        siblings = _rank_cpus(path.read_text().strip()) & allowed
-        if cpu not in siblings:
-            raise ValueError("Invalid CPU sibling list")
-        if len(train | siblings) <= len(allowed) // 2:
-            train.update(siblings)
-    if not train:
-        raise ValueError("Too few allowed CPU cores on the device NUMA node")
-    return train, allowed - train
-
-
-def _bind_threads(cpus: Set[int], worker_id: Optional[int] = None) -> None:
-    """Bind existing threads as well as threads created after initialization."""
-    os.sched_setaffinity(0, cpus)
-    for thread in Path("/proc/self/task").iterdir():
-        try:
-            os.sched_setaffinity(int(thread.name), cpus)
-        except ProcessLookupError:
-            continue
-    if os.sched_getaffinity(0) != cpus:
-        raise RuntimeError("Could not apply the requested CPU affinity")
-
-
-def configure_affinity() -> Optional[Callable[[int], None]]:
-    """Apply opt-in training affinity and return the worker initialization hook."""
-    train = os.getenv("TZREC_TRAIN_CPUS")
-    workers = os.getenv("TZREC_WORKER_CPUS")
-    if not train and not workers:
-        if os.getenv("TZREC_AUTO_AFFINITY") != "1":
-            return None
-        try:
-            rank_cpus, worker_cpus = _auto_cpus()
-        except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            logger.warning("Skipping automatic CPU affinity: %s", exc)
-            return None
-    else:
-        if not train or not workers or not hasattr(os, "sched_getaffinity"):
-            raise ValueError("Set both CPU lists on a Linux host")
-        allowed = os.sched_getaffinity(0)
-        rank_cpus, worker_cpus = (
-            _rank_cpus(train, allowed),
-            _rank_cpus(workers, allowed),
-        )
-        if rank_cpus & worker_cpus or not (rank_cpus | worker_cpus) <= allowed:
-            raise ValueError("CPU lists must be disjoint subsets of the allowed CPUs")
-    _bind_threads(rank_cpus)
-    logger.info(
-        "Loader CPU affinity: local_rank=%s train=%s workers=%s",
-        os.getenv("LOCAL_RANK", "0"),
-        sorted(rank_cpus),
-        sorted(worker_cpus),
-    )
-    return partial(_bind_threads, worker_cpus)
 
 
 @dataclass
@@ -195,39 +68,30 @@ class _SharedBatch:
 class SparseBufferPool:
     """Reuse bounded shared CPU tensors across batches from one forked loader."""
 
-    def __init__(self, workers: int, prefetch: int, capacity: int) -> None:
-        self.capacity = capacity
-        self.prefetch = prefetch
-        self.state = mp.get_context("fork").Array("q", workers * prefetch)
+    def __init__(self, data_config: data_pb2.DataConfig, num_workers: int) -> None:
+        self.capacity = data_config.sparse_buffer_mib << 20
+        self.prefetch = data_config.prefetch_factor
+        if self.capacity < _MIN_BYTES:
+            raise ValueError("sparse_buffer_mib must be at least 32 or zero")
+        if (
+            num_workers < 1
+            or self.prefetch < 1
+            or not data_config.pin_memory
+            or mp.get_start_method() != "fork"
+            or not torch.accelerator.is_available()
+        ):
+            raise ValueError("Sparse buffers require fork workers and device pinning")
+        slots = num_workers * self.prefetch
+        required = slots * get_local_size() * self.capacity
+        if shutil.disk_usage("/dev/shm").free < required:
+            raise ValueError("Insufficient /dev/shm for the requested sparse buffers")
+        self.state = mp.get_context("fork").Array("q", slots)
         self.buffers: Dict[int, torch.Tensor] = {}
         self._reported: Set[str] = set()
         self.pending: Optional[Tuple[str, int, int, torch.Tensor]] = None
         # Forked workers inherit the ID. The pinning thread resolves it in the parent.
         self.pool_id = id(self)
         _POOLS[self.pool_id] = self
-
-    @classmethod
-    def from_env(
-        cls, workers: int, prefetch: int, pin_memory: bool
-    ) -> Optional["SparseBufferPool"]:
-        """Check the transport and the node-wide shared memory budget before fork."""
-        size = int(os.getenv("TZREC_SPARSE_BUFFER_MIB", "0")) << 20
-        if not size:
-            return None
-        if size < _MIN_BYTES:
-            raise ValueError("TZREC_SPARSE_BUFFER_MIB must be at least 32 or zero")
-        if (
-            workers < 1
-            or prefetch < 1
-            or not pin_memory
-            or mp.get_start_method() != "fork"
-            or not torch.accelerator.is_available()
-        ):
-            raise ValueError("Sparse buffers require fork workers and device pinning")
-        slots = workers * prefetch * _local_world_size()
-        if shutil.disk_usage("/dev/shm").free < slots * size:
-            raise ValueError("Insufficient /dev/shm for the requested sparse buffers")
-        return cls(workers, prefetch, size)
 
     def _report_once(self, worker_id: int, reason: str, nbytes: int) -> None:
         """Sample the first worker to avoid logging every batch on every worker."""

@@ -88,6 +88,7 @@ if __name__ == "__main__":
 
     if args.debug:
         pipeline_config.data_config.num_workers = 1
+        pipeline_config.data_config.sparse_buffer_mib = 0
         dataloader = create_dataloader(
             pipeline_config.data_config, features, pipeline_config.train_input_path
         )

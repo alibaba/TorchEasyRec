@@ -384,32 +384,26 @@ pipeline.global-job-parameters: |
 
 ### 训练进程分核与稀疏缓冲区复用
 
-以下功能默认关闭，修改后需重启训练进程和 worker。先用原配置记录吞吐和内存，再逐项开启。
+两项功能默认关闭，可独立开启。将以下字段分别加入 `pipeline.config` 中已有的 `train_config` 和 `data_config`，重启训练即可生效。示例适用于 Linux、使用 `fork` 加载数据且有可用加速设备的作业。
 
-#### CPU 分核
+```protobuf
+train_config {
+    auto_cpu_affinity: true
+}
 
-- 仅在训练加载器的 `num_workers > 0` 时读取分核变量。设为 0 时忽略分核设置。训练进程的亲和性保持到退出。分核生效时，GraphLearn 采样服务、样本打乱协调进程和它启动的读取进程也使用 worker 核。训练中创建的评估加载器沿用训练加载器的 worker 核，独立评估和预测不主动分核。
-- 设置 `TZREC_AUTO_AFFINITY=1` 开启自动分核。要求 Linux、本机进程数不超过可见设备数，且当前设备序号等于 `LOCAL_RANK`。框架通过设备 PCI 地址查询 NUMA 节点，仅分配进程在该节点上允许使用的 CPU。同一节点的训练进程共享训练核，目标为每个 rank 两个逻辑核，按同核线程成组分配，至少保留一半逻辑核给数据加载。
-- 设备的 `numa_node` 为 -1 时，仅当系统只有一个在线 NUMA 节点才使用该节点。若不满足上述自动分核条件（例如当前设备序号与 `LOCAL_RANK` 不一致），或设备映射仍不明、无法读取拓扑、可用核不足，框架会打印 `Skipping automatic CPU affinity`，保留原调度并继续训练。已生成分核方案但实际绑核失败时会报错。通过 `Loader CPU affinity` 日志核对实际分配。
-- 手动分核优先于自动分核。请同时设置 `TZREC_TRAIN_CPUS` 和 `TZREC_WORKER_CPUS`。每项用逗号分隔 CPU 编号或闭区间，例如 `0,2-3`。默认本机所有 rank 共用一份列表，也可用分号按本机 rank 顺序分隔多份列表，例如 `'0,2-3;4-6'`。只设一项、列表格式错误、两组 CPU 重叠或超出进程允许范围会报错。
-
-#### 训练稀疏缓冲区
-
-- `TZREC_SPARSE_BUFFER_MIB` 仅用于训练。0 表示关闭，启用时须为至少 32 的整数，单位为 MiB。要求 Linux、`fork`、可用的加速设备、`num_workers > 0`、`prefetch_factor > 0` 和 `pin_memory: true`。配置不符合要求会导致启动失败。
-- 使用自动分核或缓冲区时，分布式启动器需提供本机训练进程数 `LOCAL_WORLD_SIZE`，并满足 `0 <= LOCAL_RANK < LOCAL_WORLD_SIZE`。单进程未设置时会告警并按 1 计算。分布式训练缺少该值或取值无效时，自动分核会跳过，启用了缓冲区则报错。
-- 容器的共享内存可能很小，请用 `df -h /dev/shm` 检查可用量。槽位按需创建，每个槽位按完整容量占用共享内存。启动时按本机进程数 × 每进程实际 worker 数 × 预取因子 × 槽容量检查上限。出现 `Insufficient /dev/shm` 时请增大共享内存或减少槽容量、worker 数或预取因子，并为其他张量留出余量。
-- 槽位由 PyTorch 管理。使用 Linux 的 `file_descriptor` 共享方式时，所有进程释放对应引用和映射后，系统回收内存。使用 `file_system` 等保留文件名的方式时，异常退出可能留下共享内存文件。重启前请确认旧进程已退出并复查可用量，避免删除其他作业的文件。
-- 每批仅复用首个符合条件的普通稀疏 ID 组，支持连续的一维 int32 和 int64。直通特征、带权组沿用原路径。分块输入（`INPUT_TILE` 以 2 或 3 开头）跳过缓冲区初始化和容量检查。完成独立锁页复制后才允许下一批覆盖槽位。
-- 从 `Sparse ID buffers enabled` 查看实际 worker 数、每个 worker 的槽位数及槽容量。每个 rank 的 worker 0 对以下事件各记录一次。首次分配会打印 `slot allocated`。小于 32 MiB、超过槽容量、暂无空槽时分别打印 `below minimum`、`above capacity`、`no free slot`，该组沿用原路径。这些日志仅用于抽样排查。
-
-取消自动和手动分核变量，将槽容量设回 0 并重启即可恢复默认行为。
-
-例如，在启动训练前开启自动分核和共享缓冲区。请根据实际批次大小和主机内存调整 `num_workers` 和槽容量。
-
-```bash
-export TZREC_AUTO_AFFINITY=1
-export TZREC_SPARSE_BUFFER_MIB=64
+data_config {
+    num_workers: 4
+    prefetch_factor: 2
+    pin_memory: true
+    sparse_buffer_mib: 64
+}
 ```
+
+- **自动分核**。设置 `auto_cpu_affinity: true` 且 `num_workers > 0`，用 `torchrun` 启动训练。训练过程中的评估复用相同的分核设置。独立评估、预测和数据工具不启用这些优化。看到 `Loader CPU affinity` 表示分核成功，若出现 `Skipping automatic CPU affinity`，请检查设备顺序、NUMA 拓扑和容器可用 CPU。
+- **手动分核**。可在 `train_config` 内指定 `cpu_bindings { train_cpus: "0-1" worker_cpus: "2-7" }`，优先于自动分核。只填一组时本机进程共用，填多组时按本机进程编号依次配置，每个进程一组。请按实际 CPU 编号调整，两组核不能重叠。
+- **共享内存复用**。`sparse_buffer_mib` 为每个槽位的容量，单位 MiB，开启时至少为 32。请开启 `pin_memory`，并将 `num_workers` 和 `prefetch_factor` 设为正数。用 `df -h /dev/shm` 检查可用空间，至少预留本机训练进程数 × 每进程加载进程数 × 预取因子 × 槽容量，再为其他张量留出余量。日志中的 `Sparse ID buffers enabled` 表示已启用。出现 `above capacity` 时，该组数据按原方式处理。
+
+临时调整可用 `--edit_config_json '{"train_config.auto_cpu_affinity": true, "data_config.sparse_buffer_mib": 64}'`。要恢复默认行为，请删除 `cpu_bindings`，将 `auto_cpu_affinity` 设为 `false`、`sparse_buffer_mib` 设为 `0`，移除相应命令行覆盖后重启训练。
 
 ### kafka_partition_round_robin
 

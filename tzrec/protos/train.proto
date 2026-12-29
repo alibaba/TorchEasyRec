@@ -245,6 +245,11 @@ message RocksDBConfig {
     optional bool enable_parallel_checkpoint = 21 [default = true];
 }
 
+message CpuBinding {
+    optional string train_cpus = 1;
+    optional string worker_cpus = 2;
+}
+
 message TrainConfig {
     // embedding part optimizer
     required SparseOptimizer sparse_optimizer = 1;
@@ -312,5 +317,11 @@ message TrainConfig {
     optional bool use_ec_index_dedup = 27 [default = false];
     // Use sorted selection when restoring the original EC index order.
     optional bool use_ec_sorted_select = 28 [default = false];
+    // Automatically split training and worker CPUs on each NUMA node.
+    optional bool auto_cpu_affinity = 29 [default = false];
+
+    // One shared binding or one per local rank. Overrides automatic placement.
+    repeated CpuBinding cpu_bindings = 30;
+
     // TBD: qcomm config
 }

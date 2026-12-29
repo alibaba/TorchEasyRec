@@ -24,7 +24,7 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from tzrec.acc import utils as acc_utils
 from tzrec.constant import Mode
 from tzrec.datasets.data_parser import DataParser
-from tzrec.datasets.loader_buffers import SparseBufferPool, configure_affinity
+from tzrec.datasets.loader_buffers import SparseBufferPool
 from tzrec.datasets.preprocessor.sample_preprocessor import PreprocessorRunner
 from tzrec.datasets.sample_shuffle import (
     ReadPlan,
@@ -984,7 +984,7 @@ def create_dataloader(
     debug_level: int = 0,
     checkpoint_state: Optional[Dict[str, Any]] = None,
     compiled_prompt: Optional[CompiledPrompt] = None,
-    eval_worker_init_fn: Optional[Callable[[int], None]] = None,
+    worker_init_fn: Optional[Callable[[int], None]] = None,
 ) -> DataLoader:
     """Build dataloader.
 
@@ -1001,8 +1001,7 @@ def create_dataloader(
             eager ``iter()`` forks workers so it reaches them.
         compiled_prompt (CompiledPrompt, optional): when set, each batch carries
             the assembled prompt streams in ``additional_infos``.
-        eval_worker_init_fn (Callable[[int], None], optional): reuse the training
-            loader's worker affinity for its companion evaluation loader.
+        worker_init_fn: optional initialization hook for workers and loader services.
 
     Return:
         dataloader (dataloader): a DataLoader.
@@ -1061,6 +1060,8 @@ def create_dataloader(
         kwargs["num_workers"] = num_workers
         kwargs["persistent_workers"] = True
         kwargs["prefetch_factor"] = data_config.prefetch_factor
+        if worker_init_fn is not None:
+            kwargs["worker_init_fn"] = worker_init_fn
 
     sample_shuffle = None
     if sample_shuffle_enabled(data_config, mode):
@@ -1076,13 +1077,10 @@ def create_dataloader(
 
     pool = None
     if mode == Mode.TRAIN:
-        if not acc_utils.is_input_tile():
-            pool = SparseBufferPool.from_env(
-                kwargs.get("num_workers", 0),
-                data_config.prefetch_factor,
-                data_config.pin_memory,
+        if data_config.sparse_buffer_mib > 0 and not acc_utils.is_input_tile():
+            pool = SparseBufferPool(
+                data_config, num_workers=kwargs.get("num_workers", 0)
             )
-        if pool is not None:
             dataset._data_parser.sparse_pool = pool
             logger.info(
                 "Sparse ID buffers enabled: workers=%d slots_per_worker=%d slot_mib=%d",
@@ -1090,10 +1088,6 @@ def create_dataloader(
                 pool.prefetch,
                 pool.capacity >> 20,
             )
-        if data_config.num_workers > 0:
-            init_worker = configure_affinity()
-            if init_worker is not None:
-                kwargs["worker_init_fn"] = init_worker
         # When in train_and_eval mode, use 2x worker in gl cluster
         # for train_dataloader and eval_dataloader
         dataset.launch_sampler_cluster(
@@ -1101,8 +1095,6 @@ def create_dataloader(
             worker_init_fn=kwargs.get("worker_init_fn"),
         )
     else:
-        if mode == Mode.EVAL and data_config.num_workers > 0 and eval_worker_init_fn:
-            kwargs["worker_init_fn"] = eval_worker_init_fn
         if gl_cluster:
             # Reuse the gl cluster for eval_dataloader
             dataset.launch_sampler_cluster(

@@ -364,6 +364,7 @@ class AddPoolingFactorToConfigTest(unittest.TestCase):
         if override:
             cfg.data_config.dataset_type = data_pb2.OdpsDataset
         cfg.model_dir = "original_model"
+        cfg.data_config.sparse_buffer_mib = 64
         constraints = cfg.feature_configs[0].id_feature.embedding_constraints
         constraints.sharding_types.append("row_wise")
         constraints.pooling_factor = 17
