@@ -29,7 +29,6 @@ from torch import distributed as dist
 
 from tzrec.acc import utils as acc_utils
 from tzrec.datasets.csv_dataset import CsvReader
-from tzrec.datasets.dataset import _aligned_batches, _dataset_min
 from tzrec.datasets.kafka_dataset import KafkaReader
 from tzrec.datasets.odps_dataset import OdpsReader
 from tzrec.datasets.parquet_dataset import ParquetDataset, ParquetReader
@@ -194,16 +193,27 @@ def _dataset_worker(rank, backend, timeout_seconds, test_dir):
             ):
                 _check_readers(test_dir, pg)
                 _bootstrap(1, rank, 0)
-                # Rank 1 has an extra batch. Both ranks stop after rank 0's third.
-                safe = _dataset_min(2 + rank)
-                case.assertEqual(safe, 2)
-                batches = [Batch(data_timestamp=i) for i in range(3 + rank)]
-                aligned = _aligned_batches(iter(batches), safe)
-                case.assertEqual(list(aligned), batches[:3])
                 for collective in (broadcast, gather, reduce):
                     case.assertTrue(collective.called)
                     for call in collective.call_args_list:
                         case.assertIs(call.kwargs["group"], pg)
+
+            # Rank 1 has an extra batch. Both pipelines stop after rank 0's third.
+            model = SimpleNamespace(module=torch.nn.Identity(), device=device)
+            for pipeline in (
+                dist_util.create_train_pipeline(
+                    model, check_all_workers_data_status=True
+                ),
+                dist_util.TrainPipelineSparseDist(
+                    model.module, None, device, check_all_workers_data_status=True
+                ),
+            ):
+                batches = [Batch(data_timestamp=i) for i in range(3 + rank)]
+                source = iter(batches)
+                for batch in batches[:3]:
+                    case.assertIs(pipeline._next_batch(source), batch)
+                case.assertIsNone(pipeline._next_batch(source))
+                case.assertTrue(pipeline.input_drained)
 
             if rank == 0:
                 warmup_features = create_features(

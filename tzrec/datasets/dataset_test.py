@@ -78,17 +78,6 @@ class _RepeatRows(_DeriveColumns):
         return {k: pc.take(v, indices) for k, v in super().transform(columns).items()}
 
 
-class _PairChunks(_DeriveColumns):
-    def transform(self, columns):
-        data = super().transform(columns)
-        if not hasattr(self, "held"):
-            self.held = data
-            return {k: v.slice(0, 0) for k, v in data.items()}
-        previous = self.held
-        del self.held
-        return {k: pa.concat_arrays([previous[k], v]) for k, v in data.items()}
-
-
 class DatasetPreprocessorTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(make_test_dir())
@@ -123,7 +112,6 @@ class DatasetPreprocessorTest(unittest.TestCase):
 
     def _check_batches(self, mode, negatives=0):
         loader = create_dataloader(*self.dataset_args, mode=mode)
-        self.assertFalse(loader.dataset.enable_tail_sync)
         if loader.dataset._sampler is not None:
             self.addCleanup(self._stop_sampler_server, loader.dataset._sampler)
         batches = loader.get_iterator()
@@ -147,61 +135,6 @@ class DatasetPreprocessorTest(unittest.TestCase):
             seen.extend(weights)
         self.assertCountEqual(seen, [1, 2, 3, 4])
 
-    @mock.patch.dict(os.environ, WORLD_SIZE="2")
-    def test_tail_sync_disabled(self):
-        self.data.dataset_type = data_pb2.KafkaDataset
-        self.assertFalse(BaseDataset(*self.dataset_args).enable_tail_sync)
-        self.data.dataset_type = data_pb2.ParquetDataset
-        self.data.ClearField("sample_preprocessor")
-        self.assertFalse(BaseDataset(*self.dataset_args).enable_tail_sync)
-
-    @parameterized.expand(
-        [
-            (Mode.TRAIN, True, None, [1, 1, 0]),
-            (Mode.TRAIN, False, 0, []),
-            (Mode.EVAL, True, 0, [1, 1, 0]),
-            (Mode.PREDICT, True, 0, []),
-        ],
-        name_func=parameterized_name_func,
-    )
-    @mock.patch.dict(os.environ, WORLD_SIZE="2", RANK="0")
-    @mock.patch.object(BaseDataset, "get_worker_info", return_value=(0, 2, 2))
-    @mock.patch("tzrec.datasets.dataset._dataset_min", side_effect=lambda n: n)
-    def test_get_iterator_sync(self, mode, enabled, limit, calls, reduce, _worker_info):
-        self.data.batch_size = 1
-        self.plugin.enable_offline_batch_sync = enabled
-        if limit is not None:
-            self.plugin.max_buffered_rows_per_worker = limit
-        if mode == Mode.PREDICT:
-            self.plugin.output_columns[:] = ["item"]
-        loader = create_dataloader(*self.dataset_args, mode=mode)
-        self.assertIsNone(loader.dataset._reader.max_buffered_rows)
-        for _ in range(2):
-            self.assertEqual(len(list(loader.get_iterator())), 2)
-            self.assertEqual(reduce.call_args_list, [mock.call(n) for n in calls])
-            reduce.reset_mock()
-
-    @mock.patch.dict(os.environ, WORLD_SIZE="2", RANK="0")
-    @mock.patch.object(BaseDataset, "get_worker_info", return_value=(0, 2, 2))
-    @mock.patch("tzrec.datasets.dataset._dataset_min")
-    def test_tail_sync(self, reduce, _worker_info):
-        self.plugin.max_buffered_rows_per_worker = 0
-        parquet.write_table(pa.table({"value": range(10)}), self.dataset_args[2])
-        loader = create_dataloader(*self.dataset_args, mode=Mode.TRAIN)
-        # Five local rows give two full batches and one partial batch.
-        reduce.side_effect = [2, 1, 0]
-        batches = loader.get_iterator()
-        self.assertEqual([len(next(batches).labels["label"]) for _ in range(2)], [2, 2])
-        reduce.assert_called_once_with(2)
-        self.assertEqual([len(b.labels["label"]) for b in batches], [1])
-        self.assertEqual(reduce.call_args_list, [mock.call(n) for n in (2, 1, 0)])
-        # A shorter rank stops this rank at the first unavailable batch.
-        reduce.side_effect = [1, 0]
-        self.assertEqual(len(list(loader.get_iterator())), 1)
-        reduce.side_effect = [4]
-        with self.assertRaisesRegex(RuntimeError, "max_buffered_rows_per_worker"):
-            list(loader.get_iterator())
-
     @parameterized.expand([(False,), (True,)], name_func=parameterized_name_func)
     def test_train(self, shuffle):
         if shuffle:
@@ -218,16 +151,15 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.data.shuffle = shuffle_mode != "BATCH"
         if self.data.shuffle:
             self.data.num_workers = 2
-            self.plugin.max_buffered_rows_per_worker = 2
         self.data.shuffle_mode = shuffle_mode
         self.data.shuffle_buffer_size = 2
         self.plugin.class_path = f"{__name__}._RepeatRows"
+        self.plugin.preserves_row_count = False
         # Three source chunks produce one, zero and four rows.
         parquet.write_table(
             pa.table({"value": [1, 0, 0, 0, 3, 1]}), self.dataset_args[2]
         )
         loader = create_dataloader(*self.dataset_args, mode=Mode.TRAIN)
-        self.assertIsNone(loader.dataset._reader.max_buffered_rows)
         for epoch in range(2):
             batches = loader.get_iterator()
             if epoch == 0 and self.data.shuffle:
@@ -236,53 +168,24 @@ class DatasetPreprocessorTest(unittest.TestCase):
             self.assertCountEqual([len(w) for w in weights], [2, 2, 1])
             self.assertCountEqual(sum(weights, []), [1, 3, 3, 3, 1])
 
-    @parameterized.expand(
-        [(0, True), (1, True), (1, False)], name_func=parameterized_name_func
-    )
-    def test_resume_with_buffered_rows(self, workers, bounded):
-        self.plugin.class_path = f"{__name__}._PairChunks"
-        if bounded:
-            self.plugin.max_buffered_rows_per_worker = 2
+    @parameterized.expand([(0,), (1,)], name_func=parameterized_name_func)
+    def test_resume_preserving_preprocessor(self, workers):
         self.data.num_workers = workers
-        path = self.dataset_args[2]
-        parquet.write_table(pa.table({"value": range(14)}), path)
-        loader = create_dataloader(
-            *self.dataset_args, mode=Mode.TRAIN, checkpoint_state={f"{path}:0": 1}
-        )
-        first = loader.get_iterator()
-        if workers:
-            self.addCleanup(first._shutdown_workers)
-        reader = loader.dataset._reader
-        if bounded:
-            self.assertEqual(reader.safe_batches(1), 5)
-        self.assertEqual(next(first).sample_weights["weight"].tolist(), [2, 3])
-        # Interrupt the resumed pass. The next pass starts at 0 and holds [12, 13].
-        pairs = [[i, i + 1] for i in range(0, 14, 2)]
-        for expected in (pairs[:-1], [pairs[-1], *pairs]):
-            batches = loader.get_iterator()
-            if bounded:
-                self.assertEqual(reader.safe_batches(1), 6)
-            weights = [b.sample_weights["weight"].tolist() for b in batches]
-            self.assertEqual(weights, expected)
-
-    @parameterized.expand(
-        [("_PairChunks", 2), ("_RepeatRows", -1)], name_func=parameterized_name_func
-    )
-    def test_buffer_bounds(self, plugin, pending):
-        self.plugin.class_path = f"{__name__}.{plugin}"
-        self.plugin.max_buffered_rows_per_worker = 1
-        with self.assertRaisesRegex(ValueError, f"pending_rows={pending}"):
-            list(ParquetDataset(*self.dataset_args, mode=Mode.TRAIN))
-
-    def test_resume_preserving_preprocessor(self):
+        self.plugin.preserves_row_count = False
+        parquet.write_table(pa.table({"value": range(1, 15)}), self.dataset_args[2])
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
         first = next(iter(dataset))
         self.assertEqual(first.checkpoint_info, {f"{self.dataset_args[2]}:0": 1})
         loader = create_dataloader(
             *self.dataset_args, mode=Mode.TRAIN, checkpoint_state=first.checkpoint_info
         )
-        (remaining,) = loader.get_iterator()
-        self.assertEqual(remaining.sample_weights["weight"].tolist(), [3, 4])
+        resumed = loader.get_iterator()
+        if workers:
+            self.addCleanup(resumed._shutdown_workers)
+        self.assertEqual(next(resumed).sample_weights["weight"].tolist(), [3, 4])
+        # Another rank exhausted input before this worker reached EOF.
+        first = next(loader.get_iterator())
+        self.assertEqual(first.sample_weights["weight"].tolist(), [1, 2])
 
     @parameterized.expand(
         [
@@ -294,6 +197,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
     )
     def test_resume_after_filter_or_expansion(self, values, weights, last_row):
         self.plugin.class_path = f"{__name__}._RepeatRows"
+        self.plugin.preserves_row_count = False
         parquet.write_table(pa.table({"value": values}), self.dataset_args[2])
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
         first = next(iter(dataset))
@@ -323,6 +227,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
         self.data.batch_size = 4
         self.data.drop_remainder = True
         self.plugin.class_path = f"{__name__}._RepeatRows"
+        self.plugin.preserves_row_count = False
         parquet.write_table(
             pa.table({"value": [1, 1, 1, 0, 1, 1]}), self.dataset_args[2]
         )
@@ -335,12 +240,10 @@ class DatasetPreprocessorTest(unittest.TestCase):
             create_dataloader(*self.dataset_args, mode=Mode.TRAIN)
 
     def test_generated_cost(self):
-        self.plugin.max_buffered_rows_per_worker = 2
         self.data.sample_cost_field = "weight"
         self.data.batch_cost_size = 5
         self.data.batch_size = 4
         batches = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
-        self.assertIsNone(batches._reader.max_buffered_rows)
         weights = [b.sample_weights["weight"].tolist() for b in batches]
         self.assertEqual(weights, [[1, 2], [3], [4]])
         self.data.batch_cost_size = 2

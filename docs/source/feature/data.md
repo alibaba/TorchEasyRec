@@ -481,13 +481,12 @@ Kafka 每条消息调用一次插件，只传入业务列。输出行继承原�
 
 #### 配置参数
 
-| 参数                           | 类型                  | 是否必填       | 说明                                                                      |
-| ------------------------------ | --------------------- | -------------- | ------------------------------------------------------------------------- |
-| `class_path`                   | `string`              | 是             | 插件类的完整 Python 导入路径。C++ 插件填写 Python 封装类的路径。          |
-| `output_columns`               | `repeated string`     | 有新增列时必填 | 插件返回的全部新增列名，每列声明一次，不能与源列重名。                    |
-| `config`                       | `google.protobuf.Any` | 否             | 插件自定义的 Protobuf 消息。使用时需在插件模块中导入对应的 `*_pb2` 模块。 |
-| `enable_offline_batch_sync`    | `bool`                | 否             | 离线多卡训练和评估时，是否同步各卡的批次可用状态。默认为 `true`。         |
-| `max_buffered_rows_per_worker` | `uint64`              | 否             | 单个 worker 内所有队列合计最多暂存的行数。插件可输出不足一批的数据。      |
+| 参数                  | 类型                  | 是否必填       | 说明                                                                      |
+| --------------------- | --------------------- | -------------- | ------------------------------------------------------------------------- |
+| `class_path`          | `string`              | 是             | 插件类的完整 Python 导入路径。C++ 插件填写 Python 封装类的路径。          |
+| `output_columns`      | `repeated string`     | 有新增列时必填 | 插件返回的全部新增列名，每列声明一次，不能与源列重名。                    |
+| `config`              | `google.protobuf.Any` | 否             | 插件自定义的 Protobuf 消息。使用时需在插件模块中导入对应的 `*_pb2` 模块。 |
+| `preserves_row_count` | `bool`                | 否             | 每次调用是否保持输入行数，默认为 `true`。                                 |
 
 - 仅供插件使用的源列需在 `data_config.input_fields` 或 `data_config.input_fields_str` 中声明。
 - 新增列用作负采样的候选物品特征时，需将其加入采样器的 `attr_fields`，并在采样数据中提供该属性。
@@ -507,17 +506,9 @@ Python 插件和 C++ 封装类均继承 `tzrec.datasets.preprocessor.sample_prep
 - 返回 `dict[str, pyarrow.Array]`，包含下游所需的全部列。各列须等长、逐行对齐，非空结果的列名和 Arrow 类型须保持一致。
 - 全部过滤时，保留所需列名并返回零长度数组。
 
-#### 离线多卡训练和评估
+只新增或改写列时，保留默认值即可。过滤、扩行或跨输入块攒批的插件需在 `sample_preprocessor` 中设置 `preserves_row_count: false`，即使最终总行数不变。
 
-默认逐批检查各卡是否还有数据。任一卡读完，其他卡多出的批次不参与训练或评估。
-
-仅在能保证各卡批数一致时，才可设置 `enable_offline_batch_sync: false` 关闭插件同步，例如插件只新增特征列。关闭后 `max_buffered_rows_per_worker` 不生效。各卡批数不一致时关闭同步可能导致任务卡住。
-
-使用 ODPS 或 Parquet 训练时，若批大小固定且未启用样本级打散，可设置 `max_buffered_rows_per_worker` 减少同步。过滤、扩行或切换分区时丢弃余量的插件请勿设置。
-
-例如，每个 worker 有 4 个队列，每个队列攒满 1,024 行输出一批，则设置 `max_buffered_rows_per_worker: 4092`（4 × 1,023）。
-
-若报错中 `pending_rows` 超过 `limit`，且插件只攒批或重排，请按单个 worker 所有队列的最大缓存总行数调高上限。若 `pending_rows` 为负、插件会增删样本或无法确定上限，请移除 `max_buffered_rows_per_worker`。
+设置为 `false` 后，离线多卡训练和评估会逐批检查各卡是否有数据。任一卡读完，其他卡多出的批次不再参与本轮。各卡批数不一致时，漏配可能导致任务卡住。
 
 #### 断点续训
 

@@ -753,10 +753,6 @@ class OdpsReader(BaseReader):
                 )
         return sources
 
-    def _planning_sources(self) -> List[Tuple[str, int]]:
-        """Use the same ordered session prefixes as the batch reader."""
-        return [(prefix, rows) for prefix, rows, *_ in self._sources()]
-
     def create_read_plan(
         self, rank: int, world_size: int, num_readers: int
     ) -> ReadPlan:
@@ -776,13 +772,12 @@ class OdpsReader(BaseReader):
             a finite read plan.
         """
         sources = self._sources()
-        source_rows = [(prefix, rows) for prefix, rows, _, _, _ in sources]
 
         tasks = []
         planned_rows = 0
         for reader_id in range(num_readers):
             plan = self._worker_intervals(
-                source_rows,
+                [(prefix, rows) for prefix, rows, _, _, _ in sources],
                 rank * num_readers + reader_id,
                 num_readers * world_size,
                 world_size,

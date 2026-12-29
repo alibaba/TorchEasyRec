@@ -149,6 +149,15 @@ def _compile_prompt(
     )
 
 
+def _needs_batch_sync(data_config: DataConfig) -> bool:
+    """Check for uneven batch counts after preprocessing or cost-based batching."""
+    return data_config.HasField("batch_cost_size") or (
+        data_config.dataset_type != DatasetType.KafkaDataset
+        and not data_config.sample_preprocessor.preserves_row_count
+        and acc_utils.get_world_size() > 1
+    )
+
+
 def _get_sampler_type(data_config: DataConfig) -> Optional[str]:
     try:
         sampler_type = (
@@ -244,8 +253,7 @@ def _evaluate(
     pipeline = create_train_pipeline(
         model,
         check_all_workers_data_status=(
-            not eval_dataloader.dataset.enable_tail_sync
-            and (check_all_workers_data_status or is_finite_kafka_replay(eval_reader))
+            check_all_workers_data_status or is_finite_kafka_replay(eval_reader)
         ),
         rocksdb=rocksdb,
     )
@@ -640,11 +648,8 @@ def _train_and_evaluate(
                 model,
                 optimizer,
                 check_all_workers_data_status=(
-                    not train_dataloader.dataset.enable_tail_sync
-                    and (
-                        check_all_workers_data_status
-                        or is_finite_kafka_replay(train_reader)
-                    )
+                    check_all_workers_data_status
+                    or is_finite_kafka_replay(train_reader)
                 ),
                 rocksdb=runtime.rocksdb,
             )
@@ -701,6 +706,14 @@ def _train_and_evaluate(
                             i_step, allow_dump=not is_final_step
                         )
                 except StopIteration:
+                    if (
+                        check_all_workers_data_status
+                        and train_dataloader.dataset._sample_shuffle is not None
+                        and (use_step or i_epoch + 1 < train_config.num_epochs)
+                    ):
+                        # Abandoning a shuffle consumer cancels the next pass.
+                        for _ in train_iterator:
+                            pass
                     # Input exhaustion is reported after the pipeline drains.
                     # Run maintenance before the pass-end saves.
                     runtime.maintain(global_step=i_step)
@@ -1143,8 +1156,6 @@ def train_and_evaluate(
         try:
             if delta_embedding_dumper is not None:
                 delta_embedding_dumper.start()
-            # when slice batch by sample cost, data on all workers may not be balanced
-            check_all_workers_data_status = data_config.HasField("batch_cost_size")
             _train_and_evaluate(
                 model,
                 optimizer,
@@ -1156,7 +1167,7 @@ def train_and_evaluate(
                 eval_config=pipeline_config.eval_config,
                 runtime=runtime,
                 start_step=start_step,
-                check_all_workers_data_status=check_all_workers_data_status,
+                check_all_workers_data_status=_needs_batch_sync(data_config),
                 dataloader_state=dataloader_state,
                 delta_embedding_dumper=delta_embedding_dumper,
                 pipeline_config_path=os.path.join(
@@ -1259,8 +1270,6 @@ def evaluate(
         else:
             raise ValueError("Eval checkpoint path should be specified.")
 
-        # when slice batch by sample cost, data on all workers may not be balanced
-        check_all_workers_data_status = data_config.HasField("batch_cost_size")
         with (
             SummaryWriter(os.path.join(pipeline_config.model_dir, "eval"))
             if is_rank_zero
@@ -1275,7 +1284,7 @@ def evaluate(
                 ),
                 global_step=global_step,
                 eval_summary_writer=summary_writer,
-                check_all_workers_data_status=check_all_workers_data_status,
+                check_all_workers_data_status=_needs_batch_sync(data_config),
                 rocksdb=runtime.rocksdb,
             )
         if is_local_rank_zero:

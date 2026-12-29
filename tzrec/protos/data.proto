@@ -75,11 +75,8 @@ message SamplePreprocessor {
     reserved 3;
     // New columns returned by transform, excluded from the reader projection.
     repeated string output_columns = 4;
-    // Maximum rows buffered by one worker across all queues and passes.
-    optional uint64 max_buffered_rows_per_worker = 5;
-    // Sync batch availability during offline distributed training and evaluation.
-    // Disable only if all ranks are guaranteed to produce the same batch count.
-    optional bool enable_offline_batch_sync = 6 [default = true];
+    // Set to false when filtering, expanding or buffering rows across chunks.
+    optional bool preserves_row_count = 5 [default = true];
 }
 
 message DataConfig {

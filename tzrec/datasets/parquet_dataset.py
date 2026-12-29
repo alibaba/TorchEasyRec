@@ -242,12 +242,6 @@ class ParquetReader(BaseReader):
         """Table schema."""
         return self._schema
 
-    def _planning_sources(self) -> Optional[List[Tuple[str, int]]]:
-        """Rebalanced files form one logical source for checkpoint slicing."""
-        if not self._rebalance:
-            return None
-        return [(self._input_path, sum(self._num_rows))]
-
     def create_read_plan(
         self, rank: int, world_size: int, num_readers: int
     ) -> ReadPlan:
@@ -267,8 +261,7 @@ class ParquetReader(BaseReader):
         Raises:
             ValueError: when parquet rebalancing is disabled.
         """
-        sources = self._planning_sources()
-        if sources is None:
+        if not self._rebalance:
             raise ValueError(
                 "sample-level shuffle requires parquet rebalance to plan per-rank rows"
             )
@@ -276,7 +269,7 @@ class ParquetReader(BaseReader):
         planned_rows = 0
         for reader_id in range(num_readers):
             intervals = self._worker_intervals(
-                sources,
+                [(self._input_path, sum(self._num_rows))],
                 rank * num_readers + reader_id,
                 num_readers * world_size,
                 world_size,
@@ -315,10 +308,9 @@ class ParquetReader(BaseReader):
             return
 
         worker_intervals = [(0, sys.maxsize)]
-        sources = self._planning_sources()
-        if sources is not None:
+        if self._rebalance:
             worker_intervals = self._worker_intervals(
-                sources,
+                [(self._input_path, sum(self._num_rows))],
                 worker_id,
                 num_workers,
                 world_size,

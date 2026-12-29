@@ -1134,7 +1134,6 @@ class OdpsSamplePlanTest(unittest.TestCase):
     )
     def test_plan(self, _name, world_size, num_readers, consumed=None):
         reader = self._reader()
-        reader.max_buffered_rows = 3
         sources = reader._sources()
         if consumed:
             reader._checkpoint_state = {
@@ -1152,9 +1151,7 @@ class OdpsSamplePlanTest(unittest.TestCase):
         ]
         self.assertEqual(sum(p.planned_rows or 0 for p in plans), len(expected))
         covered = set()
-        for rank, plan in enumerate(plans):
-            reader._rank, reader._world_size = rank, world_size
-            worker_rows = [0] * num_readers
+        for plan in plans:
             self.assertTrue(plan.is_finite)
             self.assertEqual(
                 plan.schema.names, ["id", "label", CKPT_SOURCE_ID, CKPT_ROW_IDX]
@@ -1164,20 +1161,17 @@ class OdpsSamplePlanTest(unittest.TestCase):
                 divmod(plan.planned_rows, reader._batch_size),
                 divmod(len(expected) // world_size, reader._batch_size),
             )
+            rows = 0
             for task in plan.tasks:
                 self.assertLess(task.reader_id, num_readers)
                 self.assertIn("session_id", task.kwargs)
                 prefix = task.kwargs["source_prefix"]
                 for start, end in task.kwargs["intervals"]:
-                    worker_rows[task.reader_id] += end - start
+                    rows += end - start
                     positions = {(prefix, pos) for pos in range(start, end)}
                     self.assertTrue(covered.isdisjoint(positions))
                     covered |= positions
-            self.assertEqual(sum(worker_rows), plan.planned_rows)
-            self.assertEqual(
-                reader.safe_batches(num_readers),
-                sum(max(0, n - 3) // reader._batch_size for n in worker_rows),
-            )
+            self.assertEqual(rows, plan.planned_rows)
         self.assertEqual(covered, expected)
         if num_readers > 2:
             self.assertGreater(len(plans[0].tasks), 1)

@@ -31,6 +31,7 @@ from tzrec.datasets.utils import Batch, RecordBatchTensor
 from tzrec.main import (
     _create_model,
     _create_train_profiler,
+    _needs_batch_sync,
     _train_and_evaluate,
     evaluate,
     export,
@@ -565,9 +566,22 @@ class MainTest(unittest.TestCase):
             writer_cls.assert_not_called()
             self.assertIsNone(run_eval.call_args.kwargs["eval_summary_writer"])
 
-    @parameterized.expand([(False,), (True,)], name_func=parameterized_name_func)
-    @mock.patch("tzrec.main.create_train_pipeline")
-    def test_train_eval_ema_and_batch_sync(self, train_sync, build_pipeline) -> None:
+    @mock.patch.dict(os.environ, WORLD_SIZE="2")
+    def test_preprocessor_batch_sync(self) -> None:
+        config = DataConfig(dataset_type=DatasetType.ParquetDataset)
+        self.assertFalse(_needs_batch_sync(config))
+        config.sample_preprocessor.class_path = "plugin.Transform"
+        self.assertFalse(_needs_batch_sync(config))
+        config.sample_preprocessor.preserves_row_count = False
+        self.assertTrue(_needs_batch_sync(config))
+        with mock.patch.dict(os.environ, WORLD_SIZE="1"):
+            self.assertFalse(_needs_batch_sync(config))
+        config.dataset_type = DatasetType.KafkaDataset
+        self.assertFalse(_needs_batch_sync(config))
+        config.batch_cost_size = 10
+        self.assertTrue(_needs_batch_sync(config))
+
+    def test_train_eval_uses_ema_and_restores_training_parameters(self) -> None:
         parameter = torch.nn.Parameter(torch.tensor([2.0]))
         dense_ema = DenseEMA({"parameter": parameter}, decay=0.5)
         dense_ema.update()
@@ -581,11 +595,9 @@ class MainTest(unittest.TestCase):
         train_dataloader = mock.Mock()
         train_dataloader.get_iterator.return_value = iter([object()])
         eval_dataloader = mock.Mock()
-        # Use opposite settings to catch a pipeline checking the wrong loader.
-        train_dataloader.dataset.enable_tail_sync = train_sync
-        eval_dataloader.dataset.enable_tail_sync = not train_sync
         batch = SimpleNamespace(checkpoint_info=None, data_timestamp=-1.0)
-        build_pipeline.return_value.progress.return_value = (
+        pipeline = mock.Mock()
+        pipeline.progress.return_value = (
             {"loss": torch.tensor(1.0)},
             {},
             batch,
@@ -603,9 +615,10 @@ class MainTest(unittest.TestCase):
         def assert_ema(*args, **kwargs):
             torch.testing.assert_close(parameter, torch.tensor([2.0]))
 
-        model.module.model.update_metric.side_effect = assert_ema
         with (
-            mock.patch.dict(os.environ, WORLD_SIZE="2", RANK="1", LOCAL_RANK="1"),
+            mock.patch.dict(os.environ, {"RANK": "1", "LOCAL_RANK": "1"}),
+            mock.patch("tzrec.main.create_train_pipeline", return_value=pipeline),
+            mock.patch("tzrec.main._evaluate", side_effect=assert_ema),
             mock.patch("tzrec.main.OnlineDenseExportManager", return_value=exporter),
         ):
             _train_and_evaluate(
@@ -616,17 +629,12 @@ class MainTest(unittest.TestCase):
                 lr_scheduler=[],
                 model_dir="unused",
                 train_config=train_config,
-                eval_config=EvalConfig(num_steps=1),
-                check_all_workers_data_status=True,
+                eval_config=EvalConfig(),
                 runtime=ShardedModelRuntime(ckpt_manager, None),
                 dense_ema=dense_ema,
                 export_config=ExportConfig(use_dense_ema=False),
             )
 
-        train, evaluation = build_pipeline.call_args_list
-        self.assertEqual(train.kwargs["check_all_workers_data_status"], not train_sync)
-        self.assertEqual(evaluation.kwargs["check_all_workers_data_status"], train_sync)
-        model.module.model.update_metric.assert_called_once()
         torch.testing.assert_close(parameter, torch.tensor([4.0]))
         self.assertTrue(model.module.model.on_train_end.called)
         for call in exporter.maybe_export.call_args_list:

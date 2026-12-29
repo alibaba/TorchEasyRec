@@ -18,7 +18,6 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-import torch
 from torch import distributed as dist
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
@@ -57,7 +56,7 @@ from tzrec.prompt.assembler import (
 )
 from tzrec.prompt.types import CompiledPrompt
 from tzrec.protos import data_pb2
-from tzrec.utils import config_util, dist_util
+from tzrec.utils import config_util
 from tzrec.utils.load_class import get_register_class_meta
 from tzrec.utils.logging_util import logger
 
@@ -144,13 +143,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         self._input_path = input_path
         self._reserved_columns = reserved_columns or []
         self._mode = mode
-        self.enable_tail_sync = (
-            mode != Mode.PREDICT
-            and self._world_size > 1
-            and data_config.HasField("sample_preprocessor")
-            and data_config.sample_preprocessor.enable_offline_batch_sync
-            and data_config.dataset_type != data_pb2.KafkaDataset
-        )
         self._debug_level = debug_level
         self.sampler_type = (
             self._data_config.WhichOneof("sampler")
@@ -300,15 +292,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
         required = self._effective_names
         if self._selected_input_names is None:
             required = self._effective_names | names.difference(reader._partition_cols)
-        if (
-            self._mode == Mode.TRAIN
-            and config.enable_offline_batch_sync
-            and config.HasField("max_buffered_rows_per_worker")
-            and not self._data_config.HasField("batch_cost_size")
-            and not sample_shuffle_enabled(self._data_config, self._mode)
-            and reader._planning_sources() is not None
-        ):
-            reader.max_buffered_rows = config.max_buffered_rows_per_worker
         reader._preprocessor = PreprocessorRunner(
             config, self._mode, required, self._rank
         )
@@ -425,11 +408,11 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             return
         worker_id, num_workers, world_size = self.get_worker_info()
         if (
-            self._reader._preprocessor is not None
-            and self._mode == Mode.TRAIN
+            self._mode == Mode.TRAIN
             and self._data_config.dataset_type != data_pb2.KafkaDataset
+            and not self._data_config.sample_preprocessor.preserves_row_count
         ):
-            # A longer rank may never have reached the previous pass's EOF.
+            # A longer rank can stop before the resume offset is cleared at EOF.
             if self._pass_started:
                 self._reader.load_state_dict(None)
             self._pass_started = True
@@ -710,9 +693,6 @@ class BaseReader(metaclass=_reader_meta_cls):
         self._world_size = acc_utils.get_world_size()
         self._rank = acc_utils.get_rank()
         self._preprocessor: Optional[PreprocessorRunner] = None
-        self.max_buffered_rows: Optional[int] = None
-        # Persistent workers keep the same plugin and its buffered rows across passes.
-        self._pending_rows = 0
         self._use_sample_cost = False
         self._checkpoint_state: Optional[Dict[str, Any]] = None
         if self._batch_cost_size is not None and self._batch_cost_size > 0:
@@ -733,27 +713,6 @@ class BaseReader(metaclass=_reader_meta_cls):
     def schema(self) -> pa.Schema:
         """Table schema."""
         raise NotImplementedError
-
-    def _planning_sources(self) -> Optional[List[Tuple[str, int]]]:
-        """Return ordered source ids and row counts, or None if unknown."""
-        return None
-
-    def safe_batches(self, num_workers: int) -> int:
-        """Count guaranteed full batches on this rank, rounding down per worker."""
-        sources = self._planning_sources()
-        limit = self.max_buffered_rows
-        assert sources is not None and limit is not None
-        total = 0
-        for worker in range(num_workers):
-            plan = self._worker_intervals(
-                sources,
-                self._rank * num_workers + worker,
-                self._world_size * num_workers,
-                self._world_size,
-            )
-            rows = sum(end - start for spans in plan for start, end in spans)
-            total += max(0, rows - limit) // self._batch_size
-        return total
 
     def _worker_intervals(
         self,
@@ -855,24 +814,15 @@ class BaseReader(metaclass=_reader_meta_cls):
         shuffle_buffer = []
         buff_data = None
         worker = get_worker_info()
-        worker_id = worker.id if worker else 0
-        limit = self.max_buffered_rows
         while True:
             data = None
             if buff_data is None or len(buff_data) < self._batch_size:
                 try:
                     read_data = next(reader)
                     if self._preprocessor is not None and not preprocessed:
-                        input_rows = read_data.num_rows
-                        read_data = self._preprocessor.apply_chunk(read_data, worker_id)
-                        if limit is not None:
-                            rows = read_data.num_rows if read_data is not None else 0
-                            self._pending_rows += input_rows - rows
-                            if not 0 <= self._pending_rows <= limit:
-                                raise ValueError(
-                                    f"rank={self._rank}, worker={worker_id}: "
-                                    f"pending_rows={self._pending_rows}, limit={limit}"
-                                )
+                        read_data = self._preprocessor.apply_chunk(
+                            read_data, worker.id if worker else 0
+                        )
                         if read_data is None:
                             continue
                     if buff_data is None:
@@ -1029,31 +979,6 @@ def create_writer(
     return writer
 
 
-def _dataset_min(value: int) -> int:
-    """Reduce a row-plan or availability count on the CPU dataset group."""
-    count = torch.tensor(value, dtype=torch.int64, device="cpu")
-    dist.all_reduce(
-        count, op=dist.ReduceOp.MIN, group=dist_util.get_dataset_process_group()
-    )
-    return int(count.item())
-
-
-def _aligned_batches(source: Iterator[Batch], safe_batches: int) -> Iterator[Batch]:
-    """Count pipeline fetches, including prefetch, and stop at the first EOF."""
-    for batch in source:
-        if safe_batches:
-            safe_batches -= 1
-        elif not _dataset_min(1):
-            return
-        yield batch
-    if safe_batches:
-        raise RuntimeError(
-            f"Rank {acc_utils.get_rank()} exhausted input {safe_batches} batches "
-            "early. Check max_buffered_rows_per_worker."
-        )
-    _dataset_min(0)
-
-
 def create_dataloader(
     data_config: data_pb2.DataConfig,
     features: List[BaseFeature],
@@ -1196,24 +1121,14 @@ def create_dataloader(
     dataloader_ref = weakref.ref(dataloader)
 
     def get_iterator() -> Iterator[Batch]:
-        """Reuse the prefetched iterator on the first pass and align plugin batches."""
+        # return the eager iterator first (keeps its prefetch), then fresh ones
         nonlocal first_iterator
-        loader = dataloader_ref()
-        assert loader is not None
-        reader = loader.dataset._reader
         if first_iterator is not None:
             it, first_iterator = first_iterator, None
-        else:
-            # Workers clear their own copies. The rank plans from the parent copy.
-            if reader.max_buffered_rows is not None:
-                loader.dataset.load_state_dict(None)
-            it = iter(loader)
-        if not loader.dataset.enable_tail_sync:
             return it
-        safe_batches = 0
-        if reader.max_buffered_rows is not None:
-            safe_batches = _dataset_min(reader.safe_batches(num_workers))
-        return _aligned_batches(it, safe_batches)
+        loader = dataloader_ref()
+        assert loader is not None
+        return iter(loader)
 
     dataloader.get_iterator = get_iterator  # pyre-ignore[16]
     return dataloader
