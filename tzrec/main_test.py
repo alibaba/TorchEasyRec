@@ -384,6 +384,7 @@ class MainTest(unittest.TestCase):
             mock.patch("tzrec.main.TZRecOptimizer") as optimizer,
         ):
             yield SimpleNamespace(
+                config=config,
                 model=model,
                 loader=loader,
                 builder=builder,
@@ -391,6 +392,50 @@ class MainTest(unittest.TestCase):
                 dumper=dumper,
                 save_config=save_config,
             )
+
+    def test_train_entry_shares_worker_init(self) -> None:
+        manager = mock.Mock()
+        manager.latest_checkpoint.return_value = (None, -1)
+        with (
+            self._mock_train_entry(manager, _train_config()) as entry,
+            mock.patch("tzrec.main.configure_affinity") as affinity,
+            mock.patch("tzrec.main._train_and_evaluate"),
+        ):
+            data = entry.config.data_config
+            self.assertFalse(entry.config.train_config.auto_cpu_affinity)
+            self.assertFalse(entry.config.train_config.cpu_bindings)
+            self.assertEqual(data.sparse_id_buffer_size_mib, 0)
+            data.num_workers = 2
+            train_and_evaluate(
+                "pipeline.config",
+                eval_input_path="eval",
+                edit_config_json=(
+                    '{"train_config.auto_cpu_affinity": true, '
+                    '"data_config.sparse_id_buffer_size_mib": 64}'
+                ),
+            )
+            affinity.assert_called_once_with(entry.config.train_config)
+            self.assertTrue(entry.config.train_config.auto_cpu_affinity)
+            self.assertEqual(data.sparse_id_buffer_size_mib, 64)
+            train, evaluation = entry.loader.call_args_list
+            self.assertIs(train.kwargs["worker_init_fn"], affinity.return_value)
+            self.assertIs(evaluation.kwargs["worker_init_fn"], affinity.return_value)
+            self.assertIs(train.args[0], data)
+            self.assertIs(evaluation.args[0], data)
+
+    def test_train_entry_without_workers_skips_affinity(self) -> None:
+        manager = mock.Mock()
+        manager.latest_checkpoint.return_value = (None, -1)
+        with (
+            self._mock_train_entry(manager, _train_config()) as entry,
+            mock.patch("tzrec.main.configure_affinity") as affinity,
+            mock.patch("tzrec.main._train_and_evaluate"),
+        ):
+            entry.config.data_config.num_workers = 0
+            entry.config.train_config.auto_cpu_affinity = True
+            train_and_evaluate("pipeline.config")
+            affinity.assert_not_called()
+            self.assertIsNone(entry.loader.call_args.kwargs["worker_init_fn"])
 
     def test_train_entry_restores_before_starting_dumper(self) -> None:
         manager = mock.Mock()

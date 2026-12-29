@@ -193,6 +193,9 @@ message DataConfig {
     // Transform a complete Arrow batch before sampling and feature generation.
     optional SamplePreprocessor sample_preprocessor = 33;
 
+    // Sparse ID buffer size per slot in MiB. Zero disables reuse.
+    optional uint32 sparse_id_buffer_size_mib = 34 [default = 0];
+
     // negative sampler
     oneof sampler {
         NegativeSampler negative_sampler = 101;
