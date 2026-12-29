@@ -257,6 +257,7 @@ class CoordinatorTest(unittest.TestCase):
             response_queues=response_queues,
             stop_event=ctx.Event(),
             cancel_event=ctx.Event(),
+            abort_event=ctx.Event(),
             mode=mode,
             capacity_rows=16,
             batch_size=8,
@@ -565,6 +566,30 @@ class CoordinatorTest(unittest.TestCase):
 
         self._stop_runner(coord, runner, errors)
 
+    def test_abort_skips_remaining_tasks(self):
+        first = _plan(
+            130,
+            tasks=[
+                ReadTask(fn=_yield_rows, kwargs=dict(n=128, start_id=1000)),
+                ReadTask(fn=_yield_then_raise),
+            ],
+        )
+        full = _plan(10, tasks=[ReadTask(fn=_yield_rows)])
+        coord = self._make_coordinator(first, full)
+        runner, errors = self._run_with_readers(coord)
+        self._request(coord)
+        kind, _ = coord._response_queues[0].get(timeout=5)
+        self.assertEqual(kind, sample_shuffle._BATCH)
+        coord._abort_event.set()
+        batches, msg = self._collect_batches(coord, timeout=5)
+        self.assertEqual((batches, msg[0]), ([], sample_shuffle._END))
+        coord._abort_event.clear()
+        batches, msg = self._collect_batches(coord, timeout=5)
+        self.assertEqual(msg[0], sample_shuffle._END)
+        ids = [i for b in batches for i in b.column("id").to_pylist()]
+        self.assertEqual(sorted(ids), list(range(10)))
+        self._stop_runner(coord, runner, errors)
+
     def test_slow_consumer_shares_quota_with_fast(self):
         """A consumer holding its response must not stall the other one."""
         task = ReadTask(fn=_yield_rows, kwargs=dict(n=32, chunk=16))
@@ -675,6 +700,7 @@ class ReaderProcessTest(unittest.TestCase):
                 task_q,
                 input_q,
                 stop_event,
+                ctx.Event(),
                 ctx.Event(),
                 ctx.Event(),
                 os.getpid(),

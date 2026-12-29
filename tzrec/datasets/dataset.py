@@ -60,9 +60,6 @@ from tzrec.utils import config_util
 from tzrec.utils.load_class import get_register_class_meta
 from tzrec.utils.logging_util import logger
 
-# Cleared with the rest of the dataloader state at each completed epoch.
-_PREPROCESSOR_IN_PROGRESS = "__preprocessor_in_progress__"
-
 _DATASET_CLASS_MAP = {}
 _READER_CLASS_MAP = {}
 _WRITER_CLASS_MAP = {}
@@ -248,6 +245,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
 
         self._data_reader: Optional["BaseReader"] = None
         self._sample_shuffle: Optional[SampleShuffleHandle] = None
+        self._pass_started = False
 
     def _plan_preprocessor(self) -> None:
         """Separate required batch columns from physical reader columns."""
@@ -293,7 +291,7 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             )
         required = self._effective_names
         if self._selected_input_names is None:
-            required = self._effective_names | names
+            required = self._effective_names | names.difference(reader._partition_cols)
         reader._preprocessor = PreprocessorRunner(
             config, self._mode, required, self._rank
         )
@@ -396,11 +394,6 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             state: dict mapping source_key to max consumed row index.
         """
         assert self._reader is not None
-        if state and state.get(_PREPROCESSOR_IN_PROGRESS):
-            raise ValueError(
-                "Cannot resume a partially consumed preprocessed epoch. "
-                "Use an epoch-end checkpoint."
-            )
         self._reader.load_state_dict(state)
 
     def __iter__(self) -> Iterator[Batch]:
@@ -414,19 +407,24 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 yield self._build_batch(input_data)
             return
         worker_id, num_workers, world_size = self.get_worker_info()
+        # A pass can end before EOF when another rank runs out of batches.
+        if self._pass_started:
+            self._reader.load_state_dict(None)
+        self._pass_started = True
         for input_data in self._reader.to_batches(worker_id, num_workers, world_size):
             yield self._build_batch(input_data)
-        # pass complete: clear the resume state so later epochs do full passes
-        self._reader.load_state_dict(None)
 
     def _reserve_columns(self, data: Dict[str, pa.Array]) -> Dict[str, pa.Array]:
         """Select reserved columns in the transformed batch's row order."""
         if not self._reserved_columns:
             return {}
         if self._reserved_columns[0] == "ALL_COLUMNS":
-            if self._reader._preprocessor is None:
+            partitions = self._reader._partition_cols
+            if self._reader._preprocessor is None and not partitions:
                 return data
-            return {k: data[k] for k in self._reader.schema.names}
+            return {
+                k: data[k] for k in self._reader.schema.names if k not in partitions
+            }
         if self._reserved_columns[0] == "ALL_EFFECTIVE_COLUMNS":
             if self._reader._preprocessor is None:
                 return data
@@ -469,16 +467,16 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
             if max_ts is not None:
                 data_timestamp = max_ts
 
-        if self._reader._preprocessor is not None:
-            if self._mode == Mode.TRAIN and checkpoint_info is None:
-                # Raw offsets can advance beyond buffered, unconsumed rows.
-                checkpoint_info = {_PREPROCESSOR_IN_PROGRESS: 1}
-            if self._sampler is not None and not self._sampler_types_bound:
-                self._sampler.bind_attr_types(
-                    {name: col.type for name, col in input_data.items()},
-                    bool(self._sampler_seq_delim),
-                )
-                self._sampler_types_bound = True
+        if (
+            self._reader._preprocessor is not None
+            and self._sampler is not None
+            and not self._sampler_types_bound
+        ):
+            self._sampler.bind_attr_types(
+                {name: col.type for name, col in input_data.items()},
+                bool(self._sampler_seq_delim),
+            )
+            self._sampler_types_bound = True
 
         use_sample_mask = self._mode == Mode.TRAIN and (
             self._data_config.negative_sample_mask_prob > 0
@@ -677,6 +675,7 @@ class BaseReader(metaclass=_reader_meta_cls):
         self._input_path = input_path
         self._batch_size = batch_size
         self._selected_cols = selected_cols
+        self._partition_cols: List[str] = []
         self._drop_remainder = drop_remainder
         self._min_batch_size = batch_size if drop_remainder else min_batch_size
         self._equalize_rank_steps = equalize_rank_steps
@@ -1113,16 +1112,22 @@ def create_dataloader(
         )  # pyre-ignore[16]
     # Avoid a loader -> closure -> loader cycle that delays cleanup.
     dataloader_ref = weakref.ref(dataloader)
+    shuffle_iterator = None
 
     def get_iterator() -> Iterator[Batch]:
         # return the eager iterator first (keeps its prefetch), then fresh ones
-        nonlocal first_iterator
+        nonlocal first_iterator, shuffle_iterator
         if first_iterator is not None:
             it, first_iterator = first_iterator, None
-            return it
-        loader = dataloader_ref()
-        assert loader is not None
-        return iter(loader)
+        else:
+            loader = dataloader_ref()
+            assert loader is not None
+            if sample_shuffle is not None:
+                sample_shuffle.abort_pass(shuffle_iterator)
+            it = iter(loader)
+        if sample_shuffle is not None:
+            shuffle_iterator = it
+        return it
 
     dataloader.get_iterator = get_iterator  # pyre-ignore[16]
     return dataloader

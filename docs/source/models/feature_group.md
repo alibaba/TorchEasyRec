@@ -6,7 +6,9 @@ feature_group用于将一组特征在Embedding Lookup后聚合成一组，方便
 
 ### SEQUENCE
 
-SEQUENCE: 序列特征组。其中feature_names实际分为`query`和`sequence`部分，`query`对应feature_names中的非序列特征（IdFeature/RawFeature/ComboFeature等），`sequence`对应feature_names中的序列特征（SequenceIdFeature/SequenceRawFeature/SequenceFeature等）。序列特征组的特征经过Embedding后不做任何处理，开发者可以根据`{{group_name}}.query`，`{{group_name}}.sequence`，`{{group_name}}.sequence_length`从`EmbeddingGroup`的输出字典中获取到相应的序列特征信息，从而进一步构建对序列特征的处理。
+SEQUENCE: 序列特征组。其中feature_names实际分为`query`和`sequence`部分，`query`对应feature_names中的非序列特征（IdFeature/RawFeature/ComboFeature等），`sequence`对应feature_names中的序列特征（SequenceIdFeature/SequenceRawFeature/SequenceFeature等）。序列特征组保留序列维度，开发者可以根据`{{group_name}}.query`，`{{group_name}}.sequence`，`{{group_name}}.sequence_length`从`EmbeddingGroup`的输出字典中获取到相应的序列特征信息，从而进一步构建对序列特征的处理。
+
+非序列 IdFeature 作为 `query` 时，按 `pooling` 配置进行非加权池化。同一特征用于 `DEEP` 或 `WIDE` 组时，仍按 `use_weight` 配置决定是否使用权重。
 
 ### DEEP
 

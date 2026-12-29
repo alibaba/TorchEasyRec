@@ -222,6 +222,64 @@ class IdFeatureTest(unittest.TestCase):
 
     @parameterized.expand(
         [
+            param("implicit", weight=None),
+            param("zero", weight=0.0),
+            param("fractional", weight=0.5),
+            param("unit", weight=1.0),
+        ],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_weighted_id_default_weight(self, name, weight):
+        config = feature_pb2.FeatureConfig(
+            id_feature=feature_pb2.IdFeature(
+                feature_name="tags",
+                expression="item:tags",
+                embedding_dim=4,
+                num_buckets=100,
+                weighted=True,
+                use_weight=True,
+                default_value="7",
+                fg_encoded_default_value="7",
+            )
+        )
+        if weight is not None:
+            config.id_feature.default_weight = weight
+        for mode in (FgMode.FG_NONE, FgMode.FG_NORMAL):
+            with self.subTest(mode=mode):
+                feature = id_feature_lib.IdFeature(config, fg_mode=mode)
+                fg_cfg = feature.fg_json()[0]
+                self.assertEqual(fg_cfg.get("default_weight"), weight)
+                parsed = feature.parse({"tags": pa.array([None, "", "7:0", "7:-2"])})
+                expected = weight if weight is not None else 0.0
+                np.testing.assert_array_equal(parsed.values, [7, 7, 7, 7])
+                np.testing.assert_array_equal(
+                    parsed.weights, [expected, expected, 0, -2]
+                )
+
+    def test_masked_weighted_id_default(self):
+        config = feature_pb2.FeatureConfig(
+            id_feature=feature_pb2.IdFeature(
+                feature_name="tags",
+                expression="item:tags",
+                embedding_dim=4,
+                num_buckets=100,
+                weighted=True,
+                use_weight=True,
+                use_mask=True,
+                default_value="7",
+                default_weight=0.5,
+            )
+        )
+        feature = id_feature_lib.IdFeature(config)
+        parsed = feature.parse(
+            {"tags": pa.array(["3:1", "7:0"]), C_SAMPLE_MASK: pa.array([True, False])},
+            is_training=True,
+        )
+        np.testing.assert_array_equal(parsed.values, [7, 7])
+        np.testing.assert_array_equal(parsed.weights, [0.5, 0.0])
+
+    @parameterized.expand(
+        [
             param(
                 "str",
                 inputs=pa.array(["1:1.0", "2:1.5\x033:2.0", "4:2.5"]),
@@ -273,8 +331,7 @@ class IdFeatureTest(unittest.TestCase):
         name_func=test_util.parameterized_name_func,
     )
     def test_weighted_sequence_id_feature_raises(self, name, **kwargs):
-        # fg ignores weighted on a sequence feature and SequenceSparseData has no
-        # weight, so this used to blow up as a KeyError in a dataloader worker.
+        # A plain id_feature alone does not declare a sequence input.
         id_feat_cfg = feature_pb2.FeatureConfig(
             id_feature=feature_pb2.IdFeature(
                 feature_name="cate",
@@ -706,6 +763,216 @@ class IdFeatureTest(unittest.TestCase):
 
 
 class SequenceIdFeatureTest(unittest.TestCase):
+    @parameterized.expand(
+        [
+            param("weighted", weighted=True),
+            param("weight_expression", weight_expression="item:cate_weights"),
+        ],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_weighted_sequence_id_feature(self, name, **kwargs):
+        id_feat_cfg = feature_pb2.FeatureConfig(
+            id_feature=feature_pb2.IdFeature(
+                feature_name="cate",
+                expression="item:cate",
+                embedding_dim=16,
+                num_buckets=100,
+                value_dim=0,
+                use_weight=True,
+                **kwargs,
+            )
+        )
+        feature = id_feature_lib.IdFeature(
+            id_feat_cfg,
+            is_sequence=True,
+            sequence_name="seq",
+            sequence_delim=";",
+            sequence_length=3,
+            fg_mode=FgMode.FG_NORMAL,
+        )
+        if "weight_expression" in kwargs:
+            inputs = {
+                "seq__cate": pa.array([[[4, 4], [], [2], [3]], []]),
+                "seq__cate_weights": pa.array([[[0.25, 0.75], [], [-1.0], [2.0]], []]),
+            }
+        else:
+            inputs = {
+                "seq__cate": pa.array(
+                    [[{4: 1.0}, {}, {2: -1.0}, {3: 2.0}], []],
+                    type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+                )
+            }
+        parsed_feat = feature.parse(inputs)
+        if "weight_expression" in kwargs:
+            np.testing.assert_array_equal(parsed_feat.values, [4, 0, 2, 0])
+            np.testing.assert_array_equal(parsed_feat.weights, [1.0, 0.0, -1.0, 0.0])
+            np.testing.assert_array_equal(parsed_feat.key_lengths, [1, 1, 1, 1])
+        else:
+            np.testing.assert_array_equal(parsed_feat.values, [4, 2, 0])
+            np.testing.assert_array_equal(parsed_feat.weights, [1.0, -1.0, 0.0])
+            np.testing.assert_array_equal(parsed_feat.key_lengths, [1, 0, 1, 1])
+        np.testing.assert_array_equal(parsed_feat.seq_lengths, [3, 1])
+
+    @parameterized.expand(
+        [
+            param("implicit", weight=None),
+            param("zero", weight=0.0),
+            param("fractional", weight=0.5),
+            param("unit", weight=1.0),
+        ],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_fg_encoded_weighted_sequence_default_weight(self, name, weight):
+        config = feature_pb2.FeatureConfig(
+            id_feature=feature_pb2.IdFeature(
+                feature_name="tags",
+                embedding_dim=4,
+                value_dim=0,
+                weighted=True,
+                use_weight=True,
+                fg_encoded_default_value="7",
+            )
+        )
+        if weight is not None:
+            config.id_feature.default_weight = weight
+        feature = id_feature_lib.IdFeature(
+            config,
+            is_sequence=True,
+            sequence_name="s",
+            sequence_length=3,
+            sequence_delim=";",
+        )
+        expected = weight if weight is not None else 0.0
+        for column in (
+            pa.array(["", "7:2;3:0.5", None]),
+            pa.array(
+                [[], [{7: 2.0}, {3: 0.5}], None],
+                type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+            ),
+        ):
+            parsed_feat = feature.parse({"s__tags": column})
+            np.testing.assert_array_equal(parsed_feat.seq_lengths, [1, 2, 1])
+            np.testing.assert_array_equal(parsed_feat.key_lengths, [1, 1, 1, 1])
+            np.testing.assert_array_equal(parsed_feat.values, [7, 7, 3, 7])
+            np.testing.assert_array_equal(
+                parsed_feat.weights, [expected, 2.0, 0.5, expected]
+            )
+
+    def test_fg_encoded_weighted_sequence_multiple_default_ids(self):
+        config = feature_pb2.FeatureConfig(
+            sequence_id_feature=feature_pb2.IdFeature(
+                feature_name="tags",
+                embedding_dim=4,
+                weighted=True,
+                use_weight=True,
+                value_dim=0,
+                sequence_length=3,
+                sequence_delim=";",
+                fg_encoded_default_value="7\x039",
+                default_weight=0.5,
+            )
+        )
+        feature = id_feature_lib.IdFeature(config, is_sequence=True)
+        parsed = feature.parse({"tags": pa.array(["7:0;;9:2", None])})
+        np.testing.assert_array_equal(parsed.seq_lengths, [3, 1])
+        np.testing.assert_array_equal(parsed.key_lengths, [1, 2, 1, 2])
+        np.testing.assert_array_equal(parsed.values, [7, 7, 9, 9, 7, 9])
+        np.testing.assert_array_equal(parsed.weights, [0, 0.5, 0.5, 2, 0.5, 0.5])
+
+    def test_masked_weighted_sequence_default(self):
+        config = feature_pb2.FeatureConfig(
+            sequence_id_feature=feature_pb2.IdFeature(
+                feature_name="tags",
+                expression="context:tags",
+                embedding_dim=4,
+                num_buckets=100,
+                weighted=True,
+                use_weight=True,
+                use_mask=True,
+                default_value="7",
+                default_weight=1.0,
+                value_dim=0,
+                sequence_length=3,
+                sequence_delim=";",
+            )
+        )
+        feature = id_feature_lib.IdFeature(config, is_sequence=True)
+        column = pa.array(
+            [[{4: 2.0}], [{7: 0.0}, {}, {7: -2.0}]],
+            type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+        )
+        parsed = feature.parse(
+            {"tags": column, C_SAMPLE_MASK: pa.array([True, False])}, is_training=True
+        )
+        np.testing.assert_array_equal(parsed.seq_lengths, [1, 3])
+        np.testing.assert_array_equal(parsed.key_lengths, [1, 1, 0, 1])
+        np.testing.assert_array_equal(parsed.values, [7, 7, 7])
+        np.testing.assert_array_equal(parsed.weights, [1.0, 0.0, -2.0])
+
+    def test_simple_weighted_sequence_id_default(self):
+        config = feature_pb2.FeatureConfig(
+            sequence_id_feature=feature_pb2.IdFeature(
+                feature_name="tags",
+                embedding_dim=4,
+                weighted=True,
+                use_weight=True,
+                sequence_length=3,
+                sequence_delim=";",
+                fg_encoded_default_value="7",
+            )
+        )
+        feature = id_feature_lib.IdFeature(config, is_sequence=True)
+        column = pa.array(
+            [[{7: 2.0}, {}, None], [], [{3: 0.5}]],
+            type=pa.list_(pa.map_(pa.int64(), pa.float32())),
+        )
+        parsed = feature.parse({"tags": column})
+        np.testing.assert_array_equal(parsed.seq_lengths, [3, 1, 1])
+        np.testing.assert_array_equal(parsed.key_lengths, [1, 1, 1, 1, 1])
+        np.testing.assert_array_equal(parsed.values, [7, 7, 7, 7, 3])
+        np.testing.assert_array_equal(parsed.weights, [2.0, 0.0, 0.0, 0.0, 0.5])
+
+    @parameterized.expand(
+        [
+            param("missing_weight", column=pa.array(["1:2;3"])),
+            param("extra_field", column=pa.array(["1:2:3"])),
+            param("extra_pair", column=pa.array([["1:2:3:4"]])),
+            param("balanced_counts", column=pa.array(["1:2:3\x034"])),
+        ],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_fg_encoded_weighted_sequence_invalid_pair(self, name, column):
+        config = feature_pb2.FeatureConfig(
+            sequence_id_feature=feature_pb2.IdFeature(
+                feature_name="tags",
+                embedding_dim=4,
+                weighted=True,
+                use_weight=True,
+                value_dim=0,
+                sequence_length=3,
+                sequence_delim=";",
+            )
+        )
+        feature = id_feature_lib.IdFeature(config, is_sequence=True)
+        with self.assertRaisesRegex(ValueError, "tags.*ID:weight"):
+            feature.parse({"tags": column})
+
+    def test_fg_encoded_weighted_sequence_value_dim_one(self):
+        config = feature_pb2.FeatureConfig(
+            id_feature=feature_pb2.IdFeature(
+                feature_name="tags", embedding_dim=4, weighted=True, use_weight=True
+            )
+        )
+        feature = id_feature_lib.IdFeature(
+            config,
+            is_sequence=True,
+            sequence_name="s",
+            sequence_length=3,
+            sequence_delim=";",
+        )
+        with self.assertRaisesRegex(ValueError, "value_dim: 0"):
+            feature.parse({"s__tags": pa.array(["1:0.5\x032:1.0;3:1.0"])})
+
     @parameterized.expand(
         [
             [

@@ -33,6 +33,11 @@ data_config {
   - `odps://{project}/tables/{table_name}/{partition}`，多表按逗号分隔
   - 如果单表需要设置多个分区，可以用`&`简写，来分隔多个分区，`odps://{project}/tables/{table_name}/{partition1}&{partition2}`
 
+- 读取分区列
+
+  - `input_path` 指定要读取的分区。需要在样本中使用分区值时，可在特征表达式中直接引用分区列。
+  - 如果只有 [样本预处理插件](#sample_preprocessor) 需要分区列，在 `data_config` 中添加 `input_fields { input_name: "dt" input_type: STRING }` 即可，`dt` 为示例分区名。读取多个分区时，插件通过 `columns["dt"]` 获取每行所属的分区值。
+
 - 运行训练/评估/导出/预测等命令时
 
   - **本地环境**：
@@ -271,11 +276,11 @@ pipeline.global-job-parameters: |
     - --ODPS_CONFIG_FILE_PATH: 该环境变量指向的是odpscmd的配置文件
   - 在[DataWorks](https://workbench.data.aliyun.com/)的独享资源组中安装pyfg，「资源组列表」- 在一个调度资源组的「操作」栏 点「运维助手」-「创建命令」（选手动输入）-「运行命令」
     ```shell
-    /home/tops/bin/pip3 install http://tzrec.oss-accelerate.aliyuncs.com/third_party/pyfg111-1.1.1-cp37-cp37m-linux_x86_64.whl --index-url=https://mirrors.aliyun.com/pypi/simple/ --trusted-host=mirrors.cloud.aliyuncs.com
+    /home/tops/bin/pip3 install http://tzrec.oss-accelerate.aliyuncs.com/third_party/pyfg112-1.1.2-cp37-cp37m-linux_x86_64.whl --index-url=https://mirrors.aliyun.com/pypi/simple/ --trusted-host=mirrors.cloud.aliyuncs.com
     ```
   - 在DataWorks中建立`PyODPS 3`节点运行FG，节点调度参数中配置好bizdate参数
     ```
-    from pyfg111 import offline_pyfg
+    from pyfg112 import offline_pyfg
     offline_pyfg.run(
       o,
       input_table="YOU_PROJECT.TABLE_NAME",
@@ -476,11 +481,12 @@ Kafka 每条消息调用一次插件，只传入业务列。输出行继承原�
 
 #### 配置参数
 
-| 参数             | 类型                  | 是否必填       | 说明                                                                      |
-| ---------------- | --------------------- | -------------- | ------------------------------------------------------------------------- |
-| `class_path`     | `string`              | 是             | 插件类的完整 Python 导入路径。C++ 插件填写 Python 封装类的路径。          |
-| `output_columns` | `repeated string`     | 有新增列时必填 | 插件返回的全部新增列名，每列声明一次，不能与源列重名。                    |
-| `config`         | `google.protobuf.Any` | 否             | 插件自定义的 Protobuf 消息。使用时需在插件模块中导入对应的 `*_pb2` 模块。 |
+| 参数                  | 类型                  | 是否必填       | 说明                                                                      |
+| --------------------- | --------------------- | -------------- | ------------------------------------------------------------------------- |
+| `class_path`          | `string`              | 是             | 插件类的完整 Python 导入路径。C++ 插件填写 Python 封装类的路径。          |
+| `output_columns`      | `repeated string`     | 有新增列时必填 | 插件返回的全部新增列名，每列声明一次，不能与源列重名。                    |
+| `config`              | `google.protobuf.Any` | 否             | 插件自定义的 Protobuf 消息。使用时需在插件模块中导入对应的 `*_pb2` 模块。 |
+| `preserves_row_count` | `bool`                | 否             | 每次调用是否保持输入行数，默认为 `true`。                                 |
 
 - 仅供插件使用的源列需在 `data_config.input_fields` 或 `data_config.input_fields_str` 中声明。
 - 新增列用作负采样的候选物品特征时，需将其加入采样器的 `attr_fields`，并在采样数据中提供该属性。
@@ -500,9 +506,26 @@ Python 插件和 C++ 封装类均继承 `tzrec.datasets.preprocessor.sample_prep
 - 返回 `dict[str, pyarrow.Array]`，包含下游所需的全部列。各列须等长、逐行对齐，非空结果的列名和 Arrow 类型须保持一致。
 - 全部过滤时，保留所需列名并返回零长度数组。
 
-分布式训练按固定行数组批时，请确保过滤或扩行后各 rank 的训练步数一致。
+只新增或改写列时，保留默认值即可。过滤、扩行或跨输入块攒批的插件需在 `sample_preprocessor` 中设置 `preserves_row_count: false`，即使最终总行数不变。
 
-- Parquet、ODPS 和 CSV 启用预处理后，仅支持从完整 epoch 结束时的检查点续训。
+设置为 `false` 后，离线多卡训练会逐批检查各卡是否有数据。任一卡读完，其他卡多出的批次不再参与本轮。各卡批数不一致时，漏配可能导致训练卡住。
+
+多卡评估时，先读完数据的卡会用占位批次（dummy batch）继续参与前向计算和必要的通信，直到所有卡读完或达到 `eval_config.num_steps`。占位批次不计入评估指标和损失。
+
+#### 断点续训
+
+使用 Parquet 或 ODPS 训练时，启用预处理后仍可用 `--continue_train` 从 epoch 中途续训，无需额外配置。框架按每个数据源已消费的最大行号保存进度。预处理只新增或改写列且保持行序时，源行号与输出样本一一对应。
+
+以下情况只能近似恢复，可能跳过或重复部分样本。
+
+- 如果一个输入块经过过滤或扩行后行数发生变化，所有输出样本都使用该块最后一行的行号。若输出分成多个训练批次，保存检查点时只训练了第一个批次，续训会跳过该块剩余的样本。
+- 如果整块数据都被过滤，该块不会单独推进进度，续训时可能重新读取。
+- 如果输入和输出行数相同，框架按位置沿用源行号。插件重排行序或同时过滤和扩行时，行号可能与实际样本不匹配。
+- 启用 shuffle 后，缓冲区中行号小于已保存进度的样本可能还未参与训练，续训时会被跳过。
+
+其他数据源沿用各自的恢复方式。
+
+- CSV 不提供源行号，从 epoch 中途续训时会重新读取当前 epoch 的数据。
 - Kafka 按分区 offset 续训，不保证精确恢复。整条消息被过滤时不会单独更新位点。消息跨批或样本打散后，恢复时可能跳过尚未训练的样本。
 
 #### C++ 扩展接口

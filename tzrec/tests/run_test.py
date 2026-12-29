@@ -99,6 +99,45 @@ class TestRunnerTest(unittest.TestCase):
         self.assertNotIn("successful group output", text)
         self.assertFalse(list(self.root.rglob("summary.txt")))
 
+    def test_credential_response_redacted_in_artifact_and_summary(self):
+        sensitive_lines = [
+            "accesskeyid=example-id",
+            "AccessKeySecret=example-key",
+            "SecurityToken=example-token",
+            "ACCESS_ID=example-id",
+            "ACCESS_KEY=example-key",
+            "ALIBABA_CLOUD_ACCESS_KEY_SECRET=example-key",
+            "STS_TOKEN=example-token",
+            "security-token: example-token",
+            "authorization-sts-token: example-token",
+            "x-odps-bearer-token: example-token",
+            "{'Authorization': 'Bearer example-token'}",
+            "STS token reloaded: example-token",
+            "Bearer token reloaded: example-token",
+            "InvalidHeader: invalid value 'example-token'",
+            "Invalid leading whitespace in header value: ' example-token'",
+            "LTAI0123456789abcdefghijkl",
+            "CAIS0123456789abcdef+/==",
+        ]
+        payload = "\n".join(sensitive_lines)
+        (self.tests / "response_test.py").write_text(
+            "import unittest\n"
+            "class ResponseTest(unittest.TestCase):\n"
+            " def test_failure(self):\n"
+            f"  payload = {payload!r}\n"
+            "  print(payload)\n"
+            "  raise ValueError('authorization denied for token lookup\\n' + payload)\n"
+        )
+        result = self.cli()
+        self.assertEqual(result.returncode, 1)
+        (log,) = (self.root / "tmp").rglob("*.log")
+        for output in (log.read_text(), result.stderr):
+            self.assertIn("ERROR: test_failure", output)
+            self.assertIn("authorization denied for token lookup", output)
+            self.assertIn("[redacted ECS credential response]", output)
+            for line in sensitive_lines:
+                self.assertNotIn(line, output)
+
     def test_case_isolation_and_pre_import_environment(self):
         (self.tests / "case_test.py").write_text(
             "import os, subprocess, sys, tempfile, time, unittest\n"
@@ -143,11 +182,14 @@ class TestRunnerTest(unittest.TestCase):
         (self.tests / "crash_test.py").write_text(
             "import os, unittest\nclass Crash(unittest.TestCase):\n"
             " def test_exit(self):\n  print('last diagnostic',flush=True)\n"
+            "  print('accesskeyid=crash-secret', flush=True)\n"
             "  os._exit(0)\n"
         )
         (self.tests / "timeout_test.py").write_text(
             "import time,unittest\nclass Slow(unittest.TestCase):\n"
-            " _ci_resources=(1,'case',1)\n def test_wait(self): time.sleep(45)\n"
+            " _ci_resources=(1,'case',1)\n def test_wait(self):\n"
+            "  print('STS_TOKEN=timeout-secret', flush=True)\n"
+            "  time.sleep(45)\n"
         )
         r = self.cli()
         self.assertEqual(r.returncode, 1, r.stderr)
@@ -157,7 +199,11 @@ class TestRunnerTest(unittest.TestCase):
         self.assertIn("FAILED (group errors=2)", r.stderr)
         logs = list((self.root / "tmp/ci-failures").rglob("*.log"))
         self.assertEqual(len(logs), 2)
-        self.assertTrue(all("GROUP ERROR:" in log.read_text() for log in logs))
+        for output in (r.stderr, "".join(log.read_text() for log in logs)):
+            self.assertEqual(output.count("GROUP ERROR:"), 2)
+            self.assertEqual(output.count("[redacted ECS credential response]"), 2)
+            self.assertNotIn("crash-secret", output)
+            self.assertNotIn("timeout-secret", output)
 
     def test_import_error_not_filtered_out_by_scope(self):
         (self.tests / "bad_test.py").write_text("raise ImportError('bad import')\n")

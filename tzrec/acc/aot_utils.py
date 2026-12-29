@@ -592,23 +592,14 @@ def _build_dynamic_shapes(
         is_sparse_weights = key.endswith(".weights") and prefix in lengths_prefixes
         is_key_lengths = key.endswith(".key_lengths")
 
-        if is_sparse_values:
-            if prefix in seq_feat_names and prefix not in key_lengths_prefixes:
-                dim = _get_total_sequence_length_dim(prefix)
-                dynamic_shapes[key] = {0: dim}
-                prefix_to_dim[prefix] = dim
-            else:
-                dim = prefix_to_dim.get(prefix)
-                if dim is None:
-                    dim = torch.export.Dim(f"g_{dim_counter}", min=0, max=999999993)
-                    dim_counter += 1
-                    prefix_to_dim[prefix] = dim
-                dynamic_shapes[key] = {0: dim}
-        elif is_sparse_weights:
+        if is_sparse_values or is_sparse_weights:
             dim = prefix_to_dim.get(prefix)
             if dim is None:
-                dim = torch.export.Dim(f"g_{dim_counter}", min=0, max=999999993)
-                dim_counter += 1
+                if prefix in seq_feat_names and prefix not in key_lengths_prefixes:
+                    dim = _get_total_sequence_length_dim(prefix)
+                else:
+                    dim = torch.export.Dim(f"g_{dim_counter}", min=0, max=999999993)
+                    dim_counter += 1
                 prefix_to_dim[prefix] = dim
             dynamic_shapes[key] = {0: dim}
         elif is_key_lengths:
@@ -646,6 +637,57 @@ def _build_dynamic_shapes(
     return dynamic_shapes
 
 
+def _reuse_quant_ec_split_sizes(gm: torch.fx.GraphModule) -> None:
+    """Reuse KJT per-feature ID counts for quantized EC splits in unified AOT.
+
+    TorchRec's ``construct_jagged_tensors_inference`` recomputes split sizes
+    with ``lengths.sum(dim=1).tolist()``. During export, these data-dependent
+    sizes become unbacked SymInts. Inductor can assign them independent hints
+    whose sum exceeds the number of rows in the embedding buffer.
+
+    When grouped pooling concatenates views of that buffer, Inductor can fuse
+    the split and concatenation into a Triton kernel. Inconsistent size hints
+    can then cause out-of-bounds reads during autotuning.
+
+    DataParser derives ``length_per_key`` from input tensor shapes. Reusing
+    these counts from the permuted and split KJT preserves the EC lookup
+    order and ties the split sizes to the input shapes.
+
+    Args:
+        gm: Unified AOT FX graph to rewrite in place.
+    """
+    from torchrec.modules.utils import _fx_to_list
+    from torchrec.quant.embedding_modules import (
+        _get_feature_length,
+        _get_unflattened_lengths,
+    )
+
+    graph = gm.graph
+    changed = False
+    # Only rewrite TorchRec's per-feature length reduction used by torch.split.
+    for sizes in graph.find_nodes(op="call_function", target=_fx_to_list):
+        if not all(user.target is torch.split for user in sizes.users):
+            continue
+        total = sizes.all_input_nodes[0]
+        if total.target != torch.sum or total.kwargs.get("dim") != 1:
+            continue
+        lengths = total.all_input_nodes[0]
+        if lengths.target != _get_unflattened_lengths:
+            continue
+        flat = lengths.all_input_nodes[0]
+        if flat.target != _get_feature_length:
+            continue
+        with graph.inserting_before(sizes):
+            counts = graph.call_method("length_per_key", (flat.args[0],))
+        sizes.replace_all_uses_with(counts)
+        graph.erase_node(sizes)
+        if not total.users:
+            graph.erase_node(total)
+        changed = True
+    if changed:
+        gm.recompile()
+
+
 def export_unified_model_aot(
     model: nn.Module,
     data: Dict[str, torch.Tensor],
@@ -676,6 +718,7 @@ def export_unified_model_aot(
 
     logger.info("tracing full model for unified AOTI export...")
     full_gm = symbolic_trace(trace_root)
+    _reuse_quant_ec_split_sizes(full_gm)
 
     with open(os.path.join(save_dir, "gm.code"), "w") as f:
         f.write(full_gm.code)
@@ -963,6 +1006,17 @@ def _pad_distributed_dense_sample_inputs(
             _pad_rows_zeros(sample_data, ec_key, pad_n)
             _increment_length_at(sample_data, f"{ec_key}__lengths", pad_n)
 
+    # Use the final ID count, once per raw feature even across shared tables.
+    for name, tensor in list(sample_data.items()):
+        if not name.endswith(".weights"):
+            continue
+        prefix = name.removesuffix(".weights")
+        for key in [prefix + ".values", *raw_name_to_ec_keys.get(prefix, [])]:
+            if key in sample_data:
+                pad_n = sample_data[key].size(0) - tensor.numel()
+                if pad_n > 0:
+                    sample_data[name] = torch.cat([tensor, tensor.new_ones(pad_n)])
+                break
     return sample_data
 
 
@@ -1047,6 +1101,9 @@ def _prepare_distributed_dense_sample_inputs(
     for name, jt in seq_jts.items():
         if name in consumed_keys:
             sample_data[name] = jt.values()
+        weight_key = name.split("@", 1)[0] + ".weights"
+        if weight_key in consumed_keys and jt.weights_or_none() is not None:
+            sample_data[weight_key] = jt.weights()
         lengths_key = f"{name}__lengths"
         if lengths_key in consumed_keys:
             sample_data[lengths_key] = jt.lengths().to(torch.int32)
@@ -1073,7 +1130,12 @@ def _build_distributed_dense_dynamic_shapes(
     hard_search_features: Optional[Dict[str, str]] = None,
     gm: Optional[torch.fx.GraphModule] = None,
 ) -> Dict[str, Dict[int, torch.export.Dim]]:
-    """Build torch.export dynamic_shapes for a distributed dense serving graph."""
+    """Build dynamic shapes for the distributed dense serving graph.
+
+    EC embeddings and weights share the same Dim. For single-value sequence
+    features this is the total sequence length Dim. For multi-value sequence
+    features, key_lengths uses the total sequence length Dim instead.
+    """
     allow_empty_jagged = _has_genrec_frontend(gm)
     (
         feat_to_seq_dim_group,
@@ -1103,9 +1165,6 @@ def _build_distributed_dense_dynamic_shapes(
     seq_ec_entries = set(dense_graph_config.get("sequence__ec", []))
     seq_ec_names = {
         entry[: -len("__ec")] for entry in seq_ec_entries if entry.endswith("__ec")
-    }
-    seq_ec_lengths_names = {
-        entry for entry in seq_ec_entries if entry.endswith("__lengths")
     }
     ebc_item_names = {
         k
@@ -1165,18 +1224,14 @@ def _build_distributed_dense_dynamic_shapes(
         return {0: hsk_batch_dims[seq_src]}
 
     def _get_total_sequence_length_dim(feat_prefix: str) -> torch.export.Dim:
-        if feat_prefix in feat_to_seq_dim_group:
-            group = feat_to_seq_dim_group[feat_prefix]
-            if group not in group_to_dim:
-                min_len = (
-                    0 if allow_empty_jagged or group not in jagged_seq_groups else 1
-                )
-                group_to_dim[group] = _next_dim(min_len)
-            return group_to_dim[group]
-        min_len = (
-            0 if allow_empty_jagged or feat_prefix not in jagged_seq_feat_names else 1
-        )
-        return _next_dim(min_len)
+        """Share the total sequence length Dim within a sequence group."""
+        group = feat_to_seq_dim_group.get(feat_prefix, f"feat_{feat_prefix}")
+        if group not in group_to_dim:
+            is_jagged = (
+                group in jagged_seq_groups or feat_prefix in jagged_seq_feat_names
+            )
+            group_to_dim[group] = _next_dim(int(is_jagged and not allow_empty_jagged))
+        return group_to_dim[group]
 
     def _get_or_create_prefix_dim(feat_prefix: str) -> torch.export.Dim:
         if feat_prefix not in prefix_to_dim:
@@ -1190,24 +1245,20 @@ def _build_distributed_dense_dynamic_shapes(
             dynamic_shapes[key] = {0: batch}
         elif key in ebc_user_names or is_input_tile_user_keyed_tensor(key):
             dynamic_shapes[key] = _user_batch_shape(key, tensor)
-        elif key in seq_ec_lengths_names or key.endswith("__lengths"):
-            raw_name = key[: -len("__lengths")].split("@", 1)[0]
+        elif key in seq_ec_names:
+            raw_name = key.split("@", 1)[0]
+            if raw_name in seq_feat_names and raw_name not in mulval_seq_names:
+                dynamic_shapes[key] = {0: _get_total_sequence_length_dim(raw_name)}
+            else:
+                dynamic_shapes[key] = {0: _get_or_create_prefix_dim(raw_name)}
+        elif key.endswith("__lengths"):
+            raw_name = key.removesuffix("__lengths").split("@", 1)[0]
             if resolved_input_tile and raw_name in resolved_hsk:
                 dynamic_shapes[key] = _hsk_batch_shape(key, raw_name, tensor)
             elif resolved_input_tile and raw_name in user_feat_names:
                 dynamic_shapes[key] = _user_batch_shape(key, tensor)
             else:
                 dynamic_shapes[key] = {0: batch}
-        elif key in seq_ec_names:
-            raw_name = key.split("@", 1)[0]
-            if raw_name in mulval_seq_names:
-                # Sub-token rows vary independently of sequence step count.
-                dynamic_shapes[key] = {0: _next_dim(0)}
-            elif raw_name in seq_feat_names:
-                dynamic_shapes[key] = {0: _get_total_sequence_length_dim(raw_name)}
-            else:
-                # Non-sequence Query EC entry inside a sequence group.
-                dynamic_shapes[key] = {0: _next_dim(0)}
         elif key.endswith("__inverse_indices"):
             dynamic_shapes[key] = {0: batch}
         else:
@@ -1245,7 +1296,10 @@ def _build_distributed_dense_dynamic_shapes(
             elif key.endswith(".key_lengths"):
                 dynamic_shapes[key] = {0: _get_total_sequence_length_dim(prefix)}
             elif key.endswith(".weights"):
-                dynamic_shapes[key] = {0: _get_or_create_prefix_dim(prefix)}
+                if prefix in seq_feat_names and prefix not in mulval_seq_names:
+                    dynamic_shapes[key] = {0: _get_total_sequence_length_dim(prefix)}
+                else:
+                    dynamic_shapes[key] = {0: _get_or_create_prefix_dim(prefix)}
             else:
                 dynamic_shapes[key] = {0: batch}
 

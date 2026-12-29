@@ -21,6 +21,7 @@ from torch import nn
 from torchrec.distributed.model_parallel import (
     DistributedModelParallel as _DistributedModelParallel,
 )
+from torchrec.modules.embedding_modules import EmbeddingCollection
 
 from tzrec.protos.feature_pb2 import ParameterConstraints
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
@@ -50,6 +51,8 @@ class ShardedModelRuntime:
         checkpoints: CheckpointManager,
         global_constraints_cfg: Optional[ParameterConstraints],
         rocksdb: Optional["RocksDBRuntime"] = None,
+        use_ec_index_dedup: bool = False,
+        use_ec_sorted_select: bool = False,
     ) -> None:
         """Initialize around an owned manager and job-wide constraints.
 
@@ -60,9 +63,13 @@ class ShardedModelRuntime:
             rocksdb: this rank's RocksDB runtime
                 (``rocksdb_util.RocksDBRuntime``), or None when the job
                 does not offload embeddings.
+            use_ec_index_dedup: Deduplicate EC indices before lookup.
+            use_ec_sorted_select: Use sorted selection to reconstruct EC rows.
         """
         self._global_constraints_cfg = global_constraints_cfg
         self._rocksdb = rocksdb
+        self._use_ec_index_dedup = use_ec_index_dedup
+        self._use_ec_sorted_select = use_ec_sorted_select
         self.checkpoints = checkpoints
 
     @classmethod
@@ -117,7 +124,13 @@ class ShardedModelRuntime:
                     **manager_kwargs,
                 )
             ) as checkpoints:
-                yield cls(checkpoints, constraints, rocksdb=backend)
+                yield cls(
+                    checkpoints,
+                    constraints,
+                    rocksdb=backend,
+                    use_ec_index_dedup=train.use_ec_index_dedup,
+                    use_ec_sorted_select=train.use_ec_sorted_select,
+                )
         finally:
             if backend is not None:
                 backend.close()
@@ -162,7 +175,11 @@ class ShardedModelRuntime:
             model=model,
             rocksdb=self._rocksdb,
         )
-        sharders = get_default_sharders()
+        if self._use_ec_sorted_select:
+            for module in model.modules():
+                if isinstance(module, EmbeddingCollection):
+                    module.set_use_sorted_select(True)
+        sharders = get_default_sharders(self._use_ec_index_dedup)
         plan = planner.collective_plan(model, sharders, dist.GroupMember.WORLD)
         if int(os.environ.get("RANK", 0)) == 0:
             logger.info(str(plan))

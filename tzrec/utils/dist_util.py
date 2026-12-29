@@ -67,6 +67,7 @@ from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 from torchrec.streamable import Pipelineable
 
 from tzrec.acc import utils as acc_utils
+from tzrec.modules.sparse_input import has_sparse_input_postproc
 from tzrec.utils.logging_util import logger
 
 if TYPE_CHECKING:
@@ -201,6 +202,7 @@ def _mc_ebc_input_dist(
                 kt_key_ordering=self._embedding_module._kt_key_ordering,
                 inverse_indices=ctx.inverse_indices,
                 weights=features.weights_or_none(),
+                rs_mean_embedding_mask=self._embedding_module._rs_mean_embedding_mask,
             )
     # TODO: resolve incompatibility with different contexts
     return self._managed_collision_collection.input_dist(ctx, features)
@@ -259,8 +261,30 @@ def _pipeline_backward(losses: torch.Tensor, optimizer: torch.optim.Optimizer) -
             loss.backward()
 
 
+def _all_workers_have_batch(batch: Optional[In], device: torch.device) -> bool:
+    """Stop fetching new batches as soon as one rank runs out of data."""
+    has_batch = torch.tensor(int(batch is not None), dtype=torch.int32, device=device)
+    dist.all_reduce(has_batch, op=dist.ReduceOp.MIN)
+    return bool(has_batch.item())
+
+
 class TrainPipelineBase(_TrainPipelineBase):
     """TorchEasyRec's TrainPipelineBase, make backward support grad scaler."""
+
+    def __init__(
+        self, *args: Any, check_all_workers_data_status: bool = False, **kwargs: Any
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._check_all_workers_data_status = check_all_workers_data_status
+
+    def _next_batch(self, dataloader_iter: Iterator[In]) -> Optional[In]:
+        batch = super()._next_batch(dataloader_iter)
+        if self._check_all_workers_data_status and not _all_workers_have_batch(
+            batch, self._device
+        ):
+            self._data_iter_stopped = True
+            return None
+        return batch
 
     @property
     def input_drained(self) -> bool:
@@ -285,8 +309,7 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         execute_all_batches: bool = True,
         apply_jit: bool = False,
         context_type: Type[TrainPipelineContext] = TrainPipelineContext,
-        # keep for backward compatibility
-        pipeline_postproc: bool = False,
+        pipeline_postproc: Optional[bool] = None,
         custom_model_fwd: Optional[
             Callable[[Optional[In]], Tuple[torch.Tensor, Out]]
         ] = None,
@@ -295,6 +318,10 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
         check_all_workers_data_status: bool = False,
         rocksdb: Optional["RocksDBRuntime"] = None,
     ) -> None:
+        if pipeline_postproc is None:
+            pipeline_postproc = isinstance(
+                model, _DistributedModelParallel
+            ) and has_sparse_input_postproc(model.module)
         # All ranks must agree on enabling prefetch because it shifts
         # wait_sparse_data_dist ahead of forward.
         prefetch_rocksdb = (
@@ -340,6 +367,14 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
                 device,
             )
 
+    def attach(
+        self, model: Optional[torch.nn.Module] = None, sparse_dist: bool = True
+    ) -> None:
+        """Finish the pending second phase of sparse distribution on resume."""
+        super().attach(model, sparse_dist)
+        if sparse_dist and self.contexts:
+            self.wait_sparse_data_dist(self.contexts[0])
+
     def progress(self, dataloader_iter: Iterator[In]) -> Out:
         """Run one training iter, with optional pre-iter barrier on cc<7.0."""
         if self._sync_at_progress_entry:
@@ -354,26 +389,14 @@ class TrainPipelineSparseDist(_TrainPipelineSparseDist):
             self._dataloader_exhausted = False
 
         if self._dataloader_exhausted:
+            return None
+        with record_function("## next_batch ##"):
+            batch = next(dataloader_iter, None)
+        if self._check_all_workers_data_status and not _all_workers_have_batch(
+            batch, self._device
+        ):
             batch = None
-        else:
-            with record_function("## next_batch ##"):
-                batch = next(dataloader_iter, None)
-
-            if self._check_all_workers_data_status:
-                # Check if all workers either have or do not have a batch available.
-                has_batch = torch.tensor(
-                    0 if batch is None else 1, dtype=torch.float, device=self._device
-                )
-                dist.all_reduce(has_batch, dist.ReduceOp.AVG)
-                available_fraction = has_batch.item()
-                if available_fraction < 1:
-                    # We drop remainder batches on all workers,
-                    # if one worker does not have a batch
-                    self._dataloader_exhausted = True
-                    batch = None
-            else:
-                if batch is None:
-                    self._dataloader_exhausted = True
+        self._dataloader_exhausted = batch is None
         return batch
 
     @property
@@ -489,8 +512,8 @@ def create_train_pipeline(
     Args:
         model (nn.Module): a DMP model.
         optimizer (torch.optim.Optimizer): a KeyedOptimizer, or None for evaluation.
-        check_all_workers_data_status (bool): check data on all workers
-            is available or not.
+        check_all_workers_data_status (bool): stop at the shortest rank even
+            when no optimizer is supplied.
         rocksdb (Optional[RocksDBRuntime]): optional RocksDB runtime used to
             overlap read-only background prefetch during training and evaluation.
 
@@ -510,14 +533,20 @@ def create_train_pipeline(
             for child in m.children():
                 q.put(child)
 
-    if not has_sparse_module:
-        if optimizer is None:
-            return EvalPipelineBase(model, None, model.device)
-        # pyre-ignore [6]
-        return TrainPipelineBase(model, optimizer, model.device)
-    else:
-        if optimizer is None:
+    if optimizer is None and not check_all_workers_data_status:
+        if has_sparse_module:
             return PredictPipelineSparseDist(model, None, model.device, rocksdb=rocksdb)
+        return EvalPipelineBase(model, None, model.device)
+
+    if not has_sparse_module:
+        # pyre-ignore [6]
+        return TrainPipelineBase(
+            model,
+            optimizer,
+            model.device,
+            check_all_workers_data_status=check_all_workers_data_status,
+        )
+    else:
         return TrainPipelineSparseDist(
             model,
             # pyre-ignore [6]

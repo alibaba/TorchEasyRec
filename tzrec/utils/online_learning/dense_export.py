@@ -79,6 +79,7 @@ from torch.distributed._shard.sharded_tensor import ShardedTensor
 from torch.distributed._tensor import DTensor
 
 from tzrec.acc import utils as acc_utils
+from tzrec.features.feature import BaseFeature
 from tzrec.optim.ema import DenseEMA
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.utils import config_util, dynamicemb_util
@@ -86,6 +87,7 @@ from tzrec.utils.checkpoint_util import remap_input_tile_user_key
 from tzrec.utils.export_util import (
     build_dense_graph_module,
     create_dense_export_warmup_data,
+    ensure_input_tile_for_distributed_embedding,
     finalize_dense_export,
 )
 from tzrec.utils.logging_util import logger
@@ -287,6 +289,38 @@ def validate_online_dense_export_pipeline_config(
         )
 
 
+def create_online_dense_export_features(
+    pipeline_config: EasyRecConfig,
+) -> Tuple[List[BaseFeature], Optional[str]]:
+    """Build features and resolve the layout for bootstrap and hot exports.
+
+    Args:
+        pipeline_config: Pipeline configuration shared with the full export.
+
+    Returns:
+        Export features and the input tile mode for the dense graph.
+    """
+    from tzrec.main import _create_features
+
+    validate_online_dense_export_pipeline_config(pipeline_config)
+    _, base_input_tile = ensure_input_tile_for_distributed_embedding(
+        pipeline_config, use_distributed_embedding=True
+    )
+    with acc_utils.export_env_scope(
+        use_distributed_embedding=True, input_tile=base_input_tile, world_size=1, rank=0
+    ):
+        features = _create_features(
+            list(pipeline_config.feature_configs), pipeline_config.data_config
+        )
+    _, input_tile = ensure_input_tile_for_distributed_embedding(
+        pipeline_config,
+        features=features,
+        use_distributed_embedding=True,
+        input_tile=base_input_tile,
+    )
+    return features, input_tile
+
+
 def _warn_if_export_tf32_differs(pipeline_config: EasyRecConfig) -> None:
     """Warn when hot export uses TF32 flags that differ from the config."""
     train_config = pipeline_config.train_config
@@ -346,6 +380,7 @@ class OnlineDenseExportManager:
         self._device = torch.device("cuda:0") if self._is_aot else torch.device("cpu")
         self._export_stream: Optional[torch.cuda.Stream] = None
         self._mixed_precision: Optional[str] = None
+        self._input_tile: Optional[str] = None
         self._input_tile_3_online: Optional[bool] = None
         self._rank = int(os.environ.get("RANK", 0))
         self._cond = Condition()
@@ -493,11 +528,9 @@ class OnlineDenseExportManager:
     def _build_export_graph(self, model: nn.Module) -> List[Tuple[str, str]]:
         """Build the resident dense export graph once, before training starts.
 
-        Runs inside ``export_env_scope(use_distributed_embedding=True,
-        input_tile="3", world_size=1, rank=0)``: the export-side model has
-        user-side twin modules the training process never builds, and
-        ``INPUT_TILE`` / ``WORLD_SIZE`` are read at model construction and
-        warm-up dataloader initialization without mutating ``os.environ``.
+        Resolve the input layout once for both graph construction and the
+        background export worker. Build and warm up on one rank without
+        mutating ``os.environ``.
 
         Fails fast (before training) on any trace/script error via a dry-run
         finalize, and on any dense-graph state key with no gatherable source
@@ -511,23 +544,20 @@ class OnlineDenseExportManager:
             Sorted (gm_key, dmp_source_key) pairs for the lockstep gather.
         """
         # lazy import: tzrec.main imports this module
-        from tzrec.main import _create_features, _create_model
+        from tzrec.main import _create_model
         from tzrec.models.model import ScriptWrapper
 
         device = self._device
+        pipeline_config = config_util.load_pipeline_config(self._pipeline_config_path)
+        features, self._input_tile = create_online_dense_export_features(
+            pipeline_config
+        )
         with acc_utils.export_env_scope(
             use_distributed_embedding=True,
-            input_tile="3",
+            input_tile=self._input_tile,
             world_size=1,
             rank=0,
         ):
-            pipeline_config = config_util.load_pipeline_config(
-                self._pipeline_config_path
-            )
-            validate_online_dense_export_pipeline_config(pipeline_config)
-            features = _create_features(
-                list(pipeline_config.feature_configs), pipeline_config.data_config
-            )
             self._input_tile_3_online = acc_utils.is_input_tile_3_online()
             twin_model = _create_model(
                 pipeline_config.model_config,
@@ -949,7 +979,7 @@ class OnlineDenseExportManager:
                 stream_ctx,
                 acc_utils.export_env_scope(
                     use_distributed_embedding=True,
-                    input_tile="3",
+                    input_tile=self._input_tile,
                     input_tile_3_online=self._input_tile_3_online,
                 ),
             ):
