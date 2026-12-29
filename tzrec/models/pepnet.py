@@ -215,7 +215,7 @@ class PEPNet(MultiTaskRank):
         losses = super().loss(predictions, batch)
         return losses
 
-    def _update_rank_metrics(
+    def update_metric(
         self,
         predictions: Dict[str, torch.Tensor],
         batch: Batch,
@@ -230,7 +230,9 @@ class PEPNet(MultiTaskRank):
         """
         if self._domain_input_name:
             predictions = self._select_domain_task_output(predictions, batch)
-        super()._update_rank_metrics(predictions, batch, losses)
+        super().update_metric(predictions, batch, losses)
+
+    update_dummy_metric = update_metric
 
     def update_train_metric(
         self,

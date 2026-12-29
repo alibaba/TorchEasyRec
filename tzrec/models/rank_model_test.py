@@ -78,6 +78,44 @@ class _TestRegressionModel(RankModel):
 
 
 class RankModelTest(unittest.TestCase):
+    @parameterized.expand(
+        [("float32",), ("float16",), ("bfloat16",)],
+        name_func=parameterized_name_func,
+    )
+    def test_dummy_metric_inputs(self, dtype):
+        config = ModelConfig(
+            metrics=[
+                metric_pb2.MetricConfig(accuracy=metric_pb2.Accuracy()),
+                metric_pb2.MetricConfig(
+                    grouped_xauc=metric_pb2.GroupedXAUC(grouping_key="id")
+                ),
+            ]
+        )
+        model = RankModel(config, [], ["label"])
+        model.init_metric()
+        batch = Batch(
+            dummy=True,
+            labels={"label": torch.tensor([1.0, 0.0])},
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["id"],
+                    values=torch.tensor([1, 1]),
+                    lengths=torch.tensor([1, 1]),
+                )
+            },
+        )
+        pred = torch.tensor([0.8, 0.2], dtype=getattr(torch, dtype))
+        model.update_dummy_metric({"probs": pred, "y": pred}, batch)
+        self.assertEqual(model._metric_modules["accuracy"].update_count, 0)
+        data = model._metric_modules["grouped_xauc"].eval_data[0]
+        for key, expected in (
+            ("preds", pred.dtype),
+            ("target", torch.float32),
+            ("grouping_key", torch.int64),
+        ):
+            self.assertEqual(data[key].shape, (0,))
+            self.assertEqual(data[key].dtype, expected)
+
     def test_passthrough_group_ids(self):
         ids = torch.tensor([2**53 + 1, 2**53 + 2])
         batch = Batch(

@@ -491,55 +491,33 @@ class RankModel(BaseModel):
         num_class: int = 1,
         suffix: str = "",
     ) -> None:
+        """Send only empty, dtype-matched inputs to metrics that need dummy steps."""
         metric_type = metric_cfg.WhichOneof("metric")
-        oneof_metric_cfg = getattr(metric_cfg, metric_type)
-        metric_name = metric_type + suffix
-
-        if batch.dummy and metric_type not in ("grouped_auc", "grouped_xauc", "xauc"):
+        metric = self._metric_modules[metric_type + suffix]
+        if batch.dummy and not getattr(metric, "requires_dummy_update", False):
             return
 
-        if metric_type == "auc":
-            pred = (
-                predictions["probs" + suffix]
-                if num_class == 1
-                else predictions["probs1" + suffix]
-            )
-            self._metric_modules[metric_name].update(pred, label)
-        elif metric_type == "multiclass_auc":
-            pred = predictions["probs" + suffix]
-            self._metric_modules[metric_name].update(pred, label)
-        elif metric_type == "mean_absolute_error":
-            pred = predictions["y" + suffix]
-            self._metric_modules[metric_name].update(pred, label)
-        elif metric_type == "mean_squared_error":
-            pred = predictions["y" + suffix]
-            self._metric_modules[metric_name].update(pred, label)
-        elif metric_type == "accuracy":
-            pred = predictions["probs" + suffix]
-            self._metric_modules[metric_name].update(pred, label)
-        elif metric_type in ("grouped_auc", "grouped_xauc"):
+        if metric_type in ("auc", "grouped_auc"):
             key = "probs" if num_class == 1 else "probs1"
-            if metric_type == "grouped_xauc":
-                key = "y"
-            pred = predictions[key + suffix]
-            grouping_key = _group_ids(
-                predictions, batch, oneof_metric_cfg.grouping_key, label.size(0)
-            )
-            # Grouped metrics require matching steps across ranks.
-            if batch.dummy:
-                pred, label, grouping_key = pred[:0], label[:0], grouping_key[:0]
-            self._metric_modules[metric_name].update(pred, label, grouping_key)
-        elif metric_type == "xauc":
-            pred = predictions["y" + suffix]
-            # TorchMetrics needs a tensor to gather even on an entirely idle rank.
-            if batch.dummy:
-                pred, label = pred[:0], label[:0]
-            self._metric_modules[metric_name].update(pred, label)
-        elif metric_type == "normalized_entropy":
-            pred = predictions["probs" + suffix]
-            self._metric_modules[metric_name].update(pred, label)
+        elif metric_type in ("multiclass_auc", "accuracy", "normalized_entropy"):
+            key = "probs"
+        elif metric_type in (
+            "mean_absolute_error",
+            "mean_squared_error",
+            "xauc",
+            "grouped_xauc",
+        ):
+            key = "y"
         else:
             raise ValueError(f"{metric_type} is not supported for this model")
+
+        args: Tuple[torch.Tensor, ...] = (predictions[key + suffix], label)
+        if metric_type in ("grouped_auc", "grouped_xauc"):
+            grouping_key = getattr(metric_cfg, metric_type).grouping_key
+            args += (_group_ids(predictions, batch, grouping_key, label.size(0)),)
+        if batch.dummy:
+            args = tuple(arg[:0] for arg in args)
+        metric.update(*args)
 
     def _update_train_metric_impl(
         self,
@@ -580,21 +558,6 @@ class RankModel(BaseModel):
         batch: Batch,
         losses: Optional[Dict[str, torch.Tensor]] = None,
     ) -> None:
-        """Update ranking metrics and losses for a real batch."""
-        self._update_rank_metrics(predictions, batch, losses)
-
-    def update_dummy_metric(
-        self, predictions: Dict[str, torch.Tensor], batch: Batch
-    ) -> None:
-        """Join distributed metrics without updating losses or custom metrics."""
-        self._update_rank_metrics(predictions, batch)
-
-    def _update_rank_metrics(
-        self,
-        predictions: Dict[str, torch.Tensor],
-        batch: Batch,
-        losses: Optional[Dict[str, torch.Tensor]] = None,
-    ) -> None:
         """Update metric state.
 
         Args:
@@ -615,6 +578,9 @@ class RankModel(BaseModel):
                 self._update_loss_metric_impl(
                     losses, batch, self.get_label(batch, self._label_name), loss_cfg
                 )
+
+    # Bind the built-in dispatch so subclass counters only see real batches.
+    update_dummy_metric = update_metric
 
     def update_train_metric(
         self,

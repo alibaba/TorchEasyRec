@@ -22,6 +22,8 @@ from torchmetrics.functional.classification.auroc import _binary_auroc_compute
 class GroupedAUC(Metric):
     """Grouped AUC."""
 
+    requires_dummy_update = True
+
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(sync_on_compute=False, **kwargs)
         self.add_state("preds", default=[], dist_reduce_fx=None)

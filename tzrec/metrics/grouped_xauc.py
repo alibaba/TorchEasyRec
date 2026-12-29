@@ -65,6 +65,8 @@ def custom_reduce_fx(
 class GroupedXAUC(Metric):
     """Grouped XAUC."""
 
+    requires_dummy_update = True
+
     def __init__(self, max_pairs_per_group: int) -> None:
         super().__init__()
 

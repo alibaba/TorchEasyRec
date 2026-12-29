@@ -28,6 +28,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from parameterized import param, parameterized
+from torchmetrics.aggregation import SumMetric
 from torchrec import KeyedJaggedTensor
 
 from tzrec.acc import utils as acc_utils
@@ -53,7 +54,13 @@ from tzrec.protos.data_pb2 import DataConfig, DatasetType
 from tzrec.protos.eval_pb2 import EvalConfig
 from tzrec.protos.export_pb2 import ExportConfig
 from tzrec.protos.feature_pb2 import FeatureConfig, IdFeature
-from tzrec.protos.metric_pb2 import XAUC, GroupedAUC, GroupedXAUC, MetricConfig
+from tzrec.protos.metric_pb2 import (
+    XAUC,
+    Accuracy,
+    GroupedAUC,
+    GroupedXAUC,
+    MetricConfig,
+)
 from tzrec.protos.model_pb2 import ModelConfig
 from tzrec.protos.module_pb2 import MLP
 from tzrec.protos.optimizer_pb2 import DenseOptimizer, EMAConfig
@@ -101,6 +108,18 @@ class _FakeSummaryWriter:
         self.close()
 
 
+class _CountingRankModel(RankModel):
+    def init_metric(self):
+        super().init_metric()
+        self._metric_modules["pos_sum"] = SumMetric()
+        self.seen = []
+
+    def update_metric(self, predictions, batch, losses=None):
+        super().update_metric(predictions, batch, losses)
+        self._metric_modules["pos_sum"].update(batch.labels["label"])
+        self.seen.append(losses["x"].item())
+
+
 class _EvalModel(torch.nn.Module):
     def __init__(self, device, in_batch):
         super().__init__()
@@ -108,12 +127,13 @@ class _EvalModel(torch.nn.Module):
         self.module = torch.nn.Identity()
         config = ModelConfig(
             metrics=[
+                MetricConfig(accuracy=Accuracy()),
                 MetricConfig(grouped_auc=GroupedAUC(grouping_key="id")),
                 MetricConfig(grouped_xauc=GroupedXAUC(grouping_key="id")),
                 MetricConfig(xauc=XAUC(sample_ratio=1.0, in_batch=in_batch)),
             ]
         )
-        self.module.model = RankModel(config, [], ["label"])
+        self.module.model = _CountingRankModel(config, [], ["label"])
         self.module.model.init_metric()
         self.to(device)
         self.forwards = []
@@ -165,14 +185,9 @@ def _eval_worker(rank, backend, store):
                     for i in range(sizes[rank])
                 )
                 metrics = model.module.model
-                with (
-                    mock.patch(
-                        "tzrec.utils.dist_util.ShardedModule",
-                        torch.nn.Identity if sparse else torch.nn.Embedding,
-                    ),
-                    mock.patch.object(
-                        metrics, "update_metric", wraps=metrics.update_metric
-                    ) as update,
+                with mock.patch(
+                    "tzrec.utils.dist_util.ShardedModule",
+                    torch.nn.Identity if sparse else torch.nn.Embedding,
                 ):
                     result = _evaluate(model, loader, EvalConfig(num_steps=limit))
                 steps = limit or max(sizes)
@@ -180,10 +195,14 @@ def _eval_worker(rank, backend, store):
                     model.forwards, [i >= sizes[rank] for i in range(steps)]
                 )
                 case.assertEqual(
-                    [c.args[2]["x"].item() for c in update.call_args_list],
+                    metrics.seen,
                     list(range(min(sizes[rank], steps))),
                 )
                 if steps:
+                    case.assertEqual(
+                        float(result["pos_sum"]), sum(min(n, steps) for n in sizes)
+                    )
+                    case.assertEqual(float(result["accuracy"]), 1.0)
                     case.assertEqual(float(result["grouped_auc"]), 1.0)
                     case.assertEqual(float(result["grouped_xauc"]), 1.0)
                     case.assertTrue(0 <= float(result["xauc"]) <= 1)

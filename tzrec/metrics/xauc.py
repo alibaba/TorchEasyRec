@@ -100,6 +100,8 @@ class XAUC(Metric):
 
     """
 
+    requires_dummy_update = True
+
     def __init__(
         self,
         sample_ratio: float = 1e-3,
