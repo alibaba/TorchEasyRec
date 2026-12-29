@@ -282,7 +282,7 @@ class ParquetDatasetTest(unittest.TestCase):
             dataloader1 = create_dataloader(data_config, features, input_path)
             self.assertTrue(dataloader1.in_order)
             self.assertEqual(dataloader1.prefetch_factor, 2)
-            iterator1 = iter(dataloader1)
+            iterator1 = dataloader1.get_iterator()
             checkpoint_state = {}
             for _ in range(4):
                 batch1 = next(iterator1)
@@ -300,7 +300,7 @@ class ParquetDatasetTest(unittest.TestCase):
             dataloader2 = create_dataloader(
                 data_config, features, input_path, checkpoint_state=checkpoint_state
             )
-            resumed_keys, num_resumed_rows = _drain(iter(dataloader2))
+            resumed_keys, num_resumed_rows = _drain(dataloader2.get_iterator())
             # resumed intervals start at consumed+1, never at a saved start;
             # without the pre-fork state, workers would replay the saved keys
             self.assertTrue(resumed_keys.isdisjoint(checkpoint_state))
@@ -309,9 +309,8 @@ class ParquetDatasetTest(unittest.TestCase):
                 self.assertIn(f"{path}:{consumed + 1}", resumed_keys)
             self.assertEqual(num_resumed_rows, num_total_rows - num_consumed_rows)
 
-            # state is consumed by the completed pass: a second iter() on the
-            # same (persistent-worker) dataloader reads the full dataset again
-            _, num_second_pass_rows = _drain(iter(dataloader2))
+            # Persistent workers start the next pass from the beginning.
+            _, num_second_pass_rows = _drain(dataloader2.get_iterator())
             self.assertEqual(num_second_pass_rows, num_total_rows)
             del dataloader2
 
@@ -324,7 +323,7 @@ class ParquetDatasetTest(unittest.TestCase):
                 input_path,
                 checkpoint_state={EPOCHS_COMPLETED: 1},
             )
-            _, num_meta_only_rows = _drain(iter(dataloader3))
+            _, num_meta_only_rows = _drain(dataloader3.get_iterator())
             self.assertEqual(num_meta_only_rows, num_total_rows)
             del dataloader3
 
@@ -414,10 +413,8 @@ class ParquetDatasetTest(unittest.TestCase):
     def test_create_dataloader_get_iterator_reuses_eager_iterator(self):
         """get_iterator() yields the eagerly prefetched iterator first.
 
-        When a resumed tail fits inside the eager iter()'s prefetch window it
-        exhausts (and clears the state) before training starts; reusing that
-        same iterator -- rather than resetting with a fresh iter() -- keeps the
-        tail's batches instead of silently re-reading the full share.
+        The first iterator must keep the resumed tail even when workers
+        prefetch all of it before training starts.
         """
         feature_cfgs = self._create_feature_cfgs()
         features = create_features(feature_cfgs)
@@ -469,7 +466,6 @@ class ParquetDatasetTest(unittest.TestCase):
             num_tail_rows = _drain(dataloader.get_iterator())  # pyre-ignore[16]
             self.assertEqual(num_tail_rows, expected_tail_rows)
             self.assertLess(num_tail_rows, num_total_rows)
-            # state cleared on exhaustion -> next get_iterator() is a full pass
             num_next_rows = _drain(dataloader.get_iterator())  # pyre-ignore[16]
             self.assertEqual(num_next_rows, num_total_rows)
             del dataloader

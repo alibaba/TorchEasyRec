@@ -171,8 +171,9 @@ class DatasetPreprocessorTest(unittest.TestCase):
     @parameterized.expand([(0,), (1,)], name_func=parameterized_name_func)
     def test_resume_preserving_preprocessor(self, workers):
         self.data.num_workers = workers
-        self.plugin.preserves_row_count = False
-        parquet.write_table(pa.table({"value": range(1, 15)}), self.dataset_args[2])
+        self.data.sample_cost_field = "weight"
+        self.data.batch_cost_size = 5
+        parquet.write_table(pa.table({"value": [1, 2, 3, 4] * 4}), self.dataset_args[2])
         dataset = ParquetDataset(*self.dataset_args, mode=Mode.TRAIN)
         first = next(iter(dataset))
         self.assertEqual(first.checkpoint_info, {f"{self.dataset_args[2]}:0": 1})
@@ -182,7 +183,7 @@ class DatasetPreprocessorTest(unittest.TestCase):
         resumed = loader.get_iterator()
         if workers:
             self.addCleanup(resumed._shutdown_workers)
-        self.assertEqual(next(resumed).sample_weights["weight"].tolist(), [3, 4])
+        self.assertEqual(next(resumed).sample_weights["weight"].tolist(), [3])
         # Another rank exhausted input before this worker reached EOF.
         first = next(loader.get_iterator())
         self.assertEqual(first.sample_weights["weight"].tolist(), [1, 2])

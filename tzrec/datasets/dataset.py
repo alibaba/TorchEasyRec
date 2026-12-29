@@ -407,19 +407,12 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
                 yield self._build_batch(input_data)
             return
         worker_id, num_workers, world_size = self.get_worker_info()
-        if (
-            self._mode == Mode.TRAIN
-            and self._data_config.dataset_type != data_pb2.KafkaDataset
-            and not self._data_config.sample_preprocessor.preserves_row_count
-        ):
-            # A longer rank can stop before the resume offset is cleared at EOF.
-            if self._pass_started:
-                self._reader.load_state_dict(None)
-            self._pass_started = True
+        # A pass can end before EOF when another rank runs out of batches.
+        if self._pass_started:
+            self._reader.load_state_dict(None)
+        self._pass_started = True
         for input_data in self._reader.to_batches(worker_id, num_workers, world_size):
             yield self._build_batch(input_data)
-        # pass complete: clear the resume state so later epochs do full passes
-        self._reader.load_state_dict(None)
 
     def _reserve_columns(self, data: Dict[str, pa.Array]) -> Dict[str, pa.Array]:
         """Select reserved columns in the transformed batch's row order."""
