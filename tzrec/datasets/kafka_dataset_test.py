@@ -1365,15 +1365,19 @@ class KafkaDatasetTest(unittest.TestCase):
             num_workers=cfg.num_workers,
             collate_fn=lambda x: x,
         )
+        pending = set(checkpoint)
         iterator = iter(dataloader)
-        for _ in range(cfg.num_workers):
+        while pending:
             batch = next(iterator)
             values = batch.to_dict()["raw_c.values"]
             self.assertEqual(len(values), cfg.batch_size)
-            for value in values:
-                source, offset, _ = metadata[int(value)]
+            messages = {metadata[int(value)][:2] for value in values}
+            self.assertEqual(len(messages), 1)
+            source, offset = messages.pop()
+            self.assertEqual(batch.checkpoint_info, {source: offset})
+            if source in pending:
                 self.assertEqual(offset, checkpoint[source] + 1)
-                self.assertEqual(batch.checkpoint_info, {source: offset})
+                pending.remove(source)
 
     def _create_input_with_metadata(
         self,
