@@ -195,6 +195,64 @@ class RankModelTest(unittest.TestCase):
             model.compute_metric()["grouped_xauc"], torch.tensor(0.5)
         )
 
+    def test_weighted_grouped_auc_from_proto(self):
+        config = model_pb2.ModelConfig(
+            metrics=[
+                metric_pb2.MetricConfig(
+                    grouped_auc=metric_pb2.GroupedAUC(grouping_key="user_id")
+                ),
+                metric_pb2.MetricConfig(
+                    grouped_auc=metric_pb2.GroupedAUC(
+                        grouping_key="user_id", weighted=True
+                    )
+                ),
+            ]
+        )
+        model = _TestRegressionModel(config, [], ["label"])
+        model.init_metric()
+        self.assertFalse(model._metric_modules["grouped_auc"].weighted)
+        self.assertTrue(model._metric_modules["weighted_gauc"].weighted)
+        batch = Batch(
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["user_id"],
+                    values=torch.tensor([1, 1, 2, 2, 2, 2]),
+                    lengths=torch.tensor([1, 1, 1, 1, 1, 1]),
+                )
+            },
+            labels={"label": torch.tensor([0, 1, 0, 1, 1, 0])},
+        )
+        # group 1 ranks 1.0 with two samples, group 2 ranks 0.5 with four.
+        predictions = {"probs": torch.tensor([0.1, 0.9, 0.1, 0.2, 0.3, 0.4])}
+        model.update_metric(predictions, batch)
+        results = model.compute_metric()
+        torch.testing.assert_close(results["grouped_auc"], torch.tensor(0.75))
+        torch.testing.assert_close(results["weighted_gauc"], torch.tensor(2 / 3))
+
+    def test_rejects_duplicated_weighted_grouped_auc(self):
+        grouped = metric_pb2.MetricConfig(
+            grouped_auc=metric_pb2.GroupedAUC(grouping_key="user_id", weighted=True)
+        )
+        config = model_pb2.ModelConfig(metrics=[grouped, grouped])
+        model = _TestRegressionModel(config, [], ["label"])
+        with self.assertRaisesRegex(ValueError, "duplicated weighted_gauc"):
+            model.init_metric()
+
+    def test_weighted_grouped_auc_rejects_multiclass(self):
+        config = model_pb2.ModelConfig(
+            num_class=3,
+            metrics=[
+                metric_pb2.MetricConfig(
+                    grouped_auc=metric_pb2.GroupedAUC(
+                        grouping_key="user_id", weighted=True
+                    )
+                )
+            ],
+        )
+        model = _TestRegressionModel(config, [], ["label"])
+        with self.assertRaises(AssertionError):
+            model.init_metric()
+
     @parameterized.expand(
         [
             [TestGraphType.NORMAL, False],
