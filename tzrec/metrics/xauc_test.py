@@ -20,7 +20,7 @@ from torch import distributed as dist
 from torch.multiprocessing import spawn
 
 from tzrec.metrics.xauc import XAUC, sampling_xauc
-from tzrec.utils.test_util import make_test_dir
+from tzrec.utils.test_util import make_test_dir, mark_ci_scope
 
 
 def _distributed_in_batch_worker(rank, test_dir):
@@ -100,6 +100,7 @@ class XAUCTest(unittest.TestCase):
         spawn(_distributed_in_batch_worker, args=(test_dir,), nprocs=2, join=True)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    @mark_ci_scope("gpu")
     def test_in_batch_xauc_cuda(self):
         metric = XAUC(in_batch=True).cuda()
         metric.update(

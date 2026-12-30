@@ -20,7 +20,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from tzrec.metrics.grouped_xauc import GroupedXAUC
-from tzrec.utils.test_util import make_test_dir
+from tzrec.utils.test_util import make_test_dir, mark_ci_scope
 
 
 def _check_weighted_xauc(rank, store):
@@ -174,7 +174,11 @@ class GroupedXAUCTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, test_dir)
         mp.spawn(_distributed_grouped_xauc_worker, args=(test_dir,), nprocs=2)
 
+    def test_default_max_pairs_per_group(self):
+        self.assertEqual(GroupedXAUC().max_pairs_per_group, 100)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    @mark_ci_scope("gpu")
     def test_cuda_inputs(self):
         metric = GroupedXAUC().cuda()
         metric.update(
