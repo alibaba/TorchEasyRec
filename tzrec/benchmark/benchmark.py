@@ -12,12 +12,15 @@
 import argparse
 import json
 import os
+import shutil
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from tzrec.constant import TRAIN_EVAL_RESULT_FILENAME
 from tzrec.tests.utils import _standalone
 from tzrec.utils import config_util, misc_util
+from tzrec.utils.logging_util import logger
 
 TEXT_RESET = "\033[0m"
 TEXT_BOLD_RED = "\033[1;31m"
@@ -206,6 +209,17 @@ def _compare_metrics(
     return train_avg_metric, change_metric
 
 
+def _cleanup_checkpoints(model_path: str) -> None:
+    """Remove only numbered checkpoint directories from a benchmark run."""
+    for path in Path(model_path).glob("model.ckpt-*"):
+        step = path.name.removeprefix("model.ckpt-")
+        try:
+            if step.isdigit() and path.is_dir():
+                shutil.rmtree(path)
+        except OSError as e:
+            logger.warning(f"Failed to remove checkpoint {path}: {e}")
+
+
 def _print(
     config_path: str,
     run_cnt: int,
@@ -237,7 +251,7 @@ def _print(
         print_worse(msg)
     elif len(worse_name) > 0 and len(better_name) > 0:
         msg = (
-            msg + f"worse metric name:{better_name}, better metric name:{better_name}, "
+            msg + f"worse metric name:{worse_name}, better metric name:{better_name}, "
             f"all train metric is:{train_avg_metric}"
         )
         print_some_better_and_worse(msg)
@@ -273,7 +287,7 @@ def main(
         metric_config = base_eval_metrics[old_config_path]
         run_cnt = metric_config["run_cnt"]
         train_metrics = []
-        fail_cnt = 0
+        successful_model_paths = []
         for i in range(run_cnt):
             file_path = (
                 old_config_path.replace("/", "_")
@@ -287,11 +301,14 @@ def main(
             _modify_pipline_config(old_config_path, model_path, new_config_path)
             success = _benchmark_train_eval(new_config_path, log_path)
             if success:
+                successful_model_paths.append(model_path)
                 train_metric = _get_train_metrics(model_path)
                 train_metrics.append(train_metric)
-            else:
-                fail_cnt += 1
+        fail_cnt = run_cnt - len(train_metrics)
         train_avg_metric, change_metric = _compare_metrics(metric_config, train_metrics)
+        if len(train_metrics) > fail_cnt and not change_metric["worse"]:
+            for model_path in successful_model_paths:
+                _cleanup_checkpoints(model_path)
 
         _print(old_config_path, run_cnt, fail_cnt, train_avg_metric, change_metric)
         all_train_metrics[old_config_path] = train_avg_metric
