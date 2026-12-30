@@ -141,6 +141,7 @@ class RankModelTest(unittest.TestCase):
         self.assertEqual(model._metric_modules["accuracy"].update_count, 0)
         metric = model._metric_modules["grouped_xauc"]
         self.assertEqual(metric.update_count, 1)
+        self.assertEqual(metric.max_pairs_per_group, 100)
         for samples, expected in (
             (metric.preds[0], torch.float64),
             (metric.target[0], torch.float64),
