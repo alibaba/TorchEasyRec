@@ -15,6 +15,7 @@ import torch
 from torch import distributed as dist
 from torchmetrics import Metric
 
+from tzrec.metrics.group_routing import route_group_samples
 from tzrec.metrics.xauc import sampling_xauc
 
 
@@ -55,29 +56,6 @@ class GroupedXAUC(Metric):
             grouping_key.detach().reshape(-1).to("cpu", torch.int64)
         )
 
-    def _merge_groups(
-        self, values: List[torch.Tensor], device: torch.device
-    ) -> List[torch.Tensor]:
-        """Route samples to group owners via a single all-to-all exchange."""
-        world_size = dist.get_world_size()
-        destinations = values[2].remainder(world_size)
-        order = torch.argsort(destinations)
-        input_splits = torch.bincount(destinations, minlength=world_size).to(device)
-        output_splits = torch.empty_like(input_splits)
-        dist.all_to_all_single(output_splits, input_splits)
-        send_sizes, recv_sizes = input_splits.tolist(), output_splits.tolist()
-        outputs = []
-        for value in values:
-            output = torch.empty(sum(recv_sizes), dtype=value.dtype, device=device)
-            dist.all_to_all_single(
-                output,
-                value[order].to(device),
-                output_split_sizes=recv_sizes,
-                input_split_sizes=send_sizes,
-            )
-            outputs.append(output.cpu())
-        return outputs
-
     def _local_stats(
         self,
         preds: torch.Tensor,
@@ -112,25 +90,29 @@ class GroupedXAUC(Metric):
 
     def compute(self) -> torch.Tensor:
         """Compute sample-count-weighted GroupedXAUC across all ranks."""
-        values = [
-            torch.cat(self.preds)
-            if self.preds
-            else torch.empty(0, dtype=torch.float64),
+        preds = (
+            torch.cat(self.preds) if self.preds else torch.empty(0, dtype=torch.float64)
+        )
+        target = (
             torch.cat(self.target)
             if self.target
-            else torch.empty(0, dtype=torch.float64),
+            else torch.empty(0, dtype=torch.float64)
+        )
+        grouping_key = (
             torch.cat(self.grouping_key)
             if self.grouping_key
-            else torch.empty(0, dtype=torch.int64),
-        ]
+            else torch.empty(0, dtype=torch.int64)
+        )
         distributed = dist.is_initialized() and dist.get_world_size() > 1
         device = torch.device("cpu")
         if distributed:
             if dist.get_backend() == "nccl":
                 device = torch.device("cuda", torch.cuda.current_device())
-            values = self._merge_groups(values, device)
+            grouping_key, (preds, target) = route_group_samples(
+                grouping_key, [preds, target], device
+            )
 
-        stats = self._local_stats(*values).to(device)
+        stats = self._local_stats(preds, target, grouping_key).to(device)
         if distributed:
             dist.all_reduce(stats, op=dist.ReduceOp.SUM)
 
