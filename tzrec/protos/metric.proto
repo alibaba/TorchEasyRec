@@ -31,6 +31,9 @@ message Accuracy {
 
 message GroupedAUC {
     required string grouping_key = 1;
+    // weight each valid group by its sample count instead of counting every
+    // group equally
+    optional bool weighted = 2 [default = false];
 }
 
 message XAUC {

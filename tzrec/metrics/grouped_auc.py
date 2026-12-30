@@ -78,12 +78,18 @@ def _compute_group_aucs(
 
 
 class GroupedAUC(Metric):
-    """Grouped AUC."""
+    """Grouped AUC, optionally weighted by group sample count.
+
+    Args:
+        weighted (bool): weight each valid group by its sample count instead of
+            counting every group equally. Default False.
+    """
 
     requires_dummy_update = True
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, weighted: bool = False, **kwargs: Any) -> None:
         super().__init__(sync_on_compute=False, **kwargs)
+        self.weighted = weighted
         self.add_state("preds", default=[], dist_reduce_fx=None)
         self.add_state("target", default=[], dist_reduce_fx=None)
         self.add_state("grouping_key", default=[], dist_reduce_fx=None)
@@ -159,13 +165,17 @@ class GroupedAUC(Metric):
         target = torch.cat(self.target)
         grouping_key = torch.cat(self.grouping_key)
 
-        aucs, _ = _compute_group_aucs(preds, target, grouping_key)
+        aucs, counts = _compute_group_aucs(preds, target, grouping_key)
+        if self.weighted:
+            numerator = (aucs * counts.to(torch.float64)).sum()
+            denominator = counts.sum(dtype=torch.float64)
+        else:
+            numerator = aucs.sum()
+            denominator = torch.tensor(
+                aucs.numel(), dtype=torch.float64, device=preds.device
+            )
 
-        # [sum of group AUCs, number of valid groups]
-        numerator = aucs.sum()
-        denominator = torch.tensor(
-            aucs.numel(), dtype=torch.float64, device=preds.device
-        )
+        # [sum of weighted group AUCs, sum of weights]
         stats = torch.stack([numerator, denominator])
         if dist.is_initialized() and self._world_size > 1:
             dist.all_reduce(stats, op=dist.ReduceOp.SUM)
