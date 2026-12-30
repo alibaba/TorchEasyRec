@@ -18,6 +18,7 @@ torchrun --master_addr=localhost --master_port=32555 \
 - --eval_input_path: 评估数据的输入路径
 - --continue_train: 是否增量训练
 - --fine_tune_checkpoint: 增量训练的checkpoint路径，如experiments/multi_tower_din_taobao_local/model.ckpt-0，如果不设置，增量训练使用model_dir下最近的检查点
+- --checkpoint_partition: 配合 `--fine_tune_checkpoint` 从模型目录中精确选择已保存的分区，如 `dt=20250101/hh=12`。不能和 `--continue_train` 同时使用
 - --edit_config_json: 命令行以json的方式动态修改配置文件，如{"model_dir":"experiments/","feature_configs[0].raw_feature.boundaries":[4,5,6,7]}
 - --ignore_restore_optimizer: 加载checkpoint参数时，忽略加载优化器的参数
 - --ignore_restore_lr_scheduler: 续训时不恢复学习率调度进度，从配置的调度起点重新开始。默认false，即`--continue_train`从`model_dir`恢复时接着checkpoint记录的进度继续调度，学习率配置仍以`pipeline.config`为准；调度器的类型/个数/顺序与checkpoint不一致会直接报错，换调度策略续训时需加上该参数。从`--fine_tune_checkpoint`恢复时不恢复调度进度。旧版本checkpoint没有调度状态时会打印warning并从头调度
@@ -36,6 +37,7 @@ checkpoint目录下的`meta`记录该checkpoint的信息：
 
 - `step`: 步数
 - `data_ts`: 已消费数据的事件时间（秒），数据源不带timestamp时（如ParquetDataset）不写该字段
+- `completed_partition`: 按 ODPS 分区保存时，记录已训练完成的最后一组分区，如 `dt=20250101`
 - `tag`: `CHECKPOINT_TAG`的值，未设置时不写该字段
 
 `_SUCCESS`是最后生成的空文件，外部调度看到它即表示该checkpoint的所有文件都已写完：
@@ -44,6 +46,41 @@ checkpoint目录下的`meta`记录该checkpoint的信息：
 test -e ${MODEL_DIR}/model.ckpt-1000/_SUCCESS && cat ${MODEL_DIR}/model.ckpt-1000/meta
 # {"step": 1000, "data_ts": 1755000000.0, "tag": "20260828"}
 ```
+
+## 按 ODPS 分区保存 checkpoint
+
+全量训练可以按日期或小时保存模型。以下配置片段按天分组，1 月 1 日的两个小时都训练完后保存一次，再训练 1 月 2 日并保存。每个 checkpoint 包含截至该组的训练结果。配置了验证集时，每次保存后评估一次。
+
+```protobuf
+train_input_path: "odps://p/tables/train/dt=20250101/hh=22&dt=20250101/hh=23&dt=20250102/hh=00"
+data_config {
+    dataset_type: OdpsDataset
+    is_orderby_partition: true
+}
+train_config {
+    num_epochs: 1
+    save_checkpoints_by_partition {
+        partition_keys: "dt"
+        interval: 1
+    }
+}
+```
+
+- 按天保存时指定日期分区键，值为 `YYYYMMDD`。按小时保存时在日期键后再添加一行 `partition_keys: "hh"`，小时值为 `00` 至 `23`。键名与表分区一致。请显式列出所有需要训练的分区，同一日期或小时的多张表会归入同一组。
+- `interval` 为正整数。框架按时间升序读取，每训练完指定数量的组保存一次，末尾不足一个间隔也会保存。只计算输入中实际存在的组。例如按天设为 7，训练 365 天共保存 53 次。`keep_checkpoint_max` 控制保留数量，已清理的模型无法按分区查找。
+- 仅支持 `OdpsDataset`、`num_epochs: 1`、固定 batch 大小、保持行数的预处理和 `BATCH` 模式。请移除显式配置的非零 step、epoch 和事件时间保存策略。开启分区保存后，默认的 1000 步保存自动关闭。
+- 每个保存区间独立组批和打乱。调整 `interval` 可能改变尾批舍弃量和训练步数。若整个区间没有可训练的 batch，训练会报错，请检查分区行数、卡数、`drop_remainder` 和 `min_batch_size`。
+- 故障重启用原模型目录和 `--continue_train`，保持输入、分区键和间隔不变。从最近完整 checkpoint 的下一组继续，未保存的区间重新训练。挂接 Session Manifest 时仍需保证原输入的 Session 有效。
+
+若只想在最后几个小时逐小时评估，可将训练拆成两个任务。第一阶段用较大的 `interval`，将 `eval_input_path` 设为空字符串。第二阶段用新模型目录，输入后续小时分区，配置验证集并设 `interval: 1`。例如，从第一阶段的某个已保存日期微调时，在训练命令中加入以下参数。
+
+```bash
+--fine_tune_checkpoint experiments/full \
+--checkpoint_partition 'dt=20250101' \
+--model_dir experiments/hourly
+```
+
+微调默认恢复优化器，global step、学习率调度和训练指标重新开始。请自行指定第二阶段的输入范围，微调不会自动跳过已训练分区。分区标识必须完整且唯一，找不到或匹配多个 checkpoint 时会报错。
 
 ## Kafka位点推进日志
 

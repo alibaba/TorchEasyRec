@@ -40,6 +40,10 @@ if __name__ == "__main__":
         default="eval_result.txt",
         help="eval result metric filename",
     )
+    parser.add_argument(
+        "--checkpoint_partition",
+        help="Select a completed partition, e.g. dt=20250101/hh=12.",
+    )
     args, extra_args = parser.parse_known_args()
 
     evaluate(
@@ -47,4 +51,5 @@ if __name__ == "__main__":
         checkpoint_path=args.checkpoint_path,
         eval_input_path=args.eval_input_path,
         eval_result_filename=args.eval_result_filename,
+        checkpoint_partition=args.checkpoint_partition,
     )

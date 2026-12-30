@@ -1506,6 +1506,25 @@ class DataloaderCheckpointTest(unittest.TestCase):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
 
+    @mock.patch.dict(os.environ, RANK="0")
+    def test_partition_checkpoint_selection(self):
+        label = "dt=20250101/hh=23"
+        paths = [os.path.join(self.test_dir, f"model.ckpt-{i}") for i in (3, 12, 14)]
+        for step, path in zip((3, 12, 14), paths):
+            checkpoint_util.save_meta(path, step, completed_partition=label)
+        checkpoint_util.save_success_marker(paths[0])
+        self.assertEqual(
+            checkpoint_util.partition_checkpoint(self.test_dir, label), (paths[0], 3)
+        )
+        with self.assertRaisesRegex(RuntimeError, "No complete checkpoint"):
+            checkpoint_util.partition_checkpoint(self.test_dir, "dt=20250101")
+        checkpoint_util.save_success_marker(paths[1])
+        with self.assertRaisesRegex(RuntimeError, "Multiple checkpoints"):
+            checkpoint_util.partition_checkpoint(self.test_dir, label)
+        self.assertEqual(
+            checkpoint_util.partition_checkpoint(self.test_dir), (paths[1], 12)
+        )
+
     def test_save_restore_dataloader_state(self):
         """Test saving and restoring dataloader state."""
         checkpoint_state = {

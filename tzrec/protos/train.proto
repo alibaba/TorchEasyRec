@@ -250,6 +250,13 @@ message CpuBinding {
     optional string worker_cpus = 2;
 }
 
+message PartitionCheckpoint {
+    // Ordered ODPS partition keys: date (YYYYMMDD), optionally hour (HH).
+    repeated string partition_keys = 1;
+    // Number of distinct partition groups per checkpoint.
+    required uint32 interval = 2;
+}
+
 message TrainConfig {
     // embedding part optimizer
     required SparseOptimizer sparse_optimizer = 1;
@@ -322,6 +329,9 @@ message TrainConfig {
 
     // One shared binding or one per local rank. Overrides automatic placement.
     repeated CpuBinding cpu_bindings = 30;
+
+    // Save at ODPS partition boundaries during a single training epoch.
+    optional PartitionCheckpoint save_checkpoints_by_partition = 31;
 
     // TBD: qcomm config
 }

@@ -57,6 +57,7 @@ from tzrec.prompt.assembler import (
 )
 from tzrec.prompt.types import CompiledPrompt
 from tzrec.protos import data_pb2
+from tzrec.protos.train_pb2 import PartitionCheckpoint
 from tzrec.utils import config_util
 from tzrec.utils.load_class import get_register_class_meta
 from tzrec.utils.logging_util import logger
@@ -663,6 +664,9 @@ class BaseReader(metaclass=_reader_meta_cls):
             guaranteed when batch_cost_size cuts batches by cost.
     """
 
+    # Ordered segment end labels, fixed before workers start.
+    segments: Optional[List[str]] = None
+
     def __init__(
         self,
         input_path: str,
@@ -698,6 +702,12 @@ class BaseReader(metaclass=_reader_meta_cls):
                 self._sample_cost_field is not None and len(self._sample_cost_field) > 0
             ), "Should set data_config.sample_cost_field when use batch_cost_size"
             self._use_sample_cost = True
+
+    def configure_segments(self, partition_keys: List[str], interval: int) -> None:
+        """Group the input into finite passes ending at partition boundaries."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support save_checkpoints_by_partition"
+        )
 
     def load_state_dict(self, state: Optional[Dict[str, Any]]) -> None:
         """Set checkpoint state for resume.
@@ -988,6 +998,7 @@ def create_dataloader(
     checkpoint_state: Optional[Dict[str, Any]] = None,
     compiled_prompt: Optional[CompiledPrompt] = None,
     worker_init_fn: Optional[Callable[[int], None]] = None,
+    partition_config: Optional[PartitionCheckpoint] = None,
 ) -> DataLoader:
     """Build dataloader.
 
@@ -1005,10 +1016,20 @@ def create_dataloader(
         compiled_prompt (CompiledPrompt, optional): when set, each batch carries
             the assembled prompt streams in ``additional_infos``.
         worker_init_fn: optional initialization hook for workers and loader services.
+        partition_config: optional training checkpoint boundaries.
 
     Return:
         dataloader (dataloader): a DataLoader.
     """
+    if partition_config is not None and (
+        data_config.shuffle_mode != "BATCH"
+        or data_config.HasField("batch_cost_size")
+        or not data_config.sample_preprocessor.preserves_row_count
+    ):
+        raise ValueError(
+            "Partition checkpoints require BATCH shuffle, fixed-size batching "
+            "and row-preserving preprocessing"
+        )
     if data_config.shuffle_mode not in ("BATCH", "SAMPLE_WINDOW", "SAMPLE_ROLLING"):
         raise ValueError(
             "shuffle_mode must be one of BATCH, SAMPLE_WINDOW or SAMPLE_ROLLING, "
@@ -1035,6 +1056,10 @@ def create_dataloader(
         debug_level=debug_level,
         compiled_prompt=compiled_prompt,
     )
+    if partition_config is not None:
+        dataset._reader.configure_segments(
+            list(partition_config.partition_keys), partition_config.interval
+        )
     if checkpoint_state:
         dataset.load_state_dict(dict(checkpoint_state))
 

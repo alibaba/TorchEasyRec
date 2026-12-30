@@ -315,6 +315,48 @@ def latest_checkpoint(model_dir: str) -> Tuple[Optional[str], int]:
     return latest_ckpt_path, _get_checkpoint_step(latest_ckpt_path)
 
 
+def partition_checkpoint(
+    model_dir: str, partition: Optional[str] = None
+) -> Tuple[Optional[str], int]:
+    """Resolve an exact partition or the latest complete checkpoint on rank zero.
+
+    Args:
+        model_dir: Directory containing the training checkpoints.
+        partition: End label to match. Omit when restarting a segmented run.
+
+    Returns:
+        The checkpoint path and step, or (None, -1) for a fresh restart.
+    """
+    result: List[Any] = [None, -1, None]
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        try:
+            markers = glob.glob(
+                os.path.join(model_dir, "model.ckpt-*", CKPT_SUCCESS_FILENAME)
+            )
+            for marker in markers:
+                path = os.path.dirname(marker)
+                if partition is None:
+                    step = _get_checkpoint_step(path)
+                    if step > result[1]:
+                        result[:2] = [path, step]
+                    continue
+                with open(os.path.join(path, CKPT_META_FILENAME)) as f:
+                    meta = json.load(f)
+                if meta.get("completed_partition") == partition:
+                    if result[0] is not None:
+                        raise ValueError(f"Multiple checkpoints for {partition}")
+                    result[:2] = [path, meta["step"]]
+            if partition is not None and result[0] is None:
+                raise ValueError(f"No complete checkpoint for {partition}")
+        except Exception as exc:
+            result[2] = str(exc)
+    if dist.is_initialized():
+        dist.broadcast_object_list(result, src=0)
+    if result[2] is not None:
+        raise RuntimeError(f"Cannot select checkpoint in {model_dir}: {result[2]}")
+    return result[0], result[1]
+
+
 def best_checkpoint(
     model_dir: str,
     export_config: export_pb2.ExportConfig,
@@ -443,6 +485,7 @@ class CheckpointManager:
         dense_ema: Optional[DenseEMA] = None,
         data_ts: Optional[float] = None,
         lr_schedulers: Optional[List[BaseLR]] = None,
+        completed_partition: Optional[str] = None,
     ) -> str:
         """Save a checkpoint at the given step, then request an async prune."""
         ckpt_dir = os.path.join(self._model_dir, f"model.ckpt-{step}")
@@ -456,7 +499,7 @@ class CheckpointManager:
             save_lr_schedulers(ckpt_dir, lr_schedulers)
         if dataloader_state is not None:
             save_dataloader_state(ckpt_dir, dataloader_state)
-        save_meta(ckpt_dir, step, data_ts)
+        save_meta(ckpt_dir, step, data_ts, completed_partition)
         # last, so its presence means every file above is complete
         save_success_marker(ckpt_dir)
         self._last_ckpt_dir = ckpt_dir
@@ -553,6 +596,7 @@ class CheckpointManager:
         dense_ema: Optional[DenseEMA] = None,
         *,
         epoch: Optional[int] = None,
+        completed_partition: Optional[str] = None,
         data_timestamp: float = -1.0,
         final: bool = False,
         lr_schedulers: Optional[List[BaseLR]] = None,
@@ -573,6 +617,7 @@ class CheckpointManager:
                 last valid watermark even when this save lacks an event-time.
             dense_ema: Dense EMA state to save, if enabled.
             epoch: current epoch; enables the epoch trigger when not None.
+            completed_partition: end label that triggers a partition save.
             data_timestamp: this rank's consumed event-time (seconds), -1.0 if none;
                 reconciled across workers (quorum) for the event-time trigger.
             final: force a save (still subject to the dedupe), e.g. at train end.
@@ -582,7 +627,7 @@ class CheckpointManager:
             True if a checkpoint was saved.
         """
         data_ts = self._reconcile_event_time(data_timestamp)
-        want = final
+        want = final or completed_partition is not None
         if self._save_steps > 0 and step > 0 and step % self._save_steps == 0:
             want = True
         if (
@@ -642,6 +687,7 @@ class CheckpointManager:
             dense_ema,
             report_ts,
             lr_schedulers=lr_schedulers,
+            completed_partition=completed_partition,
         )
         return True
 
@@ -722,13 +768,21 @@ class CheckpointManager:
         if lr_schedulers is not None:
             restore_lr_schedulers(ckpt_path, lr_schedulers)
 
-    def restore_dataloader_state(self, ckpt_path: str) -> Optional[Dict[str, Any]]:
+    def restore_dataloader_state(
+        self, ckpt_path: str, *, partitioned: bool = False
+    ) -> Optional[Dict[str, Any]]:
         """Restore dataloader state saved alongside a checkpoint.
 
         Also seeds the event-time watermark so ``maybe_save`` resumes the
         timestamp trigger; absent -> initialize from the first batch.
         """
         state = restore_dataloader_state(ckpt_path)
+        if partitioned:
+            with open(os.path.join(ckpt_path, CKPT_META_FILENAME)) as f:
+                completed = json.load(f).get("completed_partition")
+            if not completed or state is None:
+                raise ValueError(f"Missing partition resume state in {ckpt_path}")
+            state["completed_partition"] = completed
         if state is not None:
             self._last_data_ts = state.get(DATA_TS_WATERMARK)
         return state
@@ -1713,6 +1767,7 @@ def save_meta(
     checkpoint_dir: str,
     step: int,
     data_ts: Optional[float] = None,
+    completed_partition: Optional[str] = None,
 ) -> None:
     """Describe a checkpoint in its meta file.
 
@@ -1724,12 +1779,15 @@ def save_meta(
         checkpoint_dir: directory of the checkpoint.
         step: step of the checkpoint.
         data_ts: quorum event-time (seconds) of the consumed data, if any.
+        completed_partition: last fully trained ODPS partition group, if any.
     """
     if int(os.environ.get("RANK", 0)) == 0:
         os.makedirs(checkpoint_dir, exist_ok=True)
         meta: Dict[str, Any] = {"step": step}
         if data_ts is not None:
             meta["data_ts"] = data_ts
+        if completed_partition is not None:
+            meta["completed_partition"] = completed_partition
         tag = env_util.checkpoint_tag()
         if tag:
             meta["tag"] = tag

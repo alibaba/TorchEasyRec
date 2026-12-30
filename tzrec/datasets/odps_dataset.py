@@ -17,6 +17,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from functools import partial
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -733,9 +734,73 @@ class OdpsReader(BaseReader):
         """Table schema."""
         return self._schema
 
-    def _sources(self) -> List[Tuple[str, int, str, SessionRequest, str]]:
+    def configure_segments(self, partition_keys: List[str], interval: int) -> None:
+        """Plan ordered day or hour groups, retaining input order within a group."""
+        if not self._is_orderby_partition:
+            raise ValueError("Partition checkpoints require is_orderby_partition=true")
+        if interval <= 0 or len(partition_keys) not in (1, 2):
+            raise ValueError(
+                "Partition checkpoints require a positive interval and "
+                "one date key, optionally followed by an hour key"
+            )
+        if self._pg is not None:
+            plan = (self._input_path, partition_keys, interval)
+            plans: List[Any] = [None] * self._world_size
+            dist.all_gather_object(plans, plan, group=self._pg)
+            if any(other != plan for other in plans):
+                raise ValueError("ODPS partition plans differ across ranks")
+
+        groups: Dict[str, List[Tuple[str, int, str]]] = {}
+        seen = set()
+        for path in self._input_path.split(","):
+            project, table, partitions, schema = _parse_table_path(path)
+            if not partitions:
+                raise ValueError(f"Expected explicit ODPS partitions in {path}")
+            for idx, spec in enumerate(partitions):
+                fields = dict(part.split("=", 1) for part in spec.split("/"))
+                identity = (project, schema, table, tuple(sorted(fields.items())))
+                if identity in seen:
+                    raise ValueError(f"Duplicate ODPS partition: {table}/{spec}")
+                seen.add(identity)
+                try:
+                    day = fields[partition_keys[0]]
+                    if len(day) != 8 or not day.isdecimal():
+                        raise ValueError("expected YYYYMMDD")
+                    date.fromisoformat(day)
+                    if len(partition_keys) == 2:
+                        hour = fields[partition_keys[1]]
+                        if len(hour) != 2 or not hour.isdecimal() or int(hour) > 23:
+                            raise ValueError("expected hour 00-23")
+                except (KeyError, ValueError) as exc:
+                    raise ValueError(
+                        f"Invalid partition {spec} for keys {partition_keys}: {exc}"
+                    ) from exc
+                label = "/".join(f"{key}={fields[key]}" for key in partition_keys)
+                groups.setdefault(label, []).append((path, idx, f"{table}/{spec}"))
+
+        labels = sorted(groups)
+        self.segments = []
+        self._segment_sources: List[List[Tuple[str, int, str]]] = []
+        for start in range(0, len(labels), interval):
+            chunk = labels[start : start + interval]
+            self.segments.append(chunk[-1])
+            self._segment_sources.append(
+                [ref for label in chunk for ref in groups[label]]
+            )
+        self._next_segment_idx = 0
+
+    def _sources(
+        self, refs: Optional[List[Tuple[str, int, str]]] = None
+    ) -> List[Tuple[str, int, str, SessionRequest, str]]:
         """Sessions in read order: (prefix, rows, input_path, request, name)."""
         sources = []
+        if refs is not None:
+            for path, idx, name in refs:
+                req = self._input_to_sess[path][idx]
+                sid = req.session_id
+                sources.append((sid, self._sess_row_counts[sid], path, req, name))
+            return sources
+
         for input_path in self._input_path.split(","):
             _, table_name, partitions, _ = _parse_table_path(input_path)
             for sess_idx, sess_req in enumerate(self._input_to_sess[input_path]):
@@ -1123,12 +1188,26 @@ class OdpsReader(BaseReader):
                     ) from e
             self._input_to_sess[input_path] = sess_reqs
 
-    def load_state_dict(self, state: Optional[Dict[str, int]]) -> None:
-        """Set checkpoint state and restore sessions.
+    def load_state_dict(self, state: Optional[Dict[str, Any]]) -> None:
+        """Restore row offsets or trim completed segments before starting workers.
 
         Args:
-            state: dict mapping source_key to max consumed row index.
+            state: completed partition label or per-source row offsets.
         """
+        if self.segments is not None and state:
+            completed = state.get("completed_partition")
+            if not completed or completed not in self.segments:
+                raise ValueError(
+                    f"Checkpoint partition {completed} is not a segment end"
+                )
+            start = self.segments.index(completed) + 1
+            if start == len(self.segments):
+                raise ValueError(
+                    "No remaining partitions in the resumed training input"
+                )
+            self.segments = self.segments[start:]
+            self._segment_sources = self._segment_sources[start:]
+            return
         super().load_state_dict(state)
         if state:
             self._restore_sessions(state)
@@ -1137,7 +1216,17 @@ class OdpsReader(BaseReader):
         self, worker_id: int = 0, num_workers: int = 1, world_size: Optional[int] = None
     ) -> Iterator[Dict[str, pa.Array]]:
         """Get batch iterator."""
-        sessions = self._sources()
+        if self.segments is None:
+            sessions = self._sources()
+        else:
+            # Each persistent worker advances once per pass, even with no rows.
+            sessions = self._sources(self._segment_sources[self._next_segment_idx])
+            self._next_segment_idx += 1
+            if worker_id == 0:
+                logger.info(
+                    f"Reading segment {sessions[0][-1]} through {sessions[-1][-1]} "
+                    f"({sum(s[1] for s in sessions)} input rows)"
+                )
         plan = self._worker_intervals(
             [(prefix, rows) for prefix, rows, _, _, _ in sessions],
             worker_id,
@@ -1162,10 +1251,20 @@ class OdpsReader(BaseReader):
                         self._compression,
                         start,
                         end,
-                        f"{prefix}:{start}",
+                        None if self.segments is not None else f"{prefix}:{start}",
                     )
 
-        yield from self._arrow_reader_iter(_combined_reader())
+        batches = self._arrow_reader_iter(_combined_reader())
+        if self.segments is None:
+            yield from batches
+        else:
+            rows = 0
+            for batch in batches:
+                rows += len(next(iter(batch.values())))
+                yield batch
+            logger.info(
+                f"Worker {worker_id} yielded {rows} rows through {sessions[-1][-1]}"
+            )
 
 
 class OdpsWriter(BaseWriter):

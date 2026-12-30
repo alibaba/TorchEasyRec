@@ -96,6 +96,7 @@ from tzrec.utils.dist_util import (
     PredictPipelineSparseDist,
     TrainPipelineSparseDist,
     create_train_pipeline,
+    get_dataset_process_group,
     init_process_group,
 )
 from tzrec.utils.export_util import (
@@ -503,6 +504,19 @@ def _train_and_evaluate(
         if use_epoch
         else itertools.count(0, 0)
     )
+    segments = (
+        train_reader.segments
+        if train_config.HasField("save_checkpoints_by_partition")
+        else None
+    )
+    if segments is None:
+        train_pass_iter = ((epoch, None, True) for epoch in epoch_iter)
+    else:
+        train_pass_iter = (
+            (epoch, partition, idx == len(segments) - 1)
+            for epoch in epoch_iter
+            for idx, partition in enumerate(segments)
+        )
     # one-shot: the data-pass chain below continues from i_step+1, not from 0;
     # a bare range would reset the counter and collide model.ckpt-{step}.
     step_iter = (
@@ -514,7 +528,7 @@ def _train_and_evaluate(
     save_checkpoints_steps, save_checkpoints_epochs = 0, 0
     if train_config.save_checkpoints_epochs > 0:
         save_checkpoints_epochs = train_config.save_checkpoints_epochs
-    else:
+    elif segments is None:
         save_checkpoints_steps = train_config.save_checkpoints_steps
 
     # The CheckpointManager owns the save cadence + dedupe + watermark; the loop
@@ -640,21 +654,29 @@ def _train_and_evaluate(
 
     # this rank's last consumed event-time, reused by the epoch / final saves
     data_timestamp = -1.0
+    prepared_pass = None
+    partition = None
+    pass_start = start_step
     try:
-        for i_epoch in epoch_iter:
-            pipeline = create_train_pipeline(
-                model,
-                optimizer,
-                check_all_workers_data_status=(
-                    check_all_workers_data_status
-                    or is_finite_kafka_replay(train_reader)
-                ),
-                rocksdb=runtime.rocksdb,
-            )
+        for i_epoch, partition, is_epoch_end in train_pass_iter:
+            if prepared_pass is None:
+                pipeline = create_train_pipeline(
+                    model,
+                    optimizer,
+                    check_all_workers_data_status=(
+                        check_all_workers_data_status
+                        or is_finite_kafka_replay(train_reader)
+                    ),
+                    rocksdb=runtime.rocksdb,
+                )
+                it = train_dataloader.get_iterator()
+            else:
+                pipeline, it = prepared_pass
+                prepared_pass = None
+            # TorchRec needs a new iterator identity to reset the drained pipeline.
+            train_iterator = it if partition is None else (batch for batch in it)
             if plogger is not None:
                 plogger.set_description(f"Training Epoch {i_epoch}")
-
-            train_iterator = train_dataloader.get_iterator()  # pyre-ignore[16]
 
             for i_step in step_iter:
                 try:
@@ -698,6 +720,7 @@ def _train_and_evaluate(
                             i_step == train_config.num_steps - 1
                             if use_step
                             else i_epoch == train_config.num_epochs - 1
+                            and is_epoch_end
                             and pipeline.input_drained
                         )
                         dump_decision = delta_embedding_dumper.maybe_dump(
@@ -709,19 +732,25 @@ def _train_and_evaluate(
                     runtime.maintain(global_step=i_step)
                     # pass completed: later saves should record positions
                     # within the next pass, on top of the completed-pass count.
-                    epochs_completed += 1
+                    if is_epoch_end:
+                        epochs_completed += 1
                     dataloader_state.clear()
                     dataloader_state[checkpoint_util.EPOCHS_COMPLETED] = (
                         epochs_completed
                     )
-                    step_iter = itertools.chain([i_step], step_iter)
+                    # Avoid nesting one iterator per segment on long ODPS inputs.
+                    step_iter = (
+                        itertools.chain([i_step], step_iter)
+                        if partition is None
+                        else itertools.count(i_step)
+                    )
                     i_step -= 1
                     break
 
                 # Single entry point for step / epoch / event-time saves + dedupe;
                 # maybe_save reconciles this rank's event-time across ranks in lockstep.
                 data_timestamp = batch.data_timestamp
-                if ckpt_manager.maybe_save(
+                if partition is None and ckpt_manager.maybe_save(
                     i_step,
                     model,
                     optimizer,
@@ -760,6 +789,39 @@ def _train_and_evaluate(
                 if prof is not None:
                     prof.step()
 
+            if partition is not None and not handed_over:
+                if i_step < pass_start:
+                    raise ValueError(
+                        f"No training batches for segment ending at {partition}"
+                    )
+                pg = get_dataset_process_group()
+                if pg is not None:
+                    ends: List[Any] = [None] * dist.get_world_size(pg)
+                    dist.all_gather_object(ends, (partition, i_step), group=pg)
+                    if len(set(ends)) != 1:
+                        raise RuntimeError(f"Inconsistent partition boundaries: {ends}")
+                if is_rank_zero:
+                    logger.info(
+                        f"Completed {partition} at step {i_step} "
+                        f"({i_step - pass_start + 1} steps)"
+                    )
+                pass_start = i_step + 1
+                if not is_epoch_end:
+                    # Overlap next-segment CPU prefetch with saving the drained one.
+                    prepared_pass = (pipeline, train_dataloader.get_iterator())
+                    if ckpt_manager.maybe_save(
+                        i_step,
+                        model,
+                        optimizer,
+                        dataloader_state,
+                        dense_ema,
+                        completed_partition=partition,
+                        data_timestamp=data_timestamp,
+                        lr_schedulers=lr_scheduler,
+                    ):
+                        run_eval(i_step, i_epoch, mid_epoch=True)
+                    continue
+
             if isinstance(pipeline, TrainPipelineSparseDist):
                 pipeline.detach()
             if handed_over:
@@ -770,7 +832,7 @@ def _train_and_evaluate(
                     if lr.by_epoch:
                         lr.step()
 
-            if ckpt_manager.maybe_save(
+            if partition is None and ckpt_manager.maybe_save(
                 i_step,
                 model,
                 optimizer,
@@ -815,6 +877,7 @@ def _train_and_evaluate(
             dense_ema,
             data_timestamp=data_timestamp,
             final=True,
+            completed_partition=partition,
             lr_schedulers=lr_scheduler,
         ):
             run_eval(i_step, i_epoch)
@@ -858,6 +921,7 @@ def train_and_evaluate(
     edit_config_json: Optional[str] = None,
     ignore_restore_optimizer: bool = False,
     ignore_restore_lr_scheduler: bool = False,
+    checkpoint_partition: Optional[str] = None,
 ) -> None:
     """Train and evaluate a EasyRec model.
 
@@ -876,6 +940,7 @@ def train_and_evaluate(
         ignore_restore_lr_scheduler (bool): whether to skip restoring LR
             scheduler state; by default the schedule resumes where the
             checkpoint left it.
+        checkpoint_partition: exact end partition for fine-tuning.
     """
     pipeline_config = config_util.load_pipeline_config(pipeline_config_path)
     train_config = pipeline_config.train_config
@@ -890,6 +955,32 @@ def train_and_evaluate(
     if edit_config_json:
         edit_config_json = json.loads(edit_config_json)
         config_util.edit_config(pipeline_config, edit_config_json)
+
+    partition_config = None
+    if train_config.HasField("save_checkpoints_by_partition"):
+        partition_config = train_config.save_checkpoints_by_partition
+        if train_config.num_epochs != 1 or train_config.num_steps:
+            raise ValueError("save_checkpoints_by_partition requires num_epochs=1")
+        if (
+            (
+                train_config.HasField("save_checkpoints_steps")
+                and train_config.save_checkpoints_steps
+            )
+            or train_config.save_checkpoints_epochs
+            or train_config.save_checkpoints_timestamp_interval
+            or train_config.save_checkpoints_timestamps
+        ):
+            raise ValueError(
+                "save_checkpoints_by_partition conflicts with step, epoch "
+                "and timestamp checkpoint triggers"
+            )
+    if checkpoint_partition is not None and (
+        not train_config.fine_tune_checkpoint or continue_train
+    ):
+        raise ValueError(
+            "--checkpoint_partition requires fine_tune_checkpoint "
+            "without --continue_train"
+        )
 
     device, backend = init_process_group()
     is_rank_zero = int(os.environ.get("RANK", 0)) == 0
@@ -912,18 +1003,29 @@ def train_and_evaluate(
         start_step = 0
         if train_config.fine_tune_checkpoint:
             # fine_tune_checkpoint is an external dir, outside the manager's model_dir.
-            ckpt_path, _ = checkpoint_util.latest_checkpoint(
-                train_config.fine_tune_checkpoint
-            )
+            if checkpoint_partition is not None:
+                ckpt_path, _ = checkpoint_util.partition_checkpoint(
+                    train_config.fine_tune_checkpoint, checkpoint_partition
+                )
+            else:
+                ckpt_path, _ = checkpoint_util.latest_checkpoint(
+                    train_config.fine_tune_checkpoint
+                )
             if ckpt_path is None or not os.path.exists(ckpt_path):
                 raise RuntimeError(
                     "fine_tune_checkpoint"
                     f"[{train_config.fine_tune_checkpoint}] not exists."
                 )
         restore_from_model_dir = False
-        if os.path.exists(pipeline_config.model_dir):
-            # Find the latest checkpoint in model_dir when continuing training
-            latest_ckpt_path, last_step = runtime.checkpoints.latest_checkpoint()
+        partition_resume = partition_config is not None and continue_train
+        if partition_resume or os.path.exists(pipeline_config.model_dir):
+            # All ranks participate in partition lookup, including on a fresh run.
+            if partition_resume:
+                latest_ckpt_path, last_step = checkpoint_util.partition_checkpoint(
+                    pipeline_config.model_dir
+                )
+            else:
+                latest_ckpt_path, last_step = runtime.checkpoints.latest_checkpoint()
             if latest_ckpt_path:
                 if continue_train:
                     ckpt_path = latest_ckpt_path
@@ -939,8 +1041,14 @@ def train_and_evaluate(
 
         # Restore dataloader state before create_dataloader starts its workers
         dataloader_state: Optional[Dict[str, Any]] = None
-        if ckpt_path and continue_train:
-            dataloader_state = runtime.checkpoints.restore_dataloader_state(ckpt_path)
+        if (
+            ckpt_path
+            and continue_train
+            and (restore_from_model_dir or partition_config is None)
+        ):
+            dataloader_state = runtime.checkpoints.restore_dataloader_state(
+                ckpt_path, partitioned=partition_resume
+            )
             if dataloader_state and not restore_from_model_dir:
                 # fine-tune checkpoints do not carry this job's epoch budget
                 dataloader_state.pop(checkpoint_util.EPOCHS_COMPLETED, None)
@@ -981,6 +1089,7 @@ def train_and_evaluate(
             compiled_prompt=compiled_prompt,
             checkpoint_state=dataloader_state,
             worker_init_fn=worker_init_fn,
+            partition_config=partition_config,
         )
         eval_dataloader = None
         if pipeline_config.eval_input_path:
@@ -1194,6 +1303,7 @@ def evaluate(
     checkpoint_path: Optional[str] = None,
     eval_input_path: Optional[str] = None,
     eval_result_filename: str = "eval_result.txt",
+    checkpoint_partition: Optional[str] = None,
 ) -> None:
     """Evaluate a EasyRec model.
 
@@ -1204,6 +1314,7 @@ def evaluate(
         eval_input_path (str, optional): eval data path, default use eval data in
             pipeline_config, could be a path or a list of paths
         eval_result_filename (str): evaluation result metrics save path.
+        checkpoint_partition: exact end partition to evaluate.
     """
     pipeline_config = config_util.load_pipeline_config(pipeline_config_path)
 
@@ -1243,7 +1354,11 @@ def evaluate(
 
     with ShardedModelRuntime.open(pipeline_config, mode="eval") as runtime:
         global_step = None
-        if not checkpoint_path:
+        if checkpoint_partition is not None:
+            checkpoint_path, global_step = checkpoint_util.partition_checkpoint(
+                checkpoint_path or pipeline_config.model_dir, checkpoint_partition
+            )
+        elif not checkpoint_path:
             checkpoint_path, global_step = runtime.checkpoints.latest_checkpoint()
         model = runtime.shard(
             model,

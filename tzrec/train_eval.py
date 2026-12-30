@@ -64,6 +64,10 @@ if __name__ == "__main__":
         default=False,
         help="ignore restore LR scheduler state from checkpoint.",
     )
+    parser.add_argument(
+        "--checkpoint_partition",
+        help="Select a completed partition, e.g. dt=20250101/hh=12.",
+    )
     args, extra_args = parser.parse_known_args()
 
     train_and_evaluate(
@@ -76,4 +80,5 @@ if __name__ == "__main__":
         args.edit_config_json,
         args.ignore_restore_optimizer,
         ignore_restore_lr_scheduler=args.ignore_restore_lr_scheduler,
+        checkpoint_partition=args.checkpoint_partition,
     )
