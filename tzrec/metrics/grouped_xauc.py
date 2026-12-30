@@ -22,9 +22,16 @@ from tzrec.metrics.xauc import sampling_xauc
 class GroupedXAUC(Metric):
     """Sampled pairwise ordering accuracy grouped by a sparse feature.
 
-    Samples are detached and retained on CPU until compute. Distributed compute
-    routes each complete group to one rank via a single all-to-all exchange,
-    then reduces the sample-count-weighted totals.
+    Samples are detached and retained on CPU until compute, as float64 for
+    predictions and labels and int64 for group keys, so pair ordering is never
+    decided by a narrowed value. Distributed compute routes each complete group
+    to one rank via a single all-to-all exchange, then reduces the
+    sample-count-weighted totals. Groups with a single sample contribute to
+    neither total, and compute returns NaN when no group qualifies.
+
+    Args:
+        max_pairs_per_group (int): The maximum number of pairs sampled per
+            group, capped by the number of pairs the group has. Default 100.
     """
 
     requires_dummy_update = True
@@ -49,7 +56,13 @@ class GroupedXAUC(Metric):
     def update(
         self, preds: torch.Tensor, target: torch.Tensor, grouping_key: torch.Tensor
     ) -> None:
-        """Accumulate prediction, target, and group key tensors on CPU."""
+        """Accumulate one batch on CPU without communication.
+
+        Args:
+            preds (Tensor): a float 1d-tensor of predictions.
+            target (Tensor): a numeric 1d-tensor of labels.
+            grouping_key (Tensor): an integer 1d-tensor of group ids.
+        """
         self.preds.append(preds.detach().reshape(-1).to("cpu", torch.float64))
         self.target.append(target.detach().reshape(-1).to("cpu", torch.float64))
         self.grouping_key.append(
