@@ -227,7 +227,7 @@ ______________________________________________________________________
 | 字段名       | 类型   | 是否必填 | 描述                                                                                                                               |
 | ------------ | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | grouping_key | string | required | 用于分组的字段名称（如 `"user_id"`），必须提供。分组字段需要在feature_configs中，一般可以设置较大的num_buckets或者hash_bucket_size |
-| 配置示例     |        |          |                                                                                                                                    |
+| weighted     | bool   | optional | 是否按组内样本数加权，默认 `false`                                                                                                 |
 
 ```
 model_config {
@@ -238,6 +238,29 @@ model_config {
     }
 }
 ```
+
+**有效分组**：组内同时存在正样本和负样本的分组。全正、全负或只有 1 个样本的分组不参与计算；label 只允许 `0`/`1`（含 `0.0`/`1.0`），预测值不允许 `NaN`/`Inf`，否则报错。
+
+- `weighted: false`（默认）：各有效分组 AUC 的算术平均，输出指标名为 `grouped_auc`（多任务为 `grouped_auc_<task>`）。
+
+- `weighted: true`：按组内样本数加权，输出指标名为 `weighted_gauc`（多任务为 `weighted_gauc_<task>`），可与普通 GAUC 同时配置。
+
+  $$\\text{weighted GAUC} = \\frac{\\sum\_{g \\in V} \\text{AUC}_g \\cdot n_g}{\\sum_{g \\in V} n_g}$$
+
+  其中 $V$ 为有效分组集合，$n_g$ 为分组 $g$ 的样本数。
+
+```
+model_config {
+    metrics {
+        grouped_auc {
+            grouping_key: "user_id"
+            weighted: true
+        }
+    }
+}
+```
+
+没有任何有效分组时指标为 `NaN`：评估结果 JSON 写为 `null`，TensorBoard 跳过该项，`best_checkpoint` 选优时忽略这些分数（全部无效时回退到 `latest_checkpoint`）。
 
 ______________________________________________________________________
 
