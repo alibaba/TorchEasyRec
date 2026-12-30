@@ -94,6 +94,8 @@ class XAUC(Metric):
 
     """
 
+    requires_dummy_update = True
+
     batch_xauc_sum: torch.Tensor
     batch_xauc_count: torch.Tensor
     eval_preds: List[torch.Tensor]

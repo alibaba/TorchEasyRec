@@ -872,8 +872,9 @@ class ExportUtilTest(unittest.TestCase):
         with open(os.path.join(save_dir, "model_acc.json")) as src:
             metadata = json.load(src)
             self.assertEqual(metadata["SPARSE_INT64"], "1")
+            self.assertNotIn("passthrough_features", metadata)
             self.assertEqual(
-                metadata["passthrough_features"],
+                metadata["direct_input_features"],
                 [
                     name + "__" + feat
                     for name in ("detail", "summary", "cand")
@@ -942,12 +943,16 @@ class ExportUtilTest(unittest.TestCase):
                 tiled["tags"], scripted(raw, cpu)["tags"].repeat(2, 1)
             )
         dense, full, _ = build_dense_graph_module(module, raw, cpu)
-        export_util._run_dense_graph_sanity_check(module, full, dense, raw, cpu)
+        _, seq_jts = export_util._run_dense_graph_sanity_check(
+            module, full, dense, raw, cpu
+        )
         serving = dict(raw)
         if lookup:
             del serving["c__tags.values"]
             serving["c__tags"] = torch.ones(4, 4)
-            serving["c__tags__lengths"] = raw["c__tags.lengths"]
+            # EC rows count IDs per example, while .lengths counts sequence steps.
+            self.assertEqual(seq_jts["c__tags"].lengths().tolist(), [1, 3])
+            serving["c__tags__lengths"] = seq_jts["c__tags"].lengths().int()
         result = dense(serving, cpu)
         torch.testing.assert_close(result["sid"], expected)
         if lookup:
@@ -1008,8 +1013,31 @@ class ExportUtilTest(unittest.TestCase):
             metadata = json.load(input_file)
             self.assertEqual(metadata["CUSTOM_EXPORT"], "enabled")
             self.assertEqual(metadata["SPARSE_INT64"], "0")
-            self.assertNotIn("passthrough_features", metadata)
+            self.assertNotIn("direct_input_features", metadata)
         self.assertEqual(create_fg.call_count, 0 if supplied_fg else 1)
+
+    def test_weighted_sequence_needs_no_acc_metadata(self):
+        save_dir = make_test_dir()
+        self.addCleanup(shutil.rmtree, save_dir, ignore_errors=True)
+        config = _create_hard_search_export_config(hard_search=False)
+        item = config.feature_configs[0].id_feature
+        item.weighted = item.use_weight = True
+        seq = config.feature_configs[-1].sequence_feature
+        stub = seq.features.add().id_feature
+        stub.CopyFrom(item)
+        stub.feature_name = "stub"
+        stub.stub_type = True
+        tags = seq.features.add().id_feature
+        tags.CopyFrom(item)
+        tags.feature_name = "tags"
+
+        for enabled in (True, False):
+            tags.use_weight = enabled
+            features = create_features(list(config.feature_configs))
+            export_util._write_export_metadata(config, features, save_dir, None, None)
+            with open(os.path.join(save_dir, "model_acc.json")) as src:
+                metadata = json.load(src)
+            self.assertNotIn("weighted_sequence_features", metadata)
 
     @parameterized.expand(
         [(None,), ("item",), ("app",)],
@@ -1741,6 +1769,31 @@ class ExportUtilTest(unittest.TestCase):
                     "use_weight": False,
                 },
             },
+        )
+
+        config = feature_pb2.FeatureConfig()
+        config.sequence_id_feature.CopyFrom(
+            feature_pb2.IdFeature(
+                feature_name="seq_feat",
+                expression="user:tags",
+                embedding_dim=4,
+                num_buckets=8,
+                value_dim=0,
+                weighted=True,
+                use_weight=True,
+                pooling="sum",
+            )
+        )
+        _, _, _, weighted_meta = _get_sparse_embedding_tensor(
+            model,
+            test_dir,
+            embedding_infos,
+            embedding_bag_info,
+            create_features([config]),
+        )
+        self.assertEqual(
+            weighted_meta,
+            {k: dict(v, pooling="SUM", use_weight=True) for k, v in feat_meta.items()},
         )
 
     def test_sparse_dynamic_embedding_export_concats_training_shards(self) -> None:
@@ -4273,6 +4326,104 @@ class DistributedEmbeddingCheckpointExportTest(unittest.TestCase):
             else:
                 info_log.assert_not_called()
                 warn_log.assert_not_called()
+
+    @parameterized.expand(
+        [("dlrm_hstu",), ("ultra_hstu",), ("dlrm_hstu_onerank",)],
+        name_func=parameterized_name_func,
+    )
+    def test_dlrm_hstu_disables_input_tile_for_distributed_embedding(self, model_type):
+        config = copy.deepcopy(self.pipeline_config)
+        getattr(config.model_config, model_type).SetInParent()
+        with mock.patch.dict(
+            os.environ,
+            {"INPUT_TILE": "3", "USE_RTP": "0", "USE_DISTRIBUTED_EMBEDDING": "0"},
+        ):
+            self.assertEqual(
+                export_util.ensure_input_tile_for_distributed_embedding(config),
+                (True, "0"),
+            )
+            with self.assertRaisesRegex(ValueError, "cand_seq_pk"):
+                export_util.export_model(
+                    config, mock.Mock(), self.checkpoint_dir, self.export_dir
+                )
+
+    @parameterized.expand(
+        [
+            ("configured", "dlrm_hstu", True, False),
+            ("onerank_configured", "dlrm_hstu_onerank", True, False),
+            ("onerank_legacy", "dlrm_hstu_onerank", False, True),
+            ("legacy", "custom_model", False, True),
+            ("both", "custom_model", True, True),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_candidate_sequence_export_layout_and_metadata(
+        self, _name, model_type, configured, legacy
+    ):
+        config = copy.deepcopy(self.pipeline_config)
+        getattr(config.model_config, model_type).SetInParent()
+        if configured:
+            config.export_config.cand_seq_pk = " candidates"
+        extra = {"other": "keep"}
+        if legacy:
+            extra["cand_seq_pk"] = "candidates "
+        original = extra.copy()
+        original_config = copy.deepcopy(config.export_config)
+
+        def capture(pipeline_config, save_dir, additional_export_config, **kwargs):
+            self.assertEqual(acc_utils.get_input_tile(), "0")
+            self.assertFalse(acc_utils.is_input_tile_3_online())
+            export_util._write_export_metadata(
+                pipeline_config, [], save_dir, None, additional_export_config
+            )
+
+        with (
+            mock.patch.dict(os.environ, INPUT_TILE="3", INPUT_TILE_3_ONLINE="1"),
+            mock.patch.object(
+                export_util, "export_distributed_embedding", side_effect=capture
+            ),
+        ):
+            export_util.export_model(
+                config,
+                mock.Mock(),
+                self.checkpoint_dir,
+                self.test_dir,
+                additional_export_config=extra,
+            )
+            self.assertEqual(acc_utils.get_input_tile(), "3")
+            self.assertTrue(acc_utils.is_input_tile_3_online())
+        self.assertEqual(extra, original)
+        self.assertEqual(config.export_config, original_config)
+        saved = config_util.load_pipeline_config(
+            os.path.join(self.test_dir, "pipeline.config")
+        )
+        self.assertEqual(saved.export_config, original_config)
+        with open(os.path.join(self.test_dir, "model_acc.json")) as f:
+            acc = json.load(f)
+        self.assertEqual(acc["cand_seq_pk"], "candidates")
+        self.assertEqual(acc["INPUT_TILE"], "0")
+        self.assertEqual(acc["INPUT_TILE_3_ONLINE"], "0")
+        self.assertEqual(acc["other"], "keep")
+
+    @parameterized.expand(
+        [
+            ("conflict", "candidates", "other", "conflicts"),
+            ("empty_config", "", "candidates", "non-empty"),
+            ("empty_legacy", "candidates", " ", "non-empty"),
+            ("invalid_legacy", "candidates", True, "non-empty"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_invalid_candidate_sequence_name(self, _name, configured, legacy, error):
+        self.pipeline_config.export_config.cand_seq_pk = configured
+        with self.assertRaisesRegex(ValueError, f"cand_seq_pk.*{error}"):
+            export_util.export_model(
+                self.pipeline_config,
+                mock.Mock(),
+                self.checkpoint_dir,
+                self.export_dir,
+                additional_export_config={"cand_seq_pk": legacy},
+            )
 
     def test_dynamicemb_auto_enables_distributed_embedding_in_export_model(self):
         dyn_model = self._build_model()

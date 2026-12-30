@@ -219,6 +219,21 @@ class KafkaReaderRoundRobinTest(KafkaReaderTestCase):
             [0, 1.0, 0, 0],
         )
 
+    def test_round_robin_advances_after_filtered_message(self):
+        consumers = [mock.Mock(), mock.Mock()]
+        consumers[0].consume.side_effect = [[_msg(0, 10, 0)]]
+        consumers[1].consume.side_effect = [[_msg(1, 20, 5)]]
+        reader = self._make_reader(consumers)
+        reader._preprocessor = mock.Mock()
+        reader._preprocessor.apply_chunk.side_effect = [
+            None,
+            pa.record_batch({"x": [5]}),
+        ]
+        gen = reader._reader(0, 1)
+        self.addCleanup(gen.close)
+        self.assertEqual(next(gen).column("x").to_pylist(), [5])
+        consumers[0].consume.assert_called_once()
+
     def test_round_robin_skips_caught_up_partition_after_resume(self):
         consumers = [mock.Mock(), mock.Mock()]
         consumers[0].consume.side_effect = [
@@ -949,6 +964,51 @@ class BuildProjectionTest(unittest.TestCase):
 
 class KafkaDatasetConfigTest(unittest.TestCase):
     """data_config fields reach the reader, broker-free."""
+
+    @mock.patch("tzrec.datasets.kafka_dataset.Consumer")
+    def test_preprocess_before_batching(self, consumer):
+        config = data_pb2.DataConfig(
+            dataset_type=data_pb2.KafkaDataset,
+            batch_size=2,
+            label_fields=["label"],
+            input_fields=[data_pb2.Field(input_name="x", input_type=data_pb2.INT64)],
+        )
+        config.sample_preprocessor.class_path = "test.Repeat"
+        config.sample_preprocessor.output_columns.append("label")
+        feature = feature_pb2.FeatureConfig()
+        feature.raw_feature.feature_name = "x"
+        dataset = KafkaDataset(
+            config,
+            create_features([feature]),
+            "kafka://broker/topic?group.id=g1",
+            mode=Mode.TRAIN,
+        )
+        # Keep one row, drop a whole message, then expand one row to three.
+        first = _msg(0, 10, 1, rows=2)
+        first.timestamp.return_value = (0, 5000)
+        filtered = _msg(0, 11, 0)
+        filtered.timestamp.return_value = (0, 9000)
+        consumer.return_value.consume.side_effect = [
+            [first, filtered],
+            [_msg(1, 20, 3)],
+        ]
+
+        def transform(columns):
+            self.assertEqual(set(columns), {"x"})
+            n = columns["x"][0].as_py()
+            return {"x": pa.array([n] * n), "label": pa.array(range(n))}
+
+        with mock.patch.object(dataset._reader._preprocessor, "_get_plugin") as plugin:
+            plugin.return_value.transform.side_effect = transform
+            batches = iter(dataset)
+            self.addCleanup(batches.close)
+            a, b = next(batches), next(batches)
+            self.assertEqual(plugin.return_value.transform.call_count, 3)
+        self.assertEqual(a.labels["label"].tolist(), [0, 0])
+        self.assertEqual(b.labels["label"].tolist(), [1, 2])
+        self.assertEqual(a.checkpoint_info, {"topic:0": 10, "topic:1": 20})
+        self.assertEqual(b.checkpoint_info, {"topic:1": 20})
+        self.assertEqual((a.data_timestamp, b.data_timestamp), (5.0, 1.0))
 
     @parameterized.expand(
         [

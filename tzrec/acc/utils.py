@@ -60,7 +60,7 @@ def export_env_scope(
         input_tile (str, optional): override ``INPUT_TILE`` within the scope;
             ``None`` leaves the active outer/env value intact.
         input_tile_3_online (bool, optional): override ``INPUT_TILE_3_ONLINE``
-            within the scope; ``None`` leaves the active outer/env value intact.
+            within the scope. An untiled export disables inherited online tiling.
         world_size (int, optional): override dataset ``WORLD_SIZE`` within the
             scope; ``None`` leaves the active outer/env value intact.
         rank (int, optional): override dataset ``RANK`` within the scope;
@@ -73,6 +73,8 @@ def export_env_scope(
         next_ctx["input_tile"] = input_tile
     if input_tile_3_online is not None:
         next_ctx["input_tile_3_online"] = input_tile_3_online
+    elif input_tile == "0" and is_input_tile_3_online():
+        next_ctx["input_tile_3_online"] = False
     if world_size is not None:
         next_ctx["world_size"] = world_size
     if rank is not None:

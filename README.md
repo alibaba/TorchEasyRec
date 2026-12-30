@@ -12,7 +12,7 @@
     <a href="https://torcheasyrec.readthedocs.io/">
       <img src="https://readthedocs.org/projects/torcheasyrec/badge/?version=latest" alt="Documentation">
     </a>
-    <img src="https://img.shields.io/badge/python-3.10|3.11|3.12-blue.svg" alt="Python">
+    <img src="https://img.shields.io/badge/python-3.11|3.12-blue.svg" alt="Python">
     <a href="https://github.com/alibaba/TorchEasyRec/stargazers">
       <img src="https://img.shields.io/github/stars/alibaba/TorchEasyRec?style=social&label=Stars" alt="GitHub Stars">
     </a>

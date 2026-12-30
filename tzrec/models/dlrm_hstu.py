@@ -374,6 +374,8 @@ class DlrmHSTU(RankModel):
                         suffix=f"_{task_name}",
                     )
 
+    update_dummy_metric = update_metric
+
     def update_train_metric(
         self,
         predictions: Dict[str, torch.Tensor],

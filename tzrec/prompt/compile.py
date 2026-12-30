@@ -461,7 +461,27 @@ def compile_prompt(
             group_type, fill_mode = _derive_slot_layout(name, slot_members)
         group_types_by_slot_name[name] = group_type
         fill_modes_by_slot_name[name] = fill_mode
+
+    slot_by_sequence: Dict[str, PromptSlot] = {}
     for name, slot in resolved_slots_by_name.items():
+        if slot.reverse_items and (
+            name in response_slot_names
+            or group_types_by_slot_name[name] != FeatureGroupType.JAGGED_SEQUENCE
+        ):
+            raise ValueError(
+                f"prompt slot [{name}]: reverse_items requires a sequence slot "
+                "in the prompt body."
+            )
+        for member in members[name]:
+            sequence = member.sequence_name
+            if sequence is None:
+                continue
+            first = slot_by_sequence.setdefault(sequence, slot)
+            if first.reverse_items != slot.reverse_items:
+                raise ValueError(
+                    f"prompt slots [{first.name}] and [{name}] share sequence "
+                    f"[{sequence}] and must use the same reverse_items value."
+                )
         if fill_modes_by_slot_name[name] is FillMode.INLINE and slot.HasField(
             "projection"
         ):
@@ -483,8 +503,6 @@ def compile_prompt(
     for name, slot in resolved_slots_by_name.items():
         group_type = group_types_by_slot_name[name]
         fill_mode = fill_modes_by_slot_name[name]
-        if fill_mode is FillMode.INLINE and name not in response_slot_names:
-            _check_inline_member(members[name][0], cfg, sid_space)
         if name in response_slot_names:
             if response_type is ResponseType.TOKEN_IDS:
                 width = Width(WidthKind.BOUNDED, int(cfg.response_max_length))
@@ -493,6 +511,8 @@ def compile_prompt(
                 width = Width(WidthKind.STATIC, sid_space.num_levels)
                 id_shift = sid_space.base_vocab_size
         else:
+            if fill_mode is FillMode.INLINE:
+                _check_inline_member(members[name][0], cfg, sid_space)
             width = _slot_width(members[name], group_type, fill_mode)
             id_shift = _id_shift(members[name], fill_mode, sid_space.base_vocab_size)
         segs[name] = SlotSeg(
@@ -506,6 +526,7 @@ def compile_prompt(
             fill=fill_mode,
             width=width,
             id_shift=id_shift,
+            reverse_items=slot.reverse_items,
         )
 
     body = _build_template_segments(body_runs, body_names, segs, tok)

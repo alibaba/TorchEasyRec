@@ -79,13 +79,15 @@ from torch.distributed._shard.sharded_tensor import ShardedTensor
 from torch.distributed._tensor import DTensor
 
 from tzrec.acc import utils as acc_utils
+from tzrec.features.feature import BaseFeature
 from tzrec.optim.ema import DenseEMA
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
-from tzrec.utils import config_util
+from tzrec.utils import config_util, dynamicemb_util
 from tzrec.utils.checkpoint_util import remap_input_tile_user_key
 from tzrec.utils.export_util import (
     build_dense_graph_module,
     create_dense_export_warmup_data,
+    ensure_input_tile_for_distributed_embedding,
     finalize_dense_export,
 )
 from tzrec.utils.logging_util import logger
@@ -287,6 +289,38 @@ def validate_online_dense_export_pipeline_config(
         )
 
 
+def create_online_dense_export_features(
+    pipeline_config: EasyRecConfig,
+) -> Tuple[List[BaseFeature], Optional[str]]:
+    """Build features and resolve the layout for bootstrap and hot exports.
+
+    Args:
+        pipeline_config: Pipeline configuration shared with the full export.
+
+    Returns:
+        Export features and the input tile mode for the dense graph.
+    """
+    from tzrec.main import _create_features
+
+    validate_online_dense_export_pipeline_config(pipeline_config)
+    _, base_input_tile = ensure_input_tile_for_distributed_embedding(
+        pipeline_config, use_distributed_embedding=True
+    )
+    with acc_utils.export_env_scope(
+        use_distributed_embedding=True, input_tile=base_input_tile, world_size=1, rank=0
+    ):
+        features = _create_features(
+            list(pipeline_config.feature_configs), pipeline_config.data_config
+        )
+    _, input_tile = ensure_input_tile_for_distributed_embedding(
+        pipeline_config,
+        features=features,
+        use_distributed_embedding=True,
+        input_tile=base_input_tile,
+    )
+    return features, input_tile
+
+
 def _warn_if_export_tf32_differs(pipeline_config: EasyRecConfig) -> None:
     """Warn when hot export uses TF32 flags that differ from the config."""
     train_config = pipeline_config.train_config
@@ -319,6 +353,11 @@ class OnlineDenseExportManager:
     cross-rank sparse upload watermark covering its pairing step, so serving
     never sees dense ahead of sparse.
 
+    The training thread serializes checkpoint saves and dense snapshots.
+    Reading the training state temporarily suppresses DynamicEmb flushes on
+    the selected instances across all threads. The background worker applies
+    the CPU snapshot to a separate export graph.
+
     Every collective the manager enters (group creation, the startup
     key-list broadcast, the per-export weight gather, the per-step publish
     poll and its flip-time probe gather) is called identically on all ranks:
@@ -341,6 +380,7 @@ class OnlineDenseExportManager:
         self._device = torch.device("cuda:0") if self._is_aot else torch.device("cpu")
         self._export_stream: Optional[torch.cuda.Stream] = None
         self._mixed_precision: Optional[str] = None
+        self._input_tile: Optional[str] = None
         self._input_tile_3_online: Optional[bool] = None
         self._rank = int(os.environ.get("RANK", 0))
         self._cond = Condition()
@@ -362,6 +402,7 @@ class OnlineDenseExportManager:
         # published by the training thread's poll_publish.
         self._publish_lock = Lock()
         self._ready: Optional[Dict[str, Any]] = None
+        self._dynamicemb_modules: List[nn.Module] = []
         # (gm state key, DMP state_dict source key) pairs, sorted; identical
         # on all ranks after the startup broadcast. The gather iterates them
         # in this order on every rank so collectives stay in lockstep.
@@ -428,6 +469,7 @@ class OnlineDenseExportManager:
                 ),
             )
 
+        self._dynamicemb_modules = dynamicemb_util.get_dynamicemb_modules(model)
         state_pairs: List[Tuple[str, str]] = []
         if self._rank == 0:
             state_pairs = self._build_export_graph(model)
@@ -478,14 +520,17 @@ class OnlineDenseExportManager:
         """Whether ONLINE_DENSE_EXPORT is enabled for this process."""
         return self._enabled
 
+    def _dense_source_state_dict(self, model: nn.Module) -> Dict[str, Any]:
+        """Read training state without TorchRec flushing unrelated sparse caches."""
+        with dynamicemb_util.skip_dynamicemb_flush(self._dynamicemb_modules):
+            return model.state_dict()
+
     def _build_export_graph(self, model: nn.Module) -> List[Tuple[str, str]]:
         """Build the resident dense export graph once, before training starts.
 
-        Runs inside ``export_env_scope(use_distributed_embedding=True,
-        input_tile="3", world_size=1, rank=0)``: the export-side model has
-        user-side twin modules the training process never builds, and
-        ``INPUT_TILE`` / ``WORLD_SIZE`` are read at model construction and
-        warm-up dataloader initialization without mutating ``os.environ``.
+        Resolve the input layout once for both graph construction and the
+        background export worker. Build and warm up on one rank without
+        mutating ``os.environ``.
 
         Fails fast (before training) on any trace/script error via a dry-run
         finalize, and on any dense-graph state key with no gatherable source
@@ -499,23 +544,20 @@ class OnlineDenseExportManager:
             Sorted (gm_key, dmp_source_key) pairs for the lockstep gather.
         """
         # lazy import: tzrec.main imports this module
-        from tzrec.main import _create_features, _create_model
+        from tzrec.main import _create_model
         from tzrec.models.model import ScriptWrapper
 
         device = self._device
+        pipeline_config = config_util.load_pipeline_config(self._pipeline_config_path)
+        features, self._input_tile = create_online_dense_export_features(
+            pipeline_config
+        )
         with acc_utils.export_env_scope(
             use_distributed_embedding=True,
-            input_tile="3",
+            input_tile=self._input_tile,
             world_size=1,
             rank=0,
         ):
-            pipeline_config = config_util.load_pipeline_config(
-                self._pipeline_config_path
-            )
-            validate_online_dense_export_pipeline_config(pipeline_config)
-            features = _create_features(
-                list(pipeline_config.feature_configs), pipeline_config.data_config
-            )
             self._input_tile_3_online = acc_utils.is_input_tile_3_online()
             twin_model = _create_model(
                 pipeline_config.model_config,
@@ -568,7 +610,7 @@ class OnlineDenseExportManager:
                 # the worker stream.
                 torch.cuda.synchronize(device)
 
-        source_keys = model.state_dict()
+        source_keys = self._dense_source_state_dict(model)
         pairs: List[Tuple[str, str]] = []
         missing: List[str] = []
         # gm keys match the DMP state_dict namespace directly (both wrappers
@@ -616,7 +658,7 @@ class OnlineDenseExportManager:
         Guards against rank-skewed state_dict structure; the pairs were
         resolved against rank zero's model (or broadcast from it).
         """
-        source_keys = set(model.state_dict().keys())
+        source_keys = set(self._dense_source_state_dict(model).keys())
         missing = [
             source for _, source in self._state_pairs if source not in source_keys
         ]
@@ -749,7 +791,7 @@ class OnlineDenseExportManager:
         is_rank_zero = self._rank == 0
         gathered: Dict[str, torch.Tensor] = {}
         if self._state_pairs:
-            source_state = model.state_dict()
+            source_state = self._dense_source_state_dict(model)
             ema_state = dense_ema.state_dict() if dense_ema is not None else {}
             for gm_key, source_key in self._state_pairs:
                 value = ema_state.get(source_key, source_state[source_key])
@@ -937,7 +979,7 @@ class OnlineDenseExportManager:
                 stream_ctx,
                 acc_utils.export_env_scope(
                     use_distributed_embedding=True,
-                    input_tile="3",
+                    input_tile=self._input_tile,
                     input_tile_3_online=self._input_tile_3_online,
                 ),
             ):

@@ -25,6 +25,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 import torch.distributed as dist
+from parameterized import parameterized
 from torch import nn
 from torch.distributed._shard.metadata import ShardMetadata
 from torch.distributed._shard.sharded_tensor import Shard, ShardedTensor
@@ -55,7 +56,7 @@ from tzrec.protos.models import rank_model_pb2
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.tools.online_dense_export import export_online_dense_model
 from tzrec.tools.online_dense_export import main as online_dense_export_main
-from tzrec.utils import checkpoint_util, config_util, misc_util
+from tzrec.utils import checkpoint_util, config_util, dynamicemb_util, misc_util
 from tzrec.utils.online_learning.dense_export import (
     OnlineDenseExportManager,
     _atomic_write_json,
@@ -66,7 +67,11 @@ from tzrec.utils.online_learning.dense_export import (
     resolve_dense_export_root,
 )
 from tzrec.utils.state_dict_util import init_parameters
-from tzrec.utils.test_util import gpu_unavailable, mark_ci_scope
+from tzrec.utils.test_util import (
+    gpu_unavailable,
+    mark_ci_scope,
+    parameterized_name_func,
+)
 
 
 def _base_env(tmp_dir: str, **extra: str) -> Dict[str, str]:
@@ -760,13 +765,20 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                         gather.assert_called_once()
                 finally:
                     mgr.close()
-            with mock.patch.dict(os.environ, {}, clear=True):
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(
+                    dynamicemb_util, "get_dynamicemb_modules"
+                ) as discover,
+            ):
                 mgr = OnlineDenseExportManager(
                     model_dir=tmp_dir,
                     pipeline_config_path=os.path.join(tmp_dir, "pipeline.config"),
                     model=_mock_model({}),
                 )
                 self.assertFalse(mgr.enabled)
+                self.assertEqual(mgr._dynamicemb_modules, [])
+                discover.assert_not_called()
                 # no gather/publish state at all; all must be pure no-ops
                 mgr.maybe_export(1, -1.0, _mock_model({}), final=True)
                 mgr.poll_publish((1, []))
@@ -1128,9 +1140,55 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                 self.assertFalse(os.path.exists(current_path))
                 mgr.close()
 
+    def test_dense_state_reads_skip_only_dynamicemb_flush(self) -> None:
+        table = mock.Mock()
+        model = _TinyModel()
+        model.register_buffer("running", torch.ones(2))
+        gm = nn.Module()
+        gm.register_buffer("running", torch.zeros(2))
+        hook = mock.Mock(side_effect=lambda *_: table.flush())
+        model.register_state_dict_pre_hook(hook)
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.dict(os.environ, _base_env(tmp_dir), clear=True),
+            mock.patch.object(
+                dynamicemb_util, "get_dynamicemb_modules", return_value=[table]
+            ) as discover,
+            mock.patch(
+                _BUILD_PATCHES.format("config_util.load_pipeline_config"),
+                return_value=_dummy_pipeline_config(),
+            ),
+            mock.patch("tzrec.main._create_features", return_value=[]),
+            mock.patch("tzrec.main._create_model"),
+            mock.patch("tzrec.models.model.ScriptWrapper"),
+            mock.patch(_BUILD_PATCHES.format("create_dense_export_warmup_data")),
+            mock.patch(
+                _BUILD_PATCHES.format("build_dense_graph_module"),
+                return_value=(gm, mock.Mock(), {}),
+            ),
+            mock.patch(_BUILD_PATCHES.format("finalize_dense_export")),
+        ):
+            manager = OnlineDenseExportManager(tmp_dir, "pipeline.config", model)
+            try:
+                self.assertEqual(hook.call_count, 2)
+                table.flush.assert_not_called()
+                with mock.patch.object(manager, "_enqueue") as enqueue:
+                    manager.maybe_export(25, 42.0, model, force=True)
+                torch.testing.assert_close(
+                    enqueue.call_args.args[2]["running"], model.running
+                )
+                discover.assert_called_once_with(model)
+                self.assertEqual(hook.call_count, 3)
+                table.flush.assert_not_called()
+                model.state_dict()
+                table.flush.assert_called_once_with()
+            finally:
+                manager.close()
+
     def test_gather_uses_ema_parameters_and_live_buffers(self) -> None:
         manager = OnlineDenseExportManager.__new__(OnlineDenseExportManager)
         manager._rank = 0
+        manager._dynamicemb_modules = []
         manager._state_pairs = [
             ("w", "model.w"),
             ("running", "model.running"),
@@ -1287,7 +1345,13 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                         model_dir=tmp_dir,
                     )
 
-    def test_aot_build_and_worker_preserve_tf32_and_mixed_precision(self) -> None:
+    @parameterized.expand(
+        [("default", None), ("candidate", "candidates")],
+        name_func=parameterized_name_func,
+    )
+    def test_aot_build_and_worker_preserve_tf32_and_mixed_precision(
+        self, _name, cand_seq_pk
+    ) -> None:
         """AOTI build and worker apply export AMP without mutating TF32 globals."""
         cfg = EasyRecConfig(
             train_config=train_pb2.TrainConfig(
@@ -1299,6 +1363,8 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                 cuda_matmul_allow_tf32=False,
             ),
         )
+        if cand_seq_pk:
+            cfg.export_config.cand_seq_pk = cand_seq_pk
         fake_gm = _TinyModel()
         observed: List[Dict[str, Any]] = []
 
@@ -1400,8 +1466,8 @@ class OnlineDenseExportUtilTest(unittest.TestCase):
                 self.assertIs(observed[2]["dense_model_traced"], fake_gm)
                 for call in observed:
                     self.assertIs(call["use_dist_emb"], True)
-                    self.assertIs(call["input_tile"], True)
-                    self.assertIs(call["input_tile_3_online"], True)
+                    self.assertIs(call["input_tile"], not cand_seq_pk)
+                    self.assertIs(call["input_tile_3_online"], not cand_seq_pk)
                 mock_stream_cls.assert_called_once_with(device=torch.device("cuda:0"))
                 mock_cuda_sync.assert_called_once_with(torch.device("cuda:0"))
                 self.assertEqual(fake_stream.synchronize.call_count, 2)

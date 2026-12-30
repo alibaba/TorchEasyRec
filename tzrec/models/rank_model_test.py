@@ -78,6 +78,77 @@ class _TestRegressionModel(RankModel):
 
 
 class RankModelTest(unittest.TestCase):
+    def test_train_and_eval_metric_predictions(self):
+        metrics = [
+            {"auc": metric_pb2.AUC()},
+            {"accuracy": metric_pb2.Accuracy()},
+            {"mean_absolute_error": metric_pb2.MeanAbsoluteError()},
+            {"mean_squared_error": metric_pb2.MeanSquaredError()},
+            {"xauc": metric_pb2.XAUC(in_batch=True)},
+        ]
+        config = ModelConfig(
+            num_class=2,
+            metrics=[metric_pb2.MetricConfig(**cfg) for cfg in metrics],
+            train_metrics=[
+                metric_pb2.TrainMetricConfig(decay_step=1, **cfg) for cfg in metrics
+            ],
+        )
+        model = RankModel(config, [], ["label"])
+        model.init_metric()
+        batch = Batch(labels={"label": torch.tensor([0, 1])})
+        predictions = {
+            "probs": torch.tensor([[0.8, 0.2], [0.1, 0.9]]),
+            "probs1": torch.tensor([0.2, 0.9]),
+            "y": torch.tensor([2.0, -1.0]),
+        }
+        model.update_train_metric(predictions, batch)
+        model.update_metric(predictions, batch)
+        for result in (model.compute_train_metric(), model.compute_metric()):
+            self.assertEqual(result["auc"].item(), 1.0)
+            self.assertEqual(result["accuracy"].item(), 1.0)
+            self.assertEqual(result["mean_absolute_error"].item(), 2.0)
+            self.assertEqual(result["mean_squared_error"].item(), 4.0)
+            self.assertEqual(result["xauc"].item(), 0.0)
+
+    @parameterized.expand(
+        [("float32",), ("float16",), ("bfloat16",)],
+        name_func=parameterized_name_func,
+    )
+    def test_dummy_metric_inputs(self, dtype):
+        config = ModelConfig(
+            metrics=[
+                metric_pb2.MetricConfig(accuracy=metric_pb2.Accuracy()),
+                metric_pb2.MetricConfig(
+                    grouped_xauc=metric_pb2.GroupedXAUC(grouping_key="id")
+                ),
+            ]
+        )
+        model = RankModel(config, [], ["label"])
+        model.init_metric()
+        batch = Batch(
+            dummy=True,
+            labels={"label": torch.tensor([1.0, 0.0])},
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["id"],
+                    values=torch.tensor([1, 1]),
+                    lengths=torch.tensor([1, 1]),
+                )
+            },
+        )
+        pred = torch.tensor([0.8, 0.2], dtype=getattr(torch, dtype))
+        model.update_dummy_metric({"probs": pred, "y": pred}, batch)
+        self.assertEqual(model._metric_modules["accuracy"].update_count, 0)
+        metric = model._metric_modules["grouped_xauc"]
+        self.assertEqual(metric.update_count, 1)
+        for samples, expected in (
+            (metric.preds[0], torch.float32),
+            (metric.target[0], torch.float32),
+            (metric.grouping_key[0], torch.int64),
+        ):
+            self.assertEqual(samples.shape, (0,))
+            self.assertEqual(samples.dtype, expected)
+
     def test_passthrough_group_ids(self):
         ids = torch.tensor([2**53 + 1, 2**53 + 2])
         batch = Batch(

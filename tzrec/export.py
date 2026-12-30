@@ -45,8 +45,8 @@ if __name__ == "__main__":
         "--additional_export_config",
         type=str,
         default=None,
-        help="JSON string of extra key/value pairs merged into model_acc.json, "
-        'e.g. \'{"cand_seq_pk": "cand_seq"}\' for DlrmHSTU.',
+        help="JSON string of extra key/value pairs merged into model_acc.json "
+        "for this full export only.",
     )
     parser.add_argument(
         "--item_input_path",

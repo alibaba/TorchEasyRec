@@ -1,0 +1,6 @@
+syntax = "proto2";
+package customer;
+
+message DurationConfig {
+    optional int64 watch_threshold = 1 [default = 0];
+}

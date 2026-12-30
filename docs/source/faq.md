@@ -1,6 +1,13 @@
 # FAQ
 
-**Q1: CUDA版本冲突**
+```{contents} 问题目录
+:local:
+:depth: 1
+```
+
+(q1)=
+
+## Q1. CUDA版本冲突
 
 **报错信息：**
 
@@ -12,9 +19,9 @@ ImportError: /root/miniconda3/envs/tzrec/lib/python3.10/site-packages/torch/lib/
 
 **解决方法：** 清空环境变量LD_LIBRARY_PATH即可，通过设置LD_LIBRARY_PATH=来使用当前conda环境的cuda。
 
-______________________________________________________________________
+(q2)=
 
-**Q2: 缺少libidn**
+## Q2. 缺少libidn
 
 **报错信息：**
 
@@ -26,9 +33,9 @@ libidn.so.11: cannot open shared object file: No such file or directory
 
 **解决方法：** Centos运行yum install libidn来安装所需的库；Ubuntu可以下载https://tzrec.oss-accelerate.aliyuncs.com/third_party/libidn11_1.33-2.2ubuntu2_amd64.deb，apt-get install ./libidn11_1.33-2.2ubuntu2_amd64.deb来安装。
 
-______________________________________________________________________
+(q3)=
 
-**Q3: 未检测到GPU**
+## Q3. 未检测到GPU
 
 **报错信息：**
 
@@ -40,9 +47,9 @@ libnvidia-ml.so.1: cannot open shared object file: No such file or directory
 
 **解决方法：** 请确保在具备GPU支持的环境中运行该命令。可以通过`nvidia-smi`命令是否能正常运行来判断是否在GPU环境中。如果是在容器环境中，可以检查容器启动命令中是否包含`--gpus all`。
 
-______________________________________________________________________
+(q4)=
 
-**Q4: 训练命令多卡参数与GPU卡数不匹配**
+## Q4. 训练命令多卡参数与GPU卡数不匹配
 
 **报错信息：**
 
@@ -57,9 +64,9 @@ Compile with `TORCH_USE_CUDA_DSA` to enable device-side assertions.
 
 **解决方法：** 请确保训练代码中使用的GPU卡数`--nproc-per-node`与执行环境中的可用GPU卡数相匹配。
 
-______________________________________________________________________
+(q5)=
 
-**Q5: pipeline.config文件未找到**
+## Q5. pipeline.config文件未找到
 
 **报错信息：**
 
@@ -71,9 +78,9 @@ FileNotFoundError: [Errno 2] No such file or directory: 'experiments/multi_tower
 
 **解决方法：** 检查pipeline.config文件是否存在于指定路径。
 
-______________________________________________________________________
+(q6)=
 
-**Q6: 离线预测报 RuntimeError: KeyError: batch_size**
+## Q6. 离线预测报 RuntimeError: KeyError: batch_size
 
 **报错信息：**
 
@@ -91,17 +98,17 @@ RuntimeError: KeyError: batch_size
 
 **解决方法：** 对 `INPUT_TILE_3_ONLINE=1` 导出模型，离线预测请传入 `batch_size=1`；若需更大 batch 离线预测，请确保未设置 `INPUT_TILE_3_ONLINE=1`（或去掉 `INPUT_TILE` 环境变量）重新导出模型
 
-______________________________________________________________________
+(q7)=
 
-**Q7: 如何解决FG训练任务错误日志无法在dlc日志中显示的问题**
+## Q7. 如何解决FG训练任务错误日志无法在dlc日志中显示的问题
 
 **原因：** GLOG日志默认存储在/tmp目录下
 
 **解决方法：** 可以在训练时设置环境变量GLOG_logtostderr=1
 
-______________________________________________________________________
+(q8)=
 
-**Q8: 如何解决mc读session失效问题**
+## Q8. 如何解决mc读session失效问题
 
 **报错信息：**
 
@@ -113,9 +120,9 @@ pyarrow.lib.ArrowInvalid: Expected to read 538970747 metadata bytes, but only re
 
 **解决方法：** 升级torcheasyrec版本>=0.7.5
 
-______________________________________________________________________
+(q9)=
 
-**Q9: SEQUENCE特征的特征组配置问题**
+## Q9. SEQUENCE特征的特征组配置问题
 
 **报错信息：**
 
@@ -127,9 +134,9 @@ in _regroup_keyed_tensors  KeyError: 'YOU SEQUENCE FEATURE NAME'
 
 **解决方法：** 将sequence特征放在group_type为SEQUENCE的组里
 
-______________________________________________________________________
+(q10)=
 
-**Q10: Dataloader OOM(out-of-memory)**
+## Q10. Dataloader OOM(out-of-memory)
 
 **报错信息：**
 
@@ -141,9 +148,9 @@ RuntimeError: DataLoader worker (pid 1327) is killed by signal: Killed.
 
 **解决方法：** 减少data_config中的batch_size或者num_workers
 
-______________________________________________________________________
+(q11)=
 
-**Q11: 离线预测写表报schema不对**
+## Q11. 离线预测写表报schema不对
 
 **报错信息：**
 
@@ -156,9 +163,9 @@ Tag: TUNNEL Endpoint: http://dt.cn-shanghai-vpc.maxcompute.aliyun-inc.com
 
 **解决方法：** 删除已存在的输出表或修改输出表名
 
-______________________________________________________________________
+(q12)=
 
-**Q11: fbgemm的embedding lookup op的EmbeddingBoundsCheck error**
+## Q12. fbgemm的embedding lookup op的EmbeddingBoundsCheck error
 
 **报错信息：** fbgemm的embedding lookup op报错：
 
@@ -170,9 +177,9 @@ EmbeddingBoundsCheck (VBE false): (at least one) Out of bounds access for batch:
 
 **解决方法：** 只通过报错日志很难直接确定第2个embedding table是关联哪一个特征。需设置环境变量`LOG_LEVEL=INFO`或`LOG_LEVEL=DEBUG`重新执行训练命令，可以看到训练日志中包含如下内容`[TBE=xxx] Contents: ['id_3_emb', 'lookup_2_emb', 'lookup_3_emb', ...`，就可以得知`lookup_3`这个特征的输入值存在问题需要进一步检查输入数据。
 
-______________________________________________________________________
+(q13)=
 
-**Q12: CUDA initialization error**
+## Q13. CUDA initialization error
 
 **报错信息：**
 
@@ -194,9 +201,9 @@ LD_LIBRARY_PATH= torchrun --master_addr=localhost --master_port=32555 \
     --pipeline_config_path multi_tower_din_taobao_local.config
 ```
 
-______________________________________________________________________
+(q14)=
 
-**Q13: kv特征的key包含":"导致报错**
+## Q14. kv特征的key包含":"导致报错
 
 **报错信息：**
 
@@ -233,9 +240,9 @@ ______________________________________________________________________
 
 **解决方法：** 检查特征表string类型字段是否包含":"，进行数据清洗。
 
-______________________________________________________________________
+(q15)=
 
-**Q14: 版本升级后序列特征vocab_list行为变化**
+## Q15. 版本升级后序列特征vocab_list行为变化
 
 **问题描述：** 从0.9.x或1.0.3-1.1.4升级后，序列特征（如SequenceIdFeature）的vocab_list首元素发生变化。
 
@@ -286,9 +293,9 @@ ______________________________________________________________________
 pip index versions tzrec -f http://tzrec.oss-accelerate.aliyuncs.com/release/nightly/repo.html --trusted-host tzrec.oss-accelerate.aliyuncs.com
 ```
 
-______________________________________________________________________
+(q16)=
 
-**Q15: Hopper GPU上HSTU注意力反向传播autotuning崩溃**
+## Q16. Hopper GPU上HSTU注意力反向传播autotuning崩溃
 
 **报错信息：**
 
@@ -307,9 +314,9 @@ pip install --force-reinstall --no-deps \
   https://tzrec.oss-accelerate.aliyuncs.com/third_party/triton/triton-3.7.1-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
 ```
 
-______________________________________________________________________
+(q17)=
 
-**Q16: DlrmHSTU/UltraHSTU AOTI sample-input autotune导出报错 `_assert_scalar(u? <= K)`**
+## Q17. DlrmHSTU/UltraHSTU AOTI sample-input autotune导出报错 `_assert_scalar(u? <= K)`
 
 **报错信息：**
 
@@ -342,9 +349,9 @@ model_config {
 
 具体余量需大于`max_contextual_seq_len + 1`（`max_contextual_seq_len` = contextual feature group的特征数）。
 
-______________________________________________________________________
+(q18)=
 
-**Q17: MaxCompute Storage API读表失败**
+## Q18. MaxCompute Storage API读表失败
 
 **报错信息：** 图采样（负采样/TDM）加载图数据时报错，最终sampler server退出，训练任务失败：
 
@@ -379,7 +386,9 @@ pip install -U "pyodps>=0.13.1"
 | `STORAGE_API_SESSION_POLL_TIMEOUT` | 600（秒）      | 等待read session离开INIT状态的超时时间                                  |
 | `STORAGE_API_COMPRESSION`          | `LZ4_FRAME`    | 传输压缩方式，可选`ZSTD`/`UNCOMPRESSED`                                 |
 
-**Q18: 如何复现实验**
+(q19)=
+
+## Q19. 如何复现实验
 
 **解决方法：** TorchEasyRec通过环境变量控制随机性，不需要在模型或启动脚本里自己调用`torch.manual_seed`：
 
@@ -392,9 +401,9 @@ export TORCH_MANUAL_SEED=100007          # 同时会设置所有CUDA设备的种
 export USE_DETERMINISTIC_ALGORITHMS=1    # 已包含cudnn的确定性行为
 ```
 
-______________________________________________________________________
+(q20)=
 
-**Q19: tokenize_feature如何截断文本并保留EOS token**
+## Q20. tokenize_feature如何截断文本并保留EOS token
 
 `tokenize_feature`不会自动添加EOS等特殊token。这里有三个机制容易混淆：**按字符截断发生在分词之前，tokenizer的truncation发生在分词之后，EOS在哪一步加入决定了它会不会被截掉**。如果希望文本截断后仍然以EOS结尾，需要根据截断方式选择不同的方案。
 
@@ -518,11 +527,11 @@ feature_configs {
 - `text_normalizer`的`max_length`不是文本截断参数，文本超过该长度时它只是跳过normalization并原样输出
 - `tokens_as_sequence`时配置的`sequence_length`也不会传给tokenizer做token截断，token数量只能通过tokenizer的`truncation`或分词前的字符截断来控制
 
-`tokenizer.json`中的`padding`见Q20。
+`tokenizer.json`中的`padding`见 [Q21](#q21)。
 
-______________________________________________________________________
+(q21)=
 
-**Q20: tokenize_feature是否应该在tokenizer.json中配置padding**
+## Q21. tokenize_feature是否应该在tokenizer.json中配置padding
 
 **一般不建议。** `padding`确实会生效，但补齐出来的pad token在下游和真实token没有区别，TorchEasyRec也不需要定长的输入。
 
@@ -547,7 +556,9 @@ ______________________________________________________________________
 
 如果确实需要定长输出，注意TorchEasyRec生成的FG配置中`output_type`固定为`word_id`，因此只有`pad_id`生效：`pad_token`不会和`pad_id`做一致性校验，配错了不会报错；`pad_id`也不会校验是否在词表范围内，超出词表大小时训练会在embedding查表时越界。
 
-**Q21: 训练报 ValueError: Expected more than 1 value per channel when training**
+(q22)=
+
+## Q22. 训练报 ValueError: Expected more than 1 value per channel when training
 
 **报错信息：**
 
@@ -563,7 +574,9 @@ ValueError: Expected more than 1 value per channel when training, got input size
 
 **解决方法：** 在`data_config`中设置`min_batch_size: 2`，训练时行数小于2的最后一个batch会被丢弃，每个`proc`每轮最多丢弃1行样本；也可以设置`drop_remainder: true`丢弃所有不足batch_size的batch。两个参数都只在训练时生效，评估和预测不受影响。
 
-**Q22: KafkaDataset训练报列缺失或schema不兼容，如何查看Kafka消息的实际内容**
+(q23)=
+
+## Q23. KafkaDataset训练报列缺失或schema不兼容，如何查看Kafka消息的实际内容
 
 **报错信息：**
 
@@ -618,9 +631,9 @@ rows (first 2 of 3):
 - format为`ipc_stream`表示带schema的格式，`schema_less`表示schema-less格式
 - 当单条消息包含多个record batch，或消息带schema但设置了`input_fields`（`data_config`或`--input_fields_str`）时，会打印WARNING
 
-______________________________________________________________________
+(q24)=
 
-**Q23: GenRec 报错 SID tokens are already in the base tokenizer**
+## Q24. GenRec 报错 SID tokens are already in the base tokenizer
 
 **报错信息：**
 
@@ -635,9 +648,9 @@ SID tokens are already in the base tokenizer
 - 若使用了 GenRec 导出的 tokenizer，改为 `hf_model_name_or_path` 对应骨干模型的基础 tokenizer。
 - 若骨干模型的基础 tokenizer 中已有同名 token，调整 `sid_space.token_format`，保留 `{i}` 占位符，并避免与已有 token 重名。
 
-______________________________________________________________________
+(q25)=
 
-**Q24: GenRec 预测 SID 每层取值合法，但召回为空或物品错位**
+## Q25. GenRec 预测 SID 每层取值合法，但召回为空或物品错位
 
 **问题描述：** `generated_sids` 的编码没有越界，但无法关联到物品，或关联出的物品与预期不符。
 
@@ -649,9 +662,9 @@ ______________________________________________________________________
 1. `generated_sids` 输出每层从 0 开始的原始编码，非偏移后编码，检查sid检索时是否误用了偏移后编码。
 1. 历史、标签、物品映射及配置中的码本应对应同一代 SID 结果。配置了 `sid_space.manifest_path` 时，使用该代 [SID 冲突后处理工具](usage/sid_collision.md) 产出的完整 manifest，并核对其中的 `codebook` 和 `bundle_uuid`。
 
-______________________________________________________________________
+(q26)=
 
-**Q25: 导出模型时写 OSS 挂载目录报错 File too large**
+## Q26. 导出模型时写 OSS 挂载目录报错 File too large
 
 **报错信息：**
 
@@ -673,3 +686,50 @@ OSError: [Errno 27] File too large
 ```
 
 分片大小设置为 128MB 后，单文件最大可支持 128MB × 10000 ≈ 1.2TB，可根据导出文件大小调整该值。
+
+(q27)=
+
+## Q27. 如何在不同模型间复用检查点参数？
+
+同名参数默认自动恢复。Embedding 表改名、跨模块迁移或一张表拆成多张表时，可用 `generate_param_map` 生成参数映射并检查覆盖率。训练时直接读取原检查点，无需转换权重。
+
+先确认两边的 ID 编码、词表顺序和向量维度一致。动态表的 `score_strategy` 须一致，目标容量须能容纳已有数据。准入策略可不同，只有两边都使用频次准入时才继承计数。
+
+动态表可读取 FP32、FP16 或 BF16 检查点。当前 TZRec 目标表支持 FP32 和 FP16，转为 FP16 可能损失精度。
+
+### 生成参数映射
+
+以 DLRM 迁移到 DlrmHSTU 为例。单进程运行以下命令，使用保存原检查点时的配置和目标模型配置。迁移到 PLE 时，将目标配置换成 PLE 配置即可。使用 RocksDB 时，`--source_checkpoint_path` 仍指向模型检查点目录。
+
+```bash
+python -m tzrec.tools.checkpoint.generate_param_map \
+  --source_config_path configs/dlrm.config \
+  --target_config_path configs/dlrm_hstu.config \
+  --source_checkpoint_path experiments/base/model.ckpt-1000 \
+  --output_path experiments/param_map.txt
+```
+
+`--output_path` 必填，须指向检查点目录之外的新文件。日志会显示 Embedding 表和稠密参数的匹配数量。
+
+映射文件只列出自动匹配成功且键名不同的表。若有多个兼容来源，工具会在日志中列出候选键并跳过该表。确认来源后，可在文件中补充一行，依次填写目标键和源键，用空格分隔。请核对 ID 编码和输入列顺序。
+
+若候选表的结构或 ID 编码均不兼容，或同名稠密参数的形状、类型不一致，工具会报错并停止生成映射文件。动态表请使用训练保存的完整检查点，缺少分片数、向量维度或精度信息的初始化和转换产物无法用于生成映射。
+
+### 从原检查点启动训练
+
+在目标配置的 `train_config` 中指定原检查点和生成的 `param_map.txt`。同名参数无需写入映射文件，全部同名时可省略 `fine_tune_ckpt_param_map`。
+
+```text
+fine_tune_checkpoint: "experiments/base/model.ckpt-1000"
+fine_tune_ckpt_param_map: "experiments/param_map.txt"
+```
+
+首次训练使用新的模型目录。默认尝试恢复检查点中的优化器状态。
+
+```bash
+torchrun --standalone --nproc_per_node=2 -m tzrec.train_eval \
+  --pipeline_config_path configs/dlrm_hstu.config \
+  --model_dir experiments/hstu_train
+```
+
+后续从目标模型自身的检查点续训时，移除上述两个配置，改用 `--continue_train`。

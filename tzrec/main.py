@@ -91,8 +91,10 @@ from tzrec.utils import (
     dynamicemb_util,
     predict_util,
 )
+from tzrec.utils.cpu_affinity import configure_affinity
 from tzrec.utils.dist_util import (
     PredictPipelineSparseDist,
+    TrainPipelineSparseDist,
     create_train_pipeline,
     init_process_group,
 )
@@ -145,6 +147,15 @@ def _compile_prompt(
         pipeline_config.prompt_config,
         features,
         list(pipeline_config.data_config.label_fields),
+    )
+
+
+def _needs_batch_sync(data_config: DataConfig) -> bool:
+    """Check for uneven batch counts after preprocessing or cost-based batching."""
+    return data_config.HasField("batch_cost_size") or (
+        data_config.dataset_type != DatasetType.KafkaDataset
+        and not data_config.sample_preprocessor.preserves_row_count
+        and acc_utils.get_world_size() > 1
     )
 
 
@@ -232,21 +243,13 @@ def _evaluate(
     global_step: Optional[int] = None,
     eval_summary_writer: Optional[SummaryWriter] = None,
     global_epoch: Optional[int] = None,
-    check_all_workers_data_status: bool = False,
     rocksdb: Optional[Any] = None,
 ) -> Dict[str, torch.Tensor]:
     """Evaluate the model."""
     is_rank_zero = int(os.environ.get("RANK", 0)) == 0
     is_local_rank_zero = int(os.environ.get("LOCAL_RANK", 0)) == 0
     model.eval()
-    eval_reader = eval_dataloader.dataset._reader
-    pipeline = create_train_pipeline(
-        model,
-        check_all_workers_data_status=(
-            check_all_workers_data_status or is_finite_kafka_replay(eval_reader)
-        ),
-        rocksdb=rocksdb,
-    )
+    pipeline = create_train_pipeline(model, rocksdb=rocksdb)
 
     use_step = eval_config.num_steps and eval_config.num_steps > 0
     iterator = eval_dataloader.get_iterator()  # pyre-ignore[16]
@@ -263,21 +266,32 @@ def _evaluate(
     if is_local_rank_zero:
         plogger = ProgressLogger(desc=f"Evaluating{desc_suffix}")
 
-    with torch.no_grad():
-        i_step = 0
-        for i_step in step_iter:
-            try:
-                losses, predictions, batch = pipeline.progress(iterator)
-                _model.update_metric(predictions, batch, losses)
-                if (
-                    plogger is not None
-                    and i_step % eval_config.log_step_count_steps == 0
-                ):
-                    plogger.log(i_step)
-            except StopIteration:
-                break
-        if plogger is not None:
-            plogger.log(i_step)
+    try:
+        with torch.no_grad():
+            i_step = 0
+            for i_step in step_iter:
+                try:
+                    losses, predictions, batch = pipeline.progress(iterator)
+                    if batch.dummy:
+                        _model.update_dummy_metric(predictions, batch)
+                    else:
+                        _model.update_metric(predictions, batch, losses)
+                    if (
+                        plogger is not None
+                        and i_step % eval_config.log_step_count_steps == 0
+                    ):
+                        plogger.log(i_step)
+                except StopIteration:
+                    if i_step == 0:
+                        logger.warning("No evaluation batches on any rank.")
+                        return {}
+                    break
+            if plogger is not None:
+                plogger.log(i_step)
+
+    finally:
+        if isinstance(pipeline, TrainPipelineSparseDist):
+            pipeline.detach()
 
     metric_result = _model.compute_metric()
 
@@ -558,7 +572,7 @@ def _train_and_evaluate(
         dense_ema if config_util.use_dense_ema(export_config, train_config) else None
     )
 
-    def run_eval(step: int, epoch: int) -> None:
+    def run_eval(step: int, epoch: int, *, mid_epoch: bool = False) -> None:
         """Run eval after a checkpoint save, if an eval dataloader is configured."""
         if eval_dataloader is not None:
             tracking_context = (
@@ -571,19 +585,25 @@ def _train_and_evaluate(
                 if eval_dense_ema is not None
                 else nullcontext()
             )
-            with tracking_context, ema_context:
-                _evaluate(
-                    model,
-                    eval_dataloader,
-                    eval_config,
-                    eval_result_filename=eval_result_filename,
-                    global_step=step,
-                    eval_summary_writer=eval_summary_writer,
-                    global_epoch=epoch,
-                    check_all_workers_data_status=check_all_workers_data_status,
-                    rocksdb=runtime.rocksdb,
-                )
-            model.train()
+            resume = mid_epoch and isinstance(pipeline, TrainPipelineSparseDist)
+            if resume:
+                pipeline.detach()
+            try:
+                with tracking_context, ema_context:
+                    _evaluate(
+                        model,
+                        eval_dataloader,
+                        eval_config,
+                        eval_result_filename=eval_result_filename,
+                        global_step=step,
+                        eval_summary_writer=eval_summary_writer,
+                        global_epoch=epoch,
+                        rocksdb=runtime.rocksdb,
+                    )
+            finally:
+                model.train()
+                if resume:
+                    pipeline.attach()
 
     # In-process online dense export: rank zero builds the serving graph once
     # here and hot-swaps gathered weights per delta-dump trigger; independent
@@ -710,7 +730,7 @@ def _train_and_evaluate(
                     data_timestamp=data_timestamp,
                     lr_schedulers=lr_scheduler,
                 ):
-                    run_eval(i_step, i_epoch)
+                    run_eval(i_step, i_epoch, mid_epoch=True)
                 # Lockstep: the rank-uniform paired dump decision is the only
                 # export trigger, and the publish poll is an every-step
                 # collective.
@@ -740,6 +760,8 @@ def _train_and_evaluate(
                 if prof is not None:
                     prof.step()
 
+            if isinstance(pipeline, TrainPipelineSparseDist):
+                pipeline.detach()
             if handed_over:
                 break
 
@@ -948,6 +970,9 @@ def train_and_evaluate(
         compiled_prompt = _compile_prompt(pipeline_config, features)
 
         # Build dataloader
+        worker_init_fn = (
+            configure_affinity(train_config) if data_config.num_workers > 0 else None
+        )
         train_dataloader = create_dataloader(
             data_config,
             features,
@@ -955,6 +980,7 @@ def train_and_evaluate(
             mode=Mode.TRAIN,
             compiled_prompt=compiled_prompt,
             checkpoint_state=dataloader_state,
+            worker_init_fn=worker_init_fn,
         )
         eval_dataloader = None
         if pipeline_config.eval_input_path:
@@ -967,6 +993,7 @@ def train_and_evaluate(
                 mode=Mode.EVAL,
                 compiled_prompt=compiled_prompt,
                 gl_cluster=gl_cluster,
+                worker_init_fn=worker_init_fn,
             )
 
         sampler_type = _get_sampler_type(data_config)
@@ -1124,8 +1151,6 @@ def train_and_evaluate(
         try:
             if delta_embedding_dumper is not None:
                 delta_embedding_dumper.start()
-            # when slice batch by sample cost, data on all workers may not be balanced
-            check_all_workers_data_status = data_config.HasField("batch_cost_size")
             _train_and_evaluate(
                 model,
                 optimizer,
@@ -1137,7 +1162,7 @@ def train_and_evaluate(
                 eval_config=pipeline_config.eval_config,
                 runtime=runtime,
                 start_step=start_step,
-                check_all_workers_data_status=check_all_workers_data_status,
+                check_all_workers_data_status=_needs_batch_sync(data_config),
                 dataloader_state=dataloader_state,
                 delta_embedding_dumper=delta_embedding_dumper,
                 pipeline_config_path=os.path.join(
@@ -1240,8 +1265,6 @@ def evaluate(
         else:
             raise ValueError("Eval checkpoint path should be specified.")
 
-        # when slice batch by sample cost, data on all workers may not be balanced
-        check_all_workers_data_status = data_config.HasField("batch_cost_size")
         with (
             SummaryWriter(os.path.join(pipeline_config.model_dir, "eval"))
             if is_rank_zero
@@ -1256,7 +1279,6 @@ def evaluate(
                 ),
                 global_step=global_step,
                 eval_summary_writer=summary_writer,
-                check_all_workers_data_status=check_all_workers_data_status,
                 rocksdb=runtime.rocksdb,
             )
         if is_local_rank_zero:
@@ -1280,8 +1302,8 @@ def export(
         checkpoint_path (str, optional): if specified, will use this model instead of
             model specified by model_dir in pipeline_config_path.
         asset_files (str, optional): more files will be copied to export_dir.
-        additional_export_config (dict, optional): extra key/value pairs merged
-            into model_acc.json (e.g. ``{"cand_seq_pk": "cand_seq"}`` for DlrmHSTU).
+        additional_export_config (dict, optional): extra metadata for this full
+            export only. Set ``export_config.cand_seq_pk`` for online dense exports.
         item_input_path (str, optional): override for the item tower's
             predict-mode dataloader input path. When set, the item tower
             reads from this path instead of ``train_input_path``.
@@ -1295,7 +1317,7 @@ def export(
     ori_pipeline_config = copy.copy(pipeline_config)
 
     use_dist_emb, base_input_tile = ensure_input_tile_for_distributed_embedding(
-        pipeline_config
+        pipeline_config, additional_export_config=additional_export_config
     )
 
     # AOTI bakes allow_tf32 into Triton constexprs at trace time.
@@ -1304,6 +1326,17 @@ def export(
     if is_rank_zero:
         if os.path.exists(export_dir):
             raise RuntimeError(f"directory {export_dir} already exist.")
+        if (
+            pipeline_config.model_config.HasField("custom_model")
+            and additional_export_config
+            and "cand_seq_pk" in additional_export_config
+            and not pipeline_config.export_config.HasField("cand_seq_pk")
+        ):
+            logger.warning(
+                "Only this full export uses additional_export_config.cand_seq_pk. "
+                "Set export_config.cand_seq_pk in pipeline.config for online "
+                "dense exports to use the same input layout."
+            )
 
     assets = []
     if asset_files:
@@ -1336,6 +1369,7 @@ def export(
         features=features,
         use_distributed_embedding=use_dist_emb,
         input_tile=os.environ.get("INPUT_TILE"),
+        additional_export_config=additional_export_config,
     )
     is_match_cfg = pipeline_config.model_config.WhichOneof("model") == "match_model"
     # Build unexported MatchModel untiled; each wrapped tower resolves its own tile.
@@ -1369,6 +1403,7 @@ def export(
                         ),
                         use_distributed_embedding=use_dist_emb,
                         input_tile=os.environ.get("INPUT_TILE"),
+                        additional_export_config=additional_export_config,
                     )
                 )
                 wrapper = (
@@ -2084,6 +2119,8 @@ def predict_checkpoint(
                         predictions, batch = pipeline.progress(iterator)
                         if device.type == "cuda":
                             torch.cuda.synchronize()
+                        if batch.dummy:
+                            continue
                         if i_step == 0:
                             output_cols = sorted(predictions.keys())
                             input_batches += 1
@@ -2096,7 +2133,7 @@ def predict_checkpoint(
                             )
                             t.start()
                             write_t = t
-                        elif not batch.dummy:
+                        else:
                             predict_util.queue_put_interruptibly(
                                 pred_queue,
                                 (predictions, batch.reserves),

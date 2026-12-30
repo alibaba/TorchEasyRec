@@ -14,7 +14,7 @@ RUN sed -i "s@http://archive.ubuntu.com@http://mirrors.aliyun.com@g" /etc/apt/so
 RUN wget https://tzrec.oss-accelerate.aliyuncs.com/third_party/libidn11_1.33-2.2ubuntu2_amd64.deb && \
     apt-get install ./libidn11_1.33-2.2ubuntu2_amd64.deb && rm libidn11_1.33-2.2ubuntu2_amd64.deb
 
-ARG PYTHON_VERSION=3.11
+ARG PYTHON_VERSION=3.12
 ARG PIP_MIRROR=mirrors.aliyun.com
 RUN mkdir -p /root/.config/pip && \
     printf '[global]\nindex-url = http://%s/pypi/simple\ntrusted-host = %s\ntimeout = 120\n' "${PIP_MIRROR}" "${PIP_MIRROR}" > /root/.config/pip/pip.conf
@@ -35,33 +35,28 @@ RUN case ${DEVICE} in \
                  apt-get install -y cuda-toolkit-12-6 cuda-compat-12-6 && \
                  rm -f /usr/local/cuda && \
                  rm -rf /var/lib/apt/lists/* ;; \
-        "cu130") wget https://tzrec.oss-accelerate.aliyuncs.com/third_party/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb && \
+        "cu132") wget https://tzrec.oss-accelerate.aliyuncs.com/third_party/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb && \
                  dpkg -i cuda-keyring_1.1-1_all.deb && \
                  apt-get update && \
-                 apt-get install -y cuda-toolkit-13-0 cuda-compat-13-0 && \
+                 apt-get install -y cuda-toolkit-13-2 cuda-compat-13-2 && \
                  rm -f /usr/local/cuda && \
                  rm -rf /var/lib/apt/lists/* ;; \
     esac
-# Only torch is installed here: the first pass pins the device wheel, the second
-# pulls its nvidia-* deps; the base CUDA libs are then uninstalled and scrubbed
-# from torch's METADATA in favor of the system cuda-toolkit (cuDNN / NCCL and
-# friends stay). Everything else is pinned in requirements-${DEVICE}.txt.
-# torch_tensorrt comes from PyPI: the pytorch-wheels +cu130 build ships no C++
-# runtime, breaking torch.jit.trace on tensorrt::execute_engine.
+# Use the system CUDA toolkit and retain wheel-provided cuDNN and NCCL.
+# Strip the replaced dependencies so later pip installs keep this layout.
 RUN case ${DEVICE} in \
-        "cu126") pip install torch==2.14.0 -f https://${PIP_MIRROR}/pytorch-wheels/${DEVICE}/ --no-deps && \
-                 pip install torch==2.14.0 && \
+        "cu126") tag=cp$(echo "${PYTHON_VERSION}" | tr -d .) && \
+                 pip install "https://tzrec.oss-accelerate.aliyuncs.com/third_party/pytorch/cu126/torch-2.15.0%2Bcu126-${tag}-${tag}-manylinux_2_28_x86_64.whl" && \
                  pip uninstall -y nvidia-cuda-runtime-cu12 nvidia-cublas-cu12 nvidia-cuda-cupti-cu12 nvidia-cuda-nvrtc-cu12 nvidia-cufft-cu12 nvidia-cufile-cu12 nvidia-curand-cu12 nvidia-cusolver-cu12 nvidia-cusparse-cu12 nvidia-nvjitlink-cu12 nvidia-nvtx-cu12 && \
-                 sed -i -E '/^Requires-Dist: (cuda-toolkit|nvidia-)/d' /opt/conda/lib/python${PYTHON_VERSION}/site-packages/torch-2.14.0+${DEVICE}.dist-info/METADATA && \
+                 sed -i -E '/^Requires-Dist: (cuda-toolkit|nvidia-)/d' /opt/conda/lib/python${PYTHON_VERSION}/site-packages/torch-2.15.0+${DEVICE}.dist-info/METADATA && \
                  pip cache purge ;; \
-        "cu130") pip install torch==2.14.0 -f https://${PIP_MIRROR}/pytorch-wheels/cu130/ --no-deps && \
-                 pip install torch==2.14.0 && \
+        "cu132") pip install torch==2.15.0+cu132 --index-url https://download.pytorch.org/whl/cu132 && \
                  pip uninstall -y nvidia-cuda-runtime nvidia-cublas nvidia-cuda-cupti nvidia-cuda-nvrtc nvidia-cufft nvidia-cufile nvidia-curand nvidia-cusolver nvidia-cusparse nvidia-nvjitlink nvidia-nvtx && \
-                 sed -i -E '/^Requires-Dist: (cuda-toolkit|nvidia-)/d' /opt/conda/lib/python${PYTHON_VERSION}/site-packages/torch-2.14.0+cu130.dist-info/METADATA && \
-                 pip install torch_tensorrt==2.14.0 && \
+                 sed -i -E '/^Requires-Dist: (cuda-toolkit|nvidia-)/d' /opt/conda/lib/python${PYTHON_VERSION}/site-packages/torch-2.15.0+cu132.dist-info/METADATA && \
+                 pip install torch_tensorrt==2.15.0 && \
                  rm -f /opt/conda/lib/python${PYTHON_VERSION}/site-packages/tensorrt_libs/libnvinfer_builder_resource_win_*.so.* && \
                  pip cache purge ;; \
-        * )      pip install torch==2.14.0 -f https://${PIP_MIRROR}/pytorch-wheels/cpu/ && \
+        * )      pip install torch==2.15.0+cpu --index-url https://download.pytorch.org/whl/cpu && \
                  pip cache purge ;; \
     esac && \
     /opt/conda/bin/conda clean -ya
@@ -70,6 +65,9 @@ ENV NVIDIA_VISIBLE_DEVICES all
 ENV NVIDIA_DRIVER_CAPABILITIES compute,utility
 ARG LD_LIBRARY_PATH
 ENV LD_LIBRARY_PATH ${LD_LIBRARY_PATH}
+
+# Refresh cached library paths after removing the unversioned CUDA symlink.
+RUN ldconfig
 
 ADD requirements /root/requirements
 ADD requirements.txt /root/requirements.txt
@@ -101,7 +99,7 @@ RUN echo "dash dash/sh boolean false" | debconf-set-selections \
     && DEBIAN_FRONTEND=noninteractive dpkg-reconfigure dash
 
 RUN case ${DEVICE} in \
-        "cu126"|"cu130") apt-get update && \
+        "cu126"|"cu132") apt-get update && \
                  apt-get install -y --allow-downgrades --allow-change-held-packages --no-install-recommends \
                  libnl-3-dev libnl-route-3-dev libnl-3-200 libnl-route-3-200 udev dmidecode ethtool && \
                  apt-get clean && \

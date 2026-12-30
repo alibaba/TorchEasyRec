@@ -33,6 +33,7 @@ from tzrec.datasets.kafka_dataset import KafkaReader
 from tzrec.datasets.odps_dataset import OdpsReader
 from tzrec.datasets.parquet_dataset import ParquetDataset, ParquetReader
 from tzrec.datasets.sampler import _bootstrap
+from tzrec.datasets.utils import Batch
 from tzrec.features.feature import create_features
 from tzrec.protos import data_pb2, feature_pb2
 from tzrec.utils import dist_util
@@ -81,12 +82,15 @@ def _check_readers(test_dir, pg):
     odps_path = "odps://project/tables/table"
     odps_client = mock.Mock()
     odps_client.table.schema.simple_columns = [SimpleNamespace(name="x", type="bigint")]
+    odps_client.table.schema.partitions = []
     odps_client.get_read_session.return_value = SimpleNamespace(
         session_id="session",
         session_status=SessionStatus.NORMAL,
         record_count=4,
         expiration_time=123,
-        data_schema=SimpleNamespace(data_columns=[SimpleNamespace(name="x")]),
+        data_schema=SimpleNamespace(
+            data_columns=[SimpleNamespace(name="x")], partition_columns=[]
+        ),
     )
 
     def init_client(reader):
@@ -193,6 +197,23 @@ def _dataset_worker(rank, backend, timeout_seconds, test_dir):
                     case.assertTrue(collective.called)
                     for call in collective.call_args_list:
                         case.assertIs(call.kwargs["group"], pg)
+
+            # Rank 1 has an extra batch. Both pipelines stop after rank 0's third.
+            model = SimpleNamespace(module=torch.nn.Identity(), device=device)
+            for pipeline in (
+                dist_util.create_train_pipeline(
+                    model, check_all_workers_data_status=True
+                ),
+                dist_util.TrainPipelineSparseDist(
+                    model.module, None, device, check_all_workers_data_status=True
+                ),
+            ):
+                batches = [Batch(data_timestamp=i) for i in range(3 + rank)]
+                source = iter(batches)
+                for batch in batches[:3]:
+                    case.assertIs(pipeline._next_batch(source), batch)
+                case.assertIsNone(pipeline._next_batch(source))
+                case.assertTrue(pipeline.input_drained)
 
             if rank == 0:
                 warmup_features = create_features(

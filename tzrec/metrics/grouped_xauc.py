@@ -26,6 +26,8 @@ class GroupedXAUC(Metric):
     then reduces the sample-count-weighted totals.
     """
 
+    requires_dummy_update = True
+
     preds: List[torch.Tensor]
     target: List[torch.Tensor]
     grouping_key: List[torch.Tensor]
