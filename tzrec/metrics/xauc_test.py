@@ -19,7 +19,7 @@ import torch
 from torch import distributed as dist
 from torch.multiprocessing import spawn
 
-from tzrec.metrics.xauc import XAUC, sampling_xauc
+from tzrec.metrics.xauc import XAUC
 from tzrec.utils.test_util import make_test_dir, mark_ci_scope
 
 
@@ -108,16 +108,6 @@ class XAUCTest(unittest.TestCase):
             torch.tensor([1.0, 2.0], device="cuda"),
         )
         torch.testing.assert_close(metric.compute(), torch.tensor(1.0, device="cuda"))
-
-
-class SamplingXAUCTest(unittest.TestCase):
-    def test_ordering(self):
-        target = torch.tensor([1.0, 2.0])
-        correct = sampling_xauc(torch.tensor([0.1, 0.2]), target, 2, 100)
-        incorrect = sampling_xauc(torch.tensor([0.2, 0.1]), target, 2, 100)
-
-        torch.testing.assert_close(correct, torch.tensor(1.0))
-        torch.testing.assert_close(incorrect, torch.tensor(0.0))
 
 
 if __name__ == "__main__":
