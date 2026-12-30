@@ -15,6 +15,7 @@ from torch import Tensor, nn
 from torchmetrics import Metric
 
 from tzrec.metrics.decay_auc import DecayAUC
+from tzrec.metrics.xauc import XAUC
 
 
 class TrainMetricWrapper(nn.Module):
@@ -50,6 +51,14 @@ class TrainMetricWrapper(nn.Module):
             else:
                 value = self._metric_module.compute()
                 self._metric_module.reset()
+                if (
+                    isinstance(self._metric_module, XAUC)
+                    and self._metric_module.in_batch
+                    and bool(torch.isnan(value).any())
+                ):
+                    # in_batch XAUC is NaN only when no rank recorded a valid
+                    # batch in this window, which carries no signal to blend in.
+                    return
                 if torch.all(self._value == 0.0):
                     self._value.data = value
                 else:
