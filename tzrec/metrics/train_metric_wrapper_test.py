@@ -67,6 +67,21 @@ class TrainMetricWrapperTest(unittest.TestCase):
         metric_wrapper.update(torch.tensor([0.9, 0.1]), torch.tensor([1.0, 2.0]))
         torch.testing.assert_close(metric_wrapper.compute(), torch.tensor(0.5))
 
+    def test_empty_window_state_is_restorable(self):
+        metric_wrapper = TrainMetricWrapper(
+            XAUC(in_batch=True), decay_rate=0.5, decay_step=1
+        )
+        metric_wrapper.update(torch.tensor([0.1, 0.9]), torch.tensor([1.0, 2.0]))
+        metric_wrapper.update(torch.tensor([0.5]), torch.tensor([1.0]))
+        state = metric_wrapper.state_dict()
+        self.assertFalse(torch.isnan(state["_value"]).any())
+
+        restored = TrainMetricWrapper(XAUC(in_batch=True), decay_rate=0.5, decay_step=1)
+        restored.load_state_dict(state)
+        torch.testing.assert_close(restored.compute(), torch.tensor(1.0))
+        restored.update(torch.tensor([0.9, 0.1]), torch.tensor([1.0, 2.0]))
+        torch.testing.assert_close(restored.compute(), torch.tensor(0.5))
+
     def test_state_restore_and_reset(self):
         metric_wrapper = TrainMetricWrapper(
             torchmetrics.MeanAbsoluteError(), decay_rate=0.9, decay_step=1
