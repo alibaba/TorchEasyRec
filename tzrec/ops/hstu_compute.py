@@ -417,6 +417,7 @@ def hstu_preprocess_and_attention(
             contextual_seq_len=contextual_seq_len,
             sort_by_length=sort_by_length,
             kernel=kernel,
+            enable_tma=enable_tma,
             attn_func=attn_func,
             scaling_seqlen=scaling_seqlen,
         ).view(-1, hidden_dim * num_heads)

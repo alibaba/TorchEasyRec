@@ -278,7 +278,6 @@ def _hstu_attn_fwd_one_block(  # noqa: C901
     BLOCK_N: tl.constexpr,
     ENABLE_TMA: tl.constexpr,
 ):
-    start_n = tl.multiple_of(start_n, BLOCK_N)
     # -- compute qk ----
     k = None
     qk = None
@@ -563,6 +562,8 @@ def _hstu_attn_fwd_compute(  # noqa C901
         "AUTOTUNE_Z",
         "H",
         "AUTOTUNE_MAX_SEQ_LEN",
+        "ENABLE_TMA",
+        "HAS_MAX_ATTN_LEN",
         "DimQ",
         "DimV",
         "DeltaSize",
@@ -1230,6 +1231,8 @@ def _get_bw_configs() -> List[triton.Config]:
         "AUTOTUNE_Z",
         "H",
         "AUTOTUNE_MAX_SEQ_LEN",
+        "ENABLE_TMA",
+        "HAS_MAX_ATTN_LEN",
         "DimQ",
         "DimV",
     ],
