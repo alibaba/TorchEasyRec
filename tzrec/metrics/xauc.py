@@ -84,15 +84,14 @@ class XAUC(Metric):
             limited. Default value 1e-3.
         max_pairs(optional int): The maximum number of pairs to sample. If
             specified, sample_ratio is ignored. Default None.
-        in_batch(bool): Get sample pairs within a batch. When True,
-            sampling is done per batch, xauc is calculated batch-wise and
-            averaged over all valid batches across ranks, sample_ratio is
-            ignored. Batches with fewer than two samples are skipped, and
-            compute returns NaN when no batch was valid. Otherwise, xauc is
-            calculated on the whole eval set. Pls note that in_batch
-            is typically memory efficient and faster, but may have bias.
-            Better to shuffle your eval dataset before doing in_batch xauc.
-            Default value False.
+        in_batch(bool): If True, evaluate all pairs within each batch and
+            average scores over valid batches across ranks. Batches with
+            fewer than two samples are skipped, and compute returns NaN when
+            no valid batch exists. sample_ratio and max_pairs are ignored in
+            this mode. Otherwise, xauc is calculated on the whole eval set.
+            Pls note that in_batch is typically memory efficient and faster,
+            but may have bias. Better to shuffle your eval dataset before
+            doing in_batch xauc. Default value False.
 
     """
 

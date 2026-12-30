@@ -60,18 +60,21 @@ def _route_group_samples(
 
 
 class GroupedXAUC(Metric):
-    """Sampled pairwise ordering accuracy grouped by a sparse feature.
+    """Sample-count-weighted XAUC grouped by a sparse feature.
 
-    Samples are detached and retained on CPU until compute, as float64 for
-    predictions and labels and int64 for group keys, so pair ordering is never
-    decided by a narrowed value. Distributed compute routes each complete group
-    to one rank via a single all-to-all exchange, then reduces the
-    sample-count-weighted totals. Groups with a single sample contribute to
-    neither total, and compute returns NaN when no group qualifies.
+    Samples are detached and stored on CPU until compute. Predictions and
+    labels use float64, and group keys use int64.
+
+    Distributed compute routes each group to one rank using all-to-all
+    communication and reduces the weighted totals. Groups with fewer than two
+    samples are ignored. Returns NaN when no valid group exists.
 
     Args:
-        max_pairs_per_group (int): The maximum number of pairs sampled per
-            group, capped by the number of pairs the group has. Default 100.
+        max_pairs_per_group (int or str): Maximum number of sampled pairs per
+            group. Default 100.
+
+    Raises:
+        ValueError: If max_pairs_per_group is not positive.
     """
 
     requires_dummy_update = True
