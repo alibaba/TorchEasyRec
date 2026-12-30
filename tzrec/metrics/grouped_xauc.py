@@ -9,14 +9,54 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, List, Union
+from typing import Any, List, Tuple, Union
 
 import torch
 from torch import distributed as dist
 from torchmetrics import Metric
 
-from tzrec.metrics.group_routing import route_group_samples
 from tzrec.metrics.xauc import sampling_xauc
+
+
+def _route_group_samples(
+    preds: torch.Tensor,
+    target: torch.Tensor,
+    grouping_key: torch.Tensor,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Route samples to the rank owning their group via all-to-all exchanges.
+
+    Every rank must call this with tensors of the same dtype per field, empty
+    ranks included, because the exchanges are collectives.
+
+    Args:
+        preds (Tensor): a 1d-tensor of predictions, one row per sample.
+        target (Tensor): a 1d-tensor of labels, one row per sample.
+        grouping_key (Tensor): a 1d-tensor of group ids, one row per sample.
+        device (device): the device used for the collectives.
+
+    Returns:
+        Tuple: the routed predictions, labels and group keys, all on CPU.
+    """
+    world_size = dist.get_world_size()
+    destinations = grouping_key.remainder(world_size)
+    order = torch.argsort(destinations)
+    input_splits = torch.bincount(destinations, minlength=world_size).to(device)
+    output_splits = torch.empty_like(input_splits)
+    dist.all_to_all_single(output_splits, input_splits)
+    send_sizes, recv_sizes = input_splits.tolist(), output_splits.tolist()
+
+    routed = []
+    for value in (preds, target, grouping_key):
+        output = torch.empty(sum(recv_sizes), dtype=value.dtype, device=device)
+        dist.all_to_all_single(
+            output,
+            value[order].to(device),
+            output_split_sizes=recv_sizes,
+            input_split_sizes=send_sizes,
+        )
+        routed.append(output.cpu())
+    return routed[0], routed[1], routed[2]
 
 
 class GroupedXAUC(Metric):
@@ -121,8 +161,8 @@ class GroupedXAUC(Metric):
         if distributed:
             if dist.get_backend() == "nccl":
                 device = torch.device("cuda", torch.cuda.current_device())
-            grouping_key, (preds, target) = route_group_samples(
-                grouping_key, [preds, target], device
+            preds, target, grouping_key = _route_group_samples(
+                preds, target, grouping_key, device
             )
 
         stats = self._local_stats(preds, target, grouping_key).to(device)
