@@ -96,6 +96,26 @@ class GroupedAUC(Metric):
         self._world_size = int(os.environ.get("WORLD_SIZE", 1))
         self._rank = int(os.environ.get("RANK", 0))
 
+    def _check_inputs(self, preds: torch.Tensor, target: torch.Tensor) -> None:
+        """Reject non-binary labels and non-finite predictions on every rank."""
+        error = None
+        if target.numel():
+            if not bool(((target == 0) | (target == 1)).all()):
+                error = "GroupedAUC labels must be 0 or 1"
+            elif not bool(torch.isfinite(preds).all()):
+                error = "GroupedAUC predictions must be finite"
+        if dist.is_initialized() and self._world_size > 1:
+            # Ranks that keep routing while a peer raises would block in the
+            # collectives below, so every rank has to learn about invalid input.
+            flag = torch.tensor(
+                [1 if error else 0], dtype=torch.int64, device=preds.device
+            )
+            dist.all_reduce(flag)
+            if bool(flag.item()) and error is None:
+                error = "GroupedAUC received invalid input on another rank"
+        if error is not None:
+            raise ValueError(error)
+
     # pyre-ignore [14]
     def update(
         self, preds: torch.Tensor, target: torch.Tensor, grouping_key: torch.Tensor
@@ -103,10 +123,14 @@ class GroupedAUC(Metric):
         """Update the metric.
 
         Args:
-            preds (Tensor): a float 1d-tensor of predictions.
-            target (Tensor): a integer 1d-tensor of target.
+            preds (Tensor): a float 1d-tensor of finite predictions.
+            target (Tensor): a 1d-tensor of binary labels, 0 or 1.
             grouping_key (Tensor): a integer 1d-tensor with group id.
+
+        Raises:
+            ValueError: if a label is not 0 or 1, or a prediction is not finite.
         """
+        self._check_inputs(preds, target)
         if dist.is_initialized() and self._world_size > 1:
             dest_ranks = grouping_key % self._world_size
 

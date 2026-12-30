@@ -12,6 +12,7 @@
 import copy
 import itertools
 import json
+import math
 import os
 import socket
 from collections import OrderedDict
@@ -244,7 +245,7 @@ def _evaluate(
     eval_summary_writer: Optional[SummaryWriter] = None,
     global_epoch: Optional[int] = None,
     rocksdb: Optional[Any] = None,
-) -> Dict[str, torch.Tensor]:
+) -> Dict[str, Union[torch.Tensor, float, None]]:
     """Evaluate the model."""
     is_rank_zero = int(os.environ.get("RANK", 0)) == 0
     is_local_rank_zero = int(os.environ.get("LOCAL_RANK", 0)) == 0
@@ -299,6 +300,11 @@ def _evaluate(
         metric_str = " ".join([f"{k}:{v:0.6f}" for k, v in metric_result.items()])
         logger.info(f"Eval Result{desc_suffix}: {metric_str}")
         metric_result = {k: v.item() for k, v in metric_result.items()}
+        # an undefined weighted GAUC has no score to report or plot.
+        metric_result = {
+            k: None if k.startswith("weighted_gauc") and not math.isfinite(v) else v
+            for k, v in metric_result.items()
+        }
         if eval_result_filename:
             with open(eval_result_filename, "a") as f:
                 metric_json = OrderedDict(
@@ -307,7 +313,8 @@ def _evaluate(
                 f.write(json.dumps(metric_json) + "\n")
         if eval_summary_writer:
             for k, v in metric_result.items():
-                eval_summary_writer.add_scalar(f"metric/{k}", v, global_step or 0)
+                if v is not None:
+                    eval_summary_writer.add_scalar(f"metric/{k}", v, global_step or 0)
     return metric_result
 
 
