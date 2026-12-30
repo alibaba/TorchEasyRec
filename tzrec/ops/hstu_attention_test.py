@@ -12,6 +12,7 @@ import gc
 import random
 import unittest
 from typing import Optional
+from unittest.mock import patch
 
 import torch
 from hypothesis import Verbosity, assume, given
@@ -265,6 +266,50 @@ def test_delta_attn(
 class HSTUAttentionTest(unittest.TestCase):
     def teardown_example(self, example):
         cleanup_cuda_memory()
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_bwd_accumulation_fallback(self) -> None:
+        from triton.runtime.errors import OutOfResources
+
+        from tzrec.ops._triton import triton_hstu_attention as attn
+
+        x = torch.ones(8, 2, 32, dtype=torch.bfloat16, device="cuda")
+        offsets = torch.tensor([0, 1, 3, 4, 8], device=x.device)
+        packed = torch.zeros(8, 4, 2, 32, dtype=x.dtype, device=x.device)
+        du, dv, dq, dk = packed.unbind(1)
+        attempts = []
+
+        def launch(**kwargs):
+            buf = kwargs["DQ"]
+            attempts.append((kwargs["MIN_BLOCK_N"], buf.dtype))
+            self.assertEqual(kwargs["stride_dqm"], buf.stride(0))
+            self.assertEqual(kwargs["stride_dqh"], buf.stride(1))
+            if buf.dtype == torch.bfloat16:
+                raise OutOfResources(2, 1, "shared memory")
+            self.assertEqual(kwargs["seq_offsets"][0].item(), 0)
+            self.assertEqual(kwargs["seq_offsets"][-1].item(), len(buf))
+            self.assertEqual(buf.shape, kwargs["Q"].shape)
+            buf.fill_(len(attempts))
+
+        def backward(n: int) -> None:
+            attn.triton_hstu_attention_bwd(
+                x, x, x, x, dq, dk, dv, offsets, None, n, 1.0, 0, True, 0, None, False
+            )
+
+        with patch.object(attn, "_hstu_attn_bwd") as kernel:
+            kernel.__getitem__.return_value.side_effect = launch
+            backward(2001)
+            self.assertEqual(attempts, [(64, torch.bfloat16), (16, torch.float32)])
+            self.assertTrue(torch.all(dq == 2))
+            self.assertTrue(torch.all(du == 0))
+            attempts.clear()
+            # This upper bound allows two complete sequences per scratch buffer.
+            backward(1 << 17)
+            self.assertEqual(attempts, [(16, torch.float32)] * 2)
+            self.assertTrue(torch.all(dq[:3] == 1))
+            self.assertTrue(torch.all(dq[3:] == 2))
+            with self.assertRaises(OutOfResources):
+                backward(512)
 
     @unittest.skipIf(*gpu_unavailable)
     def test_packed_uvqk_strides(self) -> None:

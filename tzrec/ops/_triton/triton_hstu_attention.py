@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 from torch.library import triton_op, wrap_triton
 from triton.runtime.autotuner import autotune as triton_autotune
+from triton.runtime.errors import OutOfResources
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from tzrec.ops.utils import (
@@ -784,7 +785,6 @@ def _hstu_attn_bwd_one_block(  # noqa C901
         eviction_policy="evict_last",
     )
     dq_trans += tl.dot(tl.trans(k), dqk_trans, allow_tf32=ALLOW_TF32) * alpha
-    dq_trans = dq_trans.to(k.dtype)
     tl.store(
         dq_ptrs_trans + start_m * stride_dqm,
         dq_trans,
@@ -1144,6 +1144,18 @@ def _get_bw_configs() -> List[triton.Config]:
             pre_hook=_bwd_pre_hook,
         ),
         triton.Config(
+            {"BLOCK_M": 16, "BLOCK_N": 128, "SEQUENCE_PARALLEL": False, "UNROLL": 1},
+            num_stages=3,
+            num_warps=4,
+            pre_hook=_bwd_pre_hook,
+        ),
+        triton.Config(
+            {"BLOCK_M": 32, "BLOCK_N": 128, "SEQUENCE_PARALLEL": False, "UNROLL": 1},
+            num_stages=3,
+            num_warps=4,
+            pre_hook=_bwd_pre_hook,
+        ),
+        triton.Config(
             {"BLOCK_M": 32, "BLOCK_N": 128, "SEQUENCE_PARALLEL": False, "UNROLL": 1},
             num_stages=2,
             num_warps=8,
@@ -1225,12 +1237,20 @@ def _get_bw_configs() -> List[triton.Config]:
     return configs
 
 
+def _prune_bw_configs(
+    configs: List[triton.Config], named_args, **kwargs
+) -> List[triton.Config]:
+    return [c for c in configs if c.kwargs["BLOCK_N"] >= kwargs["MIN_BLOCK_N"]]
+
+
 @triton_autotune(
     configs=_get_bw_configs(),
+    prune_configs_by={"early_config_prune": _prune_bw_configs},
     key=[
         "AUTOTUNE_Z",
         "H",
         "AUTOTUNE_MAX_SEQ_LEN",
+        "MIN_BLOCK_N",
         "ENABLE_TMA",
         "HAS_MAX_ATTN_LEN",
         "DimQ",
@@ -1282,6 +1302,7 @@ def _hstu_attn_bwd(  # noqa C901
     ALLOW_TF32: tl.constexpr,
     BLOCK_D_Q: tl.constexpr,
     BLOCK_D_V: tl.constexpr,
+    MIN_BLOCK_N: tl.constexpr,
     SEQUENCE_PARALLEL: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -1608,7 +1629,7 @@ def triton_hstu_attention_bwd(
     _, H, DimQ = q.shape
     _, _, DimV = v.shape
     grid = lambda meta: (  # noqa E731
-        Z * H,
+        meta["Z"] * H,
         (triton.cdiv(N, meta["BLOCK_N"]) if meta["SEQUENCE_PARALLEL"] else 1),
     )
     # The minimum size of BLOCK_M used in `_get_bw_configs`.
@@ -1630,7 +1651,7 @@ def triton_hstu_attention_bwd(
 
     # Enable BufferOps on AMD
     ENABLE_BUFFER_OPS_ASSUMES = torch.version.hip is not None
-    _hstu_attn_bwd[grid](
+    args = dict(
         Q=q,
         K=k,
         V=v,
@@ -1638,7 +1659,6 @@ def triton_hstu_attention_bwd(
         seq_offsets=seq_offsets,
         num_targets=num_targets,
         DOut=dout,
-        DQ=dq,
         DK=dk,
         DV=dv,
         LOCK=lock,
@@ -1650,8 +1670,6 @@ def triton_hstu_attention_bwd(
         stride_vh=v.stride(1),
         stride_dom=dout.stride(0),
         stride_doh=dout.stride(1),
-        stride_dqm=dq.stride(0),
-        stride_dqh=dq.stride(1),
         stride_dkn=dk.stride(0),
         stride_dkh=dk.stride(1),
         stride_dvn=dv.stride(0),
@@ -1679,6 +1697,64 @@ def triton_hstu_attention_bwd(
         ENABLE_BUFFER_OPS_ASSUMES=ENABLE_BUFFER_OPS_ASSUMES,
     )
 
+    # Limit repeated rounding of dQ to 32 K/V blocks in BF16.
+    min_block_n = 16
+    if dq.dtype == torch.bfloat16 and N > 512:
+        min_block_n = triton.next_power_of_2(triton.cdiv(N, 32))
+
+    if min_block_n <= 128:
+        try:
+            _hstu_attn_bwd[grid](
+                DQ=dq,
+                stride_dqm=dq.stride(0),
+                stride_dqh=dq.stride(1),
+                MIN_BLOCK_N=min_block_n,
+                **args,
+            )
+            return dq, dk, dv
+        except OutOfResources as error:
+            if min_block_n == 16:
+                raise
+            # Triton exceptions can keep the launch frame and its tensors alive.
+            error.__traceback__ = None
+
+    # Bound FP32 scratch to 64 MiB or one sequence, whichever is larger.
+    chunk_size = max(1, (64 << 20) // (4 * H * DimQ * N))
+    starts = seq_offsets[:-1:chunk_size].tolist() if Z > chunk_size else [0]
+    starts.append(q.size(0))
+    acc = torch.empty(
+        (min(q.size(0), chunk_size * N), H, DimQ),
+        dtype=torch.float32,
+        device=dq.device,
+    )
+    for i, (start, end) in enumerate(zip(starts, starts[1:])):
+        if end == start:
+            continue
+        first = i * chunk_size
+        last = min(first + chunk_size, Z)
+        args.update(
+            Z=last - first,
+            AUTOTUNE_Z=prev_power_of_2(last - first),
+            Q=q[start:end],
+            K=k[start:end],
+            V=v[start:end],
+            DOut=dout[start:end],
+            DK=dk[start:end],
+            DV=dv[start:end],
+            seq_offsets=seq_offsets[first : last + 1] - start,
+            num_targets=None if num_targets is None else num_targets[first:last],
+            sort_by_length_indices=None,
+            HAS_SORT_BY_LENGTH_INDICES=False,
+        )
+        partial = acc[: end - start]
+        _hstu_attn_bwd[grid](
+            DQ=partial,
+            stride_dqm=partial.stride(0),
+            stride_dqh=partial.stride(1),
+            MIN_BLOCK_N=16,
+            **args,
+        )
+        dq[start:end].copy_(partial)
     return dq, dk, dv
 
 
