@@ -77,6 +77,22 @@ def _group_ids(
     return ids
 
 
+def _grouped_auc_name(metric_cfg: MetricConfig, suffix: str) -> str:
+    """Name a grouped AUC metric, keeping the weighted variant separate.
+
+    Args:
+        metric_cfg (MetricConfig): the metric config holding ``grouped_auc``.
+        suffix (str): the task suffix of the metric.
+
+    Returns:
+        str: ``weighted_gauc`` for the sample-weighted variant, otherwise
+            ``grouped_auc``, both followed by ``suffix``.
+    """
+    if metric_cfg.grouped_auc.weighted:
+        return "weighted_gauc" + suffix
+    return "grouped_auc" + suffix
+
+
 def _list_index(
     predictions: Dict[str, torch.Tensor],
     batch: Batch,
@@ -428,7 +444,12 @@ class RankModel(BaseModel):
             assert num_class <= 2, (
                 f"num_class must less than 2 when metric type is {metric_type}"
             )
-            self._metric_modules[metric_name] = GroupedAUC()
+            weighted = oneof_metric_cfg.weighted
+            if weighted:
+                metric_name = _grouped_auc_name(metric_cfg, suffix)
+                if metric_name in self._metric_modules:
+                    raise ValueError(f"duplicated {metric_name} metric in one task")
+            self._metric_modules[metric_name] = GroupedAUC(weighted=weighted)
         elif metric_type == "xauc":
             self._metric_modules[metric_name] = XAUC(**metric_kwargs)
         elif metric_type == "grouped_xauc":
@@ -521,7 +542,11 @@ class RankModel(BaseModel):
         an update, using zero-row inputs with the original dtype and device.
         """
         metric_type = metric_cfg.WhichOneof("metric")
-        metric = self._metric_modules[metric_type + suffix]
+        metric = self._metric_modules[
+            _grouped_auc_name(metric_cfg, suffix)
+            if metric_type == "grouped_auc"
+            else metric_type + suffix
+        ]
         if batch.dummy and not getattr(metric, "requires_dummy_update", False):
             return
 
