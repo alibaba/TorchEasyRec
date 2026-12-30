@@ -49,8 +49,8 @@ class GroupedXAUC(Metric):
         self, preds: torch.Tensor, target: torch.Tensor, grouping_key: torch.Tensor
     ) -> None:
         """Accumulate prediction, target, and group key tensors on CPU."""
-        self.preds.append(preds.detach().reshape(-1).to("cpu", torch.float32))
-        self.target.append(target.detach().reshape(-1).to("cpu", torch.float32))
+        self.preds.append(preds.detach().reshape(-1).to("cpu", torch.float64))
+        self.target.append(target.detach().reshape(-1).to("cpu", torch.float64))
         self.grouping_key.append(
             grouping_key.detach().reshape(-1).to("cpu", torch.int64)
         )
@@ -115,10 +115,10 @@ class GroupedXAUC(Metric):
         values = [
             torch.cat(self.preds)
             if self.preds
-            else torch.empty(0, dtype=torch.float32),
+            else torch.empty(0, dtype=torch.float64),
             torch.cat(self.target)
             if self.target
-            else torch.empty(0, dtype=torch.float32),
+            else torch.empty(0, dtype=torch.float64),
             torch.cat(self.grouping_key)
             if self.grouping_key
             else torch.empty(0, dtype=torch.int64),

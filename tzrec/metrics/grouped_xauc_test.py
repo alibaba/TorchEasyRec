@@ -136,6 +136,29 @@ class GroupedXAUCTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             GroupedXAUC(max_pairs_per_group=-1)
 
+    def test_preserves_int64_label_ordering(self):
+        metric = GroupedXAUC(max_pairs_per_group=100)
+        metric.update(
+            torch.tensor([0.5, 0.6]),
+            torch.tensor([16777216, 16777217], dtype=torch.int64),
+            torch.tensor([7, 7]),
+        )
+
+        torch.testing.assert_close(metric.compute(), torch.tensor(1.0))
+        self.assertEqual(metric.preds[0].dtype, torch.float64)
+        self.assertEqual(metric.target[0].dtype, torch.float64)
+        self.assertEqual(metric.grouping_key[0].dtype, torch.int64)
+
+    def test_preserves_float64_pred_ordering(self):
+        metric = GroupedXAUC(max_pairs_per_group=100)
+        metric.update(
+            torch.tensor([0.5, 0.500000001], dtype=torch.float64),
+            torch.tensor([1.0, 2.0]),
+            torch.tensor([7, 7]),
+        )
+
+        torch.testing.assert_close(metric.compute(), torch.tensor(1.0))
+
     def test_empty_and_singletons_return_nan(self):
         metric = GroupedXAUC()
         self.assertTrue(torch.isnan(metric.compute()))

@@ -142,8 +142,8 @@ class RankModelTest(unittest.TestCase):
         metric = model._metric_modules["grouped_xauc"]
         self.assertEqual(metric.update_count, 1)
         for samples, expected in (
-            (metric.preds[0], torch.float32),
-            (metric.target[0], torch.float32),
+            (metric.preds[0], torch.float64),
+            (metric.target[0], torch.float64),
             (metric.grouping_key[0], torch.int64),
         ):
             self.assertEqual(samples.shape, (0,))
