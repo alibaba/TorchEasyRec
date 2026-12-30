@@ -167,6 +167,25 @@ class BaseModel(BaseModule, metaclass=_meta_cls):
         """
         raise NotImplementedError
 
+    def update_dummy_metric(
+        self, predictions: Dict[str, torch.Tensor], batch: Batch
+    ) -> None:
+        """Join per-step metric collectives without contributing samples.
+
+        The default does nothing. If an override of ``update_metric`` adds
+        collectives, override this method too. Otherwise, peers can block
+        when this rank runs out of data. Match the order and number of
+        collectives. Where the real path calls ``super().update_metric``,
+        call ``super().update_dummy_metric`` on the dummy path.
+
+        Dummy inputs still contain real data. Slice sample tensors to zero
+        rows, preserving their dtype and device, before updating metrics.
+
+        Args:
+            predictions (dict): Predictions from the dummy forward pass.
+            batch (Batch): A shallow copy of a real batch with ``dummy=True``.
+        """
+
     def compute_metric(self) -> Dict[str, torch.Tensor]:
         """Compute metric.
 

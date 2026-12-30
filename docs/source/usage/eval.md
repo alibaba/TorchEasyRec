@@ -32,3 +32,12 @@ eval_config {
 - num_steps: 评估的步数，默认为评估eval_input_path中指定的所有数据
 - log_step_count_steps: 评估打印log和summary的步数间隔（如果打印时间间隔小于1s，会跳过打印）
 - use_dense_ema: 是否使用稠密EMA参数进行评估。未配置时默认跟随`train_config.dense_optimizer.ema`是否启用；可显式配置为`true`或`false`覆盖默认行为
+
+## 多卡评估与自定义指标
+
+各卡批次数不同时，先读完数据的卡会用占位批次（dummy batch）继续参与前向计算，直到所有卡读完或达到 `num_steps`。占位批次不计入指标和损失。所有卡都没有数据时，评估会打印警告并返回空结果。
+
+自定义模型的 `update_metric` 只接收真实批次。使用 `SumMetric` 等在 `compute()` 时汇总计数的指标无需修改。如果指标在每次更新时执行跨卡通信，或在汇总时要求各卡更新次数相同，请按调用方式处理占位批次。
+
+- 通过排序模型内置的指标分发逻辑调用时，在指标类上设置 `requires_dummy_update = True`。框架会将各输入张量沿第 0 维切为空，保留原有类型和设备。指标的 `update()` 需要支持空输入。
+- 在自定义 `update_metric` 中直接调用时，另行实现 `update_dummy_metric(self, predictions, batch)`。按真实批次的顺序参与相同次数的通信，使用空输入。若真实路径还调用了父类的 `update_metric`，请在对应位置调用父类的 `update_dummy_metric`。
