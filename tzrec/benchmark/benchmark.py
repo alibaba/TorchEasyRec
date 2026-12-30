@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Tuple
 from tzrec.constant import TRAIN_EVAL_RESULT_FILENAME
 from tzrec.tests.utils import _standalone
 from tzrec.utils import config_util, misc_util
+from tzrec.utils.logging_util import logger
 
 TEXT_RESET = "\033[0m"
 TEXT_BOLD_RED = "\033[1;31m"
@@ -212,8 +213,11 @@ def _cleanup_checkpoints(model_path: str) -> None:
     """Remove only numbered checkpoint directories from a benchmark run."""
     for path in Path(model_path).glob("model.ckpt-*"):
         step = path.name.removeprefix("model.ckpt-")
-        if step.isdigit() and path.is_dir():
-            shutil.rmtree(path)
+        try:
+            if step.isdigit() and path.is_dir():
+                shutil.rmtree(path)
+        except OSError as e:
+            logger.warning(f"Failed to remove checkpoint {path}: {e}")
 
 
 def _print(
@@ -302,7 +306,7 @@ def main(
                 train_metrics.append(train_metric)
         fail_cnt = run_cnt - len(train_metrics)
         train_avg_metric, change_metric = _compare_metrics(metric_config, train_metrics)
-        if not change_metric["worse"]:
+        if len(train_metrics) > fail_cnt and not change_metric["worse"]:
             for model_path in successful_model_paths:
                 _cleanup_checkpoints(model_path)
 
