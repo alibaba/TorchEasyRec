@@ -10,12 +10,16 @@
 # limitations under the License.
 
 
+import gc
 import json
 import multiprocessing as mp
 import os
 import shutil
 import tempfile
 import unittest
+import weakref
+from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import torch
@@ -23,7 +27,12 @@ import torch.distributed as dist
 import torchrec
 from parameterized import param, parameterized
 from torch import nn
-from torch.distributed.checkpoint import save
+from torch.distributed.checkpoint import (
+    FileSystemReader,
+    TensorStorageMetadata,
+    load,
+    save,
+)
 from torchrec import EmbeddingBagCollection
 from torchrec.distributed.model_parallel import (
     DistributedModelParallel,
@@ -45,7 +54,7 @@ from tzrec.optim.lr_scheduler import (
 )
 from tzrec.protos.export_pb2 import ExportConfig
 from tzrec.utils import checkpoint_util, filesystem_util, misc_util
-from tzrec.utils.test_util import make_test_dir
+from tzrec.utils.test_util import make_test_dir, mark_ci_scope, parameterized_name_func
 
 
 def _create_test_model(large_table_cnt=2, small_table_cnt=2):
@@ -252,6 +261,191 @@ def _remap_restore_worker(test_dir, rank, world_size, port, remap_file_path):
         shard_w_2_m2.gather(0)
 
 
+def _chunked_dist_save_restore_worker(test_dir, rank, world_size, port):
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+    from torch.distributed.tensor.placement_types import _StridedShard
+
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo")
+    try:
+        # 1. TorchRec DMP ShardedTensor model + optimizer with small chunk size.
+        dmp_dir = os.path.join(test_dir, "dmp_ckpt")
+        model, optimizer = _create_test_model(large_table_cnt=1, small_table_cnt=1)
+        expected_w = model.state_dict()["ebc.embedding_bags.large_table_0.weight"]
+        gathered_expected = torch.empty(expected_w.size()) if rank == 0 else None
+        expected_w.gather(0, gathered_expected)
+
+        # Give every rank's local embedding optimizer shard distinct values so
+        # chunk offset bugs surface regardless of table-wise vs row-wise plan.
+        opt_state = optimizer.state_dict()["state"]
+        for param_state in opt_state.values():
+            for state_key, val in param_state.items():
+                if state_key.endswith(".momentum1"):
+                    for shard in val.local_shards():
+                        start_row = shard.metadata.shard_offsets[0]
+                        rows, cols = shard.tensor.shape
+                        vals = torch.arange(
+                            start_row * cols,
+                            (start_row + rows) * cols,
+                            dtype=shard.tensor.dtype,
+                        ).view(rows, cols)
+                        shard.tensor.copy_(vals)
+
+        with mock.patch.object(
+            checkpoint_util, "_DEFAULT_DCP_MAX_CHUNK_BYTES", 32 * 1024
+        ):
+            checkpoint_util.save_model(dmp_dir, model, optimizer)
+        dist.barrier()
+
+        if rank == 0:
+            meta = FileSystemReader(os.path.join(dmp_dir, "model")).read_metadata()
+            table_md = meta.state_dict_metadata[
+                "ebc.embedding_bags.large_table_0.weight"
+            ]
+            assert isinstance(table_md, TensorStorageMetadata)
+            assert len(table_md.chunks) > world_size, len(table_md.chunks)
+
+            opt_meta = FileSystemReader(
+                os.path.join(dmp_dir, "optimizer")
+            ).read_metadata()
+            opt_m1_key = (
+                "state.ebc.embedding_bags.large_table_0.weight.large_table_0.momentum1"
+            )
+            opt_m1_md = opt_meta.state_dict_metadata[opt_m1_key]
+            assert isinstance(opt_m1_md, TensorStorageMetadata)
+            assert len(opt_m1_md.chunks) > world_size, len(opt_m1_md.chunks)
+
+            # Resharding check: load 2-rank chunked checkpoints into unsharded tensors.
+            full_target = {
+                "ebc.embedding_bags.large_table_0.weight": torch.zeros_like(
+                    gathered_expected
+                )
+            }
+            load(
+                full_target, checkpoint_id=os.path.join(dmp_dir, "model"), no_dist=True
+            )
+            torch.testing.assert_close(
+                full_target["ebc.embedding_bags.large_table_0.weight"],
+                gathered_expected,
+            )
+            full_opt_m1 = {opt_m1_key: torch.zeros(opt_m1_md.size, dtype=torch.float32)}
+            load(
+                full_opt_m1,
+                checkpoint_id=os.path.join(dmp_dir, "optimizer"),
+                no_dist=True,
+            )
+            expected_full_m1 = torch.arange(
+                opt_m1_md.size.numel(), dtype=torch.float32
+            ).view(opt_m1_md.size)
+            torch.testing.assert_close(full_opt_m1[opt_m1_key], expected_full_m1)
+
+        dist.barrier()
+        model2, optimizer2 = _create_test_model(large_table_cnt=1, small_table_cnt=1)
+        checkpoint_util.restore_model(dmp_dir, model2, optimizer2)
+        restored_w = model2.state_dict()["ebc.embedding_bags.large_table_0.weight"]
+        gathered_restored = torch.empty(restored_w.size()) if rank == 0 else None
+        restored_w.gather(0, gathered_restored)
+        if rank == 0:
+            torch.testing.assert_close(gathered_restored, gathered_expected)
+        restored_opt_state = optimizer2.state_dict()["state"]
+        checked_opt_shards = 0
+        for param_state in restored_opt_state.values():
+            for state_key, val in param_state.items():
+                if state_key.endswith(".momentum1"):
+                    for shard in val.local_shards():
+                        start_row = shard.metadata.shard_offsets[0]
+                        rows, cols = shard.tensor.shape
+                        expected_vals = torch.arange(
+                            start_row * cols,
+                            (start_row + rows) * cols,
+                            dtype=shard.tensor.dtype,
+                        ).view(rows, cols)
+                        torch.testing.assert_close(shard.tensor, expected_vals)
+                        checked_opt_shards += 1
+        assert checked_opt_shards > 0, (
+            f"rank {rank} restored no embedding optimizer shards"
+        )
+
+        # 2. DTensor (Shard(0), Shard(1), Replicate) + replicated plain tensor.
+        dt_dir = os.path.join(test_dir, "dtensor_ckpt")
+        mesh = DeviceMesh("cpu", list(range(world_size)))
+        # Strided DTensor placements must be left unsplit by _ChunkedSavePlanner.
+        strided_dt = DTensor.from_local(
+            torch.randn(32, 32), mesh, [_StridedShard(dim=0, split_factor=2)]
+        )
+        strided_planner = checkpoint_util._ChunkedSavePlanner(max_chunk_bytes=2048)
+        strided_planner.set_up_planner({"dt_strided": strided_dt})
+        strided_plan = strided_planner.create_local_plan()
+        assert len(strided_plan.items) == 1, len(strided_plan.items)
+        g = torch.Generator().manual_seed(1234)
+        full_s0 = torch.randn(64, 32, generator=g)
+        full_s1 = torch.randn(64, 32, generator=g)
+        full_rep = torch.randn(64, 32, generator=g)
+        full_plain = torch.randn(64, 32, generator=g)
+
+        dt_sd = {
+            "dt_s0": distribute_tensor(full_s0, mesh, [Shard(0)]),
+            "dt_s1": distribute_tensor(full_s1, mesh, [Shard(1)]),
+            "dt_rep": distribute_tensor(full_rep, mesh, [Replicate()]),
+            "plain_rep": full_plain.clone(),
+            "tiny": torch.tensor([1.0, 2.0]),
+        }
+        checkpoint_util._save_dcp(dt_sd, dt_dir, max_chunk_bytes=2048)
+        dist.barrier()
+
+        if rank == 0:
+            meta = FileSystemReader(dt_dir).read_metadata()
+            for key in ("dt_s0", "dt_s1", "dt_rep", "plain_rep"):
+                md = meta.state_dict_metadata[key]
+                assert isinstance(md, TensorStorageMetadata)
+                assert len(md.chunks) == 4, (key, len(md.chunks))
+            tiny_md = meta.state_dict_metadata["tiny"]
+            assert isinstance(tiny_md, TensorStorageMetadata)
+            assert len(tiny_md.chunks) == 1
+
+            unsharded = {
+                "dt_s0": torch.zeros_like(full_s0),
+                "dt_s1": torch.zeros_like(full_s1),
+                "dt_rep": torch.zeros_like(full_rep),
+                "plain_rep": torch.zeros_like(full_plain),
+                "tiny": torch.zeros(2),
+            }
+            load(unsharded, checkpoint_id=dt_dir, no_dist=True)
+            torch.testing.assert_close(unsharded["dt_s0"], full_s0)
+            torch.testing.assert_close(unsharded["dt_s1"], full_s1)
+            torch.testing.assert_close(unsharded["dt_rep"], full_rep)
+            torch.testing.assert_close(unsharded["plain_rep"], full_plain)
+            torch.testing.assert_close(unsharded["tiny"], torch.tensor([1.0, 2.0]))
+
+        dist.barrier()
+        restore_dt_sd = {
+            "dt_s0": distribute_tensor(torch.zeros_like(full_s0), mesh, [Shard(0)]),
+            "dt_s1": distribute_tensor(torch.zeros_like(full_s1), mesh, [Shard(1)]),
+            "dt_rep": distribute_tensor(
+                torch.zeros_like(full_rep), mesh, [Replicate()]
+            ),
+            "plain_rep": torch.zeros_like(full_plain),
+            "tiny": torch.zeros(2),
+        }
+        load(restore_dt_sd, checkpoint_id=dt_dir)
+        torch.testing.assert_close(
+            restore_dt_sd["dt_s0"].to_local(), dt_sd["dt_s0"].to_local()
+        )
+        torch.testing.assert_close(
+            restore_dt_sd["dt_s1"].to_local(), dt_sd["dt_s1"].to_local()
+        )
+        torch.testing.assert_close(
+            restore_dt_sd["dt_rep"].to_local(), dt_sd["dt_rep"].to_local()
+        )
+        torch.testing.assert_close(restore_dt_sd["plain_rep"], full_plain)
+    finally:
+        dist.destroy_process_group()
+
+
 class CheckpointUtilTest(unittest.TestCase):
     def setUp(self):
         self.test_dir = make_test_dir()
@@ -259,6 +453,334 @@ class CheckpointUtilTest(unittest.TestCase):
     def tearDown(self):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
+
+    def test_static_cpu_checkpoint_with_dynamicemb_installed(self):
+        model = nn.Linear(3, 2)
+        with (
+            mock.patch.object(checkpoint_util, "has_dynamicemb", True),
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+        ):
+            checkpoint_util.save_model(self.test_dir, model)
+        self.assertTrue((Path(self.test_dir) / "model" / ".metadata").is_file())
+        self.assertFalse((Path(self.test_dir) / "dynamicemb").exists())
+
+    def _prepare_dynamicemb_checkpoint(self):
+        if not checkpoint_util.has_dynamicemb:
+            self.skipTest("requires dynamicemb")
+        root = Path(self.test_dir)
+        self.source = root / "dynamicemb" / "model.model.ebc"
+        self.dest = "model.model.ec_dict.32"
+        self.source.mkdir(parents=True)
+        self.files = ["_opt_args.json"] + [
+            f"_{field}.rank_0.world_size_1"
+            for field in (
+                "emb_keys",
+                "emb_values",
+                "emb_scores",
+                "emb_opt_values",
+                "counter_keys",
+                "counter_frequencies",
+            )
+        ]
+        for name in ["old", "old_extra"]:
+            for suffix in self.files:
+                (self.source / (name + suffix)).write_bytes(b"data")
+        self.meta = root / checkpoint_util.CKPT_META_FILENAME
+        self.meta.write_text(json.dumps({"load_model": False}))
+        self.mapping = root / "param_map.txt"
+        self.src = "model.ebc.embedding_bags.old.weight"
+        self.dst = "model.ec_dict.32.embeddings.history.weight"
+        self.mapping.write_text(f"{self.dst} {self.src}\n")
+
+    def _restore_dynamicemb(self, load_fn):
+        with mock.patch(
+            "dynamicemb.dump_load.DynamicEmbLoad", side_effect=load_fn
+        ) as loader:
+            checkpoint_util.restore_model(
+                self.test_dir,
+                nn.Module(),
+                ckpt_param_map_path=str(self.mapping)
+                if self.mapping.exists()
+                else None,
+            )
+        return loader
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_split_and_filter(self):
+        self._prepare_dynamicemb_checkpoint()
+        self.meta.write_text(
+            json.dumps(
+                {
+                    "load_model": False,
+                    "dynamicemb_load_table_names": {"model.model.ebc": ["old"]},
+                }
+            )
+        )
+        self.mapping.write_text(
+            f"{self.dst} {self.src}\n"
+            f"model.ec_dict.32.embeddings.candidate.weight {self.src}\n"
+        )
+
+        def inspect(view, model, table_names, optim, counter):
+            self.assertEqual(table_names, {"model.model.ebc": ["old"]})
+            self.assertTrue((Path(view) / self.source.name).is_symlink())
+            self.assertFalse(optim)
+            self.assertTrue(counter)
+            folder = Path(view) / self.dest
+            names = ["history", "candidate"]
+            self.assertCountEqual(
+                [f.name for f in folder.iterdir()],
+                [name + suffix for name in names for suffix in self.files],
+            )
+            for name in names:
+                for suffix in self.files:
+                    link = folder / (name + suffix)
+                    self.assertTrue(link.is_symlink())
+                    self.assertTrue(link.samefile(self.source / ("old" + suffix)))
+
+        loader = self._restore_dynamicemb(inspect)
+        self.assertFalse(Path(loader.call_args.args[0]).exists())
+        self.assertEqual(len(list(self.source.iterdir())), 2 * len(self.files))
+
+    @parameterized.expand(
+        [("explicit", "absent"), ("excluded", "old_extra"), ("unknown", None)],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_missing_source_hides_same_name(self, case, table):
+        self._prepare_dynamicemb_checkpoint()
+        source = self.src.replace(".old.", f".{table}.") if table else "unknown"
+        self.mapping.write_text(f"{self.src} {source}\n")
+        if case == "excluded":
+            self.meta.write_text(
+                json.dumps(
+                    {
+                        "load_model": False,
+                        "dynamicemb_load_table_names": {self.source.name: ["old"]},
+                    }
+                )
+            )
+
+        def inspect(view, model, **kwargs):
+            folder = Path(view) / self.source.name
+            self.assertTrue(folder.is_dir())
+            self.assertFalse((folder / "old_opt_args.json").exists())
+            self.assertEqual(
+                (folder / "old_extra_opt_args.json").exists(), case != "excluded"
+            )
+
+        self._restore_dynamicemb(inspect).assert_called_once()
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_missing_directory(self):
+        self._prepare_dynamicemb_checkpoint()
+        shutil.rmtree(self.source.parent)
+        self.mapping.unlink()
+        self._restore_dynamicemb(None).assert_not_called()
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_swap_uses_original_tables(self):
+        self._prepare_dynamicemb_checkpoint()
+        other = self.src.replace(".old.", ".old_extra.")
+        self.mapping.write_text(f"{self.src} {other}\n{other} {self.src}\n")
+
+        def inspect(view, model, **kwargs):
+            folder = Path(view) / self.source.name
+            for suffix in self.files:
+                for dst, src in [("old", "old_extra"), ("old_extra", "old")]:
+                    self.assertTrue(
+                        (folder / (dst + suffix)).samefile(self.source / (src + suffix))
+                    )
+
+        self._restore_dynamicemb(inspect).assert_called_once()
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_metadata_without_shards_is_corrupt(self):
+        self._prepare_dynamicemb_checkpoint()
+        for path in self.source.glob("old_*.rank_*"):
+            path.unlink()
+        with self.assertRaisesRegex(RuntimeError, "Incomplete DynamicEmb"):
+            self._restore_dynamicemb(None)
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_incomplete_shard_set(self):
+        self._prepare_dynamicemb_checkpoint()
+        for path in self.source.glob("old_emb_keys.*"):
+            path.rename(
+                path.with_name(path.name.replace("world_size_1", "world_size_2"))
+            )
+
+        def load_shards(view, model, **kwargs):
+            from dynamicemb.checkpoint.files import get_loading_files
+
+            get_loading_files(
+                str(Path(view) / self.dest), "history", rank=0, world_size=1
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "corrupted"):
+            self._restore_dynamicemb(load_shards)
+
+    @parameterized.expand(
+        [("no_map", None), ("dense", "model.static.weight model.other.weight\n")],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_native_load_unchanged(self, _case, mapping):
+        self._prepare_dynamicemb_checkpoint()
+        if mapping:
+            self.mapping.write_text(mapping)
+        else:
+            self.mapping.unlink()
+        filters = {self.source.name: ["old"]}
+        self.meta.write_text(
+            json.dumps({"load_model": False, "dynamicemb_load_table_names": filters})
+        )
+        with mock.patch.object(
+            checkpoint_util, "_prepare_dynamicemb_load_dir"
+        ) as prepare_load_dir:
+            loader = self._restore_dynamicemb(None)
+            prepare_load_dir.assert_not_called()
+        loader.assert_called_once_with(
+            os.path.join(self.test_dir, "dynamicemb"),
+            mock.ANY,
+            table_names=filters,
+            optim=False,
+            counter=True,
+        )
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_scoped_tables_share_source_index(self):
+        self._prepare_dynamicemb_checkpoint()
+        (self.source / "scope").mkdir()
+        for suffix in self.files:
+            path = self.source / ("old" + suffix)
+            path.rename(self.source / "scope" / path.name)
+        source = self.src.replace(".old.", ".scope/old.")
+        self.mapping.write_text(
+            f"{self.dst} {source}\n"
+            f"model.ec_dict.32.embeddings.scope/candidate.weight {source}\n"
+        )
+
+        def inspect(load_dir, model, **kwargs):
+            from dynamicemb.checkpoint.files import get_loading_files
+
+            folder = Path(load_dir) / self.dest
+            for table in ("history", "scope/candidate"):
+                files = get_loading_files(
+                    str(folder), table, rank=0, world_size=1, read_all=True
+                )
+                self.assertEqual(
+                    files,
+                    tuple(
+                        [str(folder / (table + suffix))] for suffix in self.files[1:]
+                    ),
+                )
+                for suffix in self.files:
+                    link = folder / (table + suffix)
+                    self.assertTrue(link.samefile(self.source / ("scope/old" + suffix)))
+
+        with mock.patch.object(
+            checkpoint_util,
+            "_index_dynamicemb_files",
+            wraps=checkpoint_util._index_dynamicemb_files,
+        ) as index_files:
+            self._restore_dynamicemb(inspect)
+        index_files.assert_called_once_with(self.source.absolute(), None)
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_tile_inherits_table_filter(self):
+        self._prepare_dynamicemb_checkpoint()
+        self.mapping.unlink()
+        filters = {self.source.name: ["old"]}
+        self.meta.write_text(
+            json.dumps({"load_model": False, "dynamicemb_load_table_names": filters})
+        )
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            loader = self._restore_dynamicemb(None)
+        self.assertEqual(
+            loader.call_args.kwargs["table_names"],
+            {self.source.name: ["old"], "model.model.ebc_user": ["old"]},
+        )
+
+    @parameterized.expand(
+        [
+            ("implicit", False, None, None, "old"),
+            ("inherited", False, "old_extra", None, "old_extra"),
+            ("existing", True, "old_extra", None, "user"),
+            ("explicit", True, "old_extra", "old", "old"),
+        ],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_user_table_resolution(
+        self, _case, existing, base, override, expected
+    ):
+        self._prepare_dynamicemb_checkpoint()
+        user_key = self.src.replace(".ebc.", ".ebc_user.")
+        user = self.source.with_name("model.model.ebc_user")
+        if existing:
+            shutil.copytree(self.source, user)
+        elif base:
+            user.mkdir()
+            for suffix in self.files:
+                (user / ("other" + suffix)).write_bytes(b"other")
+        lines = []
+        for key, alias in [(self.src, base), (user_key, override)]:
+            if alias:
+                source = self.src.replace(".old.", f".{alias}.")
+                lines.append(f"{key} {source}\n")
+        if lines:
+            self.mapping.write_text("".join(lines))
+        else:
+            self.mapping.unlink()
+
+        def inspect(view, model, **kwargs):
+            source = user / "old" if expected == "user" else self.source / expected
+            for suffix in self.files:
+                alias = Path(view) / user.name / ("old" + suffix)
+                self.assertTrue(alias.samefile(str(source) + suffix))
+
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            loader = self._restore_dynamicemb(inspect)
+        loader.assert_called_once()
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_missing_inherited_source(self):
+        self._prepare_dynamicemb_checkpoint()
+        self.mapping.write_text(f"{self.src} {self.dst}\n")
+
+        def inspect(view, model, **kwargs):
+            user = Path(view) / "model.model.ebc_user"
+            self.assertTrue(user.is_dir())
+            self.assertFalse((user / "old_opt_args.json").exists())
+            self.assertTrue((user / "old_extra_opt_args.json").exists())
+
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            self._restore_dynamicemb(inspect).assert_called_once()
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_tile_twin_and_cleanup_on_failure(self):
+        self._prepare_dynamicemb_checkpoint()
+        twin = self.dest.replace("ec_dict", "ec_dict_user")
+        paths = []
+
+        def fail(view, model, **kwargs):
+            paths.append(Path(view))
+            self.assertEqual(os.readlink(paths[0] / twin), self.dest)
+            self.assertTrue((paths[0] / twin / "history_opt_args.json").is_symlink())
+            raise RuntimeError("test loader failure")
+
+        with mock.patch.object(checkpoint_util, "is_input_tile_emb", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "test loader failure"):
+                self._restore_dynamicemb(fail)
+        self.assertFalse(paths[0].exists())
+
+    @mark_ci_scope("gpu")
+    def test_dynamicemb_invalid_source_path(self):
+        self._prepare_dynamicemb_checkpoint()
+        self.mapping.write_text(f"{self.dst} model.ebc.embedding_bags.../old.weight\n")
+        with self.assertRaisesRegex(ValueError, "Invalid DynamicEmb"):
+            self._restore_dynamicemb(None)
 
     def test_latest_checkpoint_with_model_dir(self):
         os.makedirs(os.path.join(self.test_dir, "model.ckpt-0"))
@@ -624,6 +1146,62 @@ class CheckpointUtilTest(unittest.TestCase):
                     target.state_dict()[".".join(target_path) + ".weight"],
                     source.state_dict()[".".join(source_path) + ".weight"],
                 )
+
+    @parameterized.expand(
+        [
+            ("inherited", False, None, 1.0),
+            ("existing", True, None, 2.0),
+            ("override", True, "explicit", 3.0),
+            ("missing", True, "absent", 0.0),
+        ],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_input_tile_mapping_priority(self, _case, existing, override, value):
+        path = ("group", "ec_dict_user", "4", "embeddings", "video")
+        key = ".".join(path) + ".weight"
+        twin = key.replace("ec_dict_user", "ec_dict")
+        state = {"original": torch.ones(2, 4), "explicit": torch.full((2, 4), 3.0)}
+        if existing:
+            state[key] = torch.full((2, 4), 2.0)
+        save(state, checkpoint_id=os.path.join(self.test_dir, "model"), no_dist=True)
+        mapping = Path(self.test_dir) / "param_map.txt"
+        lines = [f"{twin} original\n", "original explicit\n"]
+        if override:
+            lines.append(f"{key} {override}\n")
+        mapping.write_text("".join(lines))
+        target = _create_nested_embedding_model(path, 0.0)
+        with mock.patch.dict(os.environ, {"INPUT_TILE": "3"}):
+            checkpoint_util.restore_model(
+                self.test_dir, target, ckpt_param_map_path=str(mapping)
+            )
+        torch.testing.assert_close(target.state_dict()[key], torch.full((2, 4), value))
+
+    @parameterized.expand(
+        [("explicit", "missing"), ("same_name", None)],
+        name_func=parameterized_name_func,
+    )
+    @mark_ci_scope("gpu")
+    def test_missing_source_warns_and_keeps_target(self, _case, alias):
+        state = {"bias": torch.ones(1)}
+        if alias:
+            state["weight"] = torch.ones(1, 1)
+        save(state, checkpoint_id=os.path.join(self.test_dir, "model"), no_dist=True)
+        mapping = Path(self.test_dir) / "param_map.txt"
+        if alias:
+            mapping.write_text(f"weight {alias}\n")
+        target = nn.Linear(1, 1)
+        initial = target.weight.detach().clone()
+        with self.assertLogs(checkpoint_util.logger, level="WARNING") as logs:
+            checkpoint_util.restore_model(
+                self.test_dir,
+                target,
+                ckpt_param_map_path=str(mapping) if alias else None,
+            )
+        self.assertIn("weight", logs.output[0])
+        self.assertIn(alias or "weight", logs.output[0])
+        torch.testing.assert_close(target.weight, initial)
+        torch.testing.assert_close(target.bias, state["bias"])
 
     def test_restore_model_error_on_missing_keys(self):
         class SmallModel(nn.Module):
@@ -1303,11 +1881,68 @@ class DataloaderCheckpointTest(unittest.TestCase):
                 10, model=None, dataloader_state=state, data_timestamp=3600.0
             )
         )
-        # the trigger is off, so no resume watermark is stamped
         saved_state = mgr.save.call_args.args[3]
-        self.assertNotIn(checkpoint_util.DATA_TS_WATERMARK, saved_state)
-        # but the checkpoint still reports which data it covers
+        self.assertEqual(saved_state[checkpoint_util.DATA_TS_WATERMARK], 3600.0)
         self.assertEqual(mgr.save.call_args.args[5], 3600.0)
+        self.assertNotIn(checkpoint_util.DATA_TS_WATERMARK, state)
+
+    @parameterized.expand([(0,), (3600,)], name_func=parameterized_name_func)
+    def test_step_save_updates_restored_watermark(self, ts_interval_s):
+        mgr = checkpoint_util.CheckpointManager(self.test_dir)
+        key = checkpoint_util.DATA_TS_WATERMARK
+        checkpoint_util.save_dataloader_state(
+            self.test_dir, {"topic:0": 5, key: 3600.0}
+        )
+        state = mgr.restore_dataloader_state(self.test_dir)
+        mgr.set_save_policy(
+            save_steps=10,
+            save_epochs=0,
+            ts_interval_s=ts_interval_s,
+            ts_targets=[],
+            ts_quorum=0.5,
+        )
+        state["topic:0"] = 15
+        with mock.patch.object(checkpoint_util, "save_model"):
+            self.assertTrue(
+                mgr.maybe_save(
+                    10, model=None, dataloader_state=state, data_timestamp=7200.0
+                )
+            )
+        ckpt_dir = os.path.join(self.test_dir, "model.ckpt-10")
+        self.assertEqual(self._read_meta(ckpt_dir)["data_ts"], 7200.0)
+        self.assertEqual(mgr._last_data_ts, 7200.0)
+        self.assertEqual(state[key], 3600.0)
+        saved = checkpoint_util.restore_dataloader_state(ckpt_dir)
+        self.assertEqual(saved, {"topic:0": 15, key: 7200.0})
+        state["topic:0"] = 20
+        self.assertFalse(
+            mgr.maybe_save(
+                10,
+                model=None,
+                dataloader_state=state,
+                data_timestamp=10800.0,
+                final=True,
+            )
+        )
+        refreshed = checkpoint_util.restore_dataloader_state(ckpt_dir)
+        self.assertEqual(refreshed, {"topic:0": 20, key: 7200.0})
+        self.assertEqual(self._read_meta(ckpt_dir)["data_ts"], 7200.0)
+
+    @parameterized.expand([(0,), (3600,)], name_func=parameterized_name_func)
+    def test_missing_event_time_preserves_last_valid_watermark(self, ts_interval_s):
+        mgr = self._policy_manager(save_steps=10, ts_interval_s=ts_interval_s)
+        key = checkpoint_util.DATA_TS_WATERMARK
+        checkpoint_util.save_dataloader_state(
+            self.test_dir, {"topic:0": 5, key: 3600.0}
+        )
+        state = mgr.restore_dataloader_state(self.test_dir)
+        mgr.maybe_save(10, model=None, dataloader_state=state, data_timestamp=7200.0)
+        self.assertTrue(
+            mgr.maybe_save(20, model=None, dataloader_state=state, data_timestamp=-1.0)
+        )
+        self.assertIsNone(mgr.save.call_args.args[5])
+        self.assertEqual(mgr.save.call_args.args[3][key], 7200.0)
+        self.assertEqual(state[key], 3600.0)
 
     def test_maybe_save_no_event_time_reports_none(self):
         """A source without event-times reports nothing to the marker."""
@@ -1354,6 +1989,330 @@ class DataloaderCheckpointTest(unittest.TestCase):
         self.assertFalse(mgr.maybe_save(1, model=None, data_timestamp=7201.0))
         # crossing the next boundary fires
         self.assertTrue(mgr.maybe_save(2, model=None, data_timestamp=10800.0))
+
+
+class StreamingDCPWriterTest(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = make_test_dir()
+
+    def tearDown(self):
+        if os.path.exists(self.test_dir):
+            shutil.rmtree(self.test_dir)
+
+    def test_streaming_writer_round_trip_single_file_and_view_trim(self):
+        ckpt_dir = os.path.join(self.test_dir, "model")
+        backing = torch.arange(1024 * 64, dtype=torch.float32)
+        view = backing[:128].clone()
+        sliced_view = backing[:128]
+        state_dict = {
+            "weight": torch.randn(32, 16),
+            "sliced": sliced_view,
+            "meta": {"step": 7, "tag": "ok"},
+        }
+        writer = checkpoint_util._create_streaming_writer(ckpt_dir)
+        self.assertIsInstance(writer, checkpoint_util._StreamingFileSystemWriter)
+        save(state_dict, checkpoint_id=ckpt_dir, storage_writer=writer, no_dist=True)
+
+        distcp_files = [f for f in os.listdir(ckpt_dir) if f.endswith(".distcp")]
+        self.assertEqual(distcp_files, ["__0_0.distcp"])
+        # Trimming sliced_view must avoid writing the 256 KiB backing storage.
+        distcp_size = os.path.getsize(os.path.join(ckpt_dir, distcp_files[0]))
+        self.assertLess(distcp_size, 32 * 1024)
+
+        restored = {
+            "weight": torch.zeros_like(state_dict["weight"]),
+            "sliced": torch.zeros_like(view),
+            "meta": {"step": 0, "tag": ""},
+        }
+        load(restored, checkpoint_id=ckpt_dir, no_dist=True)
+        torch.testing.assert_close(restored["weight"], state_dict["weight"])
+        torch.testing.assert_close(restored["sliced"], view)
+        self.assertEqual(restored["meta"], {"step": 7, "tag": "ok"})
+
+    def test_streaming_writer_releases_each_tensor_before_next(self):
+        ckpt_dir = os.path.join(self.test_dir, "stream_release")
+        # Views into a larger tensor trigger clone() per item so every written
+        # tensor is a distinct temporary CPU copy.
+        backing = torch.arange(8 * 1024, dtype=torch.float32)
+        state_dict = {f"t_{i}": backing[i * 64 : (i + 1) * 64] for i in range(6)}
+
+        orig_torch_save = torch.save
+        seen_refs = []
+        max_live_prior = [0]
+
+        def spy_save(obj, f, *args, **kwargs):
+            if isinstance(obj, torch.Tensor):
+                gc.collect()
+                live_prior = sum(1 for ref in seen_refs if ref() is not None)
+                max_live_prior[0] = max(max_live_prior[0], live_prior)
+                seen_refs.append(weakref.ref(obj))
+            return orig_torch_save(obj, f, *args, **kwargs)
+
+        writer = checkpoint_util._create_streaming_writer(ckpt_dir)
+        # Assign directly rather than mock.patch so call_args does not retain tensors.
+        torch.save = spy_save
+        try:
+            save(
+                state_dict, checkpoint_id=ckpt_dir, storage_writer=writer, no_dist=True
+            )
+        finally:
+            torch.save = orig_torch_save
+
+        self.assertEqual(len(seen_refs), 6)
+        self.assertEqual(max_live_prior[0], 0)
+
+    @mark_ci_scope("gpu")
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_streaming_writer_cuda_bounded_host_memory_and_zero_shmem_leak(self):
+        # Warm up CUDA/DCP one-time allocations before measuring the save delta.
+        warmup_dir = os.path.join(self.test_dir, "cuda_warmup")
+        save(
+            {"w": torch.ones(1024, device="cuda")},
+            checkpoint_id=warmup_dir,
+            storage_writer=checkpoint_util._create_streaming_writer(warmup_dir),
+            no_dist=True,
+        )
+
+        ckpt_dir = os.path.join(self.test_dir, "cuda_model")
+        # 16 x 36 MiB = 576 MiB on GPU; >32 MiB stays above glibc's max dynamic
+        # M_MMAP_THRESHOLD so freed CPU copies munmap immediately instead of
+        # fragmenting the brk heap after earlier tests in the same process.
+        state_dict = {
+            f"t_{i}": torch.full(
+                (9 * 1024 * 1024,), float(i), dtype=torch.float32, device="cuda"
+            )
+            for i in range(16)
+        }
+        torch.cuda.synchronize()
+
+        def _proc_mem_mib():
+            stats = {}
+            with open("/proc/self/status", "r") as f:
+                for line in f:
+                    for key in ("VmRSS", "VmHWM", "RssShmem"):
+                        if line.startswith(key + ":"):
+                            stats[key] = int(line.split()[1]) / 1024.0
+            return stats
+
+        before = _proc_mem_mib()
+        writer = checkpoint_util._create_streaming_writer(ckpt_dir)
+        save(state_dict, checkpoint_id=ckpt_dir, storage_writer=writer, no_dist=True)
+        gc.collect()
+        after = _proc_mem_mib()
+
+        self.assertLess(after["RssShmem"] - before["RssShmem"], 16.0)
+        self.assertLess(after["VmHWM"] - before["VmHWM"], 128.0)
+
+        restored = {k: torch.empty_like(v, device="cpu") for k, v in state_dict.items()}
+        load(restored, checkpoint_id=ckpt_dir, no_dist=True)
+        for k, v in state_dict.items():
+            torch.testing.assert_close(restored[k], v.cpu())
+
+    def test_chunked_save_planner_splits_large_tensors_and_round_trips(self):
+        ckpt_dir = os.path.join(self.test_dir, "chunked_cpu")
+        max_chunk_bytes = 1024
+        state_dict = {
+            "table_2d": torch.randn(100, 16),  # 6400 B -> 7 chunks
+            "opt_1d": torch.arange(1024, dtype=torch.float32),  # 4096 B -> 4 chunks
+            "tiny": torch.randn(4, 4),  # 64 B -> 1 chunk
+            "scalar": torch.tensor(42),  # 0D -> 1 chunk
+            "meta": {"step": 12},
+        }
+
+        orig_torch_save = torch.save
+        seen_refs = []
+        max_chunk_seen = [0]
+        max_live_prior = [0]
+
+        def spy_save(obj, f, *args, **kwargs):
+            if isinstance(obj, torch.Tensor):
+                max_chunk_seen[0] = max(max_chunk_seen[0], obj.nbytes)
+                gc.collect()
+                live_prior = sum(1 for ref in seen_refs if ref() is not None)
+                max_live_prior[0] = max(max_live_prior[0], live_prior)
+                seen_refs.append(weakref.ref(obj))
+            return orig_torch_save(obj, f, *args, **kwargs)
+
+        torch.save = spy_save
+        try:
+            save(
+                state_dict,
+                checkpoint_id=ckpt_dir,
+                storage_writer=checkpoint_util._create_streaming_writer(ckpt_dir),
+                planner=checkpoint_util._ChunkedSavePlanner(
+                    max_chunk_bytes=max_chunk_bytes
+                ),
+                no_dist=True,
+            )
+        finally:
+            torch.save = orig_torch_save
+
+        self.assertEqual(
+            [f for f in os.listdir(ckpt_dir) if f.endswith(".distcp")],
+            ["__0_0.distcp"],
+        )
+        self.assertLessEqual(max_chunk_seen[0], max_chunk_bytes)
+        self.assertEqual(max_live_prior[0], 0)
+
+        meta = FileSystemReader(ckpt_dir).read_metadata().state_dict_metadata
+        self.assertEqual(len(meta["table_2d"].chunks), 7)
+        self.assertEqual(len(meta["opt_1d"].chunks), 4)
+        self.assertEqual(len(meta["tiny"].chunks), 1)
+        self.assertEqual(len(meta["scalar"].chunks), 1)
+
+        restored = {
+            "table_2d": torch.zeros_like(state_dict["table_2d"]),
+            "opt_1d": torch.zeros_like(state_dict["opt_1d"]),
+            "tiny": torch.zeros_like(state_dict["tiny"]),
+            "scalar": torch.tensor(0),
+            "meta": {"step": 0},
+        }
+        load(restored, checkpoint_id=ckpt_dir, no_dist=True)
+        torch.testing.assert_close(restored["table_2d"], state_dict["table_2d"])
+        torch.testing.assert_close(restored["opt_1d"], state_dict["opt_1d"])
+        torch.testing.assert_close(restored["tiny"], state_dict["tiny"])
+        torch.testing.assert_close(restored["scalar"], state_dict["scalar"])
+        self.assertEqual(restored["meta"], {"step": 12})
+
+    def test_chunked_save_planner_guards_and_defaults(self):
+        from dataclasses import replace
+
+        from torch.distributed.checkpoint.metadata import ChunkStorageMetadata
+
+        self.assertEqual(
+            checkpoint_util._DEFAULT_DCP_MAX_CHUNK_BYTES, 256 * 1024 * 1024
+        )
+        for bad in (0, -1):
+            with self.assertRaises(ValueError):
+                checkpoint_util._ChunkedSavePlanner(max_chunk_bytes=bad)
+
+        # Local-shape mismatch (e.g. padded local tensor) must skip splitting.
+        planner = checkpoint_util._ChunkedSavePlanner(max_chunk_bytes=64)
+        planner.set_up_planner({"w": torch.randn(16, 8)})
+        orig_item = checkpoint_util.DefaultSavePlanner.create_local_plan(planner).items[
+            0
+        ]
+        assert orig_item.tensor_data is not None
+        mismatched = replace(
+            orig_item,
+            tensor_data=replace(
+                orig_item.tensor_data,
+                chunk=ChunkStorageMetadata(
+                    offsets=torch.Size((0, 0)), sizes=torch.Size((8, 8))
+                ),
+            ),
+        )
+        self.assertEqual(planner._split_write_item(mismatched), [mismatched])
+
+        # Single row wider than max_chunk_bytes emits 1-row chunks and round-trips.
+        ckpt_dir = os.path.join(self.test_dir, "wide_row")
+        wide = torch.randn(4, 64)  # 256 B/row > 64 B cap -> 4 single-row chunks
+        checkpoint_util._save_dcp({"wide": wide}, ckpt_dir, max_chunk_bytes=64)
+        meta = FileSystemReader(ckpt_dir).read_metadata().state_dict_metadata
+        self.assertEqual(len(meta["wide"].chunks), 4)
+        restored = {"wide": torch.zeros_like(wide)}
+        load(restored, checkpoint_id=ckpt_dir, no_dist=True)
+        torch.testing.assert_close(restored["wide"], wide)
+
+    def test_dist_chunked_save_sharded_tensor_reshard_and_dtensor(self):
+        port = misc_util.get_free_port()
+        procs = []
+        ctx = mp.get_context("spawn")
+        for i in range(2):
+            p = ctx.Process(
+                target=_chunked_dist_save_restore_worker,
+                args=(self.test_dir, i, 2, port),
+            )
+            p.start()
+            procs.append(p)
+        for i, p in enumerate(procs):
+            p.join()
+            if p.exitcode != 0:
+                raise RuntimeError(f"worker-{i} failed.")
+
+    @mark_ci_scope("gpu")
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_chunked_save_fbgemm_uvm_single_large_tensor_bounded_memory(self):
+        from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
+            ComputeDevice,
+            EmbeddingLocation,
+            SplitTableBatchedEmbeddingBagsCodegen,
+        )
+
+        # Warm up CUDA/DCP one-time allocations before sampling VmHWM.
+        warmup_dir = os.path.join(self.test_dir, "uvm_warmup")
+        save(
+            {"w": torch.ones(1024, device="cuda")},
+            checkpoint_id=warmup_dir,
+            storage_writer=checkpoint_util._create_streaming_writer(warmup_dir),
+            planner=checkpoint_util._ChunkedSavePlanner(),
+            no_dist=True,
+        )
+
+        # Single 576 MiB FBGEMM UVM table split into 16 x 36 MiB chunks (>32 MiB
+        # stays above glibc's max dynamic M_MMAP_THRESHOLD).
+        dim = 64
+        chunk_bytes = 36 * 1024 * 1024
+        rows_per_chunk = chunk_bytes // (dim * 4)
+        num_rows = 16 * rows_per_chunk
+        emb_op: Any = SplitTableBatchedEmbeddingBagsCodegen(
+            embedding_specs=[
+                (num_rows, dim, EmbeddingLocation.MANAGED, ComputeDevice.CUDA)
+            ],
+            device=torch.device("cuda:0"),
+        )
+        uvm_weight = emb_op.split_embedding_weights()[0]
+        # Populate chunk-by-chunk so test setup does not allocate a 576 MiB buffer.
+        for chunk_idx in range(num_rows // rows_per_chunk):
+            start = chunk_idx * rows_per_chunk
+            uvm_weight.narrow(0, start, rows_per_chunk).fill_(float(chunk_idx + 1))
+        torch.cuda.synchronize()
+
+        def _proc_mem_mib():
+            stats = {}
+            with open("/proc/self/status", "r") as f:
+                for line in f:
+                    for key in ("VmRSS", "VmHWM", "RssShmem"):
+                        if line.startswith(key + ":"):
+                            stats[key] = int(line.split()[1]) / 1024.0
+            return stats
+
+        ckpt_dir = os.path.join(self.test_dir, "uvm_model")
+        before_save = _proc_mem_mib()
+        save(
+            {"uvm_weight": uvm_weight},
+            checkpoint_id=ckpt_dir,
+            storage_writer=checkpoint_util._create_streaming_writer(ckpt_dir),
+            planner=checkpoint_util._ChunkedSavePlanner(max_chunk_bytes=chunk_bytes),
+            no_dist=True,
+        )
+        torch.cuda.synchronize()
+        gc.collect()
+        after_save = _proc_mem_mib()
+
+        meta = FileSystemReader(ckpt_dir).read_metadata().state_dict_metadata
+        self.assertEqual(len(meta["uvm_weight"].chunks), 16)
+        self.assertLess(after_save["RssShmem"] - before_save["RssShmem"], 16.0)
+        self.assertLess(after_save["VmHWM"] - before_save["VmHWM"], 192.0)
+
+        # Zero in place and verify chunked restore also stays well below 576 MiB.
+        uvm_weight.zero_()
+        torch.cuda.synchronize()
+        gc.collect()
+        before_load = _proc_mem_mib()
+        load({"uvm_weight": uvm_weight}, checkpoint_id=ckpt_dir, no_dist=True)
+        torch.cuda.synchronize()
+        gc.collect()
+        after_load = _proc_mem_mib()
+
+        self.assertLess(after_load["VmHWM"] - before_load["VmHWM"], 192.0)
+        for chunk_idx in range(num_rows // rows_per_chunk):
+            start = chunk_idx * rows_per_chunk
+            sub = uvm_weight.narrow(0, start, rows_per_chunk)
+            self.assertTrue(
+                bool(torch.all(sub == float(chunk_idx + 1)).item()),
+                f"chunk {chunk_idx} mismatch",
+            )
 
 
 if __name__ == "__main__":

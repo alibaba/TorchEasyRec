@@ -123,6 +123,7 @@ model_config {
 | `prompt`                  | 必填，输入模板，使用 `{{name}}` 引用特征或槽位；需要的提示文本直接写入模板                                           |
 | `response`                | 必填，监督目标模板，示例为 `{{answer}}`，其中的占位符引用 `data_config.label_fields`；预测时也必须保留配置           |
 | `slots`                   | 可选，配置模板中槽位的名称、所引用的特征及投影方式                                                                   |
+| `slots.reverse_items`     | 可选，默认 `false`。仅用于输入序列。设为 `true` 时逐样本反转物品顺序，保留物品内的编码和词序                         |
 | `sid_space.codebook`      | 必填，每层的码本大小，各项必须为正数；列表长度决定生成 SID 的层数                                                    |
 | `sid_space.token_format`  | 可选，SID token 的文本格式，默认 `<\|sid_{i}\|>`，必须包含 `{i}`；`i` 是按层偏移后的编码                             |
 | `sid_space.manifest_path` | 可选，SID 冲突后处理产出的 manifest JSON 文件本地路径，其中的码本大小须与 `sid_space.codebook` 一致                  |
@@ -135,6 +136,8 @@ model_config {
 #### 模板与槽位
 
 直接引用单个特征时，可在模板中使用其特征名，例如 `{{hist__sid}}`。组合多个特征或配置投影时，在 `slots` 中声明，例如上面的 `{{recent_meta}}`。`slots.name` 须与模板中的占位符一致，声明的槽位必须在模板中使用。
+
+若历史从新到旧排列，可在 `prompt_config` 中添加 `slots { name: "hist__sid" feature_names: "hist__sid" reverse_items: true }`，并在已有的 `history_tags` 槽位中设置 `reverse_items: true`。同一 `sequence_name` 下的槽位须使用相同的设置。其他序列可独立配置，未设置的槽位保持原序。修改后需重新导出线上模型。
 
 #### 特征填充方式
 
@@ -181,17 +184,18 @@ answer = [1, 8194, 16387, 4, 8197, 16390]
 
 ### genrec_causal_lm_model
 
-| 参数                        | 说明                                                                                                           |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `hf_model_name_or_path`     | 可选，预训练骨干模型的 HuggingFace 模型 ID 或本地目录，默认 `Qwen/Qwen2.5-0.5B`                                |
-| `common.lm_parameter_dtype` | 可选，LM 参数精度，`FP32`、`BF16` 或 `FP16`，默认 `FP32`；计算的混合精度由 `train_config.mixed_precision` 控制 |
-| `common.attn_kernel`        | 可选，注意力计算方式，默认 `"sdpa"`，也可使用 `"flash_attention_2"`                                            |
-| `common.beam_widths`        | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选    |
-| `common.generated_sids_key` | 可选，预测输出列名，默认 `"generated_sids"`                                                                    |
+| 参数                               | 说明                                                                                                                                                                                  |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hf_model_name_or_path`            | 可选，预训练骨干模型的 HuggingFace 模型 ID 或本地目录，默认 `Qwen/Qwen2.5-0.5B`                                                                                                       |
+| `common.lm_parameter_dtype`        | 可选，LM 参数精度，`FP32`、`BF16` 或 `FP16`，默认 `FP32`；计算的混合精度由 `train_config.mixed_precision` 控制                                                                        |
+| `common.attn_kernel`               | 可选，默认 `"sdpa"`；`HUGGING_FACE` 支持 `"sdpa"`、`"flash_attention_2"`；`MEGATRON_CORE` 支持 `"flash_attention_2"`、`"flash_attention_3"`，使用 FA3 时 `attention_dropout` 须为 `0` |
+| `common.lm_backend`                | 可选，训练计算后端，默认 `HUGGING_FACE`；设为 `MEGATRON_CORE` 时使用 Megatron Core 进行数据并行训练                                                                                   |
+| `common.mcore.apply_rope_fusion`   | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，开启融合旋转位置编码                                                                                                                     |
+| `common.mcore.bias_dropout_fusion` | 可选，默认 `false`；仅 `MEGATRON_CORE` 生效，融合残差连接中的偏置、dropout 和加法                                                                                                     |
+| `common.beam_widths`               | 必填，长度等于码本层数，各项至少为 `1`；每层均为全局保留数，末层决定返回的 SID 数量；候选不足时返回现有候选                                                                           |
+| `common.generated_sids_key`        | 可选，预测输出列名，默认 `"generated_sids"`                                                                                                                                           |
 
 `hf_model_name_or_path` 指定模型 ID 时，所需配置和预训练权重会自动下载并缓存。
-
-示例使用 FP32 参数，并通过 `train_config.mixed_precision: "BF16"` 开启混合精度计算。使用 `flash_attention_2` 时，需要 NVIDIA GPU、与项目环境匹配的 FlashAttention 依赖，并将混合精度设置为 BF16 或 FP16。
 
 模型自动计算交叉熵损失 `ce_loss`，并在评估时输出同名指标，无需额外声明 `model_config.losses` 或 `metrics`。召回的 HitRate、Recall 等指标需将预测 SID 映射为物品后，与真实物品另行计算。
 

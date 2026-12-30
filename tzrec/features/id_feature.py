@@ -38,13 +38,28 @@ class IdFeature(BaseFeature):
                 "weight_expression"
             )
             self._use_weight = self._is_weighted and self.config.use_weight
-            if self._is_weighted and self.is_sequence:
-                # fg does not parse weight for a sequence feature and
-                # SequenceSparseData has no weight, so the weight of a sequence
-                # feature would never reach the model.
+            if self._use_weight and self.config.HasField("default_weight"):
+                self._fg_encoded_kwargs["default_weight"] = self.config.default_weight
+
+            if (
+                self._is_weighted
+                and self.is_sequence
+                and not self.is_grouped_sequence
+                and feature_config.HasField("id_feature")
+            ):
                 raise ValueError(
-                    f"{self.__class__.__name__}[{self.name}] does not support "
-                    "weighted sequence feature."
+                    f"{self.name} requires sequence_id_feature or a sequence group "
+                    "for weighted sequence inputs."
+                )
+
+            if self.is_passthrough and (
+                self.config.HasField("zch")
+                or self.config.HasField("dynamicemb")
+                or self.config.use_weight
+            ):
+                raise ValueError(
+                    f"Passthrough feature {self.name} cannot use zch, dynamicemb "
+                    "or use_weight."
                 )
 
     @property
@@ -59,9 +74,18 @@ class IdFeature(BaseFeature):
             return 0
 
     @property
+    def has_embedding(self) -> bool:
+        """ID and token features may omit their embedding table."""
+        if isinstance(
+            self.config, (feature_pb2.IdFeature, feature_pb2.TokenizeFeature)
+        ):
+            return self.config.HasField("embedding_dim")
+        return super().has_embedding
+
+    @property
     def output_dim(self) -> int:
-        """Output dimension of the feature after embedding."""
-        return self.config.embedding_dim
+        """Output width of the embedding or the fixed-width IDs."""
+        return self.config.embedding_dim if self.has_embedding else self.value_dim
 
     @property
     def is_sparse(self) -> bool:
@@ -139,6 +163,8 @@ class IdFeature(BaseFeature):
         if self.config.HasField("weight_expression"):
             # fg implies weighted when weight_expression is set
             fg_cfg["weight_expression"] = self.config.weight_expression
+        if self.config.HasField("default_weight"):
+            fg_cfg["default_weight"] = self.config.default_weight
         fg_cfg["value_dim"] = self.value_dim
         if self.config.HasField("fg_value_type"):
             fg_cfg["value_type"] = self.config.fg_value_type

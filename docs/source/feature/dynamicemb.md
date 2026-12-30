@@ -4,14 +4,14 @@ DynamicEmbedding 是特征零Hash冲突Id化的一种方式，它相比设置`ha
 
 dynamicemb安装方式:
 
-- 官方镜像：`-cu126` 与 `-cu130` 变体已预装 dynamicemb，无需手动安装。
-- pip 安装：按[本地安装教程](../quick_start/local_tutorial.md)安装 `tzrec[cu126]` 或 `tzrec[cu130]`（支持 Python 3.10/3.11/3.12），dynamicemb 已包含在对应 device 的依赖中。
+- 官方镜像：`-cu126` 与 `-cu132` 变体已预装 dynamicemb，无需手动安装。
+- pip 安装：按[本地安装教程](../quick_start/local_tutorial.md)安装 `tzrec[cu126]` 或 `tzrec[cu132]`（支持 Python 3.11/3.12），dynamicemb 已包含在对应 device 的依赖中。
 
 支持配置 DynamicEmbedding 的特征类型为 `id_feature`、`combo_feature`、`lookup_feature`、`match_feature`、`regex_replace_feature`、`custom_feature`、`bool_mask_feature`，其余特征类型（如配置了 `boundaries` 的 `raw_feature`、`expr_feature`、`tokenize_feature`、`combine_feature`）暂不支持。
 
 注：同一个 FeatureGroup 中若存在多个配置了 DynamicEmbedding 的特征，底层 dynamicemb 会自动将这些表融合到同一份存储里（table fusion），共享 cache/admission counter，降低显存占用并减少内存碎片，无需额外配置。
 
-注：配置了 DynamicEmbedding 的模型在非 RTP 导出时会自动启用分布式 embedding 导出模式（`USE_DISTRIBUTED_EMBEDDING=1`；默认使用 `INPUT_TILE=3`，GenRec 模型或无候选非 user 特征的纯 user 塔会使用 `INPUT_TILE=0`），详见[模型导出](../usage/export.md)的环境变量章节。
+注：配置了 DynamicEmbedding 的模型在非 RTP 导出时会自动启用分布式 embedding 导出模式（`USE_DISTRIBUTED_EMBEDDING=1`；默认使用 `INPUT_TILE=3`，DLRM-HSTU 系列、配置了 `cand_seq_pk` 的模型、GenRec 模型和纯 user 塔会使用 `INPUT_TILE=0`），详见[模型导出](../usage/export.md)的环境变量章节。
 
 以id_feature的配置为例，DynamicEmbedding 只需在id_feature新增一个dynamicemb的配置字段
 
@@ -105,6 +105,54 @@ feature_configs {
     --pipeline_config_path {PATH_TO_CONFIG_WITH_DYNAMICEMB} \
     --fine_tune_checkpoint {INIT_CKPT_PATH}/model.ckpt-0
     ```
+
+(rocksdb-offloading)=
+
+## RocksDB 分级卸载
+
+当模型稀疏表规模超过单机 GPU HBM 与主机内存（DDR）容量时，可通过 `train_config.rocksdb_config` 将 `DynamicEmb` 表自动卸载到本地 SSD / NVMe（或 Extreme NAS）上的 RocksDB，以更少 GPU 支撑 TB 级超大规模稀疏训练，并兼顾高吞吐：
+
+| 层级           | 存储介质            | 存放内容                                                                          | 核心优化                                                                 |
+| -------------- | ------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| **热层（L1）** | **GPU HBM**         | 高频活跃工作集（`DynamicEmb` 显存缓存）                                           | 融合 GPU 哈希查表，同 FeatureGroup 自动 table fusion                     |
+| **温层（L2）** | **主机 DDR**        | MILP 联合规划的写回 **RowCache**、**ScoreCache**、RocksDB block cache 与 memtable | 冷 key 概率准入、快速 score / 存在性过滤                                 |
+| **冷层（L3）** | **本地 NVMe / SSD** | 按 rank 分片的本地 **RocksDB** 实例（`num_db_shards_per_rank`）                   | 异步写回、只读后台预取、原生多线程批量 I/O、`O_DIRECT` 直读与 SST 块对齐 |
+
+核心特性与约束：
+
+- **自动启用 MILP 联合规划**：配置 `train_config.rocksdb_config` 后自动切换为 [MILP 分片规划](../usage/train.md#milp-planner)，一次性联合优化各表的分片策略、HBM 缓存比例、主机 DDR RowCache 额度与 SSD 容量预算，无需手工调表。
+- **支持淘汰与准入策略**：RocksDB 表目前 `score_strategy` 仅支持 `STEP`、`TIMESTAMP` 和 `LFU`（`NO_EVICTION` 与 `CUSTOMIZED` 留在内存中），同时支持频次准入与概率准入。
+- **全链路闭环**：无缝兼容分布式 checkpoint 保存与续训、`eval` / `predict_checkpoint` 复用恢复期预热的 RowCache、Delta Embedding Dump（含被淘汰 key 的 tombstone），以及 `export` 自动关闭 RowCache 并执行分布式 embedding 导出。
+
+### RocksDB I/O 配置
+
+在 `train_config.rocksdb_config` 下配置。默认使用单库，I/O 线程数按 rank 的 CPU 配额自动确定。`root_dir` 应指向本地盘（NVMe / ESSD）或类 NFS 高性能文件系统（Extreme NAS），切勿使用 OSS 挂载。
+
+```protobuf
+train_config {
+    rocksdb_config {
+        root_dir: "/mnt/local/rocksdb"
+        sst_block_size_bytes: 2048
+        block_align: true
+        num_db_shards_per_rank: 4
+    }
+}
+```
+
+- `sst_block_size_bytes`：省略时使用后端默认的 4 KiB。`block_align` 控制 SST 写块对齐。
+- `use_direct_reads`：默认关闭。启用后可指定 `direct_read_alignment_bytes`（例如 `512`），RocksDB 会在工作目录所在挂载上验证显式对齐值；省略时使用 RocksDB 探测结果。
+- `io_threads_per_rank`：同一 rank 的原生批量 I/O 线程总数，也是恢复 checkpoint 时文件读取线程数的上限。省略时根据 CPU 亲和性和本地 rank 数均分 CPU，线程数至少为 4 且不少于 DB 数。
+- `num_db_shards_per_rank`：控制每个 rank 创建的本地 RocksDB 实例数，默认 `1`；同一张表的主记录和淘汰索引位于同一个 DB。
+- `max_background_jobs_per_rank`：同一 rank 内各 DB 共享的后台 flush 与 compaction 作业总数上限，省略时默认为 `max(4 * num_db_shards_per_rank, 单 rank CPU 数 // 4)`，且需不少于 `2 * num_db_shards_per_rank`。
+- `async_writeback`：默认开启（`true`）。启用后每个 DB 可以有一批待完成的后台写回，planner 会为每个 DB 额外预留一份写回暂存空间；设为 `false` 可关闭。
+- `score_cache_bytes_per_rank`：每个 rank 用于缓存旧 score 和记录存在性的总预算（字节），默认 1 GiB，设为 `0` 表示关闭。
+- `score_cache_bucket_capacity`：每个 ScoreCache 桶的槽数，必须为正整数，默认 `4`。
+- `write_buffer_bytes_per_rank`：每个 rank 内所有 DB 的 memtable 总预算（字节），必须大于 `0`，默认 1 GiB。
+- `block_cache_data_bytes_per_rank`：每个 rank 给数据块留的 block cache 额度（字节），默认 1 GiB。
+- `enable_row_cache`：默认开启（`true`）。启用后，利用主机剩余 DDR 为卸载到 RocksDB 的表缓存热点行并合并热键写回，以降低磁盘读 I/O 与写放大；`export` 模式会自动关闭。设为 `false` 可关闭。
+- `row_cache_admit_prob`：训练写回时，复访冷 key 遇到满桶的概率准入率，取值范围 `[0, 1]`，默认 `0.0625`（1/16）。
+- `enable_prefetch`：默认开启（`true`）。在 GPU 训练、`eval` 与 `predict_checkpoint` 阶段，基于下一个 batch 已分发的稀疏输入执行只读 GPU 缓存探测，并在后台并发预读 RocksDB 冷行，与当前步的计算重叠。设为 `false` 可关闭后台预取。
+- `enable_parallel_checkpoint`：默认开启（`true`）。并行保存和恢复 RocksDB 表。多进程运行时，各进程并行读写各自的分片。设为 `false` 可关闭。
 
 ## 从ZCH训练好的模型迁移
 

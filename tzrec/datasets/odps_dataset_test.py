@@ -10,9 +10,7 @@
 # limitations under the License.
 
 
-import multiprocessing as mp
 import os
-import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -20,6 +18,7 @@ from unittest import mock
 import numpy as np
 import pyarrow as pa
 import requests
+import torch.multiprocessing as mp
 from odps import ODPS
 from odps.apis.storage_api import SessionRequest, SessionStatus
 from odps.errors import ODPSError
@@ -31,6 +30,7 @@ from tzrec.constant import Mode
 from tzrec.datasets import odps_dataset
 from tzrec.datasets.dataset import create_dataloader
 from tzrec.datasets.odps_dataset import OdpsDataset, OdpsWriter, _create_odps_account
+from tzrec.datasets.preprocessor.sample_preprocessor import BaseSamplePreprocessor
 from tzrec.datasets.utils import CKPT_ROW_IDX, CKPT_SOURCE_ID, calc_remaining_intervals
 from tzrec.features.feature import FgMode, create_features
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
@@ -58,6 +58,45 @@ def _odps_test_configured(*, with_schema: bool = False) -> bool:
             or os.environ.get("ALIBABA_CLOUD_CREDENTIALS_URI")
         )
     )
+
+
+# Spawn ODPS workers so they cannot inherit the parent SDK connection pool.
+def _reader_worker(rank, port, world_size, path, quota, feature_cfgs, queue):
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo")
+    try:
+        dataset = OdpsDataset(
+            data_config=data_pb2.DataConfig(
+                batch_size=8196,
+                dataset_type=data_pb2.DatasetType.OdpsDataset,
+                fg_mode=FgMode.FG_DAG,
+                label_fields=["label"],
+                is_orderby_partition=True,
+                odps_data_quota_name=quota,
+                num_workers=2,
+            ),
+            features=create_features(feature_cfgs, fg_mode=FgMode.FG_DAG),
+            input_path=path,
+        )
+        reader = dataset._reader
+        session_ids = [x.session_id for x in list(reader._input_to_sess.values())[0]]
+        queue.put(
+            (
+                rank,
+                session_ids,
+                [reader._sess_row_counts[x] for x in session_ids],
+            )
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+class _PartitionLabel(BaseSamplePreprocessor):
+    def transform(self, columns):
+        return {"id": columns["id"], "label": columns["dt"].cast(pa.int64())}
 
 
 @ci_resources(split="case", timeout=600)
@@ -228,6 +267,41 @@ class OdpsDatasetTest(unittest.TestCase):
             self.assertEqual(len(data_dict["id_a.lengths"]), 8196)
 
     @unittest.skipUnless(_odps_test_configured(), "odps config not found")
+    def test_partition_column_for_preprocessor(self):
+        account, endpoint = _create_odps_account()
+        self.o = ODPS(account=account, project=self.test_project, endpoint=endpoint)
+        name = f"test_odps_dataset_{self.test_suffix}"
+        table = self.o.create_table(name, ("id bigint", "dt string"))
+        for item, dt in [(1, "20240319"), (2, "20240320")]:
+            with table.open_writer(partition=f"dt={dt}", create_partition=True) as w:
+                w.write([[item]])
+
+        config = data_pb2.DataConfig(
+            dataset_type=data_pb2.OdpsDataset,
+            batch_size=2,
+            label_fields=["label"],
+            odps_data_quota_name=self.test_quota,
+            is_orderby_partition=False,
+        )
+        config.input_fields.add(input_name="dt", input_type=data_pb2.STRING)
+        config.sample_preprocessor.class_path = f"{__name__}._PartitionLabel"
+        config.sample_preprocessor.output_columns.append("label")
+        feature = feature_pb2.FeatureConfig()
+        feature.raw_feature.feature_name = "id"
+        dataset = OdpsDataset(
+            config,
+            create_features([feature]),
+            f"odps://{self.test_project}/tables/{name}/dt=20240319&dt=20240320",
+            auto_keep_alive=False,
+        )
+        self.assertEqual([f.name for f in dataset.input_fields], ["id", "dt"])
+        batch = next(dataset._reader.to_batches())
+        self.assertCountEqual(
+            zip(batch["id"].to_pylist(), batch["label"].to_pylist()),
+            [(1, 20240319), (2, 20240320)],
+        )
+
+    @unittest.skipUnless(_odps_test_configured(), "odps config not found")
     def test_odps_dataset_sample_shuffle_epochs(self):
         account, odps_endpoint = _create_odps_account()
         self.o = ODPS(
@@ -324,54 +398,23 @@ class OdpsDatasetTest(unittest.TestCase):
                 )
 
         world_size = 2
-        queue = mp.Queue()
-
-        def _reader_worker(rank, port):
-            os.environ["RANK"] = str(rank)
-            os.environ["WORLD_SIZE"] = str(world_size)
-            os.environ["MASTER_ADDR"] = "127.0.0.1"
-            os.environ["MASTER_PORT"] = str(port)
-            dist.init_process_group(backend="gloo")
-            time.sleep(rank)  # prevent get credential failed
-            dataset = OdpsDataset(
-                data_config=data_pb2.DataConfig(
-                    batch_size=8196,
-                    dataset_type=data_pb2.DatasetType.OdpsDataset,
-                    fg_mode=FgMode.FG_DAG,
-                    label_fields=["label"],
-                    is_orderby_partition=True,
-                    odps_data_quota_name=self.test_quota,
-                    num_workers=2,
-                ),
-                features=create_features(feature_cfgs, fg_mode=FgMode.FG_DAG),
-                input_path=f"odps://{self.test_project}/tables/test_odps_dataset_{self.test_suffix}/dt=20240319&dt=20240321&dt=20240322",
-            )
-            reader = dataset._reader
-            session_ids = [
-                x.session_id for x in list(reader._input_to_sess.values())[0]
-            ]
-            queue.put(
-                (
-                    rank,
-                    session_ids,
-                    [reader._sess_row_counts[x] for x in session_ids],
-                )
-            )
-
-        port = get_free_port()
-        procs = []
-        for rank in range(world_size):
-            p = mp.Process(target=_reader_worker, args=(rank, port))
-            p.start()
-            procs.append(p)
-        for p in procs:
-            p.join(timeout=600)
-        for i, p in enumerate(procs):
-            if p.is_alive():
-                p.terminate()
-                p.join()
-            if p.exitcode != 0:
-                raise RuntimeError(f"reader worker-{i} failed.")
+        queue = mp.get_context("spawn").Queue()
+        path = (
+            f"odps://{self.test_project}/tables/test_odps_dataset_{self.test_suffix}"
+            "/dt=20240319&dt=20240321&dt=20240322"
+        )
+        mp.spawn(
+            _reader_worker,
+            args=(
+                get_free_port(),
+                world_size,
+                path,
+                self.test_quota,
+                feature_cfgs,
+                queue,
+            ),
+            nprocs=world_size,
+        )
         results = sorted(queue.get(timeout=10) for _ in range(world_size))
 
         self.assertEqual(results[0][1:], results[1][1:])
@@ -756,6 +799,39 @@ class OdpsDatasetTest(unittest.TestCase):
         self._test_odps_dataset_with_sampler(id_type="bigint", schema="rec")
 
 
+def _spawn_writers(world_size, writer_world_size, path, quota):
+    # A multi-rank Gloo subgroup requires every rank to enter new_group.
+    if writer_world_size not in (1, world_size):
+        raise ValueError("ODPS tests require one writer or all ranks")
+    mp.spawn(
+        _writer_worker,
+        args=(get_free_port(), world_size, writer_world_size, path, quota),
+        nprocs=world_size,
+    )
+
+
+def _writer_worker(rank, port, world_size, writer_world_size, path, quota):
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo")
+    try:
+        if rank >= writer_world_size:
+            return
+        writer = OdpsWriter(path, quota_name=quota, world_size=writer_world_size)
+        for _ in range(rank, 10, writer_world_size):
+            writer.write(
+                {
+                    "int_a": pa.array(np.random.randint(0, 100, 128)),
+                    "float_b": pa.array(np.random.random(128)),
+                }
+            )
+        writer.close()
+    finally:
+        dist.destroy_process_group()
+
+
 @ci_resources(split="case", timeout=600)
 class OdpsWriterTest(unittest.TestCase):
     def setUp(self):
@@ -776,6 +852,14 @@ class OdpsWriterTest(unittest.TestCase):
             self.o.delete_table(f"test_odps_dataset_{self.test_suffix}", if_exists=True)
         self.o = None
 
+    def test_partial_writer_group_rejected_before_spawn(self):
+        with (
+            mock.patch.object(mp, "spawn") as spawn,
+            self.assertRaisesRegex(ValueError, "one writer or all ranks"),
+        ):
+            _spawn_writers(4, 2, "unused", "unused")
+        spawn.assert_not_called()
+
     @parameterized.expand(
         [["", 2, 2], ["/dt=20240401", 2, 2], ["/dt=20240401", 2, 1]],
         name_func=test_util.parameterized_name_func,
@@ -789,41 +873,11 @@ class OdpsWriterTest(unittest.TestCase):
             endpoint=odps_endpoint,
         )
 
-        def _writer_worker(rank, port):
-            os.environ["RANK"] = str(rank)
-            os.environ["WORLD_SIZE"] = str(default_world_size)
-            os.environ["MASTER_ADDR"] = "127.0.0.1"
-            os.environ["MASTER_PORT"] = str(port)
-            dist.init_process_group(backend="gloo")
-            time.sleep(rank)  # prevent get credential failed
-            writer = OdpsWriter(
-                f"odps://{self.test_project}/tables/test_odps_dataset_{self.test_suffix}{partition_spec}",
-                quota_name=self.test_quota,
-                world_size=writer_world_size,
-            )
-            for _ in range(5):
-                writer.write(
-                    {
-                        "int_a": pa.array(np.random.randint(0, 100, 128)),
-                        "float_b": pa.array(np.random.random(128)),
-                    }
-                )
-            writer.close()
-
-        writer_world_size = 2
-        port = get_free_port()
-        procs = []
-        for rank in range(writer_world_size):
-            p = mp.Process(
-                target=_writer_worker,
-                args=(rank, port),
-            )
-            p.start()
-            procs.append(p)
-        for i, p in enumerate(procs):
-            p.join()
-            if p.exitcode != 0:
-                raise RuntimeError(f"writer worker-{i} failed.")
+        path = (
+            f"odps://{self.test_project}/tables/test_odps_dataset_"
+            f"{self.test_suffix}{partition_spec}"
+        )
+        _spawn_writers(default_world_size, writer_world_size, path, self.test_quota)
 
         t = self.o.get_table(f"test_odps_dataset_{self.test_suffix}")
         if partition_spec:
@@ -856,41 +910,11 @@ class OdpsWriterTest(unittest.TestCase):
             schema=schema,
         )
 
-        def _writer_worker(rank, port):
-            os.environ["RANK"] = str(rank)
-            os.environ["WORLD_SIZE"] = str(default_world_size)
-            os.environ["MASTER_ADDR"] = "127.0.0.1"
-            os.environ["MASTER_PORT"] = str(port)
-            dist.init_process_group(backend="gloo")
-            time.sleep(rank)  # prevent get credential failed
-            writer = OdpsWriter(
-                f"odps://{self.test_schema_project}/tables/{schema}.test_odps_dataset_{self.test_suffix}{partition_spec}",
-                quota_name=self.test_quota,
-                world_size=writer_world_size,
-            )
-            for _ in range(5):
-                writer.write(
-                    {
-                        "int_a": pa.array(np.random.randint(0, 100, 128)),
-                        "float_b": pa.array(np.random.random(128)),
-                    }
-                )
-            writer.close()
-
-        writer_world_size = 2
-        port = get_free_port()
-        procs = []
-        for rank in range(writer_world_size):
-            p = mp.Process(
-                target=_writer_worker,
-                args=(rank, port),
-            )
-            p.start()
-            procs.append(p)
-        for i, p in enumerate(procs):
-            p.join()
-            if p.exitcode != 0:
-                raise RuntimeError(f"writer worker-{i} failed.")
+        path = (
+            f"odps://{self.test_schema_project}/tables/{schema}.test_odps_dataset_"
+            f"{self.test_suffix}{partition_spec}"
+        )
+        _spawn_writers(default_world_size, writer_world_size, path, self.test_quota)
 
         t = self.o.get_table(f"test_odps_dataset_{self.test_suffix}")
         if partition_spec:
@@ -945,12 +969,68 @@ class _StubScanClient:
         self.status = status
 
     def get_read_session(self, sess_req):
-        return SimpleNamespace(session_status=self.status, record_count=100)
+        return SimpleNamespace(
+            session_status=self.status, record_count=100, data_schema=None
+        )
 
 
 @ci_resources(split="case", timeout=600)
 class OdpsDatasetConfigTest(unittest.TestCase):
     """data_config fields reach the reader, without odps access."""
+
+    @parameterized.expand(
+        [
+            ("all", ["ALL_COLUMNS"], False, ["dt", "region"], {"id": [1, 2]}),
+            ("plugin", ["ALL_COLUMNS"], True, ["dt", "region"], {"id": [1, 2]}),
+            ("explicit", ["dt"], False, ["dt"], {"dt": ["20240319", "20240320"]}),
+        ],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_predict_partition_columns(
+        self, _name, reserved, use_plugin, partitions, expected
+    ):
+        config = data_pb2.DataConfig(dataset_type=data_pb2.OdpsDataset, batch_size=2)
+        if use_plugin:
+            config.input_fields.add(input_name="dt", input_type=data_pb2.STRING)
+            config.sample_preprocessor.class_path = f"{__name__}._PartitionLabel"
+            config.sample_preprocessor.output_columns.append("label")
+        feature = feature_pb2.FeatureConfig()
+        feature.raw_feature.feature_name = "id"
+        client = mock.Mock()
+        client.table.schema.simple_columns = [SimpleNamespace(name="id", type="bigint")]
+        client.table.schema.partitions = [
+            SimpleNamespace(name="dt", type="string"),
+            SimpleNamespace(name="region", type="string"),
+        ]
+        client.create_read_session.return_value = SimpleNamespace(session_id="s1")
+        client.get_read_session.return_value = SimpleNamespace(
+            session_status=SessionStatus.NORMAL, record_count=2
+        )
+        raw = pa.record_batch(
+            {"id": [1, 2], "dt": ["20240319", "20240320"], "region": ["a", "b"]}
+        ).select(["id", *partitions])
+        with (
+            mock.patch.object(
+                odps_dataset, "_create_odps_account", return_value=(None, "endpoint")
+            ),
+            mock.patch.object(
+                odps_dataset, "_create_storage_client", return_value=(None, client)
+            ),
+            mock.patch.object(odps_dataset, "_reader_iter", return_value=[raw]),
+        ):
+            dataset = OdpsDataset(
+                config,
+                create_features([feature]),
+                "odps://p/tables/t",
+                mode=Mode.PREDICT,
+                reserved_columns=reserved,
+                auto_keep_alive=False,
+                session_manifest="",
+            )
+            request = client.create_read_session.call_args.args[0]
+            self.assertEqual(request.required_data_columns, ["id"])
+            self.assertEqual(request.required_partition_columns, partitions)
+            self.assertEqual(next(iter(dataset)).reserves.get().to_pydict(), expected)
 
     @parameterized.expand(
         [
@@ -984,6 +1064,36 @@ class OdpsDatasetConfigTest(unittest.TestCase):
         self.assertEqual(m_reader.call_args.kwargs["shuffle"], expected_shuffle)
         self.assertEqual(m_reader.call_args.kwargs["shuffle_buffer_size"], 64)
 
+    def test_session_manifest_env_reaches_reader(self):
+        data_config = data_pb2.DataConfig(
+            batch_size=4,
+            dataset_type=data_pb2.DatasetType.OdpsDataset,
+            fg_mode=data_pb2.FgMode.FG_NONE,
+            label_fields=["label"],
+        )
+        features = create_features(
+            [
+                feature_pb2.FeatureConfig(
+                    id_feature=feature_pb2.IdFeature(feature_name="id_a")
+                )
+            ]
+        )
+        with (
+            mock.patch.object(odps_dataset, "OdpsReader") as m_reader,
+            mock.patch.dict(
+                os.environ, {"TZREC_ODPS_TRAIN_SESSION_MANIFEST": "/manifest.json"}
+            ),
+        ):
+            OdpsDataset(
+                data_config=data_config,
+                features=features,
+                input_path="odps://test_project/tables/test_table/dt=20240319",
+                mode=Mode.TRAIN,
+            )
+        self.assertEqual(
+            m_reader.call_args.kwargs["session_manifest"], "/manifest.json"
+        )
+
 
 class OdpsSamplePlanTest(unittest.TestCase):
     """The rank plan is built from sessions without contacting odps."""
@@ -1005,8 +1115,8 @@ class OdpsSamplePlanTest(unittest.TestCase):
         reader._is_orderby_partition = False
         reader._equalize_rank_steps = True
         reader._min_batch_size = 0
+        reader._preprocessor = None
         reader._checkpoint_state = None
-        reader._ordered_cols = ["id", "label"]
         reader._schema = pa.schema(
             [pa.field("id", pa.int64()), pa.field("label", pa.int64())]
         )
@@ -1097,6 +1207,42 @@ class OdpsReaderClientCacheTest(unittest.TestCase):
         m_account.assert_called_once()
         self.assertEqual(m_client.call_count, 3)
 
+    def test_init_client_separates_project_tables(self):
+        def init_client(input_paths, returns):
+            reader = odps_dataset.OdpsReader.__new__(odps_dataset.OdpsReader)
+            reader._input_path = input_paths
+            reader._account = "account"
+            reader._odps_endpoint = "endpoint"
+            reader._quota_name = "quota"
+            reader._proj_to_o = {}
+            reader._input_to_cli = {}
+            with mock.patch.object(
+                odps_dataset, "_create_storage_client", side_effect=returns
+            ) as m_client:
+                reader._init_client()
+            return reader, m_client
+
+        clients = [object(), object(), object()]
+        reader, m_client = init_client(
+            "odps://p1/tables/t/dt=1,odps://p2/tables/t/dt=1,odps://p1/tables/s.t/dt=1",
+            [(object(), client) for client in clients],
+        )
+        self.assertEqual(m_client.call_count, 3)
+        self.assertEqual(
+            [id(reader._input_to_cli[p]) for p in reader._input_path.split(",")],
+            [id(client) for client in clients],
+        )
+
+        client = object()
+        reader, m_client = init_client(
+            "odps://p/tables/t/dt=1,odps://p/tables/t/dt=2", [(object(), client)]
+        )
+        self.assertEqual(m_client.call_count, 1)
+        self.assertIs(
+            reader._input_to_cli["odps://p/tables/t/dt=1"],
+            reader._input_to_cli["odps://p/tables/t/dt=2"],
+        )
+
 
 @ci_resources(split="case", timeout=600)
 class OdpsRestoreSessionsTest(unittest.TestCase):
@@ -1107,7 +1253,8 @@ class OdpsRestoreSessionsTest(unittest.TestCase):
         reader._input_to_sess = {
             self.input_path: [SessionRequest(session_id=f"new{i}") for i in range(3)]
         }
-        reader._table_to_cli = {"t": _StubScanClient()}
+        reader._session_manifest = None
+        reader._input_to_cli = {self.input_path: _StubScanClient()}
         reader._sess_row_counts = {"new0": 100, "new1": 0, "new2": 100}
         reader._sess_id_to_cli = {}
         return reader
@@ -1154,7 +1301,9 @@ class OdpsRestoreSessionsTest(unittest.TestCase):
 
     def test_restore_rejects_expired_session(self):
         reader = self._reader()
-        reader._table_to_cli["t"] = _StubScanClient(status=SessionStatus.EXPIRED)
+        reader._input_to_cli[self.input_path] = _StubScanClient(
+            status=SessionStatus.EXPIRED
+        )
         with self.assertRaisesRegex(RuntimeError, "has expired"):
             reader._restore_sessions({f"{self.input_path}#0#old0:0": 49})
         self.assertNotIn("old0", reader._sess_id_to_cli)

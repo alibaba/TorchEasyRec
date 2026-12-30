@@ -38,6 +38,7 @@ import numpy as np
 import pyarrow as pa
 
 from tzrec.constant import Mode
+from tzrec.datasets.preprocessor.sample_preprocessor import PreprocessorRunner
 from tzrec.datasets.utils import CKPT_ROW_IDX, CKPT_SOURCE_ID, DATA_TIMESTAMP
 from tzrec.protos import data_pb2
 from tzrec.utils.logging_util import logger
@@ -137,7 +138,8 @@ class ReadPlan:
 
     Args:
         tasks: read tasks, each assigned to one reader slot.
-        schema: exact schema of the raw batches the tasks yield.
+        schema: raw schema, or None when the task already returns preprocessed
+            batches with a schema determined by the plugin.
         is_finite: whether every task ends after a bounded amount of data.
         planned_rows: exact row count this plan allocates, already rank-aligned
             and tail-trimmed by the reader, or None when the source cannot
@@ -146,7 +148,7 @@ class ReadPlan:
     """
 
     tasks: List[ReadTask]
-    schema: pa.Schema
+    schema: Optional[pa.Schema]
     is_finite: bool
     planned_rows: Optional[int]
     num_readers: int
@@ -453,8 +455,10 @@ def _reader_process_main(
     input_q: Any,
     stop_event: Any,
     cancel_event: Any,
+    abort_event: Any,
     reader_stop: Any,
     coordinator_pid: int,
+    preprocessor: Optional[PreprocessorRunner] = None,
 ) -> None:
     """Run one reader slot for the whole lifetime of the service.
 
@@ -462,7 +466,7 @@ def _reader_process_main(
     streams the tasks' batches to the coordinator and ends each delivery
     with one EOF marker, then waits for the next one. A task failure
     flushes an ERROR marker and ends the process: it is fatal for the
-    whole service. Only stop/cancel or a dead coordinator may drop data.
+    whole service. A pass abort skips the remaining tasks but still sends EOF.
     """
 
     def _stopped() -> bool:
@@ -493,18 +497,34 @@ def _reader_process_main(
                     break
                 except queue.Empty:
                     continue
+            raw_rows = 0
+            send_schema = preprocessor is not None
             for task in tasks:
                 if _stopped():
                     return
+                if abort_event.is_set():
+                    break
                 for batch in task.fn(**task.kwargs):
                     if _stopped():
                         return
+                    if abort_event.is_set():
+                        break
                     if batch.num_rows == 0:
                         continue
-                    batch = _conform_batch(batch, schema)
-                    if not _put((_DATA, reader_id, batch.serialize().to_pybytes())):
+                    if schema is not None:
+                        batch = _conform_batch(batch, schema)
+                        if preprocessor is not None:
+                            raw_rows += batch.num_rows
+                            batch = preprocessor.apply_chunk(batch, reader_id)
+                            if batch is None:
+                                continue
+                    payload = batch.serialize().to_pybytes()
+                    if send_schema:
+                        payload = (batch.schema, payload)
+                        send_schema = False
+                    if not _put((_DATA, reader_id, payload)):
                         return
-            if not _put((_EOF, reader_id)):
+            if not _put((_EOF, reader_id, raw_rows)):
                 return
     except BaseException:
         logger.error(
@@ -536,12 +556,14 @@ class Coordinator:
         response_queues: one capacity-1 response queue per consumer.
         stop_event: shared clean-stop signal; the coordinator exits when set.
         cancel_event: shared early-stop signal; set by a CANCEL message.
+        abort_event: skip the rest of this pass without stopping the service.
         mode: "SAMPLE_WINDOW" or "SAMPLE_ROLLING".
         capacity_rows: pool capacity in samples.
         batch_size: training batch size.
         min_batch_size: tail batches smaller than this are dropped.
         num_consumers: number of dataloader consumers on this rank.
         rank: global rank of the trainer.
+        preprocessor: optional transform run by each reader before pooling.
         trainer_pid: trainer process pid; the coordinator exits when its
             parent changes (trainer died without stopping it).
     """
@@ -554,6 +576,7 @@ class Coordinator:
         response_queues: List[Any],
         stop_event: Any,
         cancel_event: Any,
+        abort_event: Any,
         mode: str,
         capacity_rows: int,
         batch_size: int,
@@ -561,13 +584,16 @@ class Coordinator:
         num_consumers: int,
         rank: int,
         trainer_pid: int,
+        preprocessor: Optional[PreprocessorRunner] = None,
     ) -> None:
+        self._preprocessor = preprocessor
         self._first_plan = first_plan
         self._full_plan = full_plan
         self._request_q = request_q
         self._response_queues = response_queues
         self._stop_event = stop_event
         self._cancel_event = cancel_event
+        self._abort_event = abort_event
         self._batch_size = batch_size
         self._min_batch_size = min_batch_size
         self._num_consumers = num_consumers
@@ -606,8 +632,10 @@ class Coordinator:
                     self._input_q,
                     self._stop_event,
                     self._cancel_event,
+                    self._abort_event,
                     self._reader_stop,
                     pid,
+                    self._preprocessor,
                 ),
                 daemon=True,
                 name=f"tzrec-sample-reader-{i}",
@@ -622,7 +650,10 @@ class Coordinator:
         triggering GET is registered only afterwards.
         """
         self._plan = plan
-        self._remaining = plan.planned_rows
+        # The read plan counts source rows. Transformed output drains at EOF.
+        self._remaining = plan.planned_rows if self._preprocessor is None else None
+        self._output_schema = plan.schema if self._preprocessor is None else None
+        self._needs_schema = [self._preprocessor is not None] * self._num_consumers
         self._rows_read = 0
         self._eof_readers = set()
         self._verified = False
@@ -673,7 +704,11 @@ class Coordinator:
         if len(self._eof_readers) < self._plan.num_readers:
             return
         expected = self._plan.planned_rows
-        if expected is not None and self._rows_read != expected:
+        if (
+            expected is not None
+            and self._rows_read != expected
+            and not self._abort_event.is_set()
+        ):
             self._fail(
                 f"read {self._rows_read} rows but the read plan expected {expected}"
             )
@@ -702,18 +737,28 @@ class Coordinator:
             return 0
         kind = msg[0]
         if kind == _DATA:
-            rb = pa.ipc.read_record_batch(msg[2], self._plan.schema)
-            self._rows_read += rb.num_rows
-            expected = self._plan.planned_rows
-            if expected is not None and self._rows_read > expected:
-                self._fail(
-                    f"read more than the planned {expected} rows; "
-                    "the input changed during the run"
-                )
-                return 0
+            payload = msg[2]
+            if isinstance(payload, tuple):
+                schema, payload = payload
+                if self._output_schema is not None and self._output_schema != schema:
+                    self._fail(f"Inconsistent preprocessor schema from reader {msg[1]}")
+                    return 0
+                self._output_schema = schema
+            rb = pa.ipc.read_record_batch(payload, self._output_schema)
+            if self._preprocessor is None:
+                self._rows_read += rb.num_rows
+                expected = self._plan.planned_rows
+                if expected is not None and self._rows_read > expected:
+                    self._fail(
+                        f"read more than the planned {expected} rows; "
+                        "the input changed during the run"
+                    )
+                    return 0
             self._pool.add(rb)
             return rb.num_rows
         elif kind == _EOF:
+            if self._preprocessor is not None:
+                self._rows_read += msg[2]
             self._eof_readers.add(msg[1])
             self._check_eof()
         elif kind == _ERROR:
@@ -745,6 +790,12 @@ class Coordinator:
                 self._response_queues[consumer_id].put_nowait((_ERROR, self._error))
                 self._closed[consumer_id] = True
             return
+
+        if self._abort_event.is_set():
+            # Keep accepting reader messages until every reader reports EOF.
+            self._remaining = 0
+            if self._pool.total_rows:
+                self._pool.discard()
 
         while self._request_order:
             consumer_id = self._request_order[0]
@@ -785,9 +836,11 @@ class Coordinator:
                 break
             if self._remaining is not None:
                 self._remaining -= batch.num_rows
-            self._response_queues[consumer_id].put_nowait(
-                (_BATCH, batch.serialize().to_pybytes())
-            )
+            payload = batch.serialize().to_pybytes()
+            if self._needs_schema[consumer_id]:
+                payload = (batch.schema, payload)
+                self._needs_schema[consumer_id] = False
+            self._response_queues[consumer_id].put_nowait((_BATCH, payload))
             self._request_order.popleft()
             if self._pool.mode == "SAMPLE_WINDOW":
                 self._refill_pool(batch.num_rows)
@@ -900,8 +953,12 @@ class Coordinator:
             p.join(timeout=remaining)
 
 
-def _coordinator_entry(**kwargs: Any) -> None:
+def _coordinator_entry(
+    worker_init_fn: Optional[Callable[[int], None]] = None, **kwargs: Any
+) -> None:
     """Coordinator process entry point."""
+    if worker_init_fn is not None:
+        worker_init_fn(0)
     Coordinator(**kwargs).run()
 
 
@@ -950,6 +1007,7 @@ class SampleShuffleHandle:
         else:
             self._full_plan = self._first_plan
         self._schema = self._first_plan.schema
+        self._preprocessor = reader._preprocessor
 
         self._ctx = mp.get_context("spawn")
         self._request_q = self._ctx.Queue(
@@ -961,7 +1019,19 @@ class SampleShuffleHandle:
         self._stop_event = self._ctx.Event()
         self._fatal_event = self._ctx.Event()
         self._cancel_event = self._ctx.Event()
+        self._abort_event = self._ctx.Event()
         self._proc: Optional[Any] = None
+
+    def abort_pass(self, iterator: Iterator[Any]) -> None:
+        """Stop finite readers and let prefetched requests reach END before reuse."""
+        if not self._first_plan.is_finite:
+            return
+        self._abort_event.set()
+        try:
+            for _ in iterator:
+                pass
+        finally:
+            self._abort_event.clear()
 
     def _put_request(self, msg: Tuple) -> bool:
         """Queue a protocol message unless the service is stopping.
@@ -975,7 +1045,7 @@ class SampleShuffleHandle:
         return True
 
     def batches(self, consumer_id: int) -> Iterator[Dict[str, pa.Array]]:
-        """Yield this consumer's raw shuffled batches of the current pass.
+        """Yield this consumer's shuffled batches of the current pass.
 
         Sends one GET at a time on the shared request queue and reads this
         consumer's own response queue; a finite pass ends on END.
@@ -1004,6 +1074,8 @@ class SampleShuffleHandle:
                             return
                         continue
                     if kind == _BATCH:
+                        if isinstance(payload, tuple):
+                            self._schema, payload = payload
                         rb = pa.ipc.read_record_batch(payload, self._schema)
                         yield {
                             name: rb.column(i) for i, name in enumerate(rb.schema.names)
@@ -1018,7 +1090,7 @@ class SampleShuffleHandle:
                 # Abandoning one consumer cancels the rank's service.
                 self._put_request((_CANCEL, consumer_id))
 
-    def start(self) -> None:
+    def start(self, worker_init_fn: Optional[Callable[[int], None]] = None) -> None:
         """Spawn the coordinator; idempotent."""
         if self._proc is not None or self._stop_event.is_set():
             return
@@ -1034,12 +1106,14 @@ class SampleShuffleHandle:
         proc = self._ctx.Process(
             target=_coordinator_entry,
             kwargs=dict(
+                worker_init_fn=worker_init_fn,
                 first_plan=self._first_plan,
                 full_plan=self._full_plan,
                 request_q=self._request_q,
                 response_queues=self._response_queues,
                 stop_event=self._stop_event,
                 cancel_event=self._cancel_event,
+                abort_event=self._abort_event,
                 mode=self._mode,
                 capacity_rows=self._capacity_rows,
                 batch_size=self._batch_size,
@@ -1047,6 +1121,7 @@ class SampleShuffleHandle:
                 num_consumers=self._num_consumers,
                 rank=self._rank,
                 trainer_pid=os.getpid(),
+                preprocessor=self._preprocessor,
             ),
             # The coordinator must be non-daemonic to fork reader processes.
             daemon=False,

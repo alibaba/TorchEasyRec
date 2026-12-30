@@ -10,7 +10,7 @@ jobs:
     runs-on: tzrec-runner
     timeout-minutes: 480
     container:
-      image: mybigpai-public-registry.cn-beijing.cr.aliyuncs.com/easyrec/tzrec-devel:1.5
+      image: mybigpai-public-registry.cn-beijing.cr.aliyuncs.com/easyrec/tzrec-devel:1.6
       options: --gpus all --ipc host --ulimit memlock=-1
     steps:
       - name: FetchCommit ${{ github.event.pull_request.head.sha }}
@@ -21,7 +21,6 @@ jobs:
       - name: RunUnitTestNightly
         id: run_unittest_nightly
         env:
-          LD_LIBRARY_PATH: /usr/local/cuda-13/compat
           ALIBABA_CLOUD_ECS_METADATA: ${{ secrets.ALIBABA_CLOUD_ECS_METADATA }}
           CI_ODPS_PROJECT_NAME: ${{ secrets.CI_ODPS_PROJECT_NAME }}
           ODPS_ENDPOINT: ${{ secrets.ODPS_ENDPOINT }}
@@ -32,8 +31,23 @@ jobs:
           CACHE_ROOT="/__w/TorchEasyRec/tzrec-ci-cache"
           mkdir -p "$CACHE_ROOT/triton" "$CACHE_ROOT/inductor"
           cd run_${{ github.run_id }}
+          # NVML can report devices even when the compatibility driver fails to initialize.
+          probe='import torch; torch.cuda.init()'
+          if LD_LIBRARY_PATH=/usr/local/cuda-13/compat python -c "$probe"; then
+            export LD_LIBRARY_PATH=/usr/local/cuda-13/compat
+          else
+            python -c "$probe"
+          fi
           CI_NIGHTLY=true \
           PIP_CACHE_DIR=/root/.cache/pip \
           TRITON_CACHE_DIR="$CACHE_ROOT/triton" \
           TORCHINDUCTOR_CACHE_DIR="$CACHE_ROOT/inductor" \
           CUDA_HOME=/usr/local/cuda-13 bash scripts/ci/ci_test.sh --hardware gpu --capacity 2 --timeout 25200
+      - name: Upload failed group logs
+        if: failure() && steps.run_unittest_nightly.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/run_${{ github.run_id }}/tmp/ci-failures/*/*.log
+          retention-days: 14
+          if-no-files-found: ignore

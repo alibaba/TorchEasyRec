@@ -1,6 +1,13 @@
 syntax = "proto2";
 package tzrec.protos;
 
+message MCoreConfig {
+    // Use MCore's fused rotary position embedding.
+    optional bool apply_rope_fusion = 1 [default = false];
+    // Fuse the MCore bias/dropout/residual operation.
+    optional bool bias_dropout_fusion = 2 [default = false];
+}
+
 message GenRecModelConfig {
     // Nested so it does not collide with another model's dtype enum: proto2
     // enum values are siblings of their enclosing scope.
@@ -8,6 +15,11 @@ message GenRecModelConfig {
         FP32 = 0;
         BF16 = 1;
         FP16 = 2;
+    }
+
+    enum LMBackend {
+        HUGGING_FACE = 0;
+        MEGATRON_CORE = 1;
     }
 
     // Label value outside the supervised span.
@@ -24,6 +36,11 @@ message GenRecModelConfig {
     optional ParamDtype lm_parameter_dtype = 4 [default = FP32];
 
     optional string attn_kernel = 5 [default = "sdpa"];
+
+    // Training compute backend; both use the same prompt and TorchRec pipeline.
+    optional LMBackend lm_backend = 6 [default = HUGGING_FACE];
+
+    optional MCoreConfig mcore = 7;
 }
 
 message GenRecCausalLMModel {

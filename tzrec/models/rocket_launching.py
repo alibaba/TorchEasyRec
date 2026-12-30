@@ -293,6 +293,8 @@ class RocketLaunching(RankModel):
                     suffix="_light",
                 )
 
+    update_dummy_metric = update_metric
+
     def update_train_metric(
         self,
         predictions: Dict[str, torch.Tensor],

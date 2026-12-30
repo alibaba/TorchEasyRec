@@ -725,6 +725,91 @@ def _lookup_batch(bags, weights, kjts=None):
 @mark_ci_scope("gpu")
 @unittest.skipIf(*nv_gpu_unavailable)
 class DistributedEmbeddingLookupTest(unittest.TestCase):
+    def test_ec_lookup_returns_weights_without_raw_ids(self):
+        table = _Table("model.ec.shared", 20, 8, False, dynamic=False)
+        other = _Table("model.ec.other", 20, 8, False, dynamic=False)
+        meta = {"embedding_name": table.name, "pooling": "NONE", "use_weight": False}
+        features = {
+            "tags@shared__ec": dict(meta, pooling="MEAN", use_weight=True),
+            "tags@other__ec": dict(
+                embedding_name=other.name, pooling="MEAN", use_weight=True
+            ),
+            "scores__ec": dict(meta, pooling="SUM", use_weight=True),
+            "query__ec": meta,
+            "ids__ec": {"embedding_name": table.name, "pooling": "NONE"},
+        }
+        dense = {
+            "sequence__ec": [
+                key
+                for feat in features
+                for key in (feat, feat.removesuffix("__ec") + "__lengths")
+            ]
+        }
+        _write_export(self.export_dir, [table, other], features, dense)
+        device = torch.device("cuda:0")
+        lookup = DistributedEmbeddingLookup(self.export_dir, [device])
+        for empty in (False, True):
+            rows = ([], []) if empty else ([1, 2], [3])
+            weights = ([], []) if empty else ([0.25, 0.75], [1.0])
+            raw = ([], []) if empty else ([1.0, 3.0], [2.0])
+            batch = _lookup_batch(
+                {"tags": rows, "scores": rows, "query": rows, "ids": rows},
+                {"tags": weights, "scores": raw, "query": raw},
+                [["ids"], ["tags", "scores", "query"]],
+            )
+            out = lookup(batch, device)
+            for key in ("tags@shared", "tags@other", "scores", "query", "ids"):
+                self.assertEqual(
+                    out[key + "__lengths"].tolist(), [len(r) for r in rows]
+                )
+                self.assertEqual(out[key].size(0), sum(map(len, rows)))
+                if not empty:
+                    expected_table = other if key == "tags@other" else table
+                    np.testing.assert_allclose(
+                        out[key].cpu().numpy(),
+                        np.stack([expected_table.lookup(i) for i in (1, 2, 3)]),
+                        atol=1e-5,
+                    )
+            self.assertEqual(out["tags.weights"].tolist(), sum(weights, []))
+            self.assertNotIn("tags@shared.weights", out)
+            self.assertNotIn("tags@other.weights", out)
+            self.assertEqual(out["scores.weights"].tolist(), sum(raw, []))
+            self.assertNotIn("query.weights", out)
+            self.assertNotIn("ids.weights", out)
+            self.assertFalse(any(k.endswith(".values") for k in out))
+
+        missing = {k: [[1], []] for k in ("tags", "scores", "query", "ids")}
+        with self.assertRaisesRegex(ValueError, "missing weights.*scores.*tags"):
+            lookup(_lookup_batch(missing, {}), device)
+
+    def test_rejects_invalid_weighted_ec_metadata(self):
+        table = _Table("model.ec.shared", 20, 8, False, dynamic=False)
+        meta = {"embedding_name": table.name, "pooling": "SUM", "use_weight": True}
+        features = {
+            "tags@first__ec": meta,
+            "tags@second__ec": dict(meta, pooling="MEAN"),
+        }
+        _write_export(
+            self.export_dir, [table], features, {"sequence__ec": list(features)}
+        )
+        with self.assertRaisesRegex(ValueError, "inconsistent shared EC pooling"):
+            DistributedEmbeddingLookup(self.export_dir, [torch.device("cuda:0")])
+        path = os.path.join(self.export_dir, "sparse/sparse_features.json")
+        for pooling in ("NONE", None):
+            with self.subTest(pooling=pooling):
+                if pooling is None:
+                    del features["tags@first__ec"]["pooling"]
+                else:
+                    features["tags@first__ec"]["pooling"] = pooling
+                with open(path, "w") as f:
+                    json.dump(features, f)
+                with self.assertRaisesRegex(
+                    ValueError, "weighted EC requires SUM or MEAN: tags@first__ec"
+                ):
+                    DistributedEmbeddingLookup(
+                        self.export_dir, [torch.device("cuda:0")]
+                    )
+
     def setUp(self) -> None:
         self.export_dir = make_test_dir()
 
@@ -758,7 +843,8 @@ class DistributedEmbeddingLookupTest(unittest.TestCase):
             }
 
         features = {
-            "a__ebc": meta(dyn, "SUM"),
+            # Legacy exports omit use_weight even when the input carries weights.
+            "a__ebc": {"embedding_name": dyn.name, "pooling": "SUM"},
             "b__ebc": meta(zch, "MEAN", use_weight=True),
             "c__ebc": meta(static, "SUM", use_weight=True),
             "d__ebc": meta(dyn2, "MEAN"),
@@ -1683,16 +1769,23 @@ class GenRecExportModelTest(unittest.TestCase):
 
     def test_reads_the_exports_pipeline_config(self) -> None:
         self.common.beam_widths[-1] = 1
+        self.common.lm_backend = self.common.MEGATRON_CORE
+        self.common.attn_kernel = "flash_attention_3"
         config_util.save_message(
             self.pipeline_config, os.path.join(self.export_dir, "pipeline.config")
         )
         streams = self._streams(False)
-        with mock.patch.object(
-            predict_util, "_load_batch_model", return_value=lambda *_: streams
+        with (
+            mock.patch.object(
+                predict_util, "_load_batch_model", return_value=lambda *_: streams
+            ),
+            mock.patch("tzrec.modules.genrec.backbone.find_spec", return_value=None),
         ):
-            model = load_predict_model(self.export_dir, [torch.device("cpu")])
+            device = torch.device("cpu")
+            model = load_predict_model(self.export_dir, [device])
+        self.assertEqual(model._lm[device].config._attn_implementation, "sdpa")
         with torch.no_grad():
-            out = model(Batch(), None, torch.device("cpu"))
+            out = model(Batch(), None, device)
         self.assertEqual(out["generated_sids"].shape, (2, 1, 3))
 
     def test_needs_the_sid_space(self) -> None:
@@ -1761,11 +1854,31 @@ def _predict_batch() -> Batch:
                 weights=torch.rand(n),
             )
         },
+        passthrough_features={
+            "deep": KeyedJaggedTensor(
+                keys=["session"],
+                values=torch.arange(5) + 2**53 + 1,
+                lengths=torch.ones(5, dtype=torch.int32),
+            )
+        },
         additional_infos={"info": torch.rand(5)},
     )
 
 
 class WrapBatchPredictModelTest(unittest.TestCase):
+    def test_passthrough_dense_inputs(self):
+        batch = _predict_batch()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        inputs = predict_util._prepare_dense_inputs(
+            {}, {}, {}, {}, {}, batch.passthrough_features, {}, None, device
+        )
+        torch.testing.assert_close(
+            inputs["session.values"], torch.arange(5, device=device) + 2**53 + 1
+        )
+        torch.testing.assert_close(
+            inputs["session.lengths"], torch.ones(5, dtype=torch.int64, device=device)
+        )
+
     def test_scripted_model(self):
         batch, device = _predict_batch(), torch.device("cpu")
         model = _reload(_Model())

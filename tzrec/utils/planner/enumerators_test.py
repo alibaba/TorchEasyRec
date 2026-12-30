@@ -312,18 +312,18 @@ class DynamicEmbEnumeratorTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("zero", 0, False, None, 0),
-            ("full", 1, False, None, 1),
-            ("hybrid", 0.1, False, None, 0.11 + 0.01 * 1024 / (1024 + 3696)),
-            ("cache", 0.1, True, None, 0.28 + 0.01 * 0.25),
-            ("measured_cache", 0.1, True, 2.4, 0.6),
-            ("miss_rate_above_one", 0.1, True, -1.0, 0),
-            ("miss_rate_below_zero", 0.1, True, 8.0, 1),
+            ("zero", 0, False, None),
+            ("full", 1, False, None),
+            ("hybrid", 0.1, False, None),
+            ("cache", 0.1, True, None),
+            ("measured_cache", 0.1, True, 2.4),
+            ("miss_rate_above_one", 0.1, True, -1.0),
+            ("miss_rate_below_zero", 0.1, True, 8.0),
         ],
         name_func=parameterized_name_func,
     )
     def test_performance_bandwidth_preserves_allocated_share(
-        self, _, ratio, caching, stats_scale, expected_weight
+        self, _, ratio, caching, stats_scale
     ):
         rows = 4096
         opt = next(
@@ -341,6 +341,28 @@ class DynamicEmbEnumeratorTest(unittest.TestCase):
         topology = Topology(
             world_size=1, compute_device="cuda", hbm_mem_bw=1000, hbm_to_ddr_mem_bw=20
         )
+        effective_hbm_bw = 1000.0 / 3.0
+        bandwidth_scale_divisor = 10.0 / 3.0
+        if not caching:
+            if allocated >= 1.0:
+                expected_inverse_bandwidth = 1.0 / effective_hbm_bw
+            elif allocated <= 0.0:
+                expected_inverse_bandwidth = 1.0 / 20.0
+            else:
+                expected_inverse_bandwidth = (
+                    3.0 / effective_hbm_bw + (1.0 - allocated) / 20.0
+                )
+        else:
+            if stats_scale is not None:
+                gpu_miss_rate = max(0.0, min(1.0, 1.0 - stats_scale * allocated))
+            else:
+                gpu_miss_rate = 1.0 - dynamicemb_util._dynamicemb_default_hit_rate(
+                    allocated
+                )
+            expected_inverse_bandwidth = (
+                2.5 / effective_hbm_bw + 2.0 * gpu_miss_rate / 20.0
+            )
+        expected_bw = (1.0 / expected_inverse_bandwidth) / bandwidth_scale_divisor
         config = HardwarePerfConfig()
         fused_key = ("cuda", EmbeddingComputeKernel.FUSED.value)
         config.kernel_device_bandwidths = {fused_key: 37.0}
@@ -353,7 +375,7 @@ class DynamicEmbEnumeratorTest(unittest.TestCase):
             config, [[rows, 1]], opt, topology, {}, sharder_data
         )
         self.assertEqual(len(contexts), 1)
-        self.assertAlmostEqual(contexts[0].device_bw, 2 + 98 * expected_weight)
+        self.assertAlmostEqual(contexts[0].device_bw, expected_bw)
         self.assertEqual(contexts[0].caching_ratio, allocated)
         self.assertEqual(contexts[0].hbm_to_ddr_mem_bw, 20)
         self.assertEqual(

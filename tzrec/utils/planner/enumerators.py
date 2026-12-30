@@ -57,6 +57,7 @@ from tzrec.utils.dynamicemb_util import (
     DYNAMICEMB_CACHE_BUCKET_CAPACITY,
     DynamicEmbTableStorage,
     _bucket_rounded_rows,
+    _populate_dynamicemb_perf_scales,
 )
 from tzrec.utils.logging_util import logger
 from tzrec.utils.planner.shard_estimators import EmbeddingStorageEstimator
@@ -127,7 +128,7 @@ def _extract_constraints_for_param(
 
 
 _DYNAMICEMB_WORKING_SET_MULTIPLIER = 5
-_ROCKSDB_ROW_CACHE_RATIOS = tuple(np.geomspace(0.01, 0.75, num=7).tolist())
+_ROCKSDB_ROW_CACHE_RATIOS = tuple(np.geomspace(0.01, 0.75, num=9).tolist())
 
 
 def _dynamicemb_partial_ratios(low: float) -> List[float]:
@@ -612,6 +613,10 @@ class EmbeddingEnumerator(_EmbeddingEnumerator):
 
                 sharding_options.extend(sharding_options_per_table)
 
+        _populate_dynamicemb_perf_scales(
+            sharding_options,
+            constraints=self._fqn_constraints or self._constraints,
+        )
         self.populate_estimates(sharding_options)
 
         return sharding_options

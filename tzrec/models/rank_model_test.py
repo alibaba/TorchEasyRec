@@ -22,7 +22,7 @@ from tzrec.features.feature import BaseFeature
 from tzrec.loss.jrc_loss import JRCLoss
 from tzrec.loss.listwise_rank_loss import ListwiseRankLoss
 from tzrec.models.model import TrainWrapper
-from tzrec.models.rank_model import RankModel
+from tzrec.models.rank_model import RankModel, _group_ids
 from tzrec.protos import loss_pb2, metric_pb2, model_pb2
 from tzrec.protos.model_pb2 import ModelConfig
 from tzrec.utils.test_util import (
@@ -78,6 +78,92 @@ class _TestRegressionModel(RankModel):
 
 
 class RankModelTest(unittest.TestCase):
+    def test_train_and_eval_metric_predictions(self):
+        metrics = [
+            {"auc": metric_pb2.AUC()},
+            {"accuracy": metric_pb2.Accuracy()},
+            {"mean_absolute_error": metric_pb2.MeanAbsoluteError()},
+            {"mean_squared_error": metric_pb2.MeanSquaredError()},
+            {"xauc": metric_pb2.XAUC(in_batch=True)},
+        ]
+        config = ModelConfig(
+            num_class=2,
+            metrics=[metric_pb2.MetricConfig(**cfg) for cfg in metrics],
+            train_metrics=[
+                metric_pb2.TrainMetricConfig(decay_step=1, **cfg) for cfg in metrics
+            ],
+        )
+        model = RankModel(config, [], ["label"])
+        model.init_metric()
+        batch = Batch(labels={"label": torch.tensor([0, 1])})
+        predictions = {
+            "probs": torch.tensor([[0.8, 0.2], [0.1, 0.9]]),
+            "probs1": torch.tensor([0.2, 0.9]),
+            "y": torch.tensor([2.0, -1.0]),
+        }
+        model.update_train_metric(predictions, batch)
+        model.update_metric(predictions, batch)
+        for result in (model.compute_train_metric(), model.compute_metric()):
+            self.assertEqual(result["auc"].item(), 1.0)
+            self.assertEqual(result["accuracy"].item(), 1.0)
+            self.assertEqual(result["mean_absolute_error"].item(), 2.0)
+            self.assertEqual(result["mean_squared_error"].item(), 4.0)
+            self.assertEqual(result["xauc"].item(), 0.0)
+
+    @parameterized.expand(
+        [("float32",), ("float16",), ("bfloat16",)],
+        name_func=parameterized_name_func,
+    )
+    def test_dummy_metric_inputs(self, dtype):
+        config = ModelConfig(
+            metrics=[
+                metric_pb2.MetricConfig(accuracy=metric_pb2.Accuracy()),
+                metric_pb2.MetricConfig(
+                    grouped_xauc=metric_pb2.GroupedXAUC(grouping_key="id")
+                ),
+            ]
+        )
+        model = RankModel(config, [], ["label"])
+        model.init_metric()
+        batch = Batch(
+            dummy=True,
+            labels={"label": torch.tensor([1.0, 0.0])},
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["id"],
+                    values=torch.tensor([1, 1]),
+                    lengths=torch.tensor([1, 1]),
+                )
+            },
+        )
+        pred = torch.tensor([0.8, 0.2], dtype=getattr(torch, dtype))
+        model.update_dummy_metric({"probs": pred, "y": pred}, batch)
+        self.assertEqual(model._metric_modules["accuracy"].update_count, 0)
+        data = model._metric_modules["grouped_xauc"].eval_data[0]
+        for key, expected in (
+            ("preds", pred.dtype),
+            ("target", torch.float32),
+            ("grouping_key", torch.int64),
+        ):
+            self.assertEqual(data[key].shape, (0,))
+            self.assertEqual(data[key].dtype, expected)
+
+    def test_passthrough_group_ids(self):
+        ids = torch.tensor([2**53 + 1, 2**53 + 2])
+        batch = Batch(
+            passthrough_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["session"], values=ids, lengths=torch.tensor([1, 1])
+                )
+            }
+        )
+        predictions = {TARGET_REPEAT_INTERLEAVE_KEY: torch.tensor([2, 1])}
+        torch.testing.assert_close(
+            _group_ids(predictions, batch, "session", 3), ids[[0, 0, 1]]
+        )
+        with self.assertRaisesRegex(KeyError, "Missing grouping ID missing"):
+            _group_ids({}, batch, "missing", 3)
+
     @parameterized.expand(
         [
             [TestGraphType.NORMAL, False],

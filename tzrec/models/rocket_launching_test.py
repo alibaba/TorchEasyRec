@@ -21,6 +21,7 @@ from tzrec.models.rocket_launching import RocketLaunching
 from tzrec.protos import (
     feature_pb2,
     loss_pb2,
+    metric_pb2,
     model_pb2,
     module_pb2,
     seq_encoder_pb2,
@@ -172,6 +173,21 @@ class RocketLaunchingTest(unittest.TestCase):
         if not is_training:
             self.assertTrue("logits_booster" not in predictions)
             self.assertTrue("probs_booster" not in predictions)
+            if graph_type == TestGraphType.NORMAL:
+                grouped = metric_pb2.MetricConfig(
+                    grouped_auc=metric_pb2.GroupedAUC(grouping_key="cat_a")
+                )
+                model_config.metrics.extend([grouped, grouped])
+                rocket_launching.init_metric()
+                batch.labels["label"] = torch.tensor([0, 1])
+                batch.dummy = True
+                rocket_launching.update_dummy_metric(predictions, batch)
+                metrics = rocket_launching._metric_modules
+                self.assertEqual(metrics["grouped_auc_booster"].update_count, 0)
+                light = metrics["grouped_auc_light"]
+                self.assertEqual(light.update_count, 2)
+                for state in (light.preds, light.target, light.grouping_key):
+                    self.assertEqual([tensor.numel() for tensor in state], [0, 0])
         else:
             self.assertEqual(predictions["logits_booster"].size(), (2,))
             self.assertEqual(predictions["probs_booster"].size(), (2,))

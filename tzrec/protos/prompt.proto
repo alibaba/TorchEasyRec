@@ -59,6 +59,9 @@ message PromptSlot {
     // Weight-sharing key across slots. Derived groups dedupe automatically;
     // modules share only on request.
     optional string projection_name = 4;
+    // Reverse the items of this input sequence within each sample. Tokens
+    // within an item keep their order. Slots of one sequence must agree.
+    optional bool reverse_items = 5 [default = false];
 }
 
 // An optional body plus a final bare Linear to the LM hidden size. The final

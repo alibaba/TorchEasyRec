@@ -59,6 +59,7 @@ from torchrec.sparse import jagged_tensor
 from tzrec.acc import aot_utils
 from tzrec.acc import utils as acc_utils
 from tzrec.acc.aot_utils import export_model_aot, export_unified_model_aot
+from tzrec.acc.fx_graph_opt import optimize_fx_graph
 from tzrec.acc.trt_utils import export_model_trt
 from tzrec.constant import TARGET_REPEAT_INTERLEAVE_KEY, Mode
 from tzrec.datasets.data_parser import (
@@ -86,7 +87,7 @@ from tzrec.utils.dynamic_embedding_export import (
     get_dynamic_embedding_export,
     get_sharded_dynamic_embedding_export,
 )
-from tzrec.utils.feature_store_uploader import FeatureStoreFullUploader
+from tzrec.utils.feature_store_util import FeatureStoreFullUploader
 from tzrec.utils.filesystem_util import url_to_fs
 from tzrec.utils.fx_util import (
     UNTRACEABLE_MODULES,
@@ -102,6 +103,8 @@ from tzrec.utils.logging_util import logger
 from tzrec.utils.runtime import ShardedModelRuntime
 from tzrec.utils.state_dict_util import fix_mch_state, init_parameters
 from tzrec.utils.zch_util import iter_zch_tables
+
+_DLRM_HSTU_MODELS = ("dlrm_hstu", "ultra_hstu", "dlrm_hstu_onerank")
 
 
 def _has_dynamicemb_in_pipeline_config(
@@ -186,18 +189,48 @@ def _should_disable_input_tile(
     return _has_candidate_non_user_features(features) is False
 
 
+def _resolve_cand_seq_pk(
+    pipeline_config: Optional[EasyRecConfig],
+    additional_export_config: Optional[Dict[str, Union[bool, str]]],
+) -> str:
+    """Resolve the candidate sequence name shared by the graph and Processor."""
+    configured = ""
+    if pipeline_config is not None and pipeline_config.export_config.HasField(
+        "cand_seq_pk"
+    ):
+        configured = pipeline_config.export_config.cand_seq_pk.strip()
+        if not configured:
+            raise ValueError("export_config.cand_seq_pk must be a non-empty string.")
+    if not additional_export_config or "cand_seq_pk" not in additional_export_config:
+        return configured
+    legacy = additional_export_config["cand_seq_pk"]
+    legacy = legacy.strip() if isinstance(legacy, str) else ""
+    if not legacy:
+        raise ValueError(
+            "additional_export_config.cand_seq_pk must be a non-empty string."
+        )
+    if configured and configured != legacy:
+        raise ValueError(
+            f"export_config.cand_seq_pk={configured!r} conflicts with "
+            f"additional_export_config.cand_seq_pk={legacy!r}."
+        )
+    return legacy
+
+
 def ensure_input_tile_for_distributed_embedding(
     pipeline_config: Optional[EasyRecConfig] = None,
     model: Optional[nn.Module] = None,
     features: Optional[List[BaseFeature]] = None,
     use_distributed_embedding: Optional[bool] = None,
     input_tile: Optional[str] = None,
+    additional_export_config: Optional[Dict[str, Union[bool, str]]] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Resolve distributed embedding and INPUT_TILE flags without mutating env.
 
     When ``pipeline_config`` contains any feature configured with ``dynamicemb``
     and RTP export is not active, automatically resolves
-    ``use_distributed_embedding=True``. For ``BaseGenRecModel`` /
+    ``use_distributed_embedding=True``. DLRM-HSTU models and models with
+    ``cand_seq_pk`` keep request-level inputs. For ``BaseGenRecModel`` /
     ``GenRecFrontEnd``, explicit ``INPUT_TILE=2/3`` is rejected and ``"0"`` is
     returned so serving sets ``is_input_tile_ = false``. Models or towers that
     have non-stub features and lack candidate non-user features (e.g. a
@@ -212,13 +245,15 @@ def ensure_input_tile_for_distributed_embedding(
         use_distributed_embedding: Optional explicit distributed-embedding
             override.
         input_tile: Optional explicit ``INPUT_TILE`` override.
+        additional_export_config: Extra settings including the legacy
+            ``cand_seq_pk`` option for full exports.
 
     Returns:
         Tuple of ``(resolved_use_distributed_embedding, resolved_input_tile)``.
 
     Raises:
-        ValueError: If a GenRec export receives explicit ``INPUT_TILE=2`` or
-            ``"3"``.
+        ValueError: If candidate sequence names are invalid or conflict, or
+            a GenRec export receives explicit ``INPUT_TILE=2`` or ``"3"``.
     """
     use_rtp = env_util.use_rtp()
     if use_distributed_embedding is None:
@@ -249,6 +284,7 @@ def ensure_input_tile_for_distributed_embedding(
     resolved_input_tile = (
         acc_utils.get_input_tile() if input_tile is None else input_tile
     )
+    cand_seq_pk = _resolve_cand_seq_pk(pipeline_config, additional_export_config)
     if _is_genrec_export(pipeline_config=pipeline_config, model=model):
         if resolved_input_tile and resolved_input_tile[0] in ("2", "3"):
             raise ValueError(
@@ -258,6 +294,11 @@ def ensure_input_tile_for_distributed_embedding(
             )
         return resolved_dist_emb, "0"
 
+    if cand_seq_pk or (
+        pipeline_config is not None
+        and pipeline_config.model_config.WhichOneof("model") in _DLRM_HSTU_MODELS
+    ):
+        return resolved_dist_emb, "0"
     if features is None and model is not None:
         features = cast(Optional[List[BaseFeature]], getattr(model, "features", None))
     has_candidate = _has_candidate_non_user_features(features)
@@ -340,18 +381,18 @@ def export_model(
         input_tile: Optional explicit ``INPUT_TILE`` override.
 
     Raises:
-        ValueError: If ``dlrm_hstu``/``ultra_hstu`` is missing ``cand_seq_pk``,
+        ValueError: If a DLRM-HSTU model is missing ``cand_seq_pk``,
             if ``export_config.dynamic_embedding`` is configured with RTP export
             or without distributed embedding, or if GenRec receives
             ``INPUT_TILE=2/3``.
     """
     model_type = pipeline_config.model_config.WhichOneof("model")
-    if model_type in ("dlrm_hstu", "ultra_hstu") and (
-        not additional_export_config or "cand_seq_pk" not in additional_export_config
+    if model_type in _DLRM_HSTU_MODELS and not _resolve_cand_seq_pk(
+        pipeline_config, additional_export_config
     ):
         raise ValueError(
-            "additional_export_config must contain cand_seq_pk when exporting "
-            f"{model_type}."
+            "Set export_config.cand_seq_pk or additional_export_config.cand_seq_pk "
+            f"when exporting {model_type}."
         )
 
     use_rtp = env_util.use_rtp()
@@ -364,6 +405,7 @@ def export_model(
             ),
             use_distributed_embedding=use_distributed_embedding,
             input_tile=input_tile,
+            additional_export_config=additional_export_config,
         )
     )
     if pipeline_config.export_config.HasField("dynamic_embedding"):
@@ -639,7 +681,19 @@ def export_model_normal(
         with open(os.path.join(save_dir, "gm.code"), "w") as f:
             f.write(gm.code)
 
-        scripted_model = torch.jit.script(gm)
+        user_input_keys, item_input_keys = _collect_normal_export_tile_input_keys(
+            features
+        )
+        opt_gm = optimize_fx_graph(
+            gm,
+            emit_jit_anchors=True,
+            user_input_keys=user_input_keys,
+            item_input_keys=item_input_keys,
+        )
+        with open(os.path.join(save_dir, "gm_opt.code"), "w") as f:
+            f.write(opt_gm.code)
+
+        scripted_model = torch.jit.script(opt_gm)
         scripted_model.save(os.path.join(save_dir, "scripted_model.pt"))
 
     _write_export_metadata(
@@ -700,6 +754,17 @@ def _write_export_metadata(
         additional_export_config=additional_export_config,
         hard_search_input_tile_features=hard_search_input_tile_features,
     )
+    cand_seq_pk = _resolve_cand_seq_pk(pipeline_config, additional_export_config)
+    if cand_seq_pk:
+        acc_config["cand_seq_pk"] = cand_seq_pk
+        acc_config["INPUT_TILE"] = "0"
+        if "INPUT_TILE_3_ONLINE" in acc_config:
+            acc_config["INPUT_TILE_3_ONLINE"] = "0"
+    passthrough = [f.name for f in features if f.is_passthrough and not f.stub_type]
+    if passthrough:
+        # Processor uses one sparse input dtype, even with custom export settings.
+        acc_config["SPARSE_INT64"] = "1"
+        acc_config["direct_input_features"] = passthrough
     with open(os.path.join(save_dir, "model_acc.json"), "w") as output:
         json.dump(acc_config, output, indent=4)
     has_fg_asset = False
@@ -896,7 +961,7 @@ def _classify_serving_batch_node(
             if feat.is_sequence:
                 return "user" if feat.is_user_feat else "item"
             return None
-        if feat.is_sequence and feat.value_dim != 1:
+        if feat.is_passthrough or (feat.is_sequence and feat.value_dim != 1):
             return "user" if feat.is_user_feat else "item"
         return None
     return None
@@ -979,6 +1044,7 @@ def _verify_no_raw_sparse_keys(
     root: torch.nn.Module,
     input_node: torch.fx.Node,
     features: List[BaseFeature],
+    ec_weights: Optional[Set[str]] = None,
 ) -> None:
     """Ensure raw sparse keys are eliminated from non-GenRec dense graphs."""
     if any(
@@ -988,10 +1054,11 @@ def _verify_no_raw_sparse_keys(
         return
     disallowed: Set[str] = set()
     for feat in features:
-        if not feat.is_sparse or feat.stub_type:
+        if not feat.is_sparse or feat.is_passthrough or feat.stub_type:
             continue
         disallowed.add(f"{feat.name}.values")
-        disallowed.add(f"{feat.name}.weights")
+        if not ec_weights or feat.name not in ec_weights:
+            disallowed.add(f"{feat.name}.weights")
         if not (feat.is_sequence and feat.value_dim != 1):
             disallowed.add(f"{feat.name}.lengths")
     if not disallowed:
@@ -1063,6 +1130,7 @@ def _rewrite_dense_serving_graph(
     features = cast(List[BaseFeature], getattr(root, "features", []) or [])
     disable_input_tile = _should_disable_input_tile(root=root, features=features)
     dense_graph_config["sequence__ec"] = []
+    ec_weights: Set[str] = set()
     for node in list(graph.nodes):
         if node.op == "call_function" and node.target == fx_mark_keyed_tensor:
             name = cast(str, node.args[0])
@@ -1083,6 +1151,7 @@ def _rewrite_dense_serving_graph(
                     tile_size_node = graph.call_function(
                         _tile_size, args=(batch_size_node,)
                     )
+                    # Keep _tile_size opaque when finalize_dense_export re-traces gm.
                     tile_size_node.meta["is_wrapped"] = True
                     values_node = graph.call_method(
                         "tile", args=(getitem_node, tile_size_node, 1)
@@ -1114,6 +1183,16 @@ def _rewrite_dense_serving_graph(
                     kwargs={"values": getitem_node, "lengths": getitem_lengths},
                 )
             node_jt.replace_all_uses_with(new_node)
+            if len(node.args) > 2:
+                # Read weights directly so the dense graph can drop the raw ID KJT.
+                node_weights = node.args[2]
+                raw_name = name.split("@", 1)[0]
+                ec_weights.add(raw_name)
+                with graph.inserting_before(node_weights):
+                    getitem_weights = graph.call_function(
+                        operator.getitem, args=(input_node, raw_name + ".weights")
+                    )
+                node_weights.replace_all_uses_with(getitem_weights)
             emb_name = name + "__ec"
             dense_graph_config["sequence__ec"].append(emb_name)
             dense_graph_config["sequence__ec"].append(name + "__lengths")
@@ -1156,7 +1235,7 @@ def _rewrite_dense_serving_graph(
         disable_input_tile=disable_input_tile,
     )
     eliminate_dense_dead_code(graph)
-    _verify_no_raw_sparse_keys(graph, root, input_node, features)
+    _verify_no_raw_sparse_keys(graph, root, input_node, features, ec_weights)
     gm = torch.fx.GraphModule(root, graph)
     gm = _prune_unused_param_and_buffer(gm)
 
@@ -2426,7 +2505,12 @@ class _SparseMarkCapture(Interpreter):
         if target is fx_mark_keyed_tensor and not kwargs.get("is_dense", False):
             self._sparse_kts[args[0]] = args[1]
         elif target is fx_mark_seq_ec_jt:
-            self._seq_jts[args[0]] = args[1]
+            jt = args[1]
+            if len(args) > 2:
+                jt = JaggedTensor(
+                    values=jt.values(), lengths=jt.lengths(), weights=args[2]
+                )
+            self._seq_jts[args[0]] = jt
         return super().call_function(target, args, kwargs)
 
 
@@ -2819,6 +2903,102 @@ def build_dense_graph_module(
     return gm, full_graph, dense_graph_config
 
 
+def _classify_confirmed_feature_side(
+    feature: BaseFeature, hard_search_features: Dict[str, str]
+) -> Optional[str]:
+    """Classify a feature as confirmed 'user' or 'item' for tile-size inference."""
+    if feature.stub_type or feature.name in hard_search_features:
+        return None
+    try:
+        side_inputs = feature.side_inputs
+    except InvalidFgInputError:
+        side_inputs = []
+    has_side = any(side in ("user", "item") for side, _ in side_inputs)
+    if feature._is_user_feat is None and not has_side:
+        return None
+    return "user" if feature.is_user_feat else "item"
+
+
+def _collect_normal_export_tile_input_keys(
+    features: List[BaseFeature],
+) -> Tuple[Optional[Set[str]], Optional[Set[str]]]:
+    """Collect confirmed user and item placeholder keys for normal export."""
+    if not acc_utils.is_input_tile() or not features:
+        return None, None
+    hard_search_features = get_hard_search_input_tile_features(features)
+    user_keys: Set[str] = set()
+    item_keys: Set[str] = set()
+    for feature in features:
+        side = _classify_confirmed_feature_side(feature, hard_search_features)
+        if side is None:
+            continue
+        key = (
+            f"{feature.name}.lengths"
+            if (feature.is_sparse or feature.is_sequence)
+            else f"{feature.name}.values"
+        )
+        if side == "user":
+            user_keys.add(key)
+        else:
+            item_keys.add(key)
+    for seq_name in set(hard_search_features.values()):
+        item_keys.add(f"{seq_name}__inverse_indices")
+    return user_keys, item_keys
+
+
+def _collect_dense_export_tile_input_keys(
+    model: BaseModule, dense_graph_config: Dict[str, Any]
+) -> Tuple[Set[str], Set[str]]:
+    """Collect confirmed user and item placeholder keys for dense export."""
+    features = list(cast(List[BaseFeature], getattr(model, "features", []) or []))
+    name_to_feature = {f.name: f for f in features}
+    hard_search_features = (
+        get_hard_search_input_tile_features(features) if features else {}
+    )
+    user_keys: Set[str] = set()
+    item_keys: Set[str] = set()
+
+    for key, entries in dense_graph_config.items():
+        if key == "sequence__ec":
+            for entry in entries or []:
+                if not entry.endswith("__lengths"):
+                    continue
+                raw_name = entry[: -len("__lengths")].split("@", 1)[0]
+                feat = name_to_feature.get(raw_name)
+                if feat is None:
+                    continue
+                side = _classify_confirmed_feature_side(feat, hard_search_features)
+                if side == "user":
+                    user_keys.add(entry)
+                elif side == "item":
+                    item_keys.add(entry)
+        elif acc_utils.is_input_tile_user_keyed_tensor(key):
+            user_keys.add(key)
+        else:
+            raw_names = [
+                item[: -len("__ebc")].split("@", 1)[0]
+                for item in (entries or [])
+                if item.endswith("__ebc")
+            ]
+            if not raw_names or any(r not in hard_search_features for r in raw_names):
+                item_keys.add(key)
+
+    for feat in features:
+        if (feat.is_sparse or feat.is_sequence) and not feat.is_passthrough:
+            continue
+        side = _classify_confirmed_feature_side(feat, hard_search_features)
+        key = f"{feat.name}.lengths" if feat.is_passthrough else f"{feat.name}.values"
+        if side == "user":
+            user_keys.add(key)
+        elif side == "item":
+            item_keys.add(key)
+
+    for seq_name in set(hard_search_features.values()):
+        item_keys.add(f"{seq_name}__inverse_indices")
+
+    return user_keys, item_keys
+
+
 def finalize_dense_export(
     model: BaseModule,
     full_graph: torch.fx.Graph,
@@ -2906,7 +3086,18 @@ def finalize_dense_export(
 
     with open(os.path.join(save_dir, "gm_dense.code"), "w") as f:
         f.write(dense_model_traced.code)
-    dense_model_scripted = torch.jit.script(dense_model_traced)
+    user_input_keys, item_input_keys = _collect_dense_export_tile_input_keys(
+        model, dense_graph_config
+    )
+    opt_gm = optimize_fx_graph(
+        dense_model_traced,
+        emit_jit_anchors=True,
+        user_input_keys=user_input_keys,
+        item_input_keys=item_input_keys,
+    )
+    with open(os.path.join(save_dir, "gm_dense_opt.code"), "w") as f:
+        f.write(opt_gm.code)
+    dense_model_scripted = torch.jit.script(opt_gm)
     dense_model_scripted.save(os.path.join(save_dir, "scripted_model.pt"))
     return dense_model_traced
 
@@ -3183,7 +3374,8 @@ def _get_sparse_embedding_tensor(
     Feature pooling describes the reduction over raw FG outputs before kernel
     rewrites. Weighted SUM uses raw, unnormalized weights. Weighted MEAN divides
     by the bag's weight sum, using one when the sum is zero; unweighted MEAN
-    divides by the bag length. EC features use NONE pooling and do not use weights.
+    divides by the bag length. For weighted sequences, pooling and use_weight
+    describe the dense reduction. EC lookups always return unpooled rows.
 
     Args:
         model: Model containing ordinary sparse weights and ZCH state.
@@ -3247,8 +3439,13 @@ def _get_sparse_embedding_tensor(
             if feat_name_impl not in feat_name_impl_list:
                 feat_name_impl_list.append(feat_name_impl)
             feat_name_impl_to_emb_name[feat_name_impl] = export_emb_name
-            feat_name_to_pooling[feat_name_impl] = "NONE"
-            feat_name_to_use_weight[feat_name_impl] = False
+            feature = name_to_feature.get(feat_name)
+            if feature is not None and feature.is_sequence and feature.use_weight:
+                feat_name_to_pooling[feat_name_impl] = feature.pooling_type.name
+                feat_name_to_use_weight[feat_name_impl] = True
+            else:
+                feat_name_to_pooling[feat_name_impl] = "NONE"
+                feat_name_to_use_weight[feat_name_impl] = False
 
     for table_fqn, emb_info in embedding_bag_info.items():
         export_emb_name = checkpoint_util.remap_input_tile_user_key(table_fqn)

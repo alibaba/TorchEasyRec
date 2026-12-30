@@ -158,11 +158,11 @@ class TimestampLayerNormPostprocessor(OutputPostprocessor):
         assert len(time_duration_period_units) == len(time_duration_units_per_period)
         self.register_buffer(
             "_period_units",
-            torch.Tensor(time_duration_period_units).view(1, -1),
+            torch.tensor(time_duration_period_units, dtype=torch.int64).view(1, -1),
         )
         self.register_buffer(
             "_units_per_period",
-            torch.Tensor(time_duration_units_per_period).view(1, -1),
+            torch.tensor(time_duration_units_per_period, dtype=torch.int64).view(1, -1),
         )
         self._time_feature_combiner: torch.nn.Module = torch.nn.Linear(
             embedding_dim + 2 * len(time_duration_period_units),

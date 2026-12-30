@@ -673,11 +673,12 @@ class KafkaReader(BaseReader):
             projections (dict): schema projection cache reused across calls.
 
         Returns:
-            table: combined table, or ``None`` when no message was decoded.
+            table: combined table, or ``None`` when no batch remains.
             num_decoded: number of successfully decoded messages, including
                 messages that contain zero rows.
         """
         record_batchs = []
+        num_decoded = 0
         # Track checkpoint metadata for each message
         source_ids = []
         row_indices = []
@@ -726,22 +727,8 @@ class KafkaReader(BaseReader):
                     names=self._schema.names,
                 ).cast(self._schema)
 
-            record_batchs.append(record_batch)
-
-            # Generate checkpoint metadata for each row in this message
-            partition = msg.partition()
-            offset = msg.offset()
-            source_id = f"{topic}:{partition}"
-            batch_len = len(record_batch)
-            source_ids.extend([source_id] * batch_len)
-            # Use offset as the row index (each message has one offset)
-            row_indices.extend([offset] * batch_len)
-            # msg.timestamp() -> (type, ms), -1 when unavailable; use
-            # Unix-epoch seconds and keep -1 as the sentinel.
-            ts_ms = msg.timestamp()[1]
-            ts_s = ts_ms / 1000.0 if ts_ms >= 0 else -1.0
-            timestamps.extend([ts_s] * batch_len)
-
+            num_decoded += 1
+            source_id = f"{topic}:{msg.partition()}"
             if self._log_every_n_messages > 0:
                 self._decoded_partition_counts[source_id] = (
                     self._decoded_partition_counts.get(source_id, 0) + 1
@@ -755,8 +742,24 @@ class KafkaReader(BaseReader):
                         f"partitions={self._decoded_partition_counts}"
                     )
 
+            # Rows from one message share the same offset and event time.
+            if self._preprocessor is not None:
+                record_batch = self._preprocessor.apply_chunk(
+                    record_batch, self._worker_id
+                )
+                if record_batch is None:
+                    continue
+            record_batchs.append(record_batch)
+            batch_len = len(record_batch)
+            source_ids.extend([source_id] * batch_len)
+            row_indices.extend([msg.offset()] * batch_len)
+            # msg.timestamp() -> (type, ms), -1 when unavailable.
+            ts_ms = msg.timestamp()[1]
+            ts_s = ts_ms / 1000.0 if ts_ms >= 0 else -1.0
+            timestamps.extend([ts_s] * batch_len)
+
         if not record_batchs:
-            return None, 0
+            return None, num_decoded
 
         # combine into one record batch
         t = pa.Table.from_batches(record_batchs).combine_chunks()
@@ -766,7 +769,7 @@ class KafkaReader(BaseReader):
         t = t.append_column(CKPT_ROW_IDX, pa.array(row_indices, type=pa.int64()))
         # transient event-time column (seconds), read in _build_batch
         t = t.append_column(DATA_TIMESTAMP, pa.array(timestamps, type=pa.float64()))
-        return t, len(record_batchs)
+        return t, num_decoded
 
     def _reader(
         self,
@@ -1068,7 +1071,7 @@ class KafkaReader(BaseReader):
                     )
                     rotation.popleft()
                     continue
-                if t is None:
+                if not num_decoded:
                     if caught_up:
                         rotation.rotate(-1)
                         idle_turns += 1
@@ -1127,8 +1130,10 @@ class KafkaReader(BaseReader):
         ]
         return ReadPlan(
             tasks=tasks,
-            # kafka batches carry the event-time column
-            schema=make_sample_table_schema(self._schema, with_timestamp=True),
+            # A message transform defines the output schema at read time.
+            schema=None
+            if self._preprocessor is not None
+            else make_sample_table_schema(self._schema, with_timestamp=True),
             is_finite=is_finite,
             planned_rows=None,
             num_readers=num_readers,
@@ -1149,6 +1154,6 @@ class KafkaReader(BaseReader):
         """
         reader = self._reader(worker_id, num_workers)
         try:
-            yield from self._arrow_reader_iter(reader)
+            yield from self._arrow_reader_iter(reader, preprocessed=True)
         finally:
             reader.close()

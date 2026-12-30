@@ -12,6 +12,7 @@
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import pyarrow as pa
@@ -21,7 +22,18 @@ from tzrec.utils import faiss_util
 
 
 class FaissUtilTest(unittest.TestCase):
+    def test_build_without_driver(self):
+        with (
+            mock.patch("torch.cuda.is_available", return_value=False),
+            mock.patch.object(faiss_util.faiss, "get_num_gpus") as probe,
+        ):
+            self._check_index()
+            probe.assert_not_called()
+
     def test_faiss_util(self):
+        self._check_index()
+
+    def _check_index(self):
         t = pa.Table.from_arrays(
             [
                 pa.array(np.random.randint(0, 100000, (10000,))),

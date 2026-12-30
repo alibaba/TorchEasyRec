@@ -18,7 +18,7 @@ from unittest import mock
 from parameterized import param, parameterized
 
 from tzrec.protos.train_pb2 import TrainConfig
-from tzrec.utils.online_learning_util import (
+from tzrec.utils.online_learning.handover import (
     OnlineLearningHandover,
     create_online_learning_handover,
 )
@@ -118,7 +118,7 @@ class OnlineLearningHandoverTest(unittest.TestCase):
         handover, own_dir = self._handover({"data_ts": 1000.0}, tolerance=1e9)
         with (
             mock.patch.dict(os.environ, {"RANK": "0"}),
-            mock.patch("tzrec.utils.online_learning_util.logger") as mock_logger,
+            mock.patch("tzrec.utils.online_learning.handover.logger") as mock_logger,
         ):
             self.assertFalse(handover.update_and_check(1, -1.0))
             self.assertFalse(handover.update_and_check(2, -1.0))

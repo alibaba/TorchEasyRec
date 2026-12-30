@@ -20,6 +20,7 @@ import torch
 from torch import distributed as dist
 from torch import nn
 from torchrec.distributed.comm import get_local_size
+from torchrec.distributed.embedding import EmbeddingCollectionSharder
 from torchrec.distributed.planner import EmbeddingShardingPlanner
 from torchrec.distributed.planner.enumerators import ParameterConstraints
 from torchrec.distributed.planner.planners import EmbeddingPlannerBase
@@ -73,7 +74,7 @@ def create_planner(
     if torch.cuda.is_available():
         topo_kwargs["hbm_cap"] = torch.cuda.get_device_properties(device).total_memory
 
-    host_reserve_percent = float(os.environ.get("HOST_MEMORY_RESERVE_PERCENT", 0.0))
+    host_reserve_percent = float(os.environ.get("HOST_MEMORY_RESERVE_PERCENT", 0.2))
     topo_kwargs["ddr_cap"] = resource_util.host_memory_capacity_per_rank(
         local_world_size=local_world_size,
         reserve_percent=host_reserve_percent,
@@ -97,6 +98,8 @@ def create_planner(
         topo_kwargs["intra_host_bw"] = float(os.environ["INTRA_NODE_BANDWIDTH"])
     if "CROSS_NODE_BANDWIDTH" in os.environ:
         topo_kwargs["inter_host_bw"] = float(os.environ["CROSS_NODE_BANDWIDTH"])
+    if "SSD_MEM_BW" in os.environ:
+        topo_kwargs["ssd_mem_bw"] = float(os.environ["SSD_MEM_BW"])
     topology = Topology(
         local_world_size=local_world_size,
         world_size=dist.get_world_size(),
@@ -262,10 +265,22 @@ def create_planner(
     return planner
 
 
-def get_default_sharders() -> List[ModuleSharder[nn.Module]]:
+def get_default_sharders(
+    use_ec_index_dedup: bool = False,
+) -> List[ModuleSharder[nn.Module]]:
     """Get embedding module default sharder."""
     if torch.cuda.is_available():
         sharders = _get_default_sharders()
+        if use_ec_index_dedup:
+            sharders = [
+                cast(
+                    ModuleSharder[nn.Module],
+                    EmbeddingCollectionSharder(use_index_dedup=True),
+                )
+                if type(sharder) is EmbeddingCollectionSharder
+                else sharder
+                for sharder in sharders
+            ]
         if has_dynamicemb:
             from dynamicemb.shard import (
                 DynamicEmbeddingBagCollectionSharder,
@@ -277,7 +292,12 @@ def get_default_sharders() -> List[ModuleSharder[nn.Module]]:
                     cast(
                         ModuleSharder[nn.Module], DynamicEmbeddingBagCollectionSharder()
                     ),
-                    cast(ModuleSharder[nn.Module], DynamicEmbeddingCollectionSharder()),
+                    cast(
+                        ModuleSharder[nn.Module],
+                        DynamicEmbeddingCollectionSharder(
+                            use_index_dedup=use_ec_index_dedup
+                        ),
+                    ),
                 ]
             )
         return sharders

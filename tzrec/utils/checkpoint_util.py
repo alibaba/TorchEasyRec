@@ -10,6 +10,7 @@
 # limitations under the License.
 
 import glob
+import io
 import json
 import math
 import os
@@ -18,9 +19,12 @@ import re
 import shutil
 import tempfile
 import threading
+import warnings
 import weakref
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import lru_cache
+from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -39,26 +43,46 @@ import torch.distributed as dist
 from torch import nn, optim
 from torch.distributed.checkpoint import (
     FileSystemReader,
+    FileSystemWriter,
+    StorageWriter,
     TensorStorageMetadata,
     load,
     save,
 )
 from torch.distributed.checkpoint.default_planner import (
     DefaultLoadPlanner,
+    DefaultSavePlanner,
     DTensor,
     LoadPlan,
     _create_read_items,
 )
+from torch.distributed.checkpoint.filesystem import _StorageInfo
+from torch.distributed.checkpoint.metadata import ChunkStorageMetadata, MetadataIndex
+from torch.distributed.checkpoint.planner import (
+    SavePlan,
+    SavePlanner,
+    WriteItem,
+    WriteItemType,
+)
+from torch.distributed.checkpoint.storage import WriteResult
+from torch.futures import Future
 from torchrec.modules.mc_modules import MCHManagedCollisionModule
+
+try:
+    from torch.distributed.checkpoint._fsspec_filesystem import FsspecWriter
+except Exception:  # pragma: no cover
+    FsspecWriter = None
 
 from tzrec.acc.utils import is_input_tile_emb
 from tzrec.constant import TRAIN_EVAL_RESULT_FILENAME
 from tzrec.optim.ema import DenseEMA
 from tzrec.optim.lr_scheduler import BaseLR
+from tzrec.optim.optimizer import TZRecOptimizer
 from tzrec.protos import export_pb2
 from tzrec.utils import env_util
-from tzrec.utils.dynamicemb_util import has_dynamicemb
+from tzrec.utils.dynamicemb_util import get_dynamicemb_modules, has_dynamicemb
 from tzrec.utils.logging_util import logger
+from tzrec.utils.state_dict_util import strip_dmp_prefix as _strip_dmp_prefix
 
 if TYPE_CHECKING:
     from tzrec.utils.rocksdb_util import RocksDBRuntime
@@ -109,6 +133,20 @@ def remap_input_tile_user_key(
 _PRUNE_REQUEST = object()
 
 
+def _resolve_checkpoint_key(
+    key: str,
+    mapping: Dict[str, str],
+    has_source: Callable[[str], bool],
+) -> str:
+    """Resolve explicit mappings and allow missing user twins to inherit one."""
+    source = mapping.get(key, key)
+    if is_input_tile_emb():
+        twin = remap_input_tile_user_key(source)
+        if twin != source and not has_source(source):
+            return mapping.get(twin, twin)
+    return source
+
+
 class PartialLoadPlanner(DefaultLoadPlanner):
     """Support restore partial states.
 
@@ -137,18 +175,17 @@ class PartialLoadPlanner(DefaultLoadPlanner):
         warn_on_missing_keys: bool = True,
     ) -> None:
         super().__init__(flatten_state_dict, flatten_sharded_tensors)
-        self._ckpt_param_map = dict()
-        self._skip_output_segments_tensor = skip_output_segments_tensor
-        self._warn_on_missing_keys = warn_on_missing_keys
+        self.skip_output_segments_tensor = skip_output_segments_tensor
+        self.warn_on_missing_keys = warn_on_missing_keys
         self.skipped_keys: List[str] = []
+        self.ckpt_param_map: Dict[str, str] = {}
         if ckpt_param_map_path:
             with open(ckpt_param_map_path) as f:
-                for line in f.readlines():
-                    cur_param_name, old_param_name = line.strip().split()
-                    self._ckpt_param_map[cur_param_name] = old_param_name
+                self.ckpt_param_map = dict(line.split() for line in f)
 
     def create_local_plan(self) -> LoadPlan:
-        """Create local load plan."""
+        """Create a local load plan and track missing keys for this load."""
+        self.skipped_keys.clear()
         requests = []
 
         # mapping old __BASE__.ec_list.0 to new __BASE__.ec_dict.{dim}
@@ -170,37 +207,24 @@ class PartialLoadPlanner(DefaultLoadPlanner):
 
         # pyre-ignore [16]
         for fqn, obj in self.state_dict.items():
-            if self._skip_output_segments_tensor and fqn.endswith(
+            if self.skip_output_segments_tensor and fqn.endswith(
                 "._output_segments_tensor"
             ):
                 continue
 
-            meta_fqn = fqn
-
-            fqn_remap_set = set()
-            if fqn in self._ckpt_param_map:
-                meta_fqn = self._ckpt_param_map[fqn]
-                fqn_remap_set.add(fqn)
+            meta_fqn = _resolve_checkpoint_key(
+                fqn,
+                self.ckpt_param_map,
+                lambda k: k in self.metadata.state_dict_metadata,
+            )
+            if meta_fqn != fqn:
                 logger.info(f"Remap restore state [{fqn}] from [{meta_fqn}]")
-
-            # INPUT_TILE=3 export adds user-side twin modules absent from
-            # training checkpoints. Remap them before EC compatibility handling.
-            if (
-                is_input_tile_emb()
-                and meta_fqn not in self.metadata.state_dict_metadata
-            ):
-                candidate = remap_input_tile_user_key(meta_fqn)
-                if candidate != meta_fqn:
-                    logger.info(f"Remap INPUT_TILE=3 state [{fqn}] from [{candidate}]")
-                    meta_fqn = candidate
-                    fqn_remap_set.add(fqn)
 
             if meta_fqn not in self.metadata.state_dict_metadata:
                 for ec_new, ec_old in ec_compat_map.items():
                     if ec_new in meta_fqn:
                         new_meta_fqn = meta_fqn
                         meta_fqn = new_meta_fqn.replace(ec_new, ec_old)
-                        fqn_remap_set.add(fqn)
                         logger.warning(
                             f"Remap EmbeddingCollection state [{new_meta_fqn}] from "
                             "old [{meta_fqn}], will be deprecated when tzrec version "
@@ -210,8 +234,10 @@ class PartialLoadPlanner(DefaultLoadPlanner):
             if meta_fqn in self.metadata.state_dict_metadata:
                 md = self.metadata.state_dict_metadata[meta_fqn]
             else:
-                if self._warn_on_missing_keys:
-                    logger.warning(f"Skip restore state [{fqn}]")
+                if self.warn_on_missing_keys:
+                    logger.warning(
+                        "Skip restore state [%s]: source [%s] not found", fqn, meta_fqn
+                    )
                 self.skipped_keys.append(fqn)
                 continue
 
@@ -222,7 +248,7 @@ class PartialLoadPlanner(DefaultLoadPlanner):
             else:
                 read_items = _create_read_items(meta_fqn, md, obj)
 
-            if fqn in fqn_remap_set:
+            if meta_fqn != fqn:
                 read_items = [
                     replace(x, dest_index=replace(x.dest_index, fqn=fqn))
                     for x in read_items
@@ -421,7 +447,7 @@ class CheckpointManager:
         """Save a checkpoint at the given step, then request an async prune."""
         ckpt_dir = os.path.join(self._model_dir, f"model.ckpt-{step}")
         with (
-            self._rocksdb.io_phase("checkpoint_save")
+            self._rocksdb.checkpoint_save_scope(ckpt_dir)
             if self._rocksdb is not None
             else nullcontext()
         ):
@@ -543,8 +569,8 @@ class CheckpointManager:
             step: current global step.
             model: model to save.
             optimizer: optimizer to save, if any.
-            dataloader_state: dataloader resume state; the event-time watermark is
-                stamped into it on save.
+            dataloader_state: dataloader resume state. The saved copy retains the
+                last valid watermark even when this save lacks an event-time.
             dense_ema: Dense EMA state to save, if enabled.
             epoch: current epoch; enables the epoch trigger when not None.
             data_timestamp: this rank's consumed event-time (seconds), -1.0 if none;
@@ -556,12 +582,6 @@ class CheckpointManager:
             True if a checkpoint was saved.
         """
         data_ts = self._reconcile_event_time(data_timestamp)
-        # copy so the watermark isn't leaked back into the train loop's state
-        if dataloader_state is not None:
-            dataloader_state = dict(dataloader_state)
-            if data_ts is not None:
-                dataloader_state[DATA_TS_WATERMARK] = data_ts
-
         want = final
         if self._save_steps > 0 and step > 0 and step % self._save_steps == 0:
             want = True
@@ -584,7 +604,21 @@ class CheckpointManager:
         if not want:
             return False
 
-        if step == self._last_ckpt_step:
+        same_step = step == self._last_ckpt_step
+        report_ts = data_ts
+        if not same_step:
+            if not self.needs_worker_timestamps():
+                report_ts = self._reconcile_event_time(data_timestamp, force=True)
+            if report_ts is not None:
+                self._last_data_ts = report_ts
+
+        if dataloader_state is not None and self._last_data_ts is not None:
+            dataloader_state = {
+                **dataloader_state,
+                DATA_TS_WATERMARK: self._last_data_ts,
+            }
+
+        if same_step:
             # a boundary save dedup'd against an already-saved step: refresh
             # that checkpoint's state so the cleared + bumped bookkeeping is
             # not lost to the dedupe (lockstep across ranks, so the collective
@@ -600,18 +634,6 @@ class CheckpointManager:
             return False
 
         self._last_ckpt_step = step
-        if data_ts is not None:
-            # advance the watermark on every save so resume is exact
-            self._last_data_ts = data_ts
-        # The checkpoint records what data it covers whether or not the event-time
-        # triggers are on. With the triggers on the gather above already produced
-        # that value, and repeating it would return the same result, so gather
-        # only when they are off: at most one gather per saved checkpoint, none
-        # per step. Doing it after the save decision is safe because that
-        # decision is identical on every rank, so the gather stays in lockstep.
-        report_ts = data_ts
-        if report_ts is None and not self.needs_worker_timestamps():
-            report_ts = self._reconcile_event_time(data_timestamp, force=True)
         self.save(
             step,
             model,
@@ -679,17 +701,24 @@ class CheckpointManager:
         lr_schedulers: Optional[List[BaseLR]] = None,
     ) -> None:
         """Restore model/optimizer state from a checkpoint dir."""
-        restore_model(
-            ckpt_path,
-            model,
-            optimizer,
-            ckpt_param_map_path,
-            dense_ema=dense_ema,
-            use_dense_ema=use_dense_ema,
-            before_dynamicemb_load=(
-                self._rocksdb.reset_for_import if self._rocksdb is not None else None
-            ),
-        )
+        with (
+            self._rocksdb.checkpoint_restore_scope()
+            if self._rocksdb is not None
+            else nullcontext()
+        ):
+            restore_model(
+                ckpt_path,
+                model,
+                optimizer,
+                ckpt_param_map_path,
+                dense_ema=dense_ema,
+                use_dense_ema=use_dense_ema,
+                before_dynamicemb_load=(
+                    self._rocksdb.reset_for_import
+                    if self._rocksdb is not None
+                    else None
+                ),
+            )
         if lr_schedulers is not None:
             restore_lr_schedulers(ckpt_path, lr_schedulers)
 
@@ -819,18 +848,6 @@ def _needs_mch_redistribution(model_ckpt_path: str, cur_world_size: int) -> bool
         logger.warning(f"Failed to detect saved world size from {model_ckpt_path}: {e}")
         return False
     return saved_world_size != cur_world_size and saved_world_size % cur_world_size != 0
-
-
-def _strip_dmp_prefix(name: str) -> str:
-    """Strip TorchRec DMP wrapper prefix from a module name."""
-    for prefix in (
-        "_dmp_wrapped_module.module.",
-        "_dmp_wrapped_module.",
-        "module.",
-    ):
-        if name.startswith(prefix):
-            name = name[len(prefix) :]
-    return name
 
 
 def _find_mch_modules(
@@ -969,48 +986,108 @@ def _redistribute_mch_state(model: nn.Module) -> None:
             m._buffers[name].copy_(new_meta)
 
 
-# Module-name segments that get a `_user` twin when INPUT_TILE=3 export
-# duplicates the embedding group into item/user halves. See
-# tzrec/modules/embedding.py:EmbeddingGroupImpl /
-# SequenceEmbeddingGroupImpl for the construction.
-_INPUT_TILE_USER_SEGMENTS = frozenset({"ebc", "mc_ebc", "ec_dict", "mc_ec_dict"})
+def _parse_dynamicemb_key(key: str) -> Tuple[str, str]:
+    """Return the native collection and table, or empty names for other keys."""
+    match = re.fullmatch(
+        r"([^/]+)\.(?:embeddings|embedding_bags)\.([^.*?\[\]]+)\.weight", key
+    )
+    if not match and "/" not in key:
+        return "", ""
+    if not match or os.path.isabs(match[2]):
+        raise ValueError(f"Invalid DynamicEmb key: {key}")
+    return "model." + match[1], match[2]
 
 
-def _make_dynamicemb_input_tile_user_view(dynamicemb_path: str, view_path: str) -> str:
-    """Create a local symlink view for INPUT_TILE=3 dynamicemb loading.
+def _index_dynamicemb_files(
+    collection_dir: Path, table_names: Optional[List[str]]
+) -> Dict[str, Dict[str, Path]]:
+    """Group selected checkpoint files by table name and file suffix."""
+    allowed_tables = frozenset(table_names) if table_names is not None else None
+    tables: Dict[str, Dict[str, Path]] = {}
+    for path in collection_dir.rglob("*"):
+        match = re.fullmatch(
+            r"(.+)(_opt_args\.json|_(?:emb|counter)_\w+\.rank_.*)",
+            str(path.relative_to(collection_dir)),
+        )
+        if match and (allowed_tables is None or match[1] in allowed_tables):
+            tables.setdefault(match[1], {})[match[2]] = path
+    return tables
 
-    The training checkpoint has non-user module paths, while INPUT_TILE=3
-    export adds user-side twins. Build aliases in a temporary local directory
-    instead of mutating the checkpoint directory.
+
+def _prepare_dynamicemb_load_dir(
+    checkpoint_dir: str,
+    load_dir: Path,
+    param_mapping: Dict[str, str],
+    table_names_by_collection: Optional[Dict[str, List[str]]],
+) -> Optional[Dict[str, List[str]]]:
+    """Link mapped tables and INPUT_TILE twins for DynamicEmbLoad.
+
+    Return the remaining collection filters. Mapped collections already
+    apply their source filters when indexing the original checkpoint.
     """
-    entries = []
-    for entry in os.listdir(dynamicemb_path):
-        full_path = os.path.abspath(os.path.join(dynamicemb_path, entry))
-        if not os.path.isdir(full_path):
-            continue
-        entries.append((entry, full_path))
-        link_path = os.path.join(view_path, entry)
-        if not os.path.lexists(link_path):
-            os.symlink(full_path, link_path, target_is_directory=True)
+    root = Path(checkpoint_dir).absolute()
+    collection_dirs = {p.name: p for p in root.iterdir() if p.is_dir()}
+    table_names_by_collection = table_names_by_collection or {}
+    load_table_names = table_names_by_collection.copy()
 
-    for entry, full_path in entries:
-        segs = entry.split(".")
-        if any(seg.endswith("_user") for seg in segs):
+    @lru_cache(maxsize=None)
+    def source_tables(collection: str) -> Dict[str, Dict[str, Path]]:
+        """Read each original collection at most once, even for swaps."""
+        if collection not in collection_dirs:
+            return {}
+        return _index_dynamicemb_files(
+            collection_dirs[collection], table_names_by_collection.get(collection)
+        )
+
+    def has_source(key: str) -> bool:
+        """Check a user-side source before falling back to its training table."""
+        collection, table_name = _parse_dynamicemb_key(key)
+        return table_name in source_tables(collection)
+
+    mapped_collections = {}
+    for key in param_mapping:
+        collection, table_name = _parse_dynamicemb_key(key)
+        if not collection:
             continue
-        for i, seg in enumerate(segs):
-            if seg not in _INPUT_TILE_USER_SEGMENTS:
+        source = _resolve_checkpoint_key(key, param_mapping, has_source)
+        src_collection, src_table_name = _parse_dynamicemb_key(source)
+        table_files = source_tables(src_collection).get(src_table_name, {})
+        if table_files and not any(s.startswith("_emb_keys.") for s in table_files):
+            raise RuntimeError(f"Incomplete DynamicEmb shards for {source}")
+        if collection not in mapped_collections:
+            mapped_collections[collection] = source_tables(collection).copy()
+        # An absent explicit source must also hide any same-name table.
+        mapped_collections[collection][table_name] = table_files
+
+    if is_input_tile_emb():
+        collections = collection_dirs.keys() | mapped_collections.keys()
+        for base in collections:
+            user = re.sub(r"\.(?:mc_)?(?:ebc|ec_dict)(?=\.|$)", r"\g<0>_user", base)
+            if user == base:
                 continue
-            user_segs = list(segs)
-            user_segs[i] = f"{seg}_user"
-            user_entry = ".".join(user_segs)
-            user_path = os.path.join(view_path, user_entry)
-            if os.path.lexists(user_path):
-                continue
-            os.symlink(full_path, user_path, target_is_directory=True)
-            logger.info(
-                f"created INPUT_TILE=3 dynamicemb alias {user_entry} -> {entry}"
-            )
-    return view_path
+            if user not in collections:
+                collection_dirs[user] = Path(base)
+                if base in table_names_by_collection and base not in mapped_collections:
+                    load_table_names[user] = table_names_by_collection[base]
+            elif base in mapped_collections or user in mapped_collections:
+                base_tables = mapped_collections.get(base) or source_tables(base)
+                user_tables = mapped_collections.get(user) or source_tables(user)
+                mapped_collections[user] = {**base_tables, **user_tables}
+
+    for collection in collection_dirs.keys() | mapped_collections.keys():
+        dest = load_dir / collection
+        tables = mapped_collections.get(collection)
+        if tables is None:
+            dest.symlink_to(collection_dirs[collection], target_is_directory=True)
+            continue
+        dest.mkdir()
+        load_table_names.pop(collection, None)
+        for table_name, table_files in tables.items():
+            if "/" in table_name:
+                (dest / table_name).parent.mkdir(parents=True, exist_ok=True)
+            for suffix, path in table_files.items():
+                (dest / (table_name + suffix)).symlink_to(path)
+    return load_table_names or None
 
 
 def restore_model(
@@ -1026,11 +1103,18 @@ def restore_model(
 ) -> None:
     """Restore model state.
 
+    Cross-backend GenRec conversion requires complete, shape-matched LM weights
+    even when error_on_missing_keys is False. Restore optimizer state only at
+    an accumulation boundary when switching backends. Parameter remapping and
+    partial restore remain available for non-LM and same-backend weights.
+
     Args:
         checkpoint_dir (str): easyrec model checkpoint dir.
         model (nn.Module): a EasyRec model.
         optimizer (optim.Optimizer, optional): a optimizer.
-        ckpt_param_map_path (str): parameter mapping for checkpoint.
+        ckpt_param_map_path (str, optional): file with target and source keys per line.
+            Native DynamicEmb tables use the same weight keys as DCP.
+            Missing sources leave target values unchanged in partial restores.
         error_on_missing_keys (bool): If True, raise RuntimeError when the
             model has states absent from the checkpoint instead of skipping
             them with a warning (which would leave them uninitialized).
@@ -1041,6 +1125,8 @@ def restore_model(
             immediately before a logical DynamicEmb import; a dense-only
             restore or an absent dynamic checkpoint never calls it.
     """
+    from tzrec.utils.lm_checkpoint_util import CrossBackendLMRestorer
+
     is_local_rank_zero = int(os.environ.get("LOCAL_RANK", 0)) == 0
     if is_local_rank_zero:
         logger.info(f"Restoring checkpoint from {checkpoint_dir}...")
@@ -1062,16 +1148,26 @@ def restore_model(
         with open(meta_path, "r") as f:
             meta = json.load(f)
 
+    lm_restorer: Optional[CrossBackendLMRestorer] = None
+    planner = PartialLoadPlanner(
+        ckpt_param_map_path=ckpt_param_map_path,
+        skip_output_segments_tensor=needs_mch_redistribution,
+    )
     if not meta.get("load_model", True):
         pass
     elif os.path.exists(model_ckpt_path):
+        lm_restorer = CrossBackendLMRestorer.create_if_needed(
+            model,
+            model_ckpt_path,
+            dense_ema_ckpt_path,
+            use_dense_ema,
+            planner.ckpt_param_map,
+        )
         if is_local_rank_zero:
             logger.info(f"Restoring model state from {model_ckpt_path}...")
         state_dict = model.state_dict()
-        planner = PartialLoadPlanner(
-            ckpt_param_map_path=ckpt_param_map_path,
-            skip_output_segments_tensor=needs_mch_redistribution,
-        )
+        if lm_restorer is not None:
+            state_dict = lm_restorer.exclude_lm_state(state_dict)
         load(
             state_dict,
             checkpoint_id=model_ckpt_path,
@@ -1085,37 +1181,59 @@ def restore_model(
             )
         if needs_mch_redistribution:
             _redistribute_mch_state(model)
-        model.load_state_dict(state_dict)
+        model.load_state_dict(state_dict, strict=lm_restorer is None)
+        if lm_restorer is not None:
+            lm_restorer.restore_lm()
     else:
         raise RuntimeError(f"model_ckpt_path[{model_ckpt_path}] not exists.")
 
+    planner.skip_output_segments_tensor = False
     if optimizer:
         if not meta.get("load_optim", True):
             pass
         elif os.path.exists(optim_ckpt_path):
             if is_local_rank_zero:
                 logger.info(f"Restoring optimizer state from {optim_ckpt_path}...")
-            state_dict = optimizer.state_dict()
-            load(
-                state_dict,
-                checkpoint_id=optim_ckpt_path,
-                planner=PartialLoadPlanner(
-                    ckpt_param_map_path=ckpt_param_map_path,
-                ),
+            state_dict = (
+                optimizer.prepare_state_dict_for_load(
+                    optim_ckpt_path, planner.ckpt_param_map
+                )
+                if isinstance(optimizer, TZRecOptimizer)
+                else optimizer.state_dict()
             )
+            load(state_dict, checkpoint_id=optim_ckpt_path, planner=planner)
+            if lm_restorer is not None and state_dict.get("accumulation", {}).get(
+                "position"
+            ):
+                raise ValueError(
+                    "Cannot switch LM backends with pending gradients. "
+                    "Use a checkpoint saved after a complete optimizer step."
+                )
             optimizer.load_state_dict(state_dict)
+            if lm_restorer is not None:
+                lm_restorer.reset_lm_optimizer_state(optimizer)
+                if is_local_rank_zero:
+                    logger.warning(
+                        f"Cross-backend GenRec restore ({lm_restorer.describe()}) "
+                        "preserved all model weights and sparse/projection optimizer "
+                        "states; LM optimizer states were reset."
+                    )
         else:
             if is_local_rank_zero:
                 logger.warning(f"optim_ckpt_path[{optim_ckpt_path}] not exists.")
 
+    planner.warn_on_missing_keys = False
     if dense_ema is not None:
         dense_ema.reset()
-        if os.path.exists(dense_ema_ckpt_path):
+        if lm_restorer is not None:
+            if is_local_rank_zero:
+                logger.warning(
+                    f"Cross-backend GenRec restore ({lm_restorer.describe()}) reset "
+                    "Dense EMA from restored parameters; EMA will restart from the "
+                    "next optimizer step."
+                )
+        elif os.path.exists(dense_ema_ckpt_path):
             state_dict = dense_ema.state_dict()
-            planner = PartialLoadPlanner(
-                ckpt_param_map_path=ckpt_param_map_path,
-                warn_on_missing_keys=False,
-            )
             load(
                 state_dict,
                 checkpoint_id=dense_ema_ckpt_path,
@@ -1131,10 +1249,9 @@ def restore_model(
     if use_dense_ema:
         if os.path.exists(dense_ema_ckpt_path):
             state_dict = dict(model.named_parameters())
-            planner = PartialLoadPlanner(
-                ckpt_param_map_path=ckpt_param_map_path,
-                warn_on_missing_keys=False,
-            )
+            if lm_restorer is not None:
+                # LM EMA weights were already loaded directly from dense_ema/.
+                state_dict = lm_restorer.exclude_lm_state(state_dict)
             load(
                 state_dict,
                 checkpoint_id=dense_ema_ckpt_path,
@@ -1151,43 +1268,312 @@ def restore_model(
 
         dynamicemb_path = os.path.join(checkpoint_dir, "dynamicemb")
         if os.path.exists(dynamicemb_path):
-            # Training never sets INPUT_TILE, but exporting with
-            # INPUT_TILE=3 adds twin user-side modules (`ebc_user`,
-            # `mc_ebc_user`, `ec_dict_user`, `mc_ec_dict_user`) that
-            # share dynamic-embedding tables with their non-user counterparts.
-            # Build a local symlink view instead of mutating the checkpoint
-            # directory, which may be read-only or remote-mounted.
-            dynamicemb_load_path = dynamicemb_path
-            dynamicemb_view = None
-            if is_input_tile_emb():
-                dynamicemb_view = tempfile.TemporaryDirectory(
-                    prefix=f"tzrec_dynamicemb_rank{os.environ.get('RANK', '0')}_"
-                )
-                dynamicemb_load_path = _make_dynamicemb_input_tile_user_view(
-                    dynamicemb_path, dynamicemb_view.name
-                )
-            logger.info(
-                f"RANK[{os.environ.get('RANK', 0)}] restoring dynamic embedding..."
+            param_mapping = {
+                key: source
+                for key, source in planner.ckpt_param_map.items()
+                if key != source
+                and re.search(r"\.(?:embeddings|embedding_bags)\.[^.]+\.weight$", key)
+            }
+            load_table_names = meta.get("dynamicemb_load_table_names")
+            context = (
+                tempfile.TemporaryDirectory()
+                if param_mapping or is_input_tile_emb()
+                else nullcontext()
             )
-            try:
-                # Immediately before the logical import: an offloading
-                # backend prepares its tables here; the files themselves do
-                # not depend on which backend saved them.
+            with context as load_dir:
+                if load_dir is not None:
+                    load_table_names = _prepare_dynamicemb_load_dir(
+                        dynamicemb_path,
+                        Path(load_dir),
+                        param_mapping,
+                        load_table_names,
+                    )
+                    dynamicemb_path = load_dir
+                logger.info(
+                    f"RANK[{os.environ.get('RANK', 0)}] restoring dynamic embedding..."
+                )
                 if before_dynamicemb_load is not None:
                     before_dynamicemb_load(model)
                 DynamicEmbLoad(
-                    dynamicemb_load_path,
+                    dynamicemb_path,
                     model,
-                    table_names=meta.get("dynamicemb_load_table_names", None),
+                    table_names=load_table_names,
                     optim=meta.get("dynamicemb_load_optim", optimizer is not None),
                     counter=True,
                 )
-            finally:
-                if dynamicemb_view is not None:
-                    dynamicemb_view.cleanup()
             logger.info(
                 f"RANK[{os.environ.get('RANK', 0)}] restore dynamic embedding finished."
             )
+
+
+class _StreamingWriteMixin:
+    """Mixin that streams DCP ``TORCH_SAVE`` tensors without retaining CPU copies.
+
+    PyTorch DCP's ``_write_files_from_queue`` unconditionally stores every
+    serialized CPU tensor in a local ``tensor_dict`` until the shard file is
+    flushed and closed, and its default ``_OverlappingCpuLoader`` stages D2H
+    copies in pinned ``CachingHostAllocator`` buffers (unreclaimable shmem).
+    This mixin copies each tensor synchronously to CPU, writes it with
+    ``torch.save``, and drops the reference immediately while keeping the
+    standard single-file ``.distcp`` format unchanged.
+    """
+
+    fs: Any
+    transforms: Any
+    sync_files: bool
+
+    def _stream_write_item(
+        self,
+        stream: io.IOBase,
+        data: Any,
+        write_item: WriteItem,
+        storage_key: str,
+    ) -> WriteResult:
+        """Write one resolved item to ``stream`` and return its ``WriteResult``."""
+        offset = stream.tell()
+        transform_to, transform_descriptors = self.transforms.transform_save_stream(
+            write_item, stream
+        )
+        if write_item.type == WriteItemType.BYTE_IO:
+            if not isinstance(data, io.BytesIO):
+                raise AssertionError("Data must be io.BytesIO for BYTE_IO write items")
+            transform_to.write(data.getbuffer())
+        else:
+            if not isinstance(data, torch.Tensor):
+                raise AssertionError(
+                    "Data must be torch.Tensor for non-BYTE_IO write items"
+                )
+            torch.save(data, transform_to)
+        transform_to.close()
+        length = stream.tell() - offset
+        return WriteResult(
+            index=write_item.index,
+            size_in_bytes=length,
+            storage_data=_StorageInfo(
+                storage_key,
+                offset,
+                length,
+                transform_descriptors=transform_descriptors or None,
+            ),
+        )
+
+    # NOTE: Relies on PyTorch 2.14's FileSystemWriter.write_data() and
+    # FsspecWriter.write_data() dispatching through _write_data(planner, file_queue);
+    # guarded by test_streaming_writer_releases_each_tensor_before_next.
+    def _write_data(
+        self,
+        planner: SavePlanner,
+        file_queue: queue.Queue,
+    ) -> Future[List[WriteResult]]:
+        """Stream queued write items into their target `.distcp` files."""
+        results: List[WriteResult] = []
+        while True:
+            try:
+                file_name, storage_key, write_items = file_queue.get_nowait()
+            except queue.Empty:
+                break
+            bytes_items = [wi for wi in write_items if wi.type == WriteItemType.BYTE_IO]
+            tensor_items = [
+                wi for wi in write_items if wi.type != WriteItemType.BYTE_IO
+            ]
+            with self.fs.create_stream(file_name, "wb") as stream:
+                for wi in bytes_items:
+                    results.append(
+                        self._stream_write_item(
+                            stream,
+                            planner.resolve_data(wi),
+                            wi,
+                            storage_key,
+                        )
+                    )
+                for wi in tensor_items:
+                    tensor = planner.resolve_data(wi).detach().cpu()
+                    if tensor.untyped_storage().size() != tensor.nbytes:
+                        tensor = tensor.clone()
+                    results.append(
+                        self._stream_write_item(stream, tensor, wi, storage_key)
+                    )
+                    del tensor
+                if self.sync_files:
+                    stream.flush()
+                    try:
+                        os.fsync(stream.fileno())
+                    except (AttributeError, io.UnsupportedOperation) as e:
+                        warnings.warn(
+                            "fsync not supported for this stream, "
+                            f"relying on flush(): {e}",
+                            stacklevel=2,
+                        )
+        fut: Future[List[WriteResult]] = Future()
+        fut.set_result(results)
+        return fut
+
+
+class _StreamingFileSystemWriter(_StreamingWriteMixin, FileSystemWriter):
+    """Local/POSIX DCP writer that streams tensors without retaining CPU copies."""
+
+
+_StreamingFsspecWriter: Optional[Any]
+if FsspecWriter is not None:
+
+    class _StreamingFsspecWriterImpl(_StreamingWriteMixin, FsspecWriter):
+        """Fsspec DCP writer that streams tensors without retaining CPU copies."""
+
+    _StreamingFsspecWriter = _StreamingFsspecWriterImpl
+else:
+    _StreamingFsspecWriter = None
+
+
+def _create_streaming_writer(checkpoint_id: str) -> Optional[StorageWriter]:
+    """Build a streaming DCP writer for ``checkpoint_id`` when supported."""
+    if FileSystemWriter.validate_checkpoint_id(checkpoint_id):
+        return _StreamingFileSystemWriter(
+            checkpoint_id,
+            single_file_per_rank=True,
+            thread_count=1,
+            per_thread_copy_ahead=0,
+        )
+    if (
+        _StreamingFsspecWriter is not None
+        and _StreamingFsspecWriter.validate_checkpoint_id(checkpoint_id)
+    ):
+        return _StreamingFsspecWriter(
+            checkpoint_id,
+            single_file_per_rank=True,
+            thread_count=1,
+            per_thread_copy_ahead=0,
+        )
+    return None
+
+
+_DEFAULT_DCP_MAX_CHUNK_BYTES = 256 * 1024 * 1024
+
+
+class _ChunkedSavePlanner(DefaultSavePlanner):
+    """DCP save planner that splits oversized tensors into dim-0 row chunks.
+
+    Streaming serialization alone still materializes one full ``WriteItem`` in
+    host RAM during both save (``.cpu()``) and load (``torch.load``). Splitting
+    tensors larger than ``max_chunk_bytes`` along dim 0 into standard
+    ``WriteItemType.SHARD`` chunks bounds per-rank transient host RAM while
+    preserving DCP metadata and resharding compatibility. Items that cannot be
+    cleanly sliced along dim 0 (``BYTE_IO``, scalars or 1-row tensors, strided
+    ``DTensor`` placements, or local shapes not matching chunk metadata) are
+    emitted intact, rows wider than ``max_chunk_bytes`` are emitted one row per
+    chunk, and concurrent saves on multi-GPU hosts scale by ``local_world_size``.
+
+    Args:
+        max_chunk_bytes: target maximum byte size per dim-0 chunk (a single
+            row wider than this limit is emitted as a 1-row chunk).
+        **kwargs: forwarded to ``DefaultSavePlanner``.
+    """
+
+    def __init__(
+        self,
+        max_chunk_bytes: int = _DEFAULT_DCP_MAX_CHUNK_BYTES,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        if max_chunk_bytes <= 0:
+            raise ValueError(f"max_chunk_bytes must be positive, got {max_chunk_bytes}")
+        self._max_chunk_bytes = max_chunk_bytes
+        self._chunk_slices: Dict[
+            Tuple[str, Tuple[int, ...]], Tuple[MetadataIndex, int, int]
+        ] = {}
+
+    def _split_write_item(self, write_item: WriteItem) -> List[WriteItem]:
+        """Split ``write_item`` along dim 0 when its chunk exceeds the cap."""
+        if (
+            write_item.type == WriteItemType.BYTE_IO
+            or write_item.tensor_data is None
+            or write_item.tensor_data.chunk is None
+        ):
+            return [write_item]
+
+        chunk = write_item.tensor_data.chunk
+        sizes = chunk.sizes
+        offsets = chunk.offsets
+        if len(sizes) == 0 or sizes[0] <= 1 or len(offsets) != len(sizes):
+            return [write_item]
+
+        # Strided DTensor placements do not map contiguous local dim-0 slices
+        # onto contiguous global offsets.
+        state_obj = self.state_dict.get(write_item.index.fqn)
+        if isinstance(state_obj, DTensor) and any(
+            getattr(p, "split_factor", 1) != 1 for p in state_obj.placements
+        ):
+            return [write_item]
+
+        raw = self.lookup_object(write_item.index)
+        if not isinstance(raw, torch.Tensor) or tuple(raw.shape) != tuple(sizes):
+            return [write_item]
+
+        row_bytes = math.prod(sizes[1:]) * raw.element_size()
+        if row_bytes <= 0 or sizes[0] * row_bytes <= self._max_chunk_bytes:
+            return [write_item]
+
+        rows_per_chunk = max(1, self._max_chunk_bytes // row_bytes)
+
+        sub_items: List[WriteItem] = []
+        for local_start in range(0, sizes[0], rows_per_chunk):
+            chunk_rows = min(rows_per_chunk, sizes[0] - local_start)
+            sub_offsets = torch.Size((offsets[0] + local_start, *offsets[1:]))
+            sub_sizes = torch.Size((chunk_rows, *sizes[1:]))
+            sub_chunk = ChunkStorageMetadata(offsets=sub_offsets, sizes=sub_sizes)
+            sub_index = MetadataIndex(fqn=write_item.index.fqn, offset=sub_offsets)
+            sub_items.append(
+                WriteItem(
+                    index=sub_index,
+                    type=WriteItemType.SHARD,
+                    tensor_data=replace(write_item.tensor_data, chunk=sub_chunk),
+                )
+            )
+            self._chunk_slices[(write_item.index.fqn, tuple(sub_offsets))] = (
+                write_item.index,
+                local_start,
+                chunk_rows,
+            )
+        return sub_items
+
+    def create_local_plan(self) -> SavePlan:
+        """Build the local save plan with oversized tensors split into chunks."""
+        self._chunk_slices.clear()
+        plan = super().create_local_plan()
+        items: List[WriteItem] = []
+        for wi in plan.items:
+            items.extend(self._split_write_item(wi))
+        self.plan = replace(plan, items=items)
+        return self.plan
+
+    def resolve_data(self, write_item: WriteItem) -> Any:
+        """Resolve a write item, slicing only the requested chunk when split."""
+        if write_item.index.offset is not None:
+            key = (write_item.index.fqn, tuple(write_item.index.offset))
+            chunk_slice = self._chunk_slices.get(key)
+            if chunk_slice is not None:
+                orig_index, local_start, chunk_rows = chunk_slice
+                tensor = self.lookup_object(orig_index)
+                return self.transform_object(
+                    write_item, tensor.narrow(0, local_start, chunk_rows)
+                )
+        return super().resolve_data(write_item)
+
+
+def _save_dcp(
+    state_dict: Dict[str, Any],
+    checkpoint_id: str,
+    max_chunk_bytes: Optional[int] = None,
+) -> None:
+    """Save ``state_dict`` via DCP with streaming writes and chunked tensors."""
+    chunk_bytes = (
+        _DEFAULT_DCP_MAX_CHUNK_BYTES if max_chunk_bytes is None else max_chunk_bytes
+    )
+    save(
+        state_dict,
+        checkpoint_id=checkpoint_id,
+        storage_writer=_create_streaming_writer(checkpoint_id),
+        planner=_ChunkedSavePlanner(max_chunk_bytes=chunk_bytes),
+    )
 
 
 def save_model(
@@ -1198,6 +1584,10 @@ def save_model(
 ) -> None:
     """Save model state.
 
+    DCP state (``model``, ``optimizer``, ``dense_ema``) is streamed one chunk
+    at a time (default 256 MiB per dim-0 chunk) to bound host memory while
+    keeping the standard DCP on-disk format unchanged.
+
     Args:
         checkpoint_dir (str): easyrec model checkpoint dir.
         model (nn.Module): a EasyRec model.
@@ -1206,18 +1596,14 @@ def save_model(
     """
     if int(os.environ.get("LOCAL_RANK", 0)) == 0:
         logger.info(f"Saving checkpoint to {checkpoint_dir}...")
-    save(model.state_dict(), checkpoint_id=os.path.join(checkpoint_dir, "model"))
+    _save_dcp(model.state_dict(), os.path.join(checkpoint_dir, "model"))
     if optimizer:
-        save(
-            optimizer.state_dict(),
-            checkpoint_id=os.path.join(checkpoint_dir, "optimizer"),
-        )
+        _save_dcp(optimizer.state_dict(), os.path.join(checkpoint_dir, "optimizer"))
     if dense_ema is not None:
-        save(
-            dense_ema.state_dict(),
-            checkpoint_id=os.path.join(checkpoint_dir, "dense_ema"),
-        )
-    if has_dynamicemb:
+        _save_dcp(dense_ema.state_dict(), os.path.join(checkpoint_dir, "dense_ema"))
+    # DynamicEmbDump enters a CUDA barrier before inspecting the model.
+    # Keep all accelerator ranks participating, even those without local tables.
+    if has_dynamicemb and (torch.cuda.is_available() or get_dynamicemb_modules(model)):
         from dynamicemb.dump_load import DynamicEmbDump
 
         DynamicEmbDump(

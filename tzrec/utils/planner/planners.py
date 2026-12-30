@@ -41,6 +41,9 @@ from torchrec.distributed.types import ModuleSharder, ShardingPlan, ShardingType
 
 from tzrec.utils.logging_util import logger
 
+# Guard normalized capacity constraints against HiGHS 1e-6 feasibility tolerance.
+_MILP_CAPACITY_UPPER = 1.0 - 2e-6
+
 
 class _MILPPlacementModel:
     """Select and place table shards under rank HBM and node DDR/SSD constraints.
@@ -304,7 +307,7 @@ class _MILPPlacementModel:
             self._add_constraint(
                 rank_hbm_terms[rank],
                 lower=-np.inf,
-                upper=1 if capacity > 0 else 0,
+                upper=_MILP_CAPACITY_UPPER if capacity > 0 else 0,
             )
             self._add_constraint(
                 rank_perf_terms[rank] + [(self._max_rank_cost_variable, -1)],
@@ -315,7 +318,9 @@ class _MILPPlacementModel:
             for terms, limit in zip(
                 node_storage_terms[node], (capacity.ddr, capacity.ssd)
             ):
-                self._add_constraint(terms, lower=-np.inf, upper=1 if limit > 0 else 0)
+                self._add_constraint(
+                    terms, lower=-np.inf, upper=_MILP_CAPACITY_UPPER if limit > 0 else 0
+                )
 
     def decode_plan(self, solution: np.ndarray) -> List[ShardingOption]:
         """Recover selected options, assign ranks and check exact byte capacities."""

@@ -10,6 +10,7 @@
 # limitations under the License.
 
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -19,6 +20,7 @@ from unittest import mock
 import numpy as np
 import torch
 from pyarrow import dataset as ds
+from torch.distributed.checkpoint import load
 
 from tzrec.acc import aot_utils, trt_utils
 from tzrec.constant import Mode
@@ -27,7 +29,7 @@ from tzrec.datasets.utils import calc_remaining_intervals
 from tzrec.main import _create_features
 from tzrec.optim.optimizer import has_fbgemm_ftrl
 from tzrec.tests import utils
-from tzrec.utils import checkpoint_util, config_util, dynamicemb_util
+from tzrec.utils import checkpoint_util, config_util, dynamicemb_util, rocksdb_util
 from tzrec.utils.test_util import (
     ci_resources,
     cutlass_hstu_unavailable,
@@ -37,6 +39,7 @@ from tzrec.utils.test_util import (
     make_test_dir,
     mark_ci_scope,
     torch_fx_tool_unavailable,
+    tzrec_ext_unavailable,
 )
 
 # Full dtype matrix only in nightly; per-PR runs a fast subset.
@@ -1448,6 +1451,205 @@ class RankIntegrationTest(unittest.TestCase):
         self.assertTrue(self.success)
 
     @unittest.skipIf(
+        gpu_unavailable[0]
+        or not dynamicemb_util.has_dynamicemb
+        or tzrec_ext_unavailable[0],
+        "GPU, dynamicemb, or tzrec_ext not available.",
+    )
+    @mark_ci_scope("gpu")
+    def test_multi_tower_din_with_dynamicemb_rocksdb(self):
+        src_config_path = (
+            "tzrec/tests/configs/multi_tower_din_dynamicemb_rocksdb_mock.config"
+        )
+        nproc = utils._get_nproc_per_node()
+        rocksdb_features = ("user_id", "id_lfu", "id_ts", "seq_id")
+        # Leave 1 MiB/rank above RocksDB shared buffers (< 1.5 MiB single-table
+        # eval HYBRID DDR) after the default 20% HOST_MEMORY_RESERVE_PERCENT so
+        # MILP offloads all four tables with host DDR row caching.
+        src_config = config_util.load_pipeline_config(src_config_path)
+        shared = rocksdb_util.shared_storage(
+            nproc, src_config.train_config.rocksdb_config
+        )
+        host_limit_bytes = int(nproc * (shared.ddr + (1 << 20)) / 0.8) + nproc
+        env_str = f"HOST_MEMORY_LIMIT_BYTES={host_limit_bytes}"
+
+        self.assertTrue(
+            utils.test_train_eval(
+                src_config_path,
+                self.test_dir,
+                user_id="user_id",
+                item_id="item_id",
+                env_str=env_str,
+                num_rows=65536,
+            )
+        )
+        config_path = os.path.join(self.test_dir, "pipeline.config")
+        config = config_util.load_pipeline_config(config_path)
+        model_dir = config.model_dir
+        rocksdb_root = config.train_config.rocksdb_config.root_dir
+        delta_dir = config.train_config.delta_embedding_dump_config.output_dir
+        run_id = hashlib.sha1(os.path.realpath(model_dir).encode()).hexdigest()[:12]
+
+        def assert_rocksdb_stage(stage: str, log_name: str) -> None:
+            with open(
+                os.path.join(self.test_dir, log_name),
+                encoding="utf-8",
+                errors="replace",
+            ) as f:
+                stage_log = f.read()
+            offload_lines = [
+                line
+                for line in stage_log.splitlines()
+                if "dynamicemb tables offloaded to RocksDB" in line
+            ]
+            self.assertTrue(offload_lines, f"{stage}: expected RocksDB offload log")
+            offload_line = offload_lines[-1]
+            for feat_name in rocksdb_features:
+                self.assertIn(f"{feat_name}_emb", offload_line, stage)
+            self.assertNotIn("id_mem_emb", offload_line, stage)
+            self.assertIn("; row_cache=", offload_line, stage)
+            for rank in range(nproc):
+                rank_dir = os.path.join(rocksdb_root, run_id, f"rank_{rank}")
+                self.assertTrue(os.path.isdir(rank_dir), f"{stage}: missing {rank_dir}")
+                self.assertEqual(
+                    os.listdir(rank_dir),
+                    [],
+                    f"{stage}: leaked working DB dirs under {rank_dir}",
+                )
+
+        assert_rocksdb_stage("train", "log_train_eval.txt")
+
+        config.train_config.num_steps = 60
+        config_util.save_message(config, config_path)
+        self.assertTrue(
+            utils.test_train_eval(
+                config_path,
+                self.test_dir,
+                args_str="--continue_train",
+                env_str=env_str,
+            )
+        )
+        checkpoint_path, steps = checkpoint_util.latest_checkpoint(model_dir)
+        assert checkpoint_path is not None
+        self.assertEqual(steps, 59)
+        assert_rocksdb_stage("continue_train", "log_train_eval.txt")
+
+        self.assertTrue(utils.test_eval(config_path, self.test_dir, env_str=env_str))
+        self.assertTrue(os.path.exists(os.path.join(model_dir, "eval_result.txt")))
+        assert_rocksdb_stage("eval", "log_eval.txt")
+
+        predict_input_path = os.path.join(self.test_dir, r"eval_data/\*.parquet")
+        predict_ckpt_path = os.path.join(self.test_dir, "predict_ckpt_result")
+        self.assertTrue(
+            utils.test_predict_checkpoint(
+                config_path,
+                predict_input_path=predict_input_path,
+                predict_output_path=predict_ckpt_path,
+                reserved_columns="item_id,clk",
+                output_columns="probs",
+                test_dir=self.test_dir,
+                env_str=env_str,
+            )
+        )
+        assert_rocksdb_stage("predict_checkpoint", "log_predict_ckpt.txt")
+
+        self.assertTrue(utils.test_export(config_path, self.test_dir, env_str=env_str))
+
+        export_dir = os.path.join(self.test_dir, "export")
+        sparse_dir = os.path.join(export_dir, "sparse")
+        with open(os.path.join(sparse_dir, "sparse_embedding.json")) as f:
+            metadata = json.load(f)
+        dynamic_tables = {
+            name.rsplit(".", 1)[-1]: info
+            for name, info in metadata.items()
+            if info["is_dynamic"]
+        }
+        self.assertEqual(
+            set(dynamic_tables),
+            {f"{name}_emb" for name in (*rocksdb_features, "id_mem")},
+        )
+        key_files = glob.glob(
+            os.path.join(checkpoint_path, "dynamicemb", "*", "*_emb_keys.rank_*")
+        )
+        checkpoint_rows = sum(os.path.getsize(path) // 8 for path in key_files)
+        self.assertEqual(
+            sum(info["shape"][0] for info in dynamic_tables.values()), checkpoint_rows
+        )
+
+        exported_tables = {}
+        dynamic_npz_files = sorted(
+            glob.glob(os.path.join(sparse_dir, "sparse_dynamic_embedding-*.npz"))
+        )
+        part_arrays = [np.load(p) for p in dynamic_npz_files]
+        try:
+            for emb_name, info in dynamic_tables.items():
+                keys = np.concatenate(
+                    [arrays[info["key_name"]] for arrays in part_arrays], axis=0
+                )
+                values = np.concatenate(
+                    [arrays[info["value_name"]] for arrays in part_arrays], axis=0
+                )
+                exported_tables[emb_name] = dict(zip(keys.tolist(), values))
+        finally:
+            for arrays in part_arrays:
+                arrays.close()
+
+        # Verify RocksDB capacity eviction bounded persisted rows below total
+        # injected unique keys (3 * max_capacity = 49152); id_ts is excluded
+        # because frequency admission (threshold=2) governs its row count.
+        for feat_name in ("user_id", "id_lfu", "seq_id"):
+            self.assertGreater(len(exported_tables[f"{feat_name}_emb"]), 0)
+            self.assertLess(len(exported_tables[f"{feat_name}_emb"]), 32768)
+
+        predict_export_path = os.path.join(self.test_dir, "predict_export")
+        self.assertTrue(
+            utils.test_predict(
+                scripted_model_path=export_dir,
+                predict_input_path=predict_input_path,
+                predict_output_path=predict_export_path,
+                reserved_columns="item_id,clk",
+                output_columns="probs",
+                test_dir=self.test_dir,
+            )
+        )
+        df_ckpt = (
+            ds.dataset(predict_ckpt_path, format="parquet")
+            .to_table()
+            .to_pandas()
+            .sort_values(by=["item_id"], ignore_index=True)
+        )
+        df_export = (
+            ds.dataset(predict_export_path, format="parquet")
+            .to_table()
+            .to_pandas()
+            .sort_values(by=["item_id"], ignore_index=True)
+        )
+        self.assertTrue(dfs_are_close(df_export, df_ckpt, 1e-5))
+
+        delta_files = glob.glob(os.path.join(delta_dir, "step_*", "*.parquet"))
+        self.assertTrue(delta_files, "expected delta dump parquet shards")
+        delta_df = ds.dataset(delta_files, format="parquet").to_table().to_pandas()
+        rocksdb_emb_names = {f"{name}_emb" for name in rocksdb_features}
+        delta_df["emb_name"] = delta_df["table_fqn"].str.rsplit(".", n=1).str[-1]
+        rocksdb_delta = delta_df[delta_df["emb_name"].isin(rocksdb_emb_names)]
+        self.assertIn("model_delta_tracker", set(rocksdb_delta["source"]))
+        self.assertIn("dynamicemb_evicted", set(rocksdb_delta["source"]))
+        latest_delta = rocksdb_delta.sort_values(
+            by=["global_step"], kind="stable"
+        ).drop_duplicates(subset=["emb_name", "key_id"], keep="last")
+        for row in latest_delta.itertuples(index=False):
+            vec = np.asarray(row.embedding, dtype=np.float32)
+            table = exported_tables[row.emb_name]
+            if row.source == "dynamicemb_evicted":
+                np.testing.assert_array_equal(vec, np.zeros_like(vec))
+                self.assertNotIn(int(row.key_id), table)
+            else:
+                self.assertIn(int(row.key_id), table)
+                np.testing.assert_allclose(vec, table[int(row.key_id)], atol=1e-6)
+
+        self.success = True
+
+    @unittest.skipIf(
         gpu_unavailable[0] or not trt_utils.has_tensorrt, "tensorrt not available."
     )
     @mark_ci_scope("gpu")
@@ -1540,6 +1742,13 @@ class RankIntegrationTest(unittest.TestCase):
             num_parts=nproc,
         )
         config.model_dir = os.path.join(self.test_dir, "train")
+        config.train_config.gradient_accumulation_steps = 2
+        config.train_config.grad_scaler.init_scale = 8
+        dense = config.train_config.dense_optimizer
+        dense.adamw_optimizer.lr = 0.001
+        part = dense.part_optimizers.add(regex_pattern=r".*\.bias")
+        part.adamw_optimizer.lr = 0.002
+        part.adamw_optimizer.amsgrad = True
         config.train_config.num_steps = 20
         config_path = os.path.join(self.test_dir, "pipeline.config")
         config_util.save_message(config, config_path)
@@ -1577,6 +1786,32 @@ class RankIntegrationTest(unittest.TestCase):
                 any(begin <= start < end for begin, end in remaining),
                 f"resumed read at {key} is outside {remaining}",
             )
+
+        def output_slots(step):
+            width = config.model_config.deepfm.deep.hidden_units[-1]
+            slots = {
+                name: {
+                    "step": torch.empty(()),
+                    "exp_avg": torch.empty(shape),
+                    "exp_avg_sq": torch.empty(shape),
+                }
+                for name, shape in [
+                    ("model.output_mlp.weight", (1, width)),
+                    ("model.output_mlp.bias", (1,)),
+                ]
+            }
+            slots["model.output_mlp.bias"]["max_exp_avg_sq"] = torch.empty(1)
+            path = os.path.join(config.model_dir, f"model.ckpt-{step}", "optimizer")
+            state = {"state": slots, "grad_scaler": {"scale": 0.0}}
+            load(state, checkpoint_id=path, no_dist=True)
+            self.assertEqual(state["grad_scaler"]["scale"], 8)
+            return state["state"]
+
+        # Step 20 accumulates gradients before the next optimizer update.
+        before = output_slots(19)
+        torch.testing.assert_close(output_slots(20), before, rtol=0, atol=0)
+        for slots in output_slots(24).values():
+            self.assertEqual(slots["step"].item(), 12)
         self.success = True
 
 

@@ -19,6 +19,7 @@ from hypothesis import Verbosity, assume, given
 from hypothesis import strategies as st
 from torchrec import JaggedTensor, KeyedJaggedTensor
 
+from tzrec.datasets.data_parser import DataParser
 from tzrec.datasets.utils import BASE_DATA_GROUP, Batch
 from tzrec.features.feature import create_features
 from tzrec.models.dlrm_hstu import DlrmHSTU
@@ -56,6 +57,7 @@ def _build_model(
     sequence_timestamp_is_ascending: bool = False,
     task_weight: float = 1.0,
     concat_contextual_features: bool = False,
+    integer_timestamps: bool = False,
 ) -> DlrmHSTU:
     """Build a DlrmHSTU model with standard test configuration."""
     uih_seq_features = [
@@ -136,6 +138,19 @@ def _build_model(
             )
         ),
     ]
+    if integer_timestamps:
+        for config in feature_cfgs:
+            for member in config.sequence_feature.features:
+                if member.raw_feature.feature_name in (
+                    "action_timestamp",
+                    "item_query_time",
+                ):
+                    member.id_feature.CopyFrom(
+                        feature_pb2.IdFeature(
+                            feature_name=member.raw_feature.feature_name,
+                            num_buckets=2**63 - 1,
+                        )
+                    )
     features = create_features(feature_cfgs)
     feature_groups = [
         model_pb2.FeatureGroupConfig(
@@ -383,6 +398,31 @@ class DlrmHSTUTest(unittest.TestCase):
         if self.test_dir is not None and os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
         self.test_dir = None
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_integer_timestamps(self):
+        device = torch.device("cuda")
+        model = _build_model(device=device, integer_timestamps=True)
+        inputs = _build_batch(torch.device("cpu")).to_dict()
+        for key in ("uih_seq__action_timestamp", "cand_seq__item_query_time"):
+            inputs[key + ".values"] = inputs[key + ".values"].flatten() + 1700000000
+        parser = DataParser(
+            model.features, labels=["item_action_weight", "item_target_watchtime"]
+        )
+        batch = parser.to_batch(inputs).pin_memory().to(device)
+        grouped = model.build_input(batch)
+        for group, key in (
+            ("uih", "uih_seq__action_timestamp"),
+            ("candidate", "cand_seq__item_query_time"),
+        ):
+            torch.testing.assert_close(
+                grouped[group + "_timestamp.sequence"].cpu(),
+                inputs[key + ".values"].unsqueeze(-1),
+            )
+        model.set_kernel(Kernel.PYTORCH)
+        result = model.predict(batch)
+        self.assertEqual(result["probs_is_click"].shape, (6,))
+        self.assertTrue(torch.isfinite(result["probs_is_click"]).all())
 
     @unittest.skipIf(*gpu_unavailable)
     @given(
