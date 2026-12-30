@@ -30,6 +30,11 @@ from tzrec.ops.utils import (
 )
 
 
+def _host_descriptor(x: torch.Tensor) -> TensorDescriptor:
+    # Export needs the descriptor and its base to have the same shape and strides.
+    return TensorDescriptor.from_tensor(x.flatten(1), block_shape=[1, 1])
+
+
 def _host_descriptor_pre_hook(nargs):
     if not isinstance(nargs["Q"], TensorDescriptor):
         return
@@ -786,6 +791,8 @@ def _hstu_attn_bwd_one_block(  # noqa C901
         eviction_policy="evict_last",
     )
     if ATOMIC_ADD:
+        # All warps must finish writing dQ before one thread releases the lock.
+        tl.debug_barrier()
         tl.atomic_xchg(lock, 0)  # pyre-ignore [61]
     return dk, dv
 
@@ -1330,38 +1337,38 @@ def _hstu_attn_bwd(  # noqa C901
     if ENABLE_TMA:
         device_desc_q = tl.make_tensor_descriptor(
             Q,
-            shape=[seq_len, H * DimQ],
-            strides=[H * DimQ, 1],
+            shape=[seq_len, stride_qm],
+            strides=[stride_qm, 1],
             block_shape=[BLOCK_M, BLOCK_D_Q],
         )
         device_desc_do = tl.make_tensor_descriptor(
             DOut,
-            shape=[seq_len, H * DimV],
-            strides=[H * DimV, 1],
+            shape=[seq_len, stride_dom],
+            strides=[stride_dom, 1],
             block_shape=[BLOCK_M, BLOCK_D_V],
         )
         device_desc_k = tl.make_tensor_descriptor(
             K,
-            shape=[seq_len, H * DimQ],
-            strides=[H * DimQ, 1],
+            shape=[seq_len, stride_kn],
+            strides=[stride_kn, 1],
             block_shape=[BLOCK_N, BLOCK_D_Q],
         )
         device_desc_dk = tl.make_tensor_descriptor(
             DK,
-            shape=[seq_len, H * DimQ],
-            strides=[H * DimQ, 1],
+            shape=[seq_len, stride_dkn],
+            strides=[stride_dkn, 1],
             block_shape=[BLOCK_N, BLOCK_D_Q],
         )
         device_desc_v = tl.make_tensor_descriptor(
             V,
-            shape=[seq_len, H * DimV],
-            strides=[H * DimV, 1],
+            shape=[seq_len, stride_vn],
+            strides=[stride_vn, 1],
             block_shape=[BLOCK_N, BLOCK_D_V],
         )
         device_desc_dv = tl.make_tensor_descriptor(
             DV,
-            shape=[seq_len, H * DimV],
-            strides=[H * DimV, 1],
+            shape=[seq_len, stride_dvn],
+            strides=[stride_dvn, 1],
             block_shape=[BLOCK_N, BLOCK_D_V],
         )
     else:
@@ -1509,32 +1516,11 @@ def triton_hstu_attention_fwd(
     if not torch.compiler.is_compiling() and L == 0:
         return out
 
-    desc_q = q
-    desc_k = k
-    desc_v = v
-
+    desc_q, desc_k, desc_v = q, k, v
     if enable_tma:
-        dummy_block = [1, 1]
-        desc_q = TensorDescriptor(
-            q,
-            shape=[L, H * DimQ],
-            strides=[H * DimQ, 1],
-            block_shape=dummy_block,
-        )
-        desc_v = TensorDescriptor(
-            v,
-            shape=[L, H * DimV],
-            strides=[H * DimV, 1],
-            block_shape=dummy_block,
-        )
-        desc_k = TensorDescriptor(
-            k,
-            shape=[L, H * DimQ],
-            strides=[H * DimQ, 1],
-            block_shape=dummy_block,
-        )
-
-    if enable_tma:
+        desc_q = _host_descriptor(q)
+        desc_k = _host_descriptor(k)
+        desc_v = _host_descriptor(v)
 
         def alloc_fn(size: int, align: int, stream: Optional[int]):
             return torch.empty(size, dtype=torch.int8, device="cuda")
@@ -1555,11 +1541,11 @@ def triton_hstu_attention_fwd(
         num_targets=num_targets,
         Out=out,
         stride_qm=q.stride(0),
-        stride_qh=q.stride(1),
+        stride_qh=DimQ if enable_tma else q.stride(1),
         stride_kn=k.stride(0),
-        stride_kh=k.stride(1),
+        stride_kh=DimQ if enable_tma else k.stride(1),
         stride_vn=v.stride(0),
-        stride_vh=v.stride(1),
+        stride_vh=DimV if enable_tma else v.stride(1),
         stride_om=out.stride(0),
         stride_oh=out.stride(1),
         alpha=alpha,
@@ -1875,35 +1861,14 @@ def triton_cached_hstu_mha(
     AUTOTUNE_Z = prev_power_of_2(Z)
     DELTA_L, H, DimQ = delta_q.shape
     DeltaSize = DELTA_L // Z
-    L, _, DimV = v.shape
+    _, _, DimV = v.shape
     out = torch.empty((DELTA_L, H, DimV), dtype=delta_q.dtype, device=delta_q.device)
 
-    desc_q = delta_q
-    desc_k = k
-    desc_v = v
-
+    desc_q, desc_k, desc_v = delta_q, k, v
     if enable_tma:
-        dummy_block = [1, 1]
-        desc_q = TensorDescriptor(
-            delta_q,
-            shape=[DELTA_L, H * DimQ],
-            strides=[H * DimQ, 1],
-            block_shape=dummy_block,
-        )
-        desc_v = TensorDescriptor(
-            v,
-            shape=[L, H * DimV],
-            strides=[H * DimV, 1],
-            block_shape=dummy_block,
-        )
-        desc_k = TensorDescriptor(
-            k,
-            shape=[L, H * DimQ],
-            strides=[H * DimQ, 1],
-            block_shape=dummy_block,
-        )
-
-    if enable_tma:
+        desc_q = _host_descriptor(delta_q)
+        desc_k = _host_descriptor(k)
+        desc_v = _host_descriptor(v)
 
         def alloc_fn(size: int, align: int, stream: Optional[int]):
             return torch.empty(size, dtype=torch.int8, device="cuda")
@@ -1926,11 +1891,11 @@ def triton_cached_hstu_mha(
         num_targets=num_targets,
         Out=out,
         stride_qm=delta_q.stride(0),
-        stride_qh=delta_q.stride(1),
+        stride_qh=DimQ if enable_tma else delta_q.stride(1),
         stride_kn=k.stride(0),
-        stride_kh=k.stride(1),
+        stride_kh=DimQ if enable_tma else k.stride(1),
         stride_vn=v.stride(0),
-        stride_vh=v.stride(1),
+        stride_vh=DimV if enable_tma else v.stride(1),
         stride_om=out.stride(0),
         stride_oh=out.stride(1),
         alpha=alpha,

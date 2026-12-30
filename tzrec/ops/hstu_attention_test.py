@@ -267,6 +267,70 @@ class HSTUAttentionTest(unittest.TestCase):
         cleanup_cuda_memory()
 
     @unittest.skipIf(*gpu_unavailable)
+    def test_packed_uvqk_strides(self) -> None:
+        from tzrec.ops._triton.triton_hstu_attention import (
+            triton_cached_hstu_mha,
+            triton_hstu_attention_bwd,
+            triton_hstu_mha,
+        )
+
+        generator = torch.Generator().manual_seed(42)
+        lengths = [127, 75]
+        offsets = torch.tensor([0, *lengths], device="cuda").cumsum(0)
+        heads, dim_q, dim_v = 2, 32, 64
+        widths = [heads * dim_v] * 2 + [heads * dim_q] * 2
+        uvqk = torch.randn(sum(lengths), sum(widths), generator=generator).bfloat16()
+        dout = torch.randn(sum(lengths), heads * 2, dim_v, generator=generator)
+        dout = dout.bfloat16().cuda()[:, :heads]
+        _, v, q, k = [x.view(len(x), heads, -1) for x in uvqk.cuda().split(widths, 1)]
+        du, dv, dq, dk = [
+            x.view(len(x), heads, -1)
+            for x in torch.full_like(uvqk, 23, device="cuda").split(widths, 1)
+        ]
+        alpha = dim_q**-0.5
+        ref = [x.cpu().float().requires_grad_() for x in (q, k, v)]
+        outputs = []
+        for x, y, z in zip(*(t.split(lengths) for t in ref)):
+            scores = torch.einsum("ihd,jhd->hij", x, y) * alpha
+            weights = torch.nn.functional.silu(scores).tril() / max(lengths)
+            outputs.append(torch.einsum("hij,jhd->ihd", weights, z))
+        expected = torch.cat(outputs)
+        grads = torch.autograd.grad(expected, ref, dout.cpu().float())
+        enable_tma = True in get_test_enable_tma()
+        out = triton_hstu_mha(
+            max(lengths), alpha, q, k, v, offsets, True, enable_tma=enable_tma
+        )
+        triton_hstu_attention_bwd(
+            dout,
+            q,
+            k,
+            v,
+            dq,
+            dk,
+            dv,
+            offsets,
+            num_targets=None,
+            N=max(lengths),
+            alpha=alpha,
+            max_attn_len=0,
+            causal=True,
+            contextual_seq_len=0,
+            sort_by_length_indices=None,
+            enable_tma=enable_tma,
+        )
+        self.assertTrue(torch.all(du == 23))
+        for actual, target in zip((out, dq, dk, dv), (expected, *grads)):
+            torch.testing.assert_close(
+                actual.cpu().float(), target, atol=0.004, rtol=0.02
+            )
+        last = offsets[1:] - 1
+        delta_q = uvqk.cuda()[last].split(widths, 1)[2].view(-1, heads, dim_q)
+        cached = triton_cached_hstu_mha(
+            max(lengths), alpha, delta_q, k, v, offsets, enable_tma=enable_tma
+        )
+        torch.testing.assert_close(cached, out[last], atol=0.004, rtol=0.02)
+
+    @unittest.skipIf(*gpu_unavailable)
     # pyre-ignore
     @given(
         batch_size=st.integers(4, 8),
