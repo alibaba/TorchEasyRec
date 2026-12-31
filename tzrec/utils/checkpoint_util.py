@@ -344,14 +344,18 @@ def best_checkpoint(
                     step = metric["global_step"]
                     del metric["global_step"]
                     if len(metric) == 1 and metric_name is None:
-                        step_metric[step] = metric.values()[0]
+                        value = next(iter(metric.values()))
                     else:
                         if metric_name not in metric:
                             raise ValueError(
                                 f"checkpoint {eval_result_filename}"
                                 f" not find {metric_name} metric."
                             )
-                        step_metric[step] = metric[metric_name]
+                        value = metric[metric_name]
+                    if value is None or not math.isfinite(value):
+                        # an undefined score cannot rank checkpoints.
+                        continue
+                    step_metric[step] = value
         if len(step_metric) < 1:
             logger.info(
                 f"not find eval result in {eval_result_filename}, "

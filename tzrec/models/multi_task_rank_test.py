@@ -49,6 +49,46 @@ class _TestMultiTaskRankModel(MultiTaskRank):
 
 
 class MultiTaskRankTest(unittest.TestCase):
+    def test_weighted_gauc_per_task(self):
+        config = model_pb2.ModelConfig(
+            simple_multi_task=multi_task_rank_pb2.SimpleMultiTask(
+                task_towers=[
+                    TaskTower(
+                        tower_name=name,
+                        label_name=name,
+                        metrics=[
+                            metric_pb2.MetricConfig(
+                                grouped_auc=metric_pb2.GroupedAUC(
+                                    grouping_key="user_id", weighted=True
+                                )
+                            )
+                        ],
+                    )
+                    for name in ["click", "play"]
+                ]
+            )
+        )
+        model = _TestMultiTaskRankModel(config, [], ["click", "play"])
+        model.init_metric()
+        batch = Batch(
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["user_id"],
+                    values=torch.tensor([1, 1]),
+                    lengths=torch.tensor([1, 1]),
+                )
+            },
+            labels={"click": torch.tensor([0, 1]), "play": torch.tensor([1, 0])},
+        )
+        predictions = {
+            "probs_click": torch.tensor([0.1, 0.9]),
+            "probs_play": torch.tensor([0.1, 0.9]),
+        }
+        model.update_metric(predictions, batch)
+        results = model.compute_metric()
+        self.assertEqual(results["weighted_gauc_click"].item(), 1.0)
+        self.assertEqual(results["weighted_gauc_play"].item(), 0.0)
+
     @parameterized.expand(
         [
             [TestGraphType.NORMAL, 1.0, True],

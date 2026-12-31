@@ -12,6 +12,7 @@
 """Tests for tzrec.main orchestration and the train-loop step counter."""
 
 import itertools
+import json
 import os
 import runpy
 import shutil
@@ -218,6 +219,38 @@ class MainTest(unittest.TestCase):
     def setUp(self):
         self.test_dir = make_test_dir()
         self.addCleanup(shutil.rmtree, self.test_dir)
+
+    def test_eval_undefined_weighted_gauc(self):
+        model = mock.Mock()
+        model.module.model.compute_metric.return_value = {
+            "weighted_gauc": torch.tensor(float("nan")),
+            "auc": torch.tensor(0.5),
+        }
+        loader = mock.Mock()
+        loader.get_iterator.return_value = iter([mock.Mock()])
+        pipeline = mock.Mock()
+        pipeline.progress.side_effect = [
+            ({}, {}, SimpleNamespace(dummy=False)),
+            StopIteration,
+        ]
+        filename = os.path.join(self.test_dir, "eval.jsonl")
+        writer = mock.Mock()
+        with (
+            mock.patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "1"}),
+            mock.patch("tzrec.main.create_train_pipeline", return_value=pipeline),
+        ):
+            result = _evaluate(
+                model,
+                loader,
+                EvalConfig(),
+                eval_result_filename=filename,
+                eval_summary_writer=writer,
+            )
+        self.assertIsNone(result["weighted_gauc"])
+        self.assertEqual(result["auc"], 0.5)
+        with open(filename) as f:
+            self.assertIsNone(json.loads(f.read())["weighted_gauc"])
+        writer.add_scalar.assert_called_once_with("metric/auc", 0.5, 0)
 
     @parameterized.expand([("gloo",), ("nccl",)], name_func=parameterized_name_func)
     @ci_resources(slots=2)

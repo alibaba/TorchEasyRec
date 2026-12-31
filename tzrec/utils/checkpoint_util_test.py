@@ -811,6 +811,33 @@ class CheckpointUtilTest(unittest.TestCase):
         self.assertEqual(ckpt_path, os.path.join(self.test_dir, "model.ckpt-0"))
         self.assertEqual(step, 0)
 
+    def test_best_checkpoint_skips_undefined_scores(self):
+        for step in (0, 10, 20):
+            os.makedirs(os.path.join(self.test_dir, f"model.ckpt-{step}"))
+        with open(os.path.join(self.test_dir, TRAIN_EVAL_RESULT_FILENAME), "w+") as f:
+            f.write('{"global_step":0, "weighted_gauc": null}\n')
+            f.write('{"global_step":10, "weighted_gauc": 0.6}\n')
+            f.write('{"global_step":20, "weighted_gauc": null}\n')
+        config = ExportConfig(
+            exporter_type="best", best_exporter_metric="weighted_gauc"
+        )
+        ckpt_path, step = checkpoint_util.best_checkpoint(self.test_dir, config)
+        self.assertEqual(ckpt_path, os.path.join(self.test_dir, "model.ckpt-10"))
+        self.assertEqual(step, 10)
+
+    def test_best_checkpoint_all_undefined_falls_back_to_latest(self):
+        for step in (0, 10):
+            os.makedirs(os.path.join(self.test_dir, f"model.ckpt-{step}"))
+        with open(os.path.join(self.test_dir, TRAIN_EVAL_RESULT_FILENAME), "w+") as f:
+            f.write('{"global_step":0, "weighted_gauc": null}\n')
+            f.write('{"global_step":10, "weighted_gauc": null}\n')
+        config = ExportConfig(
+            exporter_type="best", best_exporter_metric="weighted_gauc"
+        )
+        ckpt_path, step = checkpoint_util.best_checkpoint(self.test_dir, config)
+        self.assertEqual(ckpt_path, os.path.join(self.test_dir, "model.ckpt-10"))
+        self.assertEqual(step, 10)
+
     def test_latest_checkpoint_with_custom_dir(self):
         os.makedirs(os.path.join(self.test_dir, "custom/model"))
         ckpt_path, step = checkpoint_util.latest_checkpoint(
