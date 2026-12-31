@@ -139,14 +139,16 @@ class RankModelTest(unittest.TestCase):
         pred = torch.tensor([0.8, 0.2], dtype=getattr(torch, dtype))
         model.update_dummy_metric({"probs": pred, "y": pred}, batch)
         self.assertEqual(model._metric_modules["accuracy"].update_count, 0)
-        data = model._metric_modules["grouped_xauc"].eval_data[0]
-        for key, expected in (
-            ("preds", pred.dtype),
-            ("target", torch.float32),
-            ("grouping_key", torch.int64),
+        metric = model._metric_modules["grouped_xauc"]
+        self.assertEqual(metric.update_count, 1)
+        self.assertEqual(metric.max_pairs_per_group, 100)
+        for samples, expected in (
+            (metric.preds[0], torch.float64),
+            (metric.target[0], torch.float64),
+            (metric.grouping_key[0], torch.int64),
         ):
-            self.assertEqual(data[key].shape, (0,))
-            self.assertEqual(data[key].dtype, expected)
+            self.assertEqual(samples.shape, (0,))
+            self.assertEqual(samples.dtype, expected)
 
     def test_passthrough_group_ids(self):
         ids = torch.tensor([2**53 + 1, 2**53 + 2])
@@ -163,6 +165,35 @@ class RankModelTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(KeyError, "Missing grouping ID missing"):
             _group_ids({}, batch, "missing", 3)
+
+    def test_grouped_xauc_from_proto(self):
+        config = model_pb2.ModelConfig(
+            metrics=[
+                metric_pb2.MetricConfig(
+                    grouped_xauc=metric_pb2.GroupedXAUC(
+                        grouping_key="user_id", max_pairs_per_group=5
+                    )
+                )
+            ]
+        )
+        model = _TestRegressionModel(config, [], ["label"])
+        model.init_metric()
+        self.assertEqual(model._metric_modules["grouped_xauc"].max_pairs_per_group, 5)
+        batch = Batch(
+            sparse_features={
+                BASE_DATA_GROUP: KeyedJaggedTensor.from_lengths_sync(
+                    keys=["user_id"],
+                    values=torch.tensor([1, 1, 2, 2]),
+                    lengths=torch.tensor([1, 1, 1, 1]),
+                )
+            },
+            labels={"label": torch.tensor([1.0, 2.0, 2.0, 1.0])},
+        )
+        predictions = {"y": torch.tensor([0.1, 0.2, 0.3, 0.4])}
+        model.update_metric(predictions, batch)
+        torch.testing.assert_close(
+            model.compute_metric()["grouped_xauc"], torch.tensor(0.5)
+        )
 
     @parameterized.expand(
         [

@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 import torch
 from torchmetrics import Metric
@@ -23,23 +23,16 @@ def sampling_xauc(
     n: int,
     n_sample_pairs: int,
 ) -> torch.Tensor:
-    """Sample pairs and calc xauc."""
+    """Sample pairs and calculate their ordering agreement."""
     total_pairs = n * (n - 1) // 2
+    n_sample_pairs = min(n_sample_pairs, total_pairs)
 
-    n_sample_pairs = n_sample_pairs if n_sample_pairs <= total_pairs else total_pairs
-    # caution: may cost extreme high memory when n_sample_pairs is huge
-    sampled_flat = torch.randint(0, total_pairs, (n_sample_pairs,))
-    i = torch.floor((-1 + torch.sqrt(1 + 8 * sampled_flat.float())) / 2).long()
+    sampled_flat = torch.randint(0, total_pairs, (n_sample_pairs,), device=preds.device)
+    sampled_flat_float = sampled_flat.to(torch.float64)
+    i = torch.floor((-1 + torch.sqrt(1 + 8 * sampled_flat_float)) / 2).long()
     base = i * (i + 1) // 2
     idx_i = sampled_flat - base
     idx_j = i + 1
-
-    # # duplicates removal, caution: slow when n_sample_pairs is large,
-    # but unnecessary when the sample pool is big.
-    # pairs = torch.stack([idx_i, idx_j], dim=1)
-    # unique_pairs = torch.unique(pairs, dim=0)
-    # idx_i = unique_pairs[:, 0]
-    # idx_j = unique_pairs[:, 1]
 
     preds_i = preds[idx_i]
     preds_j = preds[idx_j]
@@ -47,17 +40,19 @@ def sampling_xauc(
     targets_j = targets[idx_j]
 
     correct = ((targets_i - targets_j) * (preds_i - preds_j) > 0).float()
-
-    xauc = correct.mean()
-    return xauc
+    return correct.mean()
 
 
 def in_batch_xauc(
     batch_preds: torch.Tensor, batch_targets: torch.Tensor
 ) -> torch.Tensor:
-    """Xauc in a batch."""
+    """Compute pairwise ordering agreement within a single batch."""
+    batch_preds = batch_preds.reshape(-1)
+    batch_targets = batch_targets.reshape(-1)
     b = batch_preds.shape[0]
-    all_pairs = torch.triu_indices(b, b, offset=1).t()
+    if b < 2:
+        return batch_preds.new_tensor(float("nan"), dtype=torch.float32)
+    all_pairs = torch.triu_indices(b, b, offset=1, device=batch_preds.device).t()
     idx_i = all_pairs[:, 0]
     idx_j = all_pairs[:, 1]
 
@@ -67,8 +62,7 @@ def in_batch_xauc(
     targets_j = batch_targets[idx_j]
 
     correct = ((targets_i - targets_j) * (preds_i - preds_j) > 0).float()
-    xauc = correct.mean()
-    return xauc
+    return correct.mean()
 
 
 class XAUC(Metric):
@@ -90,17 +84,24 @@ class XAUC(Metric):
             limited. Default value 1e-3.
         max_pairs(optional int): The maximum number of pairs to sample. If
             specified, sample_ratio is ignored. Default None.
-        in_batch(bool): Get sample pairs within a batch. When True,
-            sampling is done per batch, xauc is calculated batch-wise and
-            finally averaged, sample_ratio is ignored. Otherwise, xauc is
-            calculated on the whole eval set. Pls note that in_batch
-            is typically memory efficient and faster, but may have bias.
-            Better to shuffle your eval dataset before doing in_batch xauc.
-            Default value False.
+        in_batch(bool): If True, evaluate all pairs within each batch and
+            average scores over valid batches across ranks. Batches with
+            fewer than two samples are skipped, and compute returns NaN when
+            no valid batch exists. sample_ratio and max_pairs are ignored in
+            this mode. Otherwise, xauc is calculated on the whole eval set.
+            Pls note that in_batch is typically memory efficient and faster,
+            but may have bias. Better to shuffle your eval dataset before
+            doing in_batch xauc. Default value False.
 
     """
 
     requires_dummy_update = True
+
+    batch_xauc_sum: torch.Tensor
+    batch_xauc_count: torch.Tensor
+    eval_preds: List[torch.Tensor]
+    eval_targets: List[torch.Tensor]
+    total_sample_count: torch.Tensor
 
     def __init__(
         self,
@@ -118,7 +119,16 @@ class XAUC(Metric):
         self.in_batch = in_batch
 
         if in_batch:
-            self.add_state("batch_xauc", default=[], dist_reduce_fx="cat")
+            self.add_state(
+                "batch_xauc_sum",
+                default=torch.tensor(0.0, dtype=torch.float64),
+                dist_reduce_fx="sum",
+            )
+            self.add_state(
+                "batch_xauc_count",
+                default=torch.tensor(0, dtype=torch.int64),
+                dist_reduce_fx="sum",
+            )
         else:
             self.add_state("eval_preds", default=[], dist_reduce_fx="cat")
             self.add_state("eval_targets", default=[], dist_reduce_fx="cat")
@@ -135,12 +145,13 @@ class XAUC(Metric):
             targets (Tensor): a integer 1d-tensor of target.
         """
         if self.in_batch:
-            batch_xauc = (
-                in_batch_xauc(preds, targets).reshape(1)
-                if preds.numel()
-                else preds.new_empty(0, dtype=torch.float32)
+            if preds.numel() < 2:
+                return
+            batch_xauc = in_batch_xauc(preds, targets)
+            self.batch_xauc_sum += batch_xauc.detach().to(
+                device=self.batch_xauc_sum.device, dtype=torch.float64
             )
-            self.batch_xauc.append(batch_xauc)
+            self.batch_xauc_count += 1
         else:
             self.eval_preds.append(preds)
             self.eval_targets.append(targets)
@@ -151,10 +162,9 @@ class XAUC(Metric):
         """Compute the metric."""
         logger.info("xauc computing...")
         if self.in_batch:
-            scores = self.batch_xauc
-            if isinstance(scores, list):
-                scores = torch.cat(scores)
-            return scores.mean()
+            if self.batch_xauc_count == 0:
+                return self.batch_xauc_sum.new_tensor(float("nan"), dtype=torch.float32)
+            return (self.batch_xauc_sum / self.batch_xauc_count).to(torch.float32)
         else:
             preds = (
                 torch.concat(self.eval_preds)  # pyre-ignore [6]

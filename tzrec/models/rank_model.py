@@ -433,7 +433,7 @@ class RankModel(BaseModel):
             self._metric_modules[metric_name] = XAUC(**metric_kwargs)
         elif metric_type == "grouped_xauc":
             self._metric_modules[metric_name] = GroupedXAUC(
-                metric_kwargs["max_pairs_per_group"]
+                oneof_metric_cfg.max_pairs_per_group
             )
         elif metric_type == "normalized_entropy":
             assert num_class <= 2, (
