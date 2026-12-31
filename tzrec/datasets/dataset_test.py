@@ -47,7 +47,9 @@ from tzrec.datasets.utils import (
 )
 from tzrec.features.feature import BaseFeature, create_features
 from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
+from tzrec.prompt.compile import compile_prompt
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
+from tzrec.protos.prompt_pb2 import PromptConfig
 from tzrec.tests.utils import stop_sample
 from tzrec.utils import checkpoint_util
 from tzrec.utils.config_util import load_pipeline_config
@@ -1886,7 +1888,7 @@ class PromptResponseValidationTest(unittest.TestCase):
                 pa.array([[18]], type=pa.list_(pa.int64())),
                 "outside the content vocabulary",
             ],
-            ["scalar_label", pa.array([1], type=pa.int64()), "list<int> label column"],
+            ["scalar_label", pa.array([1], type=pa.int64()), "list<int> column"],
             # these would round to content ids, so truncation must be refused
             [
                 "float_label",
@@ -1909,6 +1911,102 @@ class PromptResponseValidationTest(unittest.TestCase):
             pa.array([[99]], type=pa.list_(pa.int64())), compiled_prompt=compiled
         )
         self.assertEqual(batch.additional_infos[RESPONSE_LENGTHS].tolist(), [1])
+
+    def test_feature_response_assembles_mixed_tasks_under_fg_dag(self) -> None:
+        tok_path = os.path.join(self.test_dir, "tok.json")
+
+        def tokenize(name: str) -> feature_pb2.FeatureConfig:
+            return feature_pb2.FeatureConfig(
+                tokenize_feature=feature_pb2.TokenizeFeature(
+                    feature_name=name,
+                    expression=f"user:{name}",
+                    tokens_as_sequence=True,
+                    sequence_length=8,
+                    vocab_file=tok_path,
+                )
+            )
+
+        features = create_features(
+            [
+                tokenize("prefix_text"),
+                feature_pb2.FeatureConfig(
+                    sequence_feature=feature_pb2.SequenceFeature(
+                        sequence_name="hist",
+                        sequence_length=4,
+                        sequence_delim=";",
+                        features=[
+                            feature_pb2.SeqFeatureConfig(
+                                id_feature=feature_pb2.IdFeature(
+                                    feature_name="sid",
+                                    expression="item:sid_codes",
+                                    separator=",",
+                                    value_dim=3,
+                                    num_buckets=12,
+                                )
+                            )
+                        ],
+                    )
+                ),
+                feature_pb2.FeatureConfig(
+                    id_feature=feature_pb2.IdFeature(
+                        feature_name="answer_sid",
+                        expression="user:answer_sid",
+                        separator=",",
+                        value_dim=3,
+                        num_buckets=12,
+                    )
+                ),
+                tokenize("answer_text"),
+            ],
+            fg_mode=data_pb2.FgMode.FG_DAG,
+        )
+        prompt_config = PromptConfig(
+            tokenizer_path=tok_path,
+            prompt="{{prefix_text}}{{hist__sid}}",
+            response="{{answer_sid}}{{answer_text}}",
+        )
+        prompt_config.sid_space.codebook.extend([4, 4, 4])
+        compiled_prompt = compile_prompt(prompt_config, features, [])
+
+        a, b = [1, 6, 11], [2, 7, 8]
+        rows = {
+            "prefix_text": pa.array(
+                ["Predict History", "", "Predict"], type=pa.string()
+            ),
+            "hist__sid_codes": pa.array(
+                [[], [[*a], [*b]], [[*a], [*b]]],
+                type=pa.list_(pa.list_(pa.int64())),
+            ),
+            "answer_sid": pa.array([a, [], b], type=pa.list_(pa.int64())),
+            "answer_text": pa.array(["", "History", ""], type=pa.string()),
+        }
+        dataset = _TestDataset(
+            data_config=data_pb2.DataConfig(
+                batch_size=3,
+                dataset_type=data_pb2.DatasetType.OdpsDataset,
+                fg_mode=data_pb2.FgMode.FG_DAG,
+                label_fields=[],
+            ),
+            features=features,
+            input_path="",
+            input_fields=[],
+            mode=Mode.TRAIN,
+            compiled_prompt=compiled_prompt,
+        )
+        batch = dataset._build_batch(rows)
+        self.assertEqual(batch.additional_infos[RESPONSE_LENGTHS].tolist(), [3, 1, 3])
+        base = compiled_prompt.sid_space.base_vocab_size
+        ids = batch.additional_infos[INPUT_IDS]
+        ends = batch.additional_infos[CU_SEQLENS].tolist()[1:]
+        lengths = batch.additional_infos[RESPONSE_LENGTHS].tolist()
+        self.assertEqual(
+            [ids[end - n : end].tolist() for end, n in zip(ends, lengths)],
+            [
+                [base + 1, base + 6, base + 11],
+                [0],
+                [base + 2, base + 7, base + 8],
+            ],
+        )
 
 
 if __name__ == "__main__":

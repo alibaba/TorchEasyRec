@@ -1047,8 +1047,14 @@ def train_and_evaluate(
         )
         dense_ema = None
         if train_config.dense_optimizer.HasField("ema"):
+            # Frozen parameters (e.g. NEW_TOKENS_ONLY backbone/base rows) carry
+            # no EMA state; only trainable dense parameters are averaged.
             dense_ema = DenseEMA(
-                dense_params,
+                {
+                    name: param
+                    for name, param in dense_params.items()
+                    if param.requires_grad
+                },
                 train_config.dense_optimizer.ema.decay,
             )
         dense_optimizer = KeyedOptimizerWrapper(

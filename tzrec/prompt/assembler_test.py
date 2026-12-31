@@ -10,9 +10,11 @@
 # limitations under the License.
 
 import unittest
+from typing import List
 
 import numpy as np
 import torch
+from parameterized import parameterized
 
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
@@ -22,17 +24,20 @@ from tzrec.prompt.assembler import (
     MAX_SEQLEN,
     RESPONSE_LENGTHS,
     PromptAssembler,
+    validate_response_tokens,
 )
 from tzrec.prompt.types import (
     FillMode,
     PromptPlan,
     ResolvedSidSpace,
+    ResponseType,
     SlotSeg,
     Static,
     Width,
     WidthKind,
 )
 from tzrec.protos.model_pb2 import FeatureGroupType
+from tzrec.utils.test_util import parameterized_name_func
 
 _BASE_VOCAB_SIZE = 1000
 _SENTINEL = 1099
@@ -92,7 +97,13 @@ def _slot(
     )
 
 
-def _plan(segments, response=()) -> PromptPlan:
+def _plan(
+    segments,
+    response=(),
+    response_type=ResponseType.SID_CODES,
+    response_from_features=False,
+    response_max_length=0,
+) -> PromptPlan:
     projected = tuple(
         s
         for s in segments + tuple(response)
@@ -106,6 +117,9 @@ def _plan(segments, response=()) -> PromptPlan:
         max_holes=0,
         static_prefix_len=0,
         projected_slots=projected,
+        response_type=response_type,
+        response_from_features=response_from_features,
+        response_max_length=response_max_length,
     )
 
 
@@ -269,6 +283,67 @@ class PromptAssemblerTest(unittest.TestCase):
                 )
             )
 
+    def test_feature_response_max_length_caps_total_response_tokens(self) -> None:
+        response = (
+            Static((8,)),
+            _slot(
+                "answer_sid",
+                FillMode.INLINE,
+                3,
+                group_type=FeatureGroupType.DEEP,
+            ),
+        )
+        batch = _parsed(
+            {
+                "hist": [np.array([1, 6, 11])],
+                "answer_sid": [np.array([1, 6, 11])],
+            }
+        )
+        asm = PromptAssembler(
+            _plan(
+                (Static((7,)), _slot("hist", FillMode.INLINE)),
+                response=response,
+                response_type=ResponseType.TOKEN_IDS,
+                response_from_features=True,
+                response_max_length=4,
+            ),
+            _sid_space(),
+        )
+        out = asm(batch)
+        self.assertEqual(out[RESPONSE_LENGTHS].tolist(), [4])
+        scripted = torch.jit.script(asm)
+        self.assertEqual(scripted(batch)[RESPONSE_LENGTHS].tolist(), [4])
+
+        tight = PromptAssembler(
+            _plan(
+                (Static((7,)), _slot("hist", FillMode.INLINE)),
+                response=response,
+                response_type=ResponseType.TOKEN_IDS,
+                response_from_features=True,
+                response_max_length=3,
+            ),
+            _sid_space(),
+        )
+        with self.assertRaisesRegex(ValueError, "response_max_length"):
+            tight(batch)
+
+    def test_label_response_ignores_total_response_max_length(self) -> None:
+        plan = _plan(
+            (Static((7,)), _slot("hist", FillMode.INLINE)),
+            response=(Static((8,)), _slot("answer", FillMode.INLINE, 3)),
+            response_type=ResponseType.TOKEN_IDS,
+            response_max_length=2,
+        )
+        out = PromptAssembler(plan, _sid_space())(
+            _parsed(
+                {
+                    "hist": [np.array([1, 6, 11])],
+                    "answer": [np.array([1, 6, 11])],
+                }
+            )
+        )
+        self.assertEqual(out[RESPONSE_LENGTHS].tolist(), [4])
+
     def test_a_multi_value_history_walks_like_the_flat_layout(self) -> None:
         """Items with key_lengths and one code per position are one stream."""
         asm = _asm((Static((7,)), _slot("hist", FillMode.INLINE)))
@@ -426,6 +501,70 @@ class PromptAssemblerTest(unittest.TestCase):
         scripted = torch.jit.script(module)
         for key, value in scripted(batch).items():
             self.assertTrue(torch.equal(eager[key], value), key)
+
+
+class FeatureResponseValidationTest(unittest.TestCase):
+    """Feature responses are validated with their id shift and SID width."""
+
+    def _plan(self) -> PromptPlan:
+        return _plan(
+            (Static((7,)), _slot("hist", FillMode.INLINE)),
+            response=(
+                _slot(
+                    "answer_sid",
+                    FillMode.INLINE,
+                    3,
+                    group_type=FeatureGroupType.DEEP,
+                ),
+                _slot("answer_text", FillMode.INLINE, 8, id_shift=0),
+            ),
+            response_type=ResponseType.TOKEN_IDS,
+            response_from_features=True,
+        )
+
+    def _batch(self, **overrides) -> dict:
+        batch = {
+            "answer_sid.values": torch.tensor([1, 6, 11], dtype=torch.int64),
+            "answer_sid.lengths": torch.tensor([3], dtype=torch.int64),
+            "answer_text.values": torch.tensor([2, 0], dtype=torch.int64),
+            "answer_text.lengths": torch.tensor([2], dtype=torch.int64),
+        }
+        batch.update(overrides)
+        return batch
+
+    @parameterized.expand(
+        [
+            ["partial_sid", [1, 6], "multiple of 3 levels"],
+            ["past_vocab", [12, 1, 6], "outside the content vocabulary"],
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_feature_response_rejects_invalid_tokens(
+        self, _name: str, values: List[int], error: str
+    ) -> None:
+        batch = self._batch(
+            **{
+                "answer_sid.values": torch.tensor(values, dtype=torch.int64),
+                "answer_sid.lengths": torch.tensor([len(values)], dtype=torch.int64),
+            }
+        )
+        with self.assertRaisesRegex(ValueError, error):
+            validate_response_tokens(batch, self._plan(), _sid_space())
+
+    def test_feature_response_sid_uses_key_lengths_for_row_lengths(self) -> None:
+        plan = _plan(
+            (Static((7,)), _slot("hist", FillMode.INLINE)),
+            response=(_slot("answer_hist", FillMode.INLINE, 12),),
+            response_type=ResponseType.TOKEN_IDS,
+            response_from_features=True,
+        )
+        batch = {
+            "answer_hist.values": torch.tensor([1, 6, 11, 0, 4], dtype=torch.int64),
+            "answer_hist.lengths": torch.tensor([2], dtype=torch.int64),
+            "answer_hist.key_lengths": torch.tensor([3, 2], dtype=torch.int32),
+        }
+        with self.assertRaisesRegex(ValueError, "multiple of 3 levels"):
+            validate_response_tokens(batch, plan, _sid_space())
 
 
 if __name__ == "__main__":

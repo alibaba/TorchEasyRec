@@ -75,7 +75,7 @@ except Exception:  # pragma: no cover
 
 from tzrec.acc.utils import is_input_tile_emb
 from tzrec.constant import TRAIN_EVAL_RESULT_FILENAME
-from tzrec.optim.ema import DenseEMA
+from tzrec.optim.ema import DENSE_EMA_N_AVERAGED, DenseEMA
 from tzrec.optim.lr_scheduler import BaseLR
 from tzrec.optim.optimizer import TZRecOptimizer
 from tzrec.protos import export_pb2
@@ -1239,6 +1239,19 @@ def restore_model(
                 checkpoint_id=dense_ema_ckpt_path,
                 planner=planner,
             )
+            # A vocab-split checkpoint names EMA parameters differently, so only
+            # the shared step counter matches and must not survive the reset.
+            skipped_keys = set(planner.skipped_keys)
+            if all(
+                key == DENSE_EMA_N_AVERAGED or key in skipped_keys for key in state_dict
+            ):
+                dense_ema.reset()
+                if is_local_rank_zero:
+                    logger.warning(
+                        f"Dense EMA checkpoint [{dense_ema_ckpt_path}] has no "
+                        "matching parameters; EMA will restart from the next "
+                        "optimizer step."
+                    )
         else:
             if is_local_rank_zero:
                 logger.warning(

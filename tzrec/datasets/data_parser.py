@@ -44,6 +44,7 @@ from tzrec.datasets.utils import (
 from tzrec.features.feature import (
     BaseFeature,
     FgMode,
+    _trim_empty_sequence_placeholders,
     create_fg_json,
     get_hard_search_input_tile_features,
     get_hard_search_inputs,
@@ -498,8 +499,13 @@ class DataParser:
             feat_data = fg_output[self._to_pyfg_feat_name(feat_name)]
             if feature.is_sequence:
                 if feature.is_sparse:
-                    output_data[f"{feat_name}.values"] = _to_tensor(feat_data.np_values)
                     feat_lengths = feat_data.np_lengths
+                    key_lengths = None
+                    if feature.has_empty_sequence_default:
+                        key_lengths, feat_lengths = _trim_empty_sequence_placeholders(
+                            feat_data.np_key_lengths, feat_lengths
+                        )
+                    output_data[f"{feat_name}.values"] = _to_tensor(feat_data.np_values)
                     if pad_to_max_bs:
                         feat_lengths = np.pad(
                             feat_lengths, (0, max_batch_size - len(feat_lengths))
@@ -512,6 +518,8 @@ class DataParser:
                     if feature.value_dim != 1:
                         output_data[f"{feature.name}.key_lengths"] = _to_tensor(
                             feat_data.np_key_lengths
+                            if key_lengths is None
+                            else key_lengths
                         )
                 else:
                     output_data[f"{feat_name}.values"] = _to_tensor(

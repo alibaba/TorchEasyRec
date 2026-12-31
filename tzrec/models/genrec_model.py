@@ -31,6 +31,10 @@ from tzrec.models.model import BaseModel
 from tzrec.modules.embedding import EmbeddingGroup
 from tzrec.modules.genrec.backbone import create_backbone_adapter
 from tzrec.modules.genrec.backbone.base_backbone import BackboneAdapter
+from tzrec.modules.genrec.split_vocab import (
+    _SplitVocabEmbedding,
+    _SplitVocabLinear,
+)
 from tzrec.modules.prompt_projection import PromptProjection
 from tzrec.prompt.assembler import (
     CU_SEQLENS,
@@ -39,8 +43,9 @@ from tzrec.prompt.assembler import (
     INPUT_IDS,
 )
 from tzrec.prompt.hole_keys import HOLE_KEYS
-from tzrec.prompt.types import CompiledPrompt, PromptPlan, ResponseType
+from tzrec.prompt.types import CompiledPrompt, PromptPlan
 from tzrec.protos.model_pb2 import FeatureGroupConfig, ModelConfig
+from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.utils import env_util
 
 SLOT_EMBEDS = "slot_embeds"
@@ -108,6 +113,7 @@ class BaseGenRecModel(BaseModel):
         self.lm: nn.Module = self._backbone_adapter.build(
             cfg.hf_model_name_or_path, self._prompt.sid_space.target_vocab_size
         )
+        self._apply_lm_train_mode()
         self.init_input()
 
     def init_input(self) -> None:
@@ -234,6 +240,40 @@ class BaseGenRecModel(BaseModel):
             self.lm, self._model_config.hf_model_name_or_path
         )
 
+    def _apply_lm_train_mode(self) -> None:
+        """Split the vocabulary projections under NEW_TOKENS_ONLY.
+
+        The base rows become a frozen parameter and the appended rows a
+        trainable one, so only the new rows get gradients, DDP buckets and
+        optimizer state.
+        """
+        if self._model_config.common.lm_train_mode != GenRecModelConfig.NEW_TOKENS_ONLY:
+            return
+        for setter in ("set_input_embeddings", "set_output_embeddings"):
+            if not hasattr(self.lm, setter):
+                raise ValueError(
+                    f"{type(self).__name__}: {type(self.lm).__name__} has no "
+                    f"{setter}, which NEW_TOKENS_ONLY needs to split the "
+                    f"vocabulary."
+                )
+        input_embeddings = self.lm.get_input_embeddings()
+        output_embeddings = self.lm.get_output_embeddings()
+        tied = (
+            output_embeddings is not None
+            and output_embeddings.weight is input_embeddings.weight
+        )
+        base_vocab_size = int(self._prompt.sid_space.base_vocab_size)
+        self.lm.requires_grad_(False)
+        split_input = _SplitVocabEmbedding(input_embeddings, base_vocab_size)
+        self.lm.set_input_embeddings(split_input)
+        if output_embeddings is not None:
+            split_output = _SplitVocabLinear(
+                output_embeddings,
+                base_vocab_size,
+                tied_embedding=split_input if tied else None,
+            )
+            self.lm.set_output_embeddings(split_output)
+
 
 def project_slots(
     embedding_group: EmbeddingGroup,
@@ -283,12 +323,7 @@ class GenRecFrontEnd(nn.Module):
 
     def __init__(self, model: BaseGenRecModel) -> None:
         super().__init__()
-        if model._prompt.prompt_plan.response_type is not ResponseType.SID_CODES:
-            raise ValueError(
-                "the genrec front-end is exported for SID decoding; a "
-                "response_type TOKEN_IDS model has no token-response serving "
-                "path."
-            )
+        model._prompt.prompt_plan.check_sid_serving("export")
         if (
             (acc_utils.is_aot() and not acc_utils.use_distributed_embedding())
             or acc_utils.is_trt()

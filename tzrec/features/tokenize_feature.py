@@ -180,13 +180,9 @@ class TokenizeFeature(IdFeature):
         """Get fg json config."""
         if not self._tokens_as_sequence:
             return super().fg_json()
-        fg_cfgs = self._fg_json()
-        for fg_cfg in fg_cfgs:
-            if fg_cfg.get("feature_type") == "tokenize_feature" and not fg_cfg.get(
-                "default_value"
-            ):
-                fg_cfg["default_value"] = "0"
-        return fg_cfgs
+        # BaseFeature handles sequence defaults. Keep empty defaults for
+        # passthrough features so empty text contributes no prompt tokens.
+        return self._fg_json()
 
     def _parse(self, input_data: Dict[str, pa.Array]):
         """Parse input data for the feature impl."""

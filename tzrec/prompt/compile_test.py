@@ -52,7 +52,10 @@ _PROF = (
     'sequence_id_feature { feature_name: "prof" expression: "user:prof" '
     "num_buckets: 768 embedding_dim: 16 sequence_length: 4 }"
 )
-_AGE = 'id_feature { feature_name: "age" expression: "user:age" num_buckets: 8 }'
+_AGE = (
+    'id_feature { feature_name: "age" expression: "user:age" num_buckets: 8 '
+    "embedding_dim: 8 }"
+)
 _SID = (
     'sequence_id_feature { feature_name: "sid" expression: "user:sid" '
     "value_dim: 3 sequence_length: 4 }"
@@ -62,6 +65,18 @@ _GROUPED_SID = """sequence_feature {
      features { id_feature { feature_name: "sid" expression: "item:sid"
                 value_dim: 3 } }
    }"""
+_ANSWER_SID = (
+    'id_feature { feature_name: "answer_sid" expression: "user:answer_sid" '
+    'separator: "," value_dim: 3 num_buckets: 12 }'
+)
+
+
+def _tokenize_named(name: str, vocab_file: str) -> str:
+    return (
+        f'tokenize_feature {{ feature_name: "{name}" expression: "user:{name}" '
+        f"tokens_as_sequence: true sequence_length: 8 "
+        f'vocab_file: "{vocab_file}" }}'
+    )
 
 
 def _tokenize(vocab_file: str = "", embedding_dim: int = 0) -> str:
@@ -76,10 +91,10 @@ def _tokenize(vocab_file: str = "", embedding_dim: int = 0) -> str:
     return text + " }"
 
 
-def _feature(text: str):
+def _feature(text: str, fg_mode: FgMode = FgMode.FG_NONE):
     config = feature_pb2.FeatureConfig()
     text_format.Merge(text, config)
-    return create_features([config], fg_mode=FgMode.FG_NONE)[0]
+    return create_features([config], fg_mode=fg_mode)[0]
 
 
 class CompilePromptTest(unittest.TestCase):
@@ -315,6 +330,16 @@ class CompilePromptTest(unittest.TestCase):
         seg = next(s for s in compiled.prompt_plan.segments if isinstance(s, SlotSeg))
         self.assertIs(seg.fill, FillMode.PROJECTED)
         self.assertEqual(seg.id_shift, 0)
+
+    def test_non_sequence_tokenize_inline_is_rejected(self) -> None:
+        text = (
+            'tokenize_feature { feature_name: "tokens" expression: "user:tokens" '
+            f'sequence_length: 8 vocab_file: "{self.tok_path}" }}'
+        )
+        cfg = self._config(prompt="Tokens : {{tokens}}")
+        cfg.sid_space.codebook.extend([4])
+        with self.assertRaisesRegex(ValueError, "tokens_as_sequence"):
+            self._compile(cfg, [_feature(text)])
 
     def test_sid_id_feature_without_embedding_is_inline(self) -> None:
         cfg = self._config(prompt="History : {{sid}}")
@@ -622,16 +647,118 @@ class CompilePromptTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "can reach"):
             self._compile(cfg, [_feature(_PROF)])
 
-    def test_response_must_name_a_label_field(self) -> None:
+    def test_response_feature_must_be_inline(self) -> None:
         cfg = self._config(prompt="History : {{hist}}", response="{{prof}}")
         cfg.sid_space.codebook.extend([4, 4, 4])
 
-        with self.assertRaisesRegex(
-            ValueError,
-            r"\[prof\] names \['prof'\], which are not in "
-            r"data_config.label_fields",
-        ):
+        with self.assertRaisesRegex(ValueError, r"\[prof\] must be INLINE"):
             self._compile(cfg, [_feature(_HIST), _feature(_PROF)])
+
+    def test_response_names_must_exist(self) -> None:
+        cfg = self._config(prompt="History : {{hist}}", response="{{ghost}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+
+        with self.assertRaisesRegex(
+            ValueError, r"\[ghost\] names \['ghost'\], which are not in"
+        ):
+            self._compile(cfg, [_feature(_HIST)])
+
+    def test_response_from_inline_features_is_token_sequence(self) -> None:
+        features = [
+            _feature(_tokenize_named("title", self.tok_path)),
+            _feature(_ANSWER_SID),
+            _feature(_tokenize_named("answer_text", self.tok_path)),
+        ]
+        cfg = self._config(
+            prompt="Title : {{title}}",
+            response="{{answer_sid}} History{{answer_text}}",
+        )
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        compiled = self._compile(cfg, features)
+        plan = compiled.prompt_plan
+
+        self.assertIs(plan.response_type, ResponseType.TOKEN_IDS)
+        self.assertTrue(plan.response_from_features)
+        self.assertEqual(plan.response_max_length, 0)
+        response_slots = [s for s in plan.response_segments if isinstance(s, SlotSeg)]
+        self.assertEqual(
+            [s.name for s in response_slots], ["answer_sid", "answer_text"]
+        )
+        self.assertTrue(all(s.fill is FillMode.INLINE for s in response_slots))
+        self.assertEqual(response_slots[0].id_shift, compiled.sid_space.base_vocab_size)
+        self.assertEqual(response_slots[0].width.num_positions, 3)
+        self.assertEqual(response_slots[1].id_shift, 0)
+        self.assertEqual(response_slots[1].width.num_positions, 8)
+        response_static = [s for s in plan.response_segments if isinstance(s, Static)]
+        self.assertEqual(len(response_static), 1)
+        self.assertEqual(response_static[0].token_ids, (0,))
+        static_tokens = sum(
+            len(s.token_ids)
+            for s in plan.segments + plan.response_segments
+            if isinstance(s, Static)
+        )
+        self.assertEqual(plan.max_total_length, static_tokens + 8 + 3 + 8)
+        self.assertEqual(len(compiled.projection_plan.feature_groups), 0)
+        self.assertIsNone(compiled.sid_space.sentinel_token_id)
+
+        cfg.response_type = "TOKEN_IDS"
+        explicit = self._compile(cfg, features)
+        self.assertIs(explicit.prompt_plan.response_type, ResponseType.TOKEN_IDS)
+        cfg.response_max_length = 64
+        capped = self._compile(cfg, features)
+        self.assertEqual(capped.prompt_plan.response_max_length, 64)
+        self.assertEqual(capped.prompt_plan.max_total_length, static_tokens + 8 + 3 + 8)
+
+    def test_feature_response_rejects_explicit_sid_codes(self) -> None:
+        features = [
+            _feature(_tokenize_named("title", self.tok_path)),
+            _feature(_ANSWER_SID),
+        ]
+        cfg = self._config(prompt="Title : {{title}}", response="{{answer_sid}}")
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.response_type = "SID_CODES"
+        with self.assertRaisesRegex(ValueError, "always compile as TOKEN_IDS"):
+            self._compile(cfg, features)
+
+    def test_feature_response_max_length_caps_plan_length(self) -> None:
+        features = [
+            _feature(_tokenize_named("title", self.tok_path)),
+            _feature(
+                f'tokenize_feature {{ feature_name: "answer_text" '
+                f'expression: "user:answer_text" tokens_as_sequence: true '
+                f'vocab_file: "{self.tok_path}" }}'
+            ),
+        ]
+        cfg = self._config(
+            prompt="Title : {{title}}",
+            response="EOS {{answer_text}}",
+        )
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        cfg.response_max_length = 5
+        plan = self._compile(cfg, features).prompt_plan
+
+        self.assertEqual(plan.response_max_length, 5)
+        body_width = 0
+        for seg in plan.segments:
+            if isinstance(seg, Static):
+                body_width += len(seg.token_ids)
+            else:
+                assert seg.width.num_positions is not None
+                body_width += seg.width.num_positions
+        self.assertEqual(plan.max_total_length, body_width + 5)
+
+        cfg.max_length = body_width + 4
+        with self.assertRaisesRegex(ValueError, "can reach"):
+            self._compile(cfg, features)
+
+    def test_response_rejects_mixing_labels_and_features(self) -> None:
+        cfg = self._config(
+            prompt="History : {{hist}}",
+            response="{{answer}}{{answer_sid}}",
+        )
+        cfg.sid_space.codebook.extend([4, 4, 4])
+        with self.assertRaisesRegex(ValueError, "cannot mix"):
+            self._compile(cfg, [_feature(_HIST), _feature(_ANSWER_SID)])
 
     def test_response_slot_takes_exactly_one_label_field(self) -> None:
         cfg = self._config(prompt="History : {{hist}}", response="{{answer}}")

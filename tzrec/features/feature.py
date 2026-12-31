@@ -234,6 +234,24 @@ def _parse_fg_encoded_dense_feature_impl(
     return DenseData(name, feat_values)
 
 
+def _trim_empty_sequence_placeholders(
+    key_lengths: np.ndarray, seq_lengths: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Remove zero-length pyfg placeholders and update sequence lengths."""
+    positive = key_lengths > 0
+    if positive.all():
+        return key_lengths, seq_lengths
+    # newer pyfg stores one key length per item; older layouts pad empty rows
+    counts = seq_lengths
+    if key_lengths.size != seq_lengths.sum():
+        counts = np.maximum(seq_lengths, 1)
+    row_ids = np.repeat(np.arange(seq_lengths.size), counts)
+    trimmed_seq_lengths = np.bincount(
+        row_ids[positive], minlength=seq_lengths.size
+    ).astype(seq_lengths.dtype, copy=False)
+    return key_lengths[positive], trimmed_seq_lengths
+
+
 def _parse_fg_encoded_sequence_sparse_feature_impl(
     name: str,
     feat: pa.Array,
@@ -669,19 +687,31 @@ class BaseFeature(object, metaclass=_meta_cls):
         return self._is_sequence
 
     @property
+    def _allows_empty_sequence_default(self) -> bool:
+        """Whether this sequence feature may keep an empty default value."""
+        return self.is_sequence and self.is_passthrough and not self.stub_type
+
+    @property
+    def has_empty_sequence_default(self) -> bool:
+        """Whether an empty sequence value parses as zero-length rows."""
+        return self.is_sequence and not self.default_value
+
+    @property
     def default_value(self) -> str:
         """Effective default value for the feature."""
         default_value = self._default_value
         if default_value is None:
-            val = self.config.default_value
-            if self.is_sequence and not val:
+            default_value = getattr(self.config, "default_value", "0")
+            if (
+                self.is_sequence
+                and not default_value
+                and not self._allows_empty_sequence_default
+            ):
                 logger.warning(
                     f"Sequence{self.__class__.__name__}[{self.name}] "
                     "not support empty default value now. reset to zero."
                 )
                 default_value = "0"
-            else:
-                default_value = val
             self._default_value = default_value
         return default_value
 
@@ -1108,11 +1138,17 @@ class BaseFeature(object, metaclass=_meta_cls):
             feat_data = fgout[self.name]
             if self.is_sequence:
                 if self.is_sparse:
+                    key_lengths = feat_data.np_key_lengths
+                    seq_lengths = feat_data.np_lengths
+                    if self.has_empty_sequence_default:
+                        key_lengths, seq_lengths = _trim_empty_sequence_placeholders(
+                            key_lengths, seq_lengths
+                        )
                     parsed_feat = SequenceSparseData(
                         name=self.name,
                         values=feat_data.np_values,
-                        key_lengths=feat_data.np_key_lengths,
-                        seq_lengths=feat_data.np_lengths,
+                        key_lengths=key_lengths,
+                        seq_lengths=seq_lengths,
                         weights=feat_data.np_weights if self._use_weight else None,
                     )
                 else:
@@ -1166,10 +1202,10 @@ class BaseFeature(object, metaclass=_meta_cls):
         if self.is_sequence:
             for fg_cfg in fg_cfgs:
                 # defensive: sub-feature entries (e.g. text_normalizer in
-                # TokenizeFeature) may not have default_value in their dict,
-                # pyfg asserts non-empty default_value for sequence features.
+                # TokenizeFeature) may omit default_value; inherit the feature's
+                # effective value.
                 if not fg_cfg.get("default_value"):
-                    fg_cfg["default_value"] = "0"
+                    fg_cfg["default_value"] = self.default_value
                 if not self._is_grouped_seq:
                     fg_cfg["sequence_delim"] = self.sequence_delim
                     fg_cfg["sequence_length"] = self.sequence_length

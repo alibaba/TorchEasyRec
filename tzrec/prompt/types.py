@@ -175,7 +175,12 @@ class PromptPlan:
             ascending hole position; nothing may reorder them by slot id or by
             shared module, because the serving scatter is positional.
         response_type: whether the response carries offset SID codes or final
-            LM token ids.
+            LM token ids; a response built from INLINE features is supervised
+            as a token sequence and uses TOKEN_IDS internally.
+        response_from_features: whether the response reads INLINE features from
+            ``feature_configs`` rather than ``data_config.label_fields``.
+        response_max_length: configured total response token cap; 0 means no
+            extra cap. Enforced on feature responses.
     """
 
     segments: Tuple[Segment, ...]
@@ -186,6 +191,24 @@ class PromptPlan:
     static_prefix_len: int
     projected_slots: Tuple[SlotSeg, ...]
     response_type: ResponseType = ResponseType.SID_CODES
+    response_from_features: bool = False
+    response_max_length: int = 0
+
+    def check_sid_serving(self, action: str) -> None:
+        """Reject a plan that has no path through SID decoding.
+
+        Args:
+            action: what the caller is about to do, e.g. ``"inference"``.
+
+        Raises:
+            ValueError: the response is a token sequence, which has no serving
+                path.
+        """
+        if self.response_type is not ResponseType.SID_CODES:
+            raise ValueError(
+                f"token response {action} is not implemented; a response_type "
+                f"TOKEN_IDS model supports training and evaluation only."
+            )
 
 
 @dataclass(frozen=True)

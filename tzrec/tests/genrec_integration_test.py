@@ -15,13 +15,15 @@ import json
 import os
 import shutil
 import unittest
-from typing import Optional
+from typing import Optional, Tuple
 from unittest import mock
 
 import pyarrow as pa
 import torch
 from google.protobuf import text_format
 from pyarrow import parquet as pq
+from tokenizers import Tokenizer
+from torch.distributed.checkpoint.state_dict_loader import _load_state_dict_from_keys
 
 from tzrec.datasets.data_parser import DataParser
 from tzrec.main import _create_features
@@ -34,10 +36,11 @@ from tzrec.prompt.assembler import (
 )
 from tzrec.prompt.compile import compile_prompt
 from tzrec.prompt.hole_keys import HOLE_KEYS, HoleKeyBuilder
+from tzrec.protos import data_pb2
 from tzrec.protos.models.genrec_model_pb2 import GenRecModelConfig
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.tests import utils
-from tzrec.utils import config_util
+from tzrec.utils import checkpoint_util, config_util
 from tzrec.utils.test_util import (
     ci_resources,
     create_genrec_test_tokenizer,
@@ -84,6 +87,38 @@ _MEMBERS = [
 def _md5(path: str) -> str:
     with open(path, "rb") as f:
         return hashlib.md5(f.read()).hexdigest()
+
+
+def _prepare_token_case(root: str) -> Tuple[str, str, str, int]:
+    backbone = os.path.join(root, "token_backbone")
+    create_tiny_causal_lm(64).save_pretrained(backbone)
+    tokenizer = create_genrec_test_tokenizer(
+        os.path.join(root, "token_tok.json"), _WORDS
+    )
+    base_vocab_size = Tokenizer.from_file(tokenizer).get_vocab_size(
+        with_added_tokens=True
+    )
+    rows = [
+        ([[0, 5, 10], [3, 4, 9]], [base_vocab_size + i for i in (0, 5, 10)]),
+        ([[1, 6, 11]], [2, 3]),
+    ] * 2
+    data_dir = os.path.join(root, "token_data")
+    os.makedirs(data_dir)
+    pq.write_table(
+        pa.table(
+            {
+                "hist": pa.array(
+                    [hist for hist, _ in rows],
+                    type=pa.list_(pa.list_(pa.int64())),
+                ),
+                "answer": pa.array(
+                    [answer for _, answer in rows], type=pa.list_(pa.int64())
+                ),
+            }
+        ),
+        os.path.join(data_dir, "part-0.parquet"),
+    )
+    return backbone, tokenizer, os.path.join(data_dir, "*.parquet"), base_vocab_size
 
 
 @ci_resources(split="case")
@@ -146,6 +181,57 @@ class GenRecIntegrationTest(unittest.TestCase):
         config_util.save_message(config, config_path)
         return config_path
 
+    def _write_token_config(
+        self,
+        stage_dir: str,
+        lm_train_mode: int,
+        num_epochs: int,
+        assets: Tuple[str, str, str, int],
+    ) -> str:
+        backbone, tokenizer, data_glob, _ = assets
+        os.makedirs(stage_dir, exist_ok=True)
+        config = EasyRecConfig()
+        config.train_input_path = data_glob
+        data_config = config.data_config
+        data_config.batch_size = 2
+        data_config.dataset_type = data_pb2.DatasetType.ParquetDataset
+        data_config.fg_mode = data_pb2.FgMode.FG_NONE
+        data_config.num_workers = 1
+        data_config.label_fields.append("answer")
+
+        feature = config.feature_configs.add()
+        feature.sequence_id_feature.feature_name = "hist"
+        feature.sequence_id_feature.expression = "user:hist"
+        feature.sequence_id_feature.value_dim = 3
+        feature.sequence_id_feature.sequence_length = 4
+
+        prompt = config.prompt_config
+        prompt.tokenizer_path = tokenizer
+        prompt.prompt = "History : {{hist}} Predict :"
+        prompt.response = "{{answer}}"
+        prompt.response_type = "TOKEN_IDS"
+        prompt.response_max_length = 6
+        prompt.max_length = 32
+        prompt.sid_space.codebook.extend(_CODEBOOK)
+
+        lm_config = config.model_config.genrec_causal_lm_model
+        lm_config.hf_model_name_or_path = backbone
+        lm_config.common.beam_widths.extend([2, 2, 2])
+        lm_config.common.lm_train_mode = lm_train_mode
+
+        train_config = config.train_config
+        train_config.sparse_optimizer.adagrad_optimizer.lr = 0.0
+        train_config.sparse_optimizer.constant_learning_rate.SetInParent()
+        train_config.dense_optimizer.adam_optimizer.lr = 0.0001
+        train_config.dense_optimizer.constant_learning_rate.SetInParent()
+        train_config.dense_optimizer.ema.decay = 0.9
+        train_config.num_epochs = num_epochs
+        train_config.save_checkpoints_epochs = 1
+        train_config.mixed_precision = "BF16"
+        config_path = os.path.join(stage_dir, "genrec_token.config")
+        config_util.save_message(config, config_path)
+        return config_path
+
     def _train_eval_export(self, attn_kernel: Optional[str] = None) -> str:
         """Run the pipeline; return the trained ``pipeline.config`` path.
 
@@ -171,6 +257,80 @@ class GenRecIntegrationTest(unittest.TestCase):
         )
         return trained
 
+    def test_genrec_new_tokens_then_full(self) -> None:
+        """Stage 1 trains only new tokens; Stage 2 resumes full-parameter training."""
+        pythonpath = os.environ.get("PYTHONPATH", ".")
+        assets = _prepare_token_case(self.test_dir)
+        base_vocab_size = assets[3]
+        stage1 = os.path.join(self.test_dir, "stage1")
+        config1 = self._write_token_config(
+            stage1, GenRecModelConfig.NEW_TOKENS_ONLY, 3, assets
+        )
+
+        def state(ckpt: str, component: str = "model"):
+            return _load_state_dict_from_keys(
+                checkpoint_id=os.path.join(ckpt, component)
+            )
+
+        self.success = utils.test_train_eval(
+            config1, stage1, num_epochs=1, pythonpath=pythonpath
+        )
+        self.assertTrue(self.success)
+        stage1_model_dir = os.path.join(stage1, "train")
+        ckpt_before, _ = checkpoint_util.latest_checkpoint(stage1_model_dir)
+        assert ckpt_before is not None
+        embed_before = state(ckpt_before)["model.lm.model.embed_tokens.weight"]
+        old_rows = embed_before[:base_vocab_size]
+
+        self.success = utils.test_train_eval(
+            config1, stage1, args_str="--continue_train", pythonpath=pythonpath
+        )
+        self.assertTrue(self.success)
+        ckpt_resumed, _ = checkpoint_util.latest_checkpoint(stage1_model_dir)
+        assert ckpt_resumed is not None
+        self.assertNotEqual(ckpt_resumed, ckpt_before)
+        model_resumed = state(ckpt_resumed)
+        resumed_embed = model_resumed["model.lm.model.embed_tokens.weight"]
+        self.assertTrue(torch.equal(resumed_embed[:base_vocab_size], old_rows))
+        self.assertFalse(
+            torch.equal(resumed_embed[base_vocab_size:], embed_before[base_vocab_size:])
+        )
+        backbone_frozen = model_resumed[
+            "model.lm.model.layers.0.self_attn.q_proj.weight"
+        ]
+        stage1_ema = state(ckpt_resumed, "dense_ema")
+        stage1_ema_params = [key for key in stage1_ema if key != "__n_averaged__"]
+        self.assertTrue(stage1_ema_params)
+        self.assertTrue(all(key.endswith("new_weight") for key in stage1_ema_params))
+
+        stage2 = os.path.join(self.test_dir, "stage2")
+        config2 = self._write_token_config(stage2, GenRecModelConfig.FULL, 1, assets)
+        self.success = utils.test_train_eval(
+            config2,
+            stage2,
+            args_str=(
+                f"--fine_tune_checkpoint {stage1_model_dir} --ignore_restore_optimizer"
+            ),
+            pythonpath=pythonpath,
+        )
+        self.assertTrue(self.success)
+        ckpt_full, _ = checkpoint_util.latest_checkpoint(os.path.join(stage2, "train"))
+        assert ckpt_full is not None
+        model_full = state(ckpt_full)
+        self.assertFalse(
+            torch.equal(
+                model_full["model.lm.model.layers.0.self_attn.q_proj.weight"],
+                backbone_frozen,
+            )
+        )
+        stage2_ema = state(ckpt_full, "dense_ema")
+        stage2_ema_params = [key for key in stage2_ema if key != "__n_averaged__"]
+        self.assertTrue(
+            any(key.endswith("embed_tokens.weight") for key in stage2_ema_params)
+        )
+        self.assertFalse(any(key.endswith("new_weight") for key in stage2_ema_params))
+        self.assertEqual(stage2_ema["__n_averaged__"].item(), 2)
+
     def _request(self, features, rows: int = 4):
         """What a processor hands the served front-end: FG on the first mock rows."""
         table = pq.read_table(sorted(glob.glob(self.data_glob))[0]).slice(0, rows)
@@ -187,10 +347,6 @@ class GenRecIntegrationTest(unittest.TestCase):
     def test_mcore_sparse_train_resume_export(self):
         if torch.cuda.device_count() < 2:
             self.skipTest("Requires 2 GPUs")
-        from torch.distributed.checkpoint.state_dict_loader import (
-            _load_state_dict_from_keys,
-        )
-
         from tzrec.utils.checkpoint_util import latest_checkpoint
 
         config_path = self._prepare_config("flash_attention_2", num_rows=256)

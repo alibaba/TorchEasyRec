@@ -17,6 +17,7 @@ from unittest import mock
 import torch
 import torch.fx
 from parameterized import parameterized
+from torch import nn
 from torchrec import KeyedJaggedTensor
 from transformers import AutoModelForCausalLM
 
@@ -29,6 +30,10 @@ from tzrec.models.genrec_model import (
 )
 from tzrec.models.model import BaseModel, ScriptWrapper, TrainWrapper
 from tzrec.modules.genrec.backbone.base_backbone import PARAM_DTYPE as _PARAM_DTYPE
+from tzrec.modules.genrec.split_vocab import (
+    _SplitVocabEmbedding,
+    _SplitVocabLinear,
+)
 from tzrec.prompt.assembler import (
     HOLE_POSITIONS,
     HOLE_SLOT_COUNTS,
@@ -495,7 +500,7 @@ class GenRecFrontEndTest(unittest.TestCase):
             response_type="TOKEN_IDS",
             response_max_length=8,
         )
-        with self.assertRaisesRegex(ValueError, "no token-response serving"):
+        with self.assertRaisesRegex(ValueError, "token response export"):
             GenRecFrontEnd(model)
 
     def test_front_end_returns_the_walk_and_the_projected_slots(self) -> None:
@@ -560,6 +565,143 @@ class GenRecFrontEndTest(unittest.TestCase):
                 self.assertTrue(torch.allclose(out[key], value), key)
             else:
                 self.assertTrue(torch.equal(out[key], value), key)
+
+
+class NewTokensOnlyTest(unittest.TestCase):
+    """NEW_TOKENS_ONLY splits the vocabulary into frozen and trainable rows."""
+
+    def setUp(self) -> None:
+        self.test_dir = make_test_dir()
+
+    def _token_model(
+        self,
+        tie_word_embeddings: bool = False,
+        lm_train_mode: int = GenRecModelConfig.NEW_TOKENS_ONLY,
+    ):
+        return create_genrec_test_model(
+            self.test_dir,
+            response_type="TOKEN_IDS",
+            response_max_length=8,
+            tie_word_embeddings=tie_word_embeddings,
+            lm_train_mode=lm_train_mode,
+        )
+
+    @parameterized.expand([[False], [True]], name_func=parameterized_name_func)
+    def test_only_new_rows_are_trainable(self, tie_word_embeddings: bool) -> None:
+        model, compiled = self._token_model(tie_word_embeddings)
+        input_emb = model.lm.get_input_embeddings()
+        output_head = model.lm.get_output_embeddings()
+        base_vocab_size = compiled.sid_space.base_vocab_size
+
+        self.assertIsInstance(input_emb, _SplitVocabEmbedding)
+        self.assertIsInstance(output_head, _SplitVocabLinear)
+        self.assertEqual(input_emb.base_weight.shape[0], base_vocab_size)
+        self.assertFalse(input_emb.base_weight.requires_grad)
+        self.assertTrue(input_emb.new_weight.requires_grad)
+        if tie_word_embeddings:
+            self.assertIs(output_head._tied[0], input_emb)
+            self.assertFalse(hasattr(output_head, "base_weight"))
+        else:
+            self.assertFalse(output_head.base_weight.requires_grad)
+            self.assertTrue(output_head.new_weight.requires_grad)
+
+        trainable = {
+            id(param) for param in model.lm.parameters() if param.requires_grad
+        }
+        expected = {id(input_emb.new_weight)}
+        if not tie_word_embeddings:
+            expected.add(id(output_head.new_weight))
+        self.assertEqual(trainable, expected)
+        for name, param in model.lm.named_parameters():
+            if id(param) not in expected:
+                self.assertFalse(param.requires_grad, name)
+
+    def test_new_tokens_forward_survives_fx_tracing(self) -> None:
+        model, _ = self._token_model(tie_word_embeddings=True)
+
+        torch.fx.symbolic_trace(TrainWrapper(model))
+
+    def test_split_embedding_matches_an_embedding(self) -> None:
+        torch.manual_seed(0)
+        embedding = nn.Embedding(10, 4, padding_idx=7)
+        split = _SplitVocabEmbedding(embedding, 6)
+        ids = torch.tensor([[0, 2, 5, 6, 9, 7], [7, 6, 0, 9, 5, 2]])
+
+        torch.testing.assert_close(split(ids), embedding(ids))
+        split(ids).sum().backward()
+        embedding(ids).sum().backward()
+
+        torch.testing.assert_close(split.new_weight.grad, embedding.weight.grad[6:])
+        self.assertIsNone(split.base_weight.grad)
+
+    def test_split_linear_matches_a_linear(self) -> None:
+        torch.manual_seed(0)
+        linear = nn.Linear(4, 10, bias=True)
+        split = _SplitVocabLinear(linear, 6)
+        x = torch.randn(3, 4)
+
+        torch.testing.assert_close(split(x), linear(x))
+        split(x).sum().backward()
+        linear(x).sum().backward()
+
+        torch.testing.assert_close(split.new_weight.grad, linear.weight.grad[6:])
+        torch.testing.assert_close(split.new_bias.grad, linear.bias.grad[6:])
+        self.assertIsNone(split.base_weight.grad)
+        self.assertIsNone(split.base_bias.grad)
+
+    @parameterized.expand([[False], [True]], name_func=parameterized_name_func)
+    def test_state_dict_keeps_the_standard_layout(
+        self, tie_word_embeddings: bool
+    ) -> None:
+        split_model, _ = self._token_model(tie_word_embeddings)
+        full_model, _ = self._token_model(
+            tie_word_embeddings, lm_train_mode=GenRecModelConfig.FULL
+        )
+        split_state = split_model.lm.state_dict()
+        full_state = full_model.lm.state_dict()
+
+        self.assertEqual(set(split_state), set(full_state))
+        for key, tensor in full_state.items():
+            self.assertEqual(tuple(split_state[key].shape), tuple(tensor.shape), key)
+
+        full_model.lm.load_state_dict(split_state)
+        for key, tensor in split_state.items():
+            torch.testing.assert_close(full_model.lm.state_dict()[key], tensor, msg=key)
+        split_model.lm.load_state_dict(full_model.lm.state_dict())
+        for key, tensor in split_state.items():
+            torch.testing.assert_close(
+                split_model.lm.state_dict()[key], tensor, msg=key
+            )
+
+        embed_key = next(
+            key for key in split_state if key.endswith("embed_tokens.weight")
+        )
+        missing = dict(split_state)
+        del missing[embed_key]
+        with self.assertRaisesRegex(RuntimeError, "Missing key"):
+            split_model.lm.load_state_dict(missing)
+        broken = dict(split_state)
+        broken[embed_key] = torch.zeros(3, 3)
+        with self.assertRaisesRegex(RuntimeError, "size mismatch"):
+            split_model.lm.load_state_dict(broken)
+
+    def test_split_modules_report_unexpected_state_keys(self) -> None:
+        embedding = _SplitVocabEmbedding(nn.Embedding(10, 4), 6)
+        holder = nn.Module()
+        holder.add_module("embed", embedding)
+        state = {
+            f"embed.{key}": value
+            for key, value in nn.Embedding(10, 4).state_dict().items()
+        }
+        broken = {**state, "embed.other": torch.zeros(4, 4)}
+        with self.assertRaisesRegex(RuntimeError, "Unexpected key"):
+            holder.load_state_dict(broken, strict=True)
+        holder.load_state_dict(broken, strict=False)
+
+        linear = _SplitVocabLinear(nn.Linear(4, 10, bias=False), 6)
+        broken = {**nn.Linear(4, 10, bias=False).state_dict(), "bias": torch.zeros(10)}
+        with self.assertRaisesRegex(RuntimeError, "Unexpected key"):
+            linear.load_state_dict(broken, strict=True)
 
 
 if __name__ == "__main__":
