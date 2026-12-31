@@ -285,24 +285,41 @@ class PromptAssemblerTest(unittest.TestCase):
         for key in (INPUT_IDS, CU_SEQLENS, HOLE_POSITIONS, MAX_SEQLEN):
             self.assertTrue(torch.equal(flat[key], items[key]), key)
 
-    def test_reverse_sids_and_variable_width_item_text(self) -> None:
-        sid = _slot("sid", FillMode.INLINE, reverse_items=True)
+    def test_reverse_variable_width_item_text(self) -> None:
         text = _slot("text", FillMode.INLINE, id_shift=0, reverse_items=True)
-        asm = _asm((sid, text))
-        out = asm(
+        asm = _asm((text,))
+        prepared = asm.prepare_inputs(
             {
-                "sid.values": torch.tensor([3, 4, 9, 0, 5, 10, 1, 6, 11]),
-                "sid.lengths": torch.tensor([2, 1]),
-                "sid.key_lengths": torch.tensor([3, 3, 3]),
                 "text.values": torch.tensor([7, 8, 9, 5, 6]),
                 "text.lengths": torch.tensor([2, 1]),
                 "text.key_lengths": torch.tensor([2, 1, 2]),
             }
         )
-        self.assertEqual(
-            out[INPUT_IDS].tolist(),
-            [1000, 1005, 1010, 1003, 1004, 1009, 9, 7, 8, 1001, 1006, 1011, 5, 6],
+        self.assertEqual(prepared["text.key_lengths"].tolist(), [1, 2, 2])
+        self.assertEqual(asm(prepared)[INPUT_IDS].tolist(), [9, 7, 8, 5, 6])
+
+    def test_reverse_weighted_history_with_empty_items_and_repeated_slots(self) -> None:
+        slot = _slot(
+            "items",
+            FillMode.PROJECTED,
+            feature_names=["tags", "price"],
+            reverse_items=True,
         )
+        asm = _asm((slot, slot))
+        data = {
+            "tags.lengths": torch.tensor([3, 0, 2]),
+            "tags.key_lengths": torch.tensor([2, 0, 1, 0, 2], dtype=torch.int32),
+            "tags.values": torch.tensor([7, 8, 9, 4, 5]),
+            "tags.weights": torch.tensor([0.7, 0.8, 0.9, 0.4, 0.5]),
+            "price.lengths": torch.tensor([3, 0, 2]),
+            "price.values": torch.arange(10).reshape(5, 2),
+        }
+        expected = dict(data)
+        expected["tags.key_lengths"] = torch.tensor([1, 0, 2, 2, 0], dtype=torch.int32)
+        expected["tags.values"] = torch.tensor([9, 7, 8, 4, 5])
+        expected["tags.weights"] = torch.tensor([0.9, 0.7, 0.8, 0.4, 0.5])
+        expected["price.values"] = data["price.values"][[2, 1, 0, 4, 3]]
+        torch.testing.assert_close(torch.jit.script(asm).prepare_inputs(data), expected)
 
     def test_column_shaped_values_are_flattened(self) -> None:
         # the data parser emits (total, value_dim) for a dense sequence feature

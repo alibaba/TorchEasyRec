@@ -46,8 +46,14 @@ from tzrec.datasets.utils import (
     NEG_DATA_GROUP,
 )
 from tzrec.features.feature import BaseFeature, create_features
-from tzrec.prompt.assembler import CU_SEQLENS, INPUT_IDS, RESPONSE_LENGTHS
+from tzrec.prompt.assembler import (
+    CU_SEQLENS,
+    HOLE_POSITIONS,
+    INPUT_IDS,
+    RESPONSE_LENGTHS,
+)
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
+from tzrec.protos.prompt_pb2 import PromptSlot
 from tzrec.tests.utils import stop_sample
 from tzrec.utils import checkpoint_util
 from tzrec.utils.config_util import load_pipeline_config
@@ -1823,17 +1829,12 @@ class DatasetTest(unittest.TestCase):
 
 
 class PromptResponseValidationTest(unittest.TestCase):
-    """Token responses are bounded by the collator, before the assembler."""
+    """Assemble prompt histories and validate responses in the collator."""
 
-    def setUp(self) -> None:
-        self.test_dir = make_test_dir()
-        self.compiled_prompt, self.features = create_genrec_test_prompt(
-            self.test_dir,
-            response_type="TOKEN_IDS",
-            response_max_length=4,
-        )
-
-    def _build_batch(self, answers: pa.Array, compiled_prompt=None):
+    def _build_batch(
+        self, answers: pa.Array, hist: Optional[pa.Array] = None, **prompt_config
+    ):
+        compiled, features = create_genrec_test_prompt(make_test_dir(), **prompt_config)
         dataset = _TestDataset(
             data_config=data_pb2.DataConfig(
                 batch_size=len(answers),
@@ -1841,22 +1842,46 @@ class PromptResponseValidationTest(unittest.TestCase):
                 fg_mode=data_pb2.FgMode.FG_NONE,
                 label_fields=["answer"],
             ),
-            features=self.features,
+            features=features,
             input_path="",
             input_fields=[],
             mode=Mode.TRAIN,
-            compiled_prompt=compiled_prompt or self.compiled_prompt,
+            compiled_prompt=compiled,
         )
-        return dataset._build_batch(
-            {
-                "hist": pa.array([[0.0]] * len(answers), type=pa.list_(pa.float32())),
-                "answer": answers,
-            }
+        if hist is None:
+            hist = pa.array([[0.0]] * len(answers), type=pa.list_(pa.float32()))
+        return dataset._build_batch({"hist": hist, "answer": answers})
+
+    def test_training_reverses_projected_items_before_batching(self) -> None:
+        batch = self._build_batch(
+            pa.array([[1, 5, 9], [2, 6, 10]]),
+            hist=pa.array([[3, 2, 1], [5, 4]]),
+            feature_configs=[
+                feature_pb2.FeatureConfig(
+                    sequence_id_feature=feature_pb2.IdFeature(
+                        feature_name="hist",
+                        expression="user:hist",
+                        num_buckets=32,
+                        embedding_dim=8,
+                        sequence_length=3,
+                    )
+                )
+            ],
+            prompt="{{hist}}",
+            slots=[PromptSlot(name="hist", feature_names=["hist"], reverse_items=True)],
+        )
+        self.assertEqual(
+            batch.sparse_features[BASE_DATA_GROUP].values().tolist(), [1, 2, 3, 4, 5]
+        )
+        self.assertEqual(
+            batch.additional_infos[HOLE_POSITIONS].tolist(), [0, 1, 2, 6, 7]
         )
 
     def test_a_valid_token_response_reaches_the_assembler(self) -> None:
         batch = self._build_batch(
-            pa.array([[1, 6, 11], [2]], type=pa.list_(pa.int64()))
+            pa.array([[1, 6, 11], [2]], type=pa.list_(pa.int64())),
+            response_type="TOKEN_IDS",
+            response_max_length=4,
         )
         # base word ids and SID atoms are both content
         self.assertEqual(batch.additional_infos[RESPONSE_LENGTHS].tolist(), [3, 1])
@@ -1900,14 +1925,11 @@ class PromptResponseValidationTest(unittest.TestCase):
         self, _name: str, answers: pa.Array, error: str
     ) -> None:
         with self.assertRaisesRegex(ValueError, error):
-            self._build_batch(answers)
+            self._build_batch(answers, response_type="TOKEN_IDS", response_max_length=4)
 
     def test_a_sid_response_skips_token_validation(self) -> None:
-        compiled, _ = create_genrec_test_prompt(self.test_dir)
         # arbitrary ids are fine: the SID band is a compile-time contract
-        batch = self._build_batch(
-            pa.array([[99]], type=pa.list_(pa.int64())), compiled_prompt=compiled
-        )
+        batch = self._build_batch(pa.array([[99]], type=pa.list_(pa.int64())))
         self.assertEqual(batch.additional_infos[RESPONSE_LENGTHS].tolist(), [1])
 
 

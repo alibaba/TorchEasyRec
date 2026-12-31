@@ -500,6 +500,8 @@ class BaseDataset(IterableDataset, metaclass=_dataset_meta_cls):
 
         # TODO(hongsheng.jhs): add additional field like hard_negative
         output_data = self._data_parser.parse(input_data)
+        if self._prompt_assembler is not None:
+            output_data = self._prompt_assembler.prepare_inputs(output_data)
         if self._mode == Mode.PREDICT:
             batch = self._data_parser.to_batch(output_data, force_no_tile=True)
             reserved_data = self._reserve_columns(input_data)

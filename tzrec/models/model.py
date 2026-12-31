@@ -456,6 +456,8 @@ class ScriptWrapper(BaseModule):
         device: torch.device = "cpu",
     ) -> Batch:
         """Get batch."""
+        if self._prompt_assembler is not None:
+            data = self._prompt_assembler.prepare_inputs(data)
         batch = self._data_parser.to_batch(data)
         if self._prompt_assembler is not None:
             streams = self._prompt_assembler(data)
