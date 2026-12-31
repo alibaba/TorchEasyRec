@@ -24,7 +24,8 @@ def _feature_tile(
     feature_p: torch.Tensor,
     feature: torch.Tensor,
 ) -> Tensor:
-    return feature_p.tile([feature.size(0), 1])
+    """Broadcast probabilities without copying them for each example."""
+    return feature_p.expand(feature.size(0), -1)
 
 
 @torch.fx.wrap
@@ -39,9 +40,10 @@ class VariationalDropout(nn.Module):
     """Rank features by variational dropout.
 
     Args:
-        features_dimension: features dimension.
-        name: group name.
-        regularization_lambda: regularization lambda
+        features_dimension: Feature names and widths in input concatenation order.
+        name: Group name used in feature importance reports.
+        regularization_lambda: Coefficient of the retention penalty.
+        initialization: Initialize dropout logits with "normal" or "zero".
     """
 
     def __init__(
@@ -49,15 +51,24 @@ class VariationalDropout(nn.Module):
         features_dimension: Dict[str, int],
         name: str,
         regularization_lambda: Optional[float] = 0.01,
+        initialization: str = "normal",
         **kwargs: Optional[Dict[str, Any]],
     ) -> None:
         super().__init__()
         self.group_name = name
         self.features_dimension = features_dimension
         self._regularization_lambda = regularization_lambda
-        self.feature_p = nn.parameter.Parameter(
-            torch.randn(len(features_dimension), requires_grad=True)
-        )
+        initialization = initialization.lower()
+        if initialization == "normal":
+            logits = torch.randn(len(features_dimension))
+        elif initialization == "zero":
+            logits = torch.zeros(len(features_dimension))
+        else:
+            raise ValueError(
+                f"Expected initialization 'normal' or 'zero', got {initialization!r}"
+            )
+        self.feature_p = nn.Parameter(logits)
+        self._output_dim = sum(features_dimension.values())
         self.feature_dim_repeat = nn.parameter.Parameter(
             torch.tensor(list(features_dimension.values()), dtype=torch.int),
             requires_grad=False,
@@ -85,24 +96,13 @@ class VariationalDropout(nn.Module):
 
     def sample_noisy_input(self, feature: Tensor) -> Tensor:
         """Add noisy for feature."""
+        dropout_p = self.feature_p.sigmoid().unsqueeze(0)
         if self.training:
-            dropout_p = self.feature_p.sigmoid()
-            dropout_p = torch.unsqueeze(dropout_p, dim=0)
-            dropout_p = _feature_tile(dropout_p, feature)
-            bern_val = self.concrete_dropout_neuron(dropout_p)
-            bern_val = torch.repeat_interleave(
-                bern_val, self.feature_dim_repeat, dim=-1
-            )
-            noisy_input = feature * (1 - bern_val)
-        else:
-            dropout_p = self.feature_p.sigmoid()
-            dropout_p = torch.unsqueeze(dropout_p, dim=0)
-            dropout_p = _feature_tile(dropout_p, feature)
-            dropout_p = torch.repeat_interleave(
-                dropout_p, self.feature_dim_repeat, dim=-1
-            )
-            noisy_input = feature * (1 - dropout_p)
-        return noisy_input
+            dropout_p = self.concrete_dropout_neuron(_feature_tile(dropout_p, feature))
+        mask = torch.repeat_interleave(
+            dropout_p, self.feature_dim_repeat, dim=-1, output_size=self._output_dim
+        )
+        return feature * (1 - mask)
 
     def forward(self, feature: Tensor) -> Tuple[Tensor, Tensor]:
         """Add dropout to feature."""
