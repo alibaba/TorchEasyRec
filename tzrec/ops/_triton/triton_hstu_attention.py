@@ -1357,37 +1357,37 @@ def _hstu_attn_bwd(  # noqa C901
     if ENABLE_TMA:
         device_desc_q = tl.make_tensor_descriptor(
             Q,
-            shape=[seq_len, stride_qm],
+            shape=[seq_len, H * DimQ],
             strides=[stride_qm, 1],
             block_shape=[BLOCK_M, BLOCK_D_Q],
         )
         device_desc_do = tl.make_tensor_descriptor(
             DOut,
-            shape=[seq_len, stride_dom],
+            shape=[seq_len, H * DimV],
             strides=[stride_dom, 1],
             block_shape=[BLOCK_M, BLOCK_D_V],
         )
         device_desc_k = tl.make_tensor_descriptor(
             K,
-            shape=[seq_len, stride_kn],
+            shape=[seq_len, H * DimQ],
             strides=[stride_kn, 1],
             block_shape=[BLOCK_N, BLOCK_D_Q],
         )
         device_desc_dk = tl.make_tensor_descriptor(
             DK,
-            shape=[seq_len, stride_dkn],
+            shape=[seq_len, H * DimQ],
             strides=[stride_dkn, 1],
             block_shape=[BLOCK_N, BLOCK_D_Q],
         )
         device_desc_v = tl.make_tensor_descriptor(
             V,
-            shape=[seq_len, stride_vn],
+            shape=[seq_len, H * DimV],
             strides=[stride_vn, 1],
             block_shape=[BLOCK_N, BLOCK_D_V],
         )
         device_desc_dv = tl.make_tensor_descriptor(
             DV,
-            shape=[seq_len, stride_dvn],
+            shape=[seq_len, H * DimV],
             strides=[stride_dvn, 1],
             block_shape=[BLOCK_N, BLOCK_D_V],
         )
