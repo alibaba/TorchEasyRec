@@ -89,31 +89,43 @@ class FeatureSelectionTest(unittest.TestCase):
             self.assertIn("id_4", retained)
             self.assertNotIn("id_5", retained)
 
-    def test_custom_modules(self) -> None:
+    @parameterized.expand(
+        [("history", False), ("deep", False), ("history", True)],
+        name_func=parameterized_name_func,
+    )
+    def test_custom_modules(self, group_name, duplicate) -> None:
         config = config_util.load_pipeline_config(self.config_path)
         model = nn.Module()
         model.features = feature_selection._create_features(
             list(config.feature_configs), config.data_config
         )
-        model.left = VariationalDropout({"a": 2, "b": 3}, "history")
-        model.right = VariationalDropout({"a": 4}, "history")
-        save(
-            {
-                "model.left.feature_p": torch.tensor([1.0, 0.0]),
-                "model.right.feature_p": torch.tensor([0.0]),
-            },
-            checkpoint_id=self.checkpoint,
-        )
+        model.left = VariationalDropout({"a": 2, "b": 3}, group_name)
+        state = {"model.left.feature_p": torch.tensor([1.0, 0.0])}
+        if duplicate:
+            model.right = VariationalDropout({"a": 4}, group_name)
+            state["model.right.feature_p"] = torch.tensor([0.0])
+        save(state, checkpoint_id=self.checkpoint)
         fs = feature_selection.VariationalDropoutFS(
             self.config_path, self.test_dir, self.output_dir, topk=1
         )
         with patch.object(feature_selection, "_create_model", return_value=model):
             fs.process()
+        self.assertFalse(os.path.exists(self.output_config))
         report = pd.read_csv(os.path.join(self.output_dir, "feature_importance.csv"))
+        if not duplicate:
+            self.assertEqual(report.module_name.tolist(), ["model.left"] * 2)
+            self.assertEqual(report.group_name.tolist(), [group_name] * 2)
+            self.assertEqual(report.feature_name.tolist(), ["b", "a"])
+            group_report = os.path.join(
+                self.output_dir, f"feature_dropout_ratio_{group_name}.csv"
+            )
+            group_features = pd.read_csv(group_report).feature_name.tolist()
+            self.assertEqual(group_features, ["b", "a"])
+            return
         self.assertEqual(
             report.module_name.tolist(), ["model.left", "model.right", "model.left"]
         )
-        self.assertEqual(report.group_name.tolist(), ["history"] * 3)
+        self.assertEqual(report.group_name.tolist(), [group_name] * 3)
         self.assertEqual(report.feature_name.tolist(), ["b", "a", "a"])
         self.assertEqual(report.feature_dim.tolist(), [3, 4, 2])
         self.assertEqual(report.group_rank.tolist(), [1, 1, 2])
@@ -124,7 +136,6 @@ class FeatureSelectionTest(unittest.TestCase):
                     os.path.join(self.output_dir, f"feature_dropout_ratio_{path}.csv")
                 )
             )
-        self.assertFalse(os.path.exists(self.output_config))
 
 
 if __name__ == "__main__":

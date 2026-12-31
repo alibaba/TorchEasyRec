@@ -20,7 +20,7 @@ from tzrec.utils.logging_util import logger
 
 
 @torch.fx.wrap
-def _feature_tile(
+def _expand_dropout_probs(
     feature_p: torch.Tensor,
     feature: torch.Tensor,
 ) -> Tensor:
@@ -40,10 +40,11 @@ class VariationalDropout(nn.Module):
     """Rank features by variational dropout.
 
     Args:
-        features_dimension: Feature names and widths in input concatenation order.
-        name: Group name used in feature importance reports.
-        regularization_lambda: Coefficient of the retention penalty.
-        initialization: Initialize dropout logits with "normal" or "zero".
+        features_dimension (Dict[str, int]): Feature names and widths in input
+            concatenation order.
+        name (str): Group name used in feature importance reports.
+        regularization_lambda (Optional[float]): Coefficient of the retention penalty.
+        initialization (str): Initialize dropout logits with "normal" or "zero".
     """
 
     def __init__(
@@ -98,7 +99,9 @@ class VariationalDropout(nn.Module):
         """Add noisy for feature."""
         dropout_p = self.feature_p.sigmoid().unsqueeze(0)
         if self.training:
-            dropout_p = self.concrete_dropout_neuron(_feature_tile(dropout_p, feature))
+            dropout_p = self.concrete_dropout_neuron(
+                _expand_dropout_probs(dropout_p, feature)
+            )
         mask = torch.repeat_interleave(
             dropout_p, self.feature_dim_repeat, dim=-1, output_size=self._output_dim
         )

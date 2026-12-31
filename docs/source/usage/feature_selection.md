@@ -20,16 +20,20 @@ variational_dropout {
 
 ## 查看特征重要性
 
-使用训练时的配置和模型代码。以下命令只生成报告。
+以 `examples/dbmtl_taobao_seq.config` 为例，先在配置中加入上面的 `variational_dropout` 并完成训练。分析时使用训练目录中自动保存的 `pipeline.config` 和训练时的模型代码。以下命令只生成报告。
 
 ```bash
+MODEL_DIR=experiments/taobao/dbmtl_seq
+
 torchrun --standalone --nproc-per-node=1 \
     -m tzrec.tools.feature_selection \
-    --pipeline_config_path examples/dbmtl_taobao_seq.config \
-    --model_dir experiments/taobao/dbmtl_ce \
-    --output_dir experiments/taobao/dbmtl_ce/importance \
+    --pipeline_config_path "$MODEL_DIR/pipeline.config" \
+    --model_dir "$MODEL_DIR" \
+    --output_dir "$MODEL_DIR/importance" \
     --analysis_only
 ```
+
+请保持每个门控的特征名称和拼接顺序与训练时一致。工具按位置将 `feature_p` 映射到特征名。即使特征数量相同，改变顺序也可能导致报告中的丢弃概率与特征名错位。
 
 `--model_dir` 可指定模型目录或某个 `model.ckpt-<step>`。省略时使用配置中的模型目录。传入目录时自动选取最新 checkpoint。比较多个训练阶段时，请为每次分析指定不同的输出目录。
 

@@ -36,14 +36,16 @@ class VariationalDropoutFS:
     """Feature selection for group variational dropout.
 
     Args:
-        config_path (str): feature selection model config path.
-        model_dir: Checkpoint path or model directory. Defaults to the pipeline setting.
-        output_dir (str): feature selection result directory.
-        topk (int): select topk importance features for each feature group.
-        fg_path (str): fg config path.
-        visualize (boolean): visualization feature selection result or not.
-        clear_variational_dropout: Remove dropout settings from the pruned config.
-        analysis_only: Write importance reports without pruning the configuration.
+        config_path (str): Path to the pipeline config saved during training.
+        model_dir (Optional[str]): Checkpoint path or model directory. If None,
+            use the model directory in the pipeline config.
+        output_dir (str): Directory for reports and the pruned config.
+        topk (int): Number of features to retain per feature group.
+        fg_path (Optional[str]): Path to the feature generator config.
+        visualize (Optional[bool]): Plot feature importance for each group.
+        clear_variational_dropout (bool): Remove dropout settings from the
+            pruned config.
+        analysis_only (bool): Write reports without generating a pruned config.
     """
 
     def __init__(
