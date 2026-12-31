@@ -1779,6 +1779,9 @@ class EmbeddingGroupTest(unittest.TestCase):
             embedding_group.group_dims("deep___click_no_query.sequence"), [16, 1]
         )
         self.assertEqual(embedding_group.group_dims("deep___click_no_query.query"), [])
+        self.assertEqual(
+            embedding_group.group_feature_dims("deep___click_no_query.query"), {}
+        )
         self.assertEqual(embedding_group.group_total_dim("click.sequence"), 25)
         self.assertEqual(embedding_group.group_total_dim("click.query"), 25)
         self.assertEqual(embedding_group.group_total_dim("buy.sequence"), 17)
@@ -1937,6 +1940,10 @@ class EmbeddingGroupTest(unittest.TestCase):
             EMPTY_KJT,
         )
         for suffix in ["x", "y"]:
+            self.assertEqual(
+                embedding_group.group_feature_dims(f"click_{suffix}.sequence"),
+                {"click_seq__cat_a": 16, "click_seq__int_a": 1},
+            )
             self.assertEqual(result[f"click_{suffix}.query"].size(), (2, 17))
             self.assertEqual(result[f"click_{suffix}.sequence"].size(), (2, 5, 17))
         self.assertFalse(
@@ -1979,6 +1986,10 @@ class EmbeddingGroupTest(unittest.TestCase):
         self.assertEqual(embedding_group.group_dims("click.sequence"), [16, 8, 1])
         self.assertEqual(embedding_group.group_dims("buy.query"), [16, 1])
         self.assertEqual(embedding_group.group_dims("buy.sequence"), [16, 1])
+        self.assertEqual(
+            embedding_group.group_feature_dims("buy.sequence"),
+            {"buy_seq__cat_a": 16, "buy_seq__int_a": 1},
+        )
         self.assertEqual(embedding_group.group_total_dim("click.query"), 25)
         self.assertEqual(embedding_group.group_total_dim("click.sequence"), 25)
         self.assertEqual(embedding_group.group_total_dim("buy.query"), 17)
@@ -2135,6 +2146,20 @@ class EmbeddingGroupTest(unittest.TestCase):
         self.assertEqual(embedding_group.group_total_dim("wide"), 8)
         self.assertEqual(embedding_group.group_total_dim("deep"), 67)
         self.assertEqual(embedding_group.group_total_dim("only_buy"), 17)
+        self.assertEqual(
+            list(embedding_group.group_feature_dims("click.sequence").items()),
+            [
+                ("click_seq__cat_a", 16),
+                ("click_seq__cat_b", 8),
+                ("click_seq__int_a", 1),
+            ],
+        )
+        self.assertEqual(
+            list(embedding_group.group_feature_dims("click.query").items()),
+            [("cat_a", 16), ("cat_b", 8), ("int_a", 1)],
+        )
+        with self.assertRaisesRegex(ValueError, "suffix"):
+            embedding_group.group_feature_dims("click")
         self.assertEqual(embedding_group.group_total_dim("click.sequence"), 25)
         self.assertEqual(embedding_group.group_total_dim("click.query"), 25)
         self.assertEqual(embedding_group.group_total_dim("buy.sequence"), 17)

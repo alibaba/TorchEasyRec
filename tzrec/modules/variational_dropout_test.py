@@ -17,12 +17,55 @@ import torch
 from parameterized import parameterized
 
 from tzrec.modules.variational_dropout import VariationalDropout
-from tzrec.utils.test_util import TestGraphType, create_test_module
+from tzrec.protos import module_pb2
+from tzrec.utils.config_util import config_to_kwargs
+from tzrec.utils.test_util import (
+    TestGraphType,
+    create_test_module,
+    parameterized_name_func,
+)
 
 
 class VariationalDropoutTest(unittest.TestCase):
+    def test_default_initialization(self) -> None:
+        config = module_pb2.VariationalDropout()
+        self.assertEqual(config.initialization, "normal")
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(123)
+            module = VariationalDropout(
+                {"a": 2, "b": 1}, "deep", **config_to_kwargs(config)
+            )
+            torch.random.default_generator.manual_seed(123)
+            torch.testing.assert_close(module.feature_p, torch.randn(2))
+
+    def test_zero_initialization(self) -> None:
+        config = module_pb2.VariationalDropout(initialization="zero")
+        module = VariationalDropout(
+            {"a": 2, "b": 1}, "deep", **config_to_kwargs(config)
+        )
+        inputs = torch.ones(4, 3)
+        output, penalty = module(inputs)
+        torch.testing.assert_close(output[:, 0], output[:, 1])
+        self.assertAlmostEqual(penalty.item(), 0.01 / 4)
+        optimizer = torch.optim.Adam(module.parameters(), lr=0.001)
+        penalty.backward()
+        optimizer.step()
+        self.assertTrue(torch.all(module.feature_p > 0))
+        module.eval()
+        with torch.no_grad():
+            module.feature_p.copy_(torch.logit(torch.tensor([0.25, 0.5])))
+        output, _ = module(inputs)
+        torch.testing.assert_close(
+            output, torch.tensor([[0.75, 0.75, 0.5]]).expand(4, -1)
+        )
+
+    def test_invalid_initialization(self) -> None:
+        with self.assertRaisesRegex(ValueError, "initialization"):
+            VariationalDropout({"a": 2}, "deep", initialization="unknown")
+
     @parameterized.expand(
-        [[TestGraphType.NORMAL], [TestGraphType.FX_TRACE], [TestGraphType.JIT_SCRIPT]]
+        [[TestGraphType.NORMAL], [TestGraphType.FX_TRACE], [TestGraphType.JIT_SCRIPT]],
+        name_func=parameterized_name_func,
     )
     def test_variational_dropout(self, graph_type) -> None:
         features_dim = OrderedDict({"user_id": 4, "item_id": 3, "play_time": 2})

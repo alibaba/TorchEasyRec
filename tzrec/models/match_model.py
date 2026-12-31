@@ -165,7 +165,10 @@ class MatchTower(BaseModule):
                 variational_dropout_config
             )
             for feature_group in self._feature_groups:
-                if feature_group.group_type != model_pb2.SEQUENCE:
+                if feature_group.group_type not in (
+                    model_pb2.SEQUENCE,
+                    model_pb2.JAGGED_SEQUENCE,
+                ):
                     feature_dim = self.embedding_group.group_feature_dims(
                         feature_group.group_name
                     )

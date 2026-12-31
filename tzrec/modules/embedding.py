@@ -510,11 +510,15 @@ class EmbeddingGroup(nn.Module):
             return sum(self._group_feature_dims[group_name].values())
 
     def group_feature_dims(self, group_name: str) -> Dict[str, int]:
-        """Every feature group each feature dim."""
+        """Return feature widths in concatenation order.
+
+        For a sequence group, use "<group>.query" or "<group>.sequence".
+        """
         true_name = group_name.split(".")[0] if "." in group_name else group_name
         feature_group = self._name_to_feature_group[true_name]
         if feature_group.group_type in (model_pb2.SEQUENCE, model_pb2.JAGGED_SEQUENCE):
-            raise ValueError("not support sequence group")
+            impl_key = self._group_name_to_impl_key[true_name]
+            return self.seq_emb_impls[impl_key].group_feature_dims(group_name)
         return self._group_feature_dims[group_name]
 
     def group_type(self, group_name: str) -> model_pb2.FeatureGroupType:
@@ -1893,6 +1897,20 @@ class SequenceEmbeddingGroupImpl(nn.Module):
     def group_dims(self, group_name: str) -> List[int]:
         """Output dimension of each feature in a feature group."""
         return self._group_output_dims[group_name]
+
+    def group_feature_dims(self, group_name: str) -> Dict[str, int]:
+        """Return original feature names and widths for a query or sequence."""
+        name, _, part = group_name.partition(".")
+        if part == "query":
+            fields = self._group_to_shared_query[name]
+        elif part == "sequence":
+            fields = self._group_to_shared_sequence[name]
+        else:
+            raise ValueError(f"Expected .query or .sequence suffix for {group_name!r}")
+        return {
+            field.raw_name: dim
+            for field, dim in zip(fields, self.group_dims(group_name))
+        }
 
     def group_total_dim(self, group_name: str) -> int:
         """Total output dimension of a feature group."""

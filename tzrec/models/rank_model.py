@@ -177,7 +177,10 @@ class RankModel(BaseModel):
             )
             for feature_group in self._feature_groups:
                 group_name = feature_group.group_name
-                if feature_group.group_type != model_pb2.SEQUENCE:
+                if feature_group.group_type not in (
+                    model_pb2.SEQUENCE,
+                    model_pb2.JAGGED_SEQUENCE,
+                ):
                     feature_dim = self.embedding_group.group_feature_dims(group_name)
                     if len(feature_dim) > 1:
                         variational_dropout = VariationalDropout(

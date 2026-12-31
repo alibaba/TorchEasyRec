@@ -11,7 +11,7 @@
 
 import argparse
 import os
-from collections import OrderedDict
+from collections import Counter
 from typing import Dict, Optional
 
 from tzrec.utils.dist_util import init_process_group
@@ -26,6 +26,7 @@ from torch.distributed.checkpoint import load
 
 from tzrec.main import _create_features, _create_model
 from tzrec.models.model import ScriptWrapper
+from tzrec.modules.variational_dropout import VariationalDropout
 from tzrec.protos.model_pb2 import FeatureGroupType
 from tzrec.utils import checkpoint_util, config_util
 from tzrec.utils.logging_util import logger
@@ -35,23 +36,28 @@ class VariationalDropoutFS:
     """Feature selection for group variational dropout.
 
     Args:
-        config_path (str): feature selection model config path.
-        model_dir (str): feature selection model checkpoint path.
-        output_dir (str): feature selection result directory.
-        topk (int): select topk importance features for each feature group.
-        fg_path (str): fg config path.
-        visualize (boolean): visualization feature selection result or not.
+        config_path (str): Path to the pipeline config saved during training.
+        model_dir (Optional[str]): Checkpoint path or model directory. If None,
+            use the model directory in the pipeline config.
+        output_dir (str): Directory for reports and the pruned config.
+        topk (int): Number of features to retain per feature group.
+        fg_path (Optional[str]): Path to the feature generator config.
+        visualize (Optional[bool]): Plot feature importance for each group.
+        clear_variational_dropout (bool): Remove dropout settings from the
+            pruned config.
+        analysis_only (bool): Write reports without generating a pruned config.
     """
 
     def __init__(
         self,
         config_path: str,
-        model_dir: str,
+        model_dir: Optional[str],
         output_dir: str,
         topk: int,
         fg_path: Optional[str] = None,
         visualize: Optional[bool] = False,
         clear_variational_dropout: bool = True,
+        analysis_only: bool = False,
     ) -> None:
         self._config_path = config_path
         self._model_dir = model_dir
@@ -60,9 +66,10 @@ class VariationalDropoutFS:
         self._fg_path = fg_path
         self._visualize = visualize
         self._clear_variational_dropout = clear_variational_dropout
+        self._analysis_only = analysis_only
 
-    def _feature_dim_dropout_ratio(self) -> Dict[str, Dict[str, float]]:
-        """Get dropout ratio of feature_groups feature-wise."""
+    def _load_dropout_modules(self) -> Dict[str, VariationalDropout]:
+        """Restore only the dropout logits, keyed by their full module paths."""
         pipeline_config = config_util.load_pipeline_config(self._config_path)
         data_config = pipeline_config.data_config
         # Build feature
@@ -73,42 +80,26 @@ class VariationalDropoutFS:
             list(data_config.label_fields),
         )
         model = ScriptWrapper(model)
-        checkpoint_path, _ = checkpoint_util.latest_checkpoint(self._model_dir)
-        if checkpoint_path:
-            model_ckpt_path = os.path.join(checkpoint_path, "model")
-            logger.info(
-                f"Restoring model feature dropout ratio from {model_ckpt_path}..."
-            )
-            state_dict = model.state_dict()
-            new_state_dict = {
-                k: v for k, v in state_dict.items() if "group_variational_dropouts" in k
-            }
-            load(
-                new_state_dict,
-                checkpoint_id=model_ckpt_path,
-            )
-        else:
+        modules = {
+            name: module
+            for name, module in model.named_modules()
+            if isinstance(module, VariationalDropout)
+        }
+        if not modules:
+            raise ValueError("No VariationalDropout modules found in the model.")
+        checkpoint_path, _ = checkpoint_util.latest_checkpoint(
+            self._model_dir or pipeline_config.model_dir
+        )
+        if not checkpoint_path:
             raise ValueError("checkpoint path should be specified.")
-
-        group_feature_importance = {}
-        for name, sub_model in model.named_modules():
-            if "group_variational_dropouts" == name.split(".")[-1]:
-                for variational_dropout in sub_model.values():
-                    group_name = variational_dropout.group_name
-                    values = variational_dropout.feature_p.sigmoid().tolist()
-                    feature_names = variational_dropout.features_dimension.keys()
-                    group_feature_p = {
-                        feature_name: dropout
-                        for feature_name, dropout in zip(feature_names, values)
-                    }
-                    group_feature_importance[group_name] = group_feature_p
-
-        if len(group_feature_importance) == 0:
-            raise ValueError(
-                "you not configure variational dropout "
-                "or no group can be variational dropout."
-            )
-        return group_feature_importance
+        model_ckpt_path = os.path.join(checkpoint_path, "model")
+        logger.info(f"Restoring dropout logits from {model_ckpt_path}...")
+        load(
+            {f"{name}.feature_p": m.feature_p.detach() for name, m in modules.items()},
+            checkpoint_id=model_ckpt_path,
+            no_dist=True,
+        )
+        return modules
 
     def _dump_to_csv(
         self, feature_importance: Dict[str, float], group_name: str
@@ -169,13 +160,15 @@ class VariationalDropoutFS:
 
         for feature_group in config.model_config.feature_groups:
             group_type = feature_group.group_type
-            if group_type == FeatureGroupType.SEQUENCE:
-                for feature_name in feature_group.feature_names:
+            if (
+                group_type
+                in (FeatureGroupType.SEQUENCE, FeatureGroupType.JAGGED_SEQUENCE)
+                or feature_group.group_name not in feature_importance_map
+            ):
+                useful_features.update(feature_group.feature_names)
+            for sequence_groups in feature_group.sequence_groups:
+                for feature_name in sequence_groups.feature_names:
                     useful_features.add(feature_name)
-            else:
-                for sequence_groups in feature_group.sequence_groups:
-                    for feature_name in sequence_groups.feature_names:
-                        useful_features.add(feature_name)
 
         feature_configs = []
         for feature_config in config.feature_configs:
@@ -214,28 +207,57 @@ class VariationalDropoutFS:
         )
 
     def process(self) -> None:
-        """Feature selection process method."""
-        logger.info("Loading logit_p of VariationalDropout layer ...")
-        is_rank_zero = int(os.environ.get("RANK", 0)) == 0
-        device, _ = init_process_group()
-        if is_rank_zero:
-            if not os.path.exists(self._output_dir):
-                os.makedirs(self._output_dir)
-            group_feature_importance = self._feature_dim_dropout_ratio()
-            feature_importance_map = {}
-            for group_name, feature_dim_dropout_p in group_feature_importance.items():
-                feature_importance = OrderedDict(
-                    sorted(feature_dim_dropout_p.items(), key=lambda e: e[1])
+        """Rank all gates and optionally prune standard input feature groups."""
+        init_process_group()
+        if int(os.environ.get("RANK", 0)) != 0:
+            return
+        os.makedirs(self._output_dir, exist_ok=True)
+        modules = self._load_dropout_modules()
+        counts = Counter(m.group_name for m in modules.values())
+        rows = []
+        feature_importance_map = {}
+        for path, module in modules.items():
+            group = module.group_name
+            dims = module.features_dimension
+            values = module.feature_p.detach().sigmoid().tolist()
+            scores = dict(sorted(zip(dims, values), key=lambda item: item[1]))
+            output_name = group if counts[group] == 1 else path
+            self._dump_to_csv(scores, output_name)
+            if self._visualize:
+                self._visualize_feature_importance(scores, output_name)
+            for feature, score in scores.items():
+                rows.append((path, group, feature, dims[feature], score))
+            if counts[group] == 1 and path.endswith(
+                f".group_variational_dropouts.{group}"
+            ):
+                feature_importance_map[group] = scores
+
+        report = pd.DataFrame(
+            rows,
+            columns=[
+                "module_name",
+                "group_name",
+                "feature_name",
+                "feature_dim",
+                "mean_drop_p",
+            ],
+        )
+        report.sort_values("mean_drop_p", kind="stable", inplace=True)
+        report["group_rank"] = (
+            report.groupby("module_name")["mean_drop_p"].rank(method="min").astype(int)
+        )
+        report["global_rank"] = report["mean_drop_p"].rank(method="min").astype(int)
+        report.to_csv(
+            os.path.join(self._output_dir, "feature_importance.csv"), index=False
+        )
+        if not self._analysis_only:
+            if len(feature_importance_map) == len(modules):
+                self._process_config(feature_importance_map)
+            else:
+                logger.warning(
+                    "Skipping config pruning for custom or ambiguous dropout groups."
                 )
-                feature_importance_map[group_name] = feature_importance
-                logger.info("Dump %s feature importance to csv ..." % group_name)
-                self._dump_to_csv(feature_importance, group_name)
-                if self._visualize:
-                    logger.info("Visualizing %s feature importance ..." % group_name)
-                    self._visualize_feature_importance(feature_importance, group_name)
-            logger.info("Processing model config ...")
-            self._process_config(feature_importance_map)
-            logger.info("feature selection complete ...")
+        logger.info("Feature selection complete.")
 
 
 if __name__ == "__main__":
@@ -250,8 +272,7 @@ if __name__ == "__main__":
         "--model_dir",
         type=str,
         default=None,
-        help="checkpoint to be evaled, if not specified, use the latest checkpoint in "
-        "train_config.model_dir.",
+        help="Checkpoint or model directory. Defaults to the pipeline model_dir.",
     )
 
     parser.add_argument(
@@ -273,6 +294,11 @@ if __name__ == "__main__":
         help="visualization feature selection result or not",
     )
     parser.add_argument(
+        "--analysis_only",
+        action="store_true",
+        help="Write importance reports without generating a pruned model config.",
+    )
+    parser.add_argument(
         "--clear_variational_dropout",
         action="store_true",
         default=False,
@@ -286,5 +312,6 @@ if __name__ == "__main__":
         args.topk,
         visualize=args.visualize,
         clear_variational_dropout=args.clear_variational_dropout,
+        analysis_only=args.analysis_only,
     )
     fs.process()
