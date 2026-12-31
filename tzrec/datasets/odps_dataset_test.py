@@ -28,12 +28,13 @@ from torch.utils.data import DataLoader
 
 from tzrec.constant import Mode
 from tzrec.datasets import odps_dataset
-from tzrec.datasets.dataset import create_dataloader
+from tzrec.datasets.dataset import BaseReader, create_dataloader
 from tzrec.datasets.odps_dataset import OdpsDataset, OdpsWriter, _create_odps_account
 from tzrec.datasets.preprocessor.sample_preprocessor import BaseSamplePreprocessor
 from tzrec.datasets.utils import CKPT_ROW_IDX, CKPT_SOURCE_ID, calc_remaining_intervals
 from tzrec.features.feature import FgMode, create_features
 from tzrec.protos import data_pb2, feature_pb2, sampler_pb2
+from tzrec.protos.train_pb2 import PartitionCheckpoint
 from tzrec.tests import utils
 from tzrec.utils import test_util
 from tzrec.utils.checkpoint_util import update_dataloder_state
@@ -1093,6 +1094,144 @@ class OdpsDatasetConfigTest(unittest.TestCase):
         self.assertEqual(
             m_reader.call_args.kwargs["session_manifest"], "/manifest.json"
         )
+
+
+class OdpsSegmentTest(unittest.TestCase):
+    path = (
+        "odps://p/tables/t/dt=20250102/hh=00&dt=20250101/hh=23"
+        "&dt=20250102/hh=01&dt=20250103/hh=00,"
+        "odps://p/tables/other/dt=20250101/hh=23"
+    )
+
+    def _reader(self, path):
+        reader = odps_dataset.OdpsReader.__new__(odps_dataset.OdpsReader)
+        BaseReader.__init__(reader, path, 4, shuffle=True, equalize_rank_steps=True)
+        reader._pg = None
+        reader._is_orderby_partition = True
+        reader._input_to_sess = {}
+        reader._sess_row_counts = {}
+        reader._input_to_cli = {}
+        reader._compression = None
+        for table in path.split(","):
+            reader._input_to_cli[table] = None
+            sessions = []
+            for _ in reader._partition_groups(table):
+                sid = str(len(reader._sess_row_counts))
+                sessions.append(SessionRequest(session_id=sid))
+                reader._sess_row_counts[sid] = 1 if sid == "2" else 5
+            reader._input_to_sess[table] = sessions
+        return reader
+
+    days = ["dt=20250101", "dt=20250102", "dt=20250103"]
+    hours = [
+        "dt=20250101/hh=23",
+        "dt=20250102/hh=00",
+        "dt=20250102/hh=01",
+        "dt=20250103/hh=00",
+    ]
+
+    @parameterized.expand(
+        [
+            ("day", 0, ["dt"], 1, None, days, [[1, 4], [0, 2], [3]]),
+            ("workers", 2, ["dt"], 1, None, days, [[1, 4], [0, 2], [3]]),
+            ("interval", 2, ["dt"], 2, None, days[1:], [[1, 4, 0, 2], [3]]),
+            ("resume", 2, ["dt"], 1, days[0], days[1:], [[0, 2], [3]]),
+            ("hour", 2, ["dt", "hh"], 1, None, hours, [[1, 4], [0], [2], [3]]),
+            ("hour_resume", 2, ["dt", "hh"], 1, hours[1], hours[2:], [[2], [3]]),
+            ("all", 2, ["dt"], 5, None, days[-1:], [[1, 4, 0, 2, 3]]),
+        ],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_segment_passes(self, name, workers, keys, interval, resume, ends, groups):
+        reader = self._reader(self.path)
+        config = data_pb2.DataConfig(
+            dataset_type=data_pb2.OdpsDataset,
+            is_orderby_partition=True,
+            num_workers=workers,
+            batch_size=4,
+            label_fields=["label"],
+            pin_memory=False,
+        )
+        feature = feature_pb2.FeatureConfig()
+        feature.raw_feature.feature_name = "id"
+
+        def read(client, request, size, compression, start, end, source_id):
+            sid = int(request.session_id)
+            values = list(range(sid * 10 + start, sid * 10 + end))
+            yield pa.record_batch({"id": values, "label": values})
+
+        with (
+            mock.patch.object(odps_dataset, "OdpsReader", return_value=reader),
+            mock.patch.object(odps_dataset, "_reader_iter", read),
+        ):
+            loader = create_dataloader(
+                config,
+                create_features([feature]),
+                self.path,
+                partition_config=PartitionCheckpoint(
+                    partition_keys=keys, interval=interval
+                ),
+                checkpoint_state={"completed_partition": resume} if resume else None,
+            )
+            self.assertEqual(reader.segments, ends)
+            for group in groups:
+                rows = []
+                for batch in loader.get_iterator():
+                    rows.extend(batch.labels["label"].tolist())
+                self.assertCountEqual(
+                    rows,
+                    [
+                        sid * 10 + i
+                        for sid in group
+                        for i in range(reader._sess_row_counts[str(sid)])
+                    ],
+                )
+
+    @parameterized.expand(
+        [
+            ("date", "dt=20250229", ["dt"], 1),
+            ("missing", "dt=20250101", ["dt", "hh"], 1),
+            ("hour", "dt=20250101/hh=24", ["dt", "hh"], 1),
+            ("duplicate", "dt=20250101&dt=20250101", ["dt"], 1),
+            ("unpartitioned", "", ["dt"], 1),
+            ("zero", "dt=20250101", ["dt"], 0),
+            ("hour_only", "dt=20250101/hh=00", ["hh"], 1),
+        ],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_invalid_plan(self, name, specs, keys, interval):
+        reader = self._reader("odps://p/tables/t/" + specs)
+        with self.assertRaises(ValueError):
+            reader.configure_segments(keys, interval)
+
+    @parameterized.expand(
+        [
+            ("shuffle", {"shuffle_mode": "SAMPLE_ROLLING", "shuffle": True}),
+            ("cost", {"batch_cost_size": 8}),
+            ("filter", {"sample_preprocessor": {"preserves_row_count": False}}),
+        ],
+        name_func=test_util.parameterized_name_func,
+    )
+    def test_reject_incompatible_batching(self, name, overrides):
+        with self.assertRaisesRegex(ValueError, "Partition checkpoints"):
+            create_dataloader(
+                data_pb2.DataConfig(**overrides),
+                [],
+                self.path,
+                partition_config=PartitionCheckpoint(partition_keys=["dt"], interval=1),
+            )
+
+    def test_requires_ordered_sessions(self):
+        reader = self._reader(self.path)
+        reader._is_orderby_partition = False
+        with self.assertRaisesRegex(ValueError, "is_orderby_partition"):
+            reader.configure_segments(["dt"], 1)
+
+    def test_resume_requires_segment_boundary(self):
+        reader = self._reader(self.path)
+        reader.configure_segments(["dt"], 2)
+        with self.assertRaisesRegex(ValueError, "segment end"):
+            reader.load_state_dict({"completed_partition": "dt=20250101"})
 
 
 class OdpsSamplePlanTest(unittest.TestCase):

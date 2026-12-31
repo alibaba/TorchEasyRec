@@ -12,8 +12,20 @@ torchrun --master_addr=localhost --master_port=32555 \
 
 - --pipeline_config_path: 评估用的配置文件
 - --checkpoint_path: 指定要评估的checkpoint, 默认评估model_dir下面最新的checkpoint
+- --checkpoint_partition: 在 `--checkpoint_path` 指定的模型目录中选择按 ODPS 分区保存的模型。未指定目录时使用配置中的 `model_dir`。分区标识须精确匹配，缺失或重复时会报错
 - --eval_input_path: 评估数据的输入路径
 - --eval_result_filename: 评估指标的结果文件名
+
+例如，用训练至 1 月 1 日 23 时的模型评估次日 00 时的数据。结果中记录对应 checkpoint 的 global step。不同评估分区可分别指定结果文件名。
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m tzrec.eval \
+    --pipeline_config_path experiments/hourly/pipeline.config \
+    --checkpoint_path experiments/hourly \
+    --checkpoint_partition 'dt=20250101/hh=23' \
+    --eval_input_path 'odps://p/tables/eval/dt=20250102/hh=00' \
+    --eval_result_filename eval_20250102_00.txt
+```
 
 ### 环境变量
 

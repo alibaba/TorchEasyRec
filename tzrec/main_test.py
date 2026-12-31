@@ -67,6 +67,7 @@ from tzrec.protos.optimizer_pb2 import DenseOptimizer, EMAConfig
 from tzrec.protos.pipeline_pb2 import EasyRecConfig
 from tzrec.protos.train_pb2 import (
     DeltaEmbeddingDumpConfig,
+    PartitionCheckpoint,
     ProfilerConfig,
     TrainConfig,
 )
@@ -648,6 +649,124 @@ class MainTest(unittest.TestCase):
         self.assertEqual(loop.call_args.kwargs["start_step"], 0)
         self.assertIsNone(manager.restore.call_args.kwargs["lr_schedulers"])
         entry.model.module.model.reset_train_metric.assert_called_once_with()
+
+    def test_partition_training(self):
+        config = _train_config(
+            num_steps=0,
+            num_epochs=1,
+            save_checkpoints_by_partition=PartitionCheckpoint(
+                partition_keys=["dt"], interval=1
+            ),
+        )
+        config.ClearField("save_checkpoints_steps")
+        manager = checkpoint_util.CheckpointManager(self.test_dir)
+        partitions = ["dt=20250101", "dt=20250102", "dt=20250103"]
+        loader = mock.Mock()
+        loader.dataset._reader.segments = partitions
+        loader.get_iterator.side_effect = [iter([0]), iter([1, 2]), iter([3])]
+        pipeline = mock.Mock()
+        seen = []
+        events = []
+
+        def progress(iterator):
+            seen.append(next(iterator))
+            return {}, {}, Batch()
+
+        def save(*args):
+            events.append(("save", len(seen), loader.get_iterator.call_count))
+
+        pipeline.progress.side_effect = progress
+        epoch_lr = mock.Mock(by_epoch=True, last_epoch=0)
+        step_lr = mock.Mock(by_epoch=False, last_epoch=0)
+        with (
+            self._mock_train_entry(manager, config) as entry,
+            mock.patch(
+                "tzrec.main.create_train_pipeline", return_value=pipeline
+            ) as create,
+            mock.patch("tzrec.main._log_train"),
+            mock.patch("tzrec.main._evaluate") as evaluate_mock,
+            mock.patch("tzrec.utils.checkpoint_util.save_model", side_effect=save),
+        ):
+            entry.config.eval_input_path = "eval"
+            entry.loader.side_effect = [loader, mock.Mock()]
+            entry.builder.create_scheduler.side_effect = [epoch_lr, step_lr]
+            entry.model.module.model.on_train_end.side_effect = lambda: events.append(
+                ("end",)
+            )
+            train_and_evaluate("pipeline.config")
+            self.assertEqual(
+                entry.loader.call_args_list[0].kwargs["partition_config"],
+                config.save_checkpoints_by_partition,
+            )
+            self.assertNotIn("partition_config", entry.loader.call_args_list[1].kwargs)
+
+        create.assert_called_once()
+        self.assertEqual(seen, [0, 1, 2, 3])
+        self.assertEqual(
+            events, [("save", 1, 2), ("save", 3, 3), ("end",), ("save", 4, 3)]
+        )
+        epoch_lr.step.assert_called_once()
+        self.assertEqual(step_lr.step.call_count, 4)
+        self.assertEqual(
+            [c.kwargs["global_step"] for c in evaluate_mock.call_args_list],
+            [0, 2, 3],
+        )
+        for label, step in zip(partitions, [0, 2, 3]):
+            path, actual = checkpoint_util.partition_checkpoint(self.test_dir, label)
+            self.assertEqual(actual, step)
+            self.assertEqual(
+                manager.restore_dataloader_state(path, partitioned=True),
+                {
+                    checkpoint_util.EPOCHS_COMPLETED: int(step == 3),
+                    "completed_partition": label,
+                },
+            )
+
+    @parameterized.expand(
+        [
+            ("epochs", {"num_epochs": 2}),
+            ("steps", {"num_steps": 1}),
+            ("step_save", {"save_checkpoints_steps": 1000}),
+            ("epoch_save", {"save_checkpoints_epochs": 1}),
+            ("time_save", {"save_checkpoints_timestamps": [123]}),
+        ],
+        name_func=parameterized_name_func,
+    )
+    def test_partition_config_conflicts(self, name, overrides):
+        config = _train_config(
+            num_epochs=1,
+            num_steps=0,
+            save_checkpoints_by_partition=PartitionCheckpoint(
+                partition_keys=["dt"], interval=1
+            ),
+        )
+        config.MergeFrom(TrainConfig(**overrides))
+        with self._mock_train_entry(mock.Mock(), config) as entry:
+            with self.assertRaisesRegex(ValueError, "save_checkpoints_by_partition"):
+                train_and_evaluate("pipeline.config")
+            entry.loader.assert_not_called()
+
+    def test_empty_segment_cannot_save(self):
+        config = _train_config(
+            num_epochs=1,
+            num_steps=0,
+            save_checkpoints_by_partition=PartitionCheckpoint(
+                partition_keys=["dt"], interval=1
+            ),
+        )
+        manager = mock.Mock()
+        manager.latest_checkpoint.return_value = (None, -1)
+        with (
+            self._mock_train_entry(manager, config) as entry,
+            mock.patch("tzrec.main.create_train_pipeline") as create,
+        ):
+            loader = entry.loader.return_value
+            loader.dataset._reader.segments = ["dt=20250101"]
+            loader.get_iterator.return_value = iter([])
+            create.return_value.progress.side_effect = StopIteration
+            with self.assertRaisesRegex(ValueError, "No training batches"):
+                train_and_evaluate("pipeline.config")
+        manager.maybe_save.assert_not_called()
 
     def test_completed_epochs_skip_initialization(self):
         manager = mock.Mock()
