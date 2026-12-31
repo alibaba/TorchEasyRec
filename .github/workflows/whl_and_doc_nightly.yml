@@ -28,7 +28,34 @@ jobs:
           bash scripts/build_wheel.sh nightly-oss
       - name: BuildDoc
         id: run_build_doc
+        timeout-minutes: 15
+        shell: python
         env:
             READTHEDOCS_TOKEN: ${{ secrets.READTHEDOCS_TOKEN }}
         run: |
-          curl -X POST -H "Authorization: Token ${READTHEDOCS_TOKEN}" https://readthedocs.org/api/v3/projects/torcheasyrec/versions/latest/builds/
+          import json
+          import os
+          import time
+          from urllib.request import Request, urlopen
+
+          api = "https://app.readthedocs.org/api/v3/projects/torcheasyrec"
+          headers = {"Authorization": f"Token {os.environ['READTHEDOCS_TOKEN']}"}
+          trigger = Request(f"{api}/versions/latest/builds/", headers=headers, method="POST")
+          with urlopen(trigger, timeout=30) as response:
+              build = json.load(response)["build"]
+
+          url = build["urls"]["build"]
+          print(f"Read the Docs build: {url}", flush=True)
+          status = Request(f"{api}/builds/{build['id']}/", headers=headers)
+          while True:
+              time.sleep(15)
+              with urlopen(status, timeout=30) as response:
+                  build = json.load(response)
+              state = build["state"]["code"]
+              print(f"Read the Docs state: {state}", flush=True)
+              if state == "cancelled":
+                  raise SystemExit(f"Read the Docs build cancelled: {url}")
+              if state == "finished":
+                  if not build["success"]:
+                      raise SystemExit(f"Read the Docs build failed: {url}")
+                  break
