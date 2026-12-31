@@ -12,6 +12,7 @@
 import random
 import unittest
 from typing import Optional
+from unittest.mock import patch
 
 import torch
 from hypothesis import Verbosity, assume, given
@@ -33,6 +34,40 @@ from tzrec.utils.test_util import hypothesis_settings as settings
 class HSTUComputeTest(unittest.TestCase):
     def teardown_example(self, example):
         cleanup_cuda_memory()
+
+    def test_prefill_forwards_tma(self) -> None:
+        from tzrec.ops.hstu_compute import hstu_preprocess_and_attention
+
+        x = torch.randn(2, 16)
+        with (
+            patch("tzrec.ops.hstu_compute.hstu_compute_uqvk", return_value=(x,) * 4),
+            patch("tzrec.ops.hstu_compute.hstu_mha", return_value=x) as attention,
+        ):
+            hstu_preprocess_and_attention(
+                x=x,
+                norm_weight=torch.ones(16),
+                norm_bias=torch.zeros(16),
+                norm_eps=1e-6,
+                num_heads=1,
+                attn_dim=16,
+                hidden_dim=16,
+                uvqk_weight=torch.randn(16, 64),
+                uvqk_bias=torch.zeros(64),
+                max_seq_len=2,
+                seq_offsets=torch.tensor([0, 2]),
+                attn_alpha=0.25,
+                causal=True,
+                num_targets=None,
+                max_attn_len=0,
+                contextual_seq_len=0,
+                recompute_uvqk_in_backward=False,
+                recompute_normed_x_in_backward=False,
+                sort_by_length=False,
+                prefill=True,
+                kernel=Kernel.TRITON,
+                enable_tma=True,
+            )
+        self.assertTrue(attention.call_args.kwargs["enable_tma"])
 
     @unittest.skipIf(*gpu_unavailable)
     # pyre-ignore[56]
